@@ -91,7 +91,7 @@ typedef enum { GE_SCENE_OK, GE_SCENE_NO_CAMERA, GE_SCENE_CAMERA_LIMIT } GeSceneS
 
 void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out);
 /* Two passes. The camera whose depth-tested draws have the most triangles wins; a tie goes to the
- * first camera. NO_CAMERA leaves only UI and helpers. CAMERA_LIMIT leaves every kind UNKNOWN, with
+ * first camera. NO_CAMERA means that no draw voted, and leaves only UI and helpers. CAMERA_LIMIT leaves every kind UNKNOWN, with
  * no partial vote used. */
 GeSceneStatus ge_scene_classify(GeSceneDraw *draws, size_t count, uint32_t display_fbp);
 

@@ -8271,7 +8271,8 @@ void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out) {
     out->triangles = rec->triangles;
     /* Flat: through mode, a clear, or a projection with constant clip w. Hints, not GE state. */
     out->flat = rec->through || g->clear || (!g->proj[3] && !g->proj[7] && !g->proj[11]);
-    out->background = !g->ztest_enable;     /* without the test the GE writes no depth either */
+    /* No depth tested and none written: no test, which writes none either, or ALWAYS with writes off. */
+    out->background = !g->ztest_enable || ((g->ztest & 7) == 1 && g->zwrite_disable);
     out->stencil_ref = (uint8_t)(g->stencil_test >> 8);
     out->stencil_mask = (uint8_t)(g->stencil_test >> 16);
     /* The target stores no, one, four or eight stencil bits. Keep the original reference too. */
@@ -8281,9 +8282,11 @@ void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out) {
                       fmt == 2 ? (out->stencil_ref >> 4) * 17 : out->stencil_ref;
     int fail = g->stencil_op & 7, depth_fail = (g->stencil_op >> 8) & 7, pass = (g->stencil_op >> 16) & 7;
     out->writes_ref = stencil && (g->stencil_test & 7) && pass == 2 && !g->mask_alpha;  /* REPLACE */
-    /* EQUAL, every operation the draw can reach is KEEP, and no depth is written. */
-    out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask && !fail && !pass &&
-                     (!g->ztest_enable || (g->zwrite_disable && !depth_fail));
+    /* EQUAL, and the draw can write neither stencil nor depth: the stencil is masked, or every
+     * operation the draw can reach is KEEP. */
+    int keeps = (g->mask_alpha & 0xFF) == 0xFF || (!fail && !pass && (out->background || !depth_fail));
+    out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask && keeps &&
+                     (out->background || g->zwrite_disable);
     out->kind = GE_SCENE_UNKNOWN;
     out->has_object = 0;
 }

@@ -1962,16 +1962,17 @@ decoded game geometry: like a VRAM dump, it is private evidence and never publis
 
 Code that registers a consumer with `ge_scene_set_consumer`, which ends the dump, can collect
 `ge_scene_draw` snapshots until presentation and pass them in order to `ge_scene_classify` with the
-displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears
-and constant-w projections on the display count as UI. Of the remaining draws, those that test depth
-and are no stencil overlay vote with their triangles for their camera: view, projection, viewport and
-screen offset. The camera with the most triangles wins, and the first wins ties. Draws with other
-cameras are helpers. The rest use the winning camera. Before the first draw that voted, a draw without
-a depth test is sky. After it, an overlay that tests the stencil for equality and can write neither
-stencil nor depth is a sticker. All others are the scene. Check `has_object` before using a sticker's
-reference. It reports a matching earlier scene write under the test mask, without checking pixel
-coverage or a clear in between. `GE_SCENE_NO_CAMERA` means no scene. More than 32 cameras with votes
-return `GE_SCENE_CAMERA_LIMIT` with no classes.
+displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears and
+constant-w projections on the display count as UI. Of the remaining draws, those that test depth and are
+no stencil overlay vote with their triangles for their camera: view, projection, viewport and screen
+offset. A depth test that always passes, with depth writes off, counts as no depth test. The camera with
+the most triangles wins, and the first wins ties. Draws with other cameras are helpers. The rest use the
+winning camera. Before the first draw that voted, a draw without a depth test is sky. After it, an
+overlay that tests the stencil for equality and can write neither stencil nor depth is a sticker. All
+others are the scene. Check `has_object` before using a sticker's reference. It reports a matching
+earlier scene write under the test mask, without checking pixel coverage or a clear in between.
+`GE_SCENE_NO_CAMERA` means that no draw voted, also when a game draws its whole scene without a depth
+test. More than 32 cameras with votes return `GE_SCENE_CAMERA_LIMIT` with no classes.
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 

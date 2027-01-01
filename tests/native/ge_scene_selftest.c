@@ -719,6 +719,7 @@ static GeState base_state(void) {
     memset(&g, 0, sizeof g);
     g.proj[11] = -1.0f;
     g.ztest_enable = 1;
+    g.ztest = 7;                                /* GEQUAL */
     g.fbp = 0x044000;
     g.fbfmt = 3;
     return g;
@@ -751,10 +752,12 @@ static void check_draw_rules(void) {
         expect(draw_of(&g).flat == flat[i].flat, flat[i].what);
     }
     for (int test = 0; test < 2; test++)
-        for (int mask = 0; mask < 2; mask++) {
-            g = base_state(); g.ztest_enable = test; g.zwrite_disable = mask;
-            expect(draw_of(&g).background == !test, "background: no depth test, whatever the write mask says");
-        }
+        for (int mask = 0; mask < 2; mask++)
+            for (uint32_t func = 0; func < 8; func++) {
+                g = base_state(); g.ztest_enable = test; g.zwrite_disable = mask; g.ztest = func;
+                expect(draw_of(&g).background == (!test || (func == 1 && mask)),
+                       "background: no depth test whatever the write mask says, or ALWAYS without writes");
+            }
 
     static const struct { uint32_t fmt, ref, stored; } stored[] = {
         { 1, 0xAB, 255 }, { 1, 0x2B, 0 }, { 2, 0xAB, 0xAA }, { 3, 0xAB, 0xAB },
@@ -784,6 +787,10 @@ static void check_draw_rules(void) {
         { 1, 3, 0x00AB02, 0x000000, 0, 0, 0, 0, 0, "overlay: empty mask" },
         { 1, 3, 0xFFAB02, 0x030000, 0, 0, 0, 0, 0, "overlay: writes on pass" },
         { 1, 3, 0xFFAB02, 0x000003, 0, 0, 0, 0, 0, "overlay: writes on stencil fail" },
+        { 1, 3, 0xFFAB02, 0x000004, 0, 0, 0, 0, 0, "overlay: increments on stencil fail" },
+        { 1, 3, 0xFFAB02, 0x030303, 0xFF, 1, 1, 0, 1, "overlay: writes, but the stencil is masked" },
+        { 1, 3, 0xFFAB02, 0x030303, 0xFF, 1, 0, 0, 0, "overlay: the stencil is masked, depth is written" },
+        { 1, 3, 0xFFAB02, 0x000003, 0xFE, 0, 0, 0, 0, "overlay: one stencil bit is open" },
         { 1, 3, 0xFFAB02, 0x000300, 0, 0, 0, 0, 1, "overlay: depth fail is out of reach without a depth test" },
         { 1, 3, 0xFFAB02, 0x000300, 0, 1, 1, 0, 0, "overlay: writes on depth fail" },
         { 1, 3, 0xFFAB02, 0x000000, 0, 1, 1, 0, 1, "overlay: depth tested, not written" },
@@ -797,6 +804,9 @@ static void check_draw_rules(void) {
         d = draw_of(&g);
         expect(d.writes_ref == stencil[i].writes && d.tests_ref == stencil[i].tests, stencil[i].what);
     }
+    g = base_state();
+    g.stencil_enable = 1; g.stencil_test = 0xFFAB02; g.stencil_op = 0x000300; g.zwrite_disable = 1; g.ztest = 1;
+    expect(draw_of(&g).tests_ref, "overlay: depth fail is out of reach with ALWAYS");
 
     /* Triangles by PRIM type, also through and in clear mode. */
     s_pc = LIST_MAIN;
