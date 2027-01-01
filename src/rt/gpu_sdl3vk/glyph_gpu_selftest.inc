@@ -758,6 +758,76 @@ static int gst_cell_turns(uint32_t small) {
     if (!ok || back != BUSY + 2u || s_cnt_gl_bound != before + BUSY + 3u)
         return gst_fail("turns", "%dx: with the image back, %llu of %d letters were sharp, and %llu new ones after them (want 1)",
                         s_scale, (unsigned long long)back, BUSY + 2, (unsigned long long)(s_cnt_gl_bound - before - back));
+
+    /* Four letters that never get memory, each with a turn it has not used yet, are drawn together before a fifth,
+     * which has memory again and a turn. */
+    enum { FAILING = 4, ROUNDS = 3 };
+    gst_reset();
+    gst_blob_page(page, FAILING + 1);
+    gst_blob_put(page);
+    uint64_t sharp = s_cnt_gl_bound;
+    for (int round = 0; ok && round <= ROUNDS; round++) {
+        for (int c = 0; ok && c < FAILING; c++) {
+            s_cnt_present_cpu += GL_REST;
+            s_selftest_tile_fail = c * 5 + 1;
+            ok = gst_blob_draw(c);
+        }
+        s_cnt_present_cpu += GL_REST;
+        for (int c = 0; ok && c <= FAILING; c++) {
+            s_selftest_tile_fail = c < FAILING || !round ? c * 5 + 1 : 0;
+            ok = gst_blob_draw(c);
+        }
+    }
+    s_selftest_tile_fail = 0;
+    if (!ok || s_cnt_gl_bound < sharp + ROUNDS - 1u)
+        return gst_fail("turns", "%dx: behind %d letters with a turn, one that had memory was sharp in %llu of %d rounds "
+                        "(want %d or more)", s_scale, FAILING, (unsigned long long)(s_cnt_gl_bound - sharp), ROUNDS, ROUNDS - 1);
+
+    /* A try that fails is followed by GL_REST presents without a turn, also when another letter is sharp after it. */
+    gst_reset();
+    gst_blob_put(page);
+    s_cnt_present_cpu += GL_REST;
+    for (int c = 0; ok && c < 2; c++) {
+        s_selftest_tile_fail = c * 5 + 1;
+        ok = gst_blob_draw(c);
+    }
+    s_selftest_tile_fail = 1;
+    s_cnt_present_cpu++;
+    ok = ok && gst_blob_draw(1);   /* cell 0 has the first turn and is not drawn; cell 1 gets the next one */
+    s_cnt_present_cpu++;
+    sharp = s_cnt_gl_bound;
+    const uint64_t tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
+    ok = ok && gst_blob_draw(0) && gst_blob_draw(1) && s_cnt_gl_bound == sharp + 1 &&
+         s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1;
+    for (int i = 1; ok && i < GL_REST; i++) {
+        s_cnt_present_cpu++;
+        ok = gst_blob_draw(0) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1;
+    }
+    s_cnt_present_cpu++;
+    ok = ok && gst_blob_draw(0) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 2;
+    s_selftest_tile_fail = 0;
+    if (!ok) return gst_fail("turns", "%dx: a try that failed was not followed by %d presents without one", s_scale, GL_REST);
+
+    /* Two pages wait for their images. The one that has waited longer comes first, not the one that was drawn first. */
+    gst_reset();
+    s_cnt_present_cpu += GL_REST;
+    gst_put(small, glyphs);
+    gst_state(small, GST_W, GST_H);
+    ok = gst_sprite(20.0f, 20.0f, 4.0f, 14.0f, 12.0f, 0.0f, 16.0f, 14.0f);   /* the blank between its glyphs: no letter */
+    for (int i = 0; ok && i < 2; i++) {
+        if (i) gst_state(small, GST_W, GST_H);
+        else gst_blob_put(page);
+        ok = i || gst_sprite(100.0f, 100.0f, 2.0f, 2.0f, 0.0f, 0.0f, 2.0f, 2.0f);   /* the page's own picture is made */
+        s_selftest_alloc_fail = 1;
+        ok = ok && (i ? gst_cell(0, 20.0f, 20.0f) : gst_blob_draw(0)) && !s_selftest_alloc_fail;
+        s_selftest_alloc_fail = 0;
+    }
+    s_cnt_present_cpu++;
+    sharp = s_cnt_gl_bound;
+    ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_bound == sharp;
+    gst_state(GST_PAGE, GST_BLOB_W, 16);
+    if (!ok || !gst_blob_draw(0) || s_cnt_gl_bound != sharp + 1)
+        return gst_fail("turns", "%dx: of two pages without an image, the one that waited longer was not first", s_scale);
     printf("gpu glyph selftest: PASS turns: no letter waits behind another for ever, or in new text's place, at %dx\n", s_scale);
     return 1;
 }
@@ -1044,6 +1114,11 @@ int gegpu_glyph_selftest(void) {
         if (s_glyphs_asked) return gst_fail("setup", "glyphs=on but the feature is off at render scale %d", s_scale);
         return gst_cell_sharp();
     }
+    /* The cells need the same budget whatever this run was given; gst_cell_budget is the one that runs out. */
+    const NkTexScaleConfig given = *nk_tex_scale_config();
+    NkTexScaleConfig roomy = given;
+    roomy.budget_bytes = (uint64_t)256 << 20;
+    nk_tex_scale_configure(&roomy);
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
              gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_between() && gst_cell_gradient() &&
              gst_cell_cap() && gst_cell_budget() && gst_cell_live_scale();
@@ -1074,5 +1149,6 @@ int gegpu_glyph_selftest(void) {
             printf("gpu glyph selftest: PASS %-12s the page, the CLUT and VRAM outside the frame are unchanged\n", "guest-bytes");
     }
     gst_reset();
+    nk_tex_scale_configure(&given);
     return ok;
 }

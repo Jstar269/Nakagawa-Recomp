@@ -105,7 +105,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   lasts until you close the game. On other systems the game keeps it under **Render scale** in Enhanced options, where
   **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
-  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
+  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row, and
+  neither has a session you record with **Record the next session**
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Enhanced and Ace speed up disc loading while the game is silent. Authentic keeps the PSP's
   loading times. To keep normal speed, choose **Off** under **Settings > Enhanced > Advanced** or on a game's page.
@@ -156,9 +157,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
   render scale, checked against the game's own bytes. A page with a rebuilt rectangle
   costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB, at 8x 16 MB), taken from the
-  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 draws per present can start a check or
-  rebuild on the game's thread. One check can cover a page. Text drawn as triangles or from a page in VRAM
-  stays as the game made it. The rules are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
+  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 draws of new or changed text per present
+  can start a check or rebuild on the game's thread, and text that got no memory before is tried again beside them.
+  One check can cover a page. Text drawn as triangles or from a page in VRAM stays as the game made it. The rules
+  are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
 - **Finer Bezier and spline patches (Finer patches).** A part of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers it as **Finer patches** (2x, 3x, 4x or Off), for the library or for one game,
   and the launch line carries it as `tess=`. It is not on by choosing Enhanced or Ace, because it changes the frames

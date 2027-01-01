@@ -38,7 +38,8 @@
 /* NO_MEMORY: the tile itself got none. NO_IMAGE: the page's image got none. Both are tried again (gl_try_again). */
 enum { GL_TILE_VALID = 1, GL_TILE_REFUSED, GL_TILE_STALE, GL_TILE_NO_MEMORY, GL_TILE_NO_IMAGE };
 
-/* A place in the line for another try: when the last one was, in turns, and whether the next one is given. */
+/* A place in the line for another try: since when it waits, in turns (a page: 0, it does not), and whether the next
+ * try is given. */
 typedef struct GlTurn { unsigned last : 31, given : 1; } GlTurn;
 
 typedef struct GlTile {
@@ -142,12 +143,13 @@ static void gl_image_free(GlSet *g) {
 
 /* What got no memory is tried again beside the new text, never in its place: new and changed text has the
  * NK_GLYPH_PER_PRESENT places of a present to itself. One turn is given in a present, to the letter or page that was
- * drawn since the last one and has waited longest. It keeps the turn until it is drawn, then goes to the back of the
- * line. So whatever order a game draws in, and however often, no letter waits for ever behind another. */
-#define GL_TURNS_PER_PRESENT 4   /* turns used, when several that have one are drawn together */
-#define GL_REST 8                /* presents between a try that failed and the next turn: a try can cost a rebuild */
+ * drawn since the last one and has waited longest. It is tried when it is next drawn, whatever else is drawn with it,
+ * and then goes to the back of the line. Each turn so leaves one less before a letter that is still drawn: whatever
+ * order a game draws in, and however often, none waits for ever behind another. A limit on the turns used in a present
+ * would break that. There are never more of them than presents. */
+#define GL_REST 8   /* from a try that failed to the next turn, in presents: a try can cost a rebuild */
 static uint64_t s_gl_present = UINT64_MAX;
-static int s_gl_ops, s_gl_late, s_gl_turns;
+static int s_gl_ops, s_gl_late;
 static uint32_t s_gl_turn, s_gl_failed, s_gl_rest;
 static GlTurn *s_gl_next;      /* the longest wait drawn since the last turn was given, */
 static GlSet *s_gl_next_set;   /* and the set that holds it */
@@ -156,7 +158,7 @@ static void gl_next_present(void) {
     const uint64_t now = xs_now();
     if (s_gl_present == now) return;
     s_gl_present = now;
-    s_gl_ops = s_gl_late = s_gl_turns = 0;
+    s_gl_ops = s_gl_late = 0;
     /* The count wraps at 32 bits on Windows, and so does this difference. */
     if (!s_gl_next || (uint32_t)now - s_gl_failed < s_gl_rest) return;
     s_gl_next->given = 1;
@@ -182,6 +184,7 @@ static void gl_no_memory(GlSet *g, GlTile *t, uint8_t state) {
     t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
     t->turn.last = ++s_gl_turn;
     t->turn.given = 0;
+    if (!g->turn.last && state == GL_TILE_NO_IMAGE) g->turn.last = t->turn.last;
     s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
     gl_stand_in_line(g, gl_turn_of(g, t));
 }
@@ -212,7 +215,6 @@ static GlSet *gl_tiles_for(TexEnt *e, int factor) {
     if (!g) return NULL;
     g->factor = factor;
     g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    g->turn.last = ++s_gl_turn;
     e->gl = g;
     return g;
 }
@@ -260,6 +262,7 @@ static int gl_image_for(TexEnt *e, GlSet *g) {
     to_layout(s_cmd, g->img, VK_IMAGE_ASPECT_COLOR_BIT, &g->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (!cmd_submit_wait(SR_PERF_GE_TEXTURE_UPLOAD)) goto fail;
     s_cnt_gl_images++;
+    memset(&g->turn, 0, sizeof(g->turn));
     return 1;
 
 fail:
@@ -308,8 +311,7 @@ static int gl_try_again(const TexEnt *e, GlTile *t, int factor) {
     GlTurn *turn = gl_turn_of(g, t);
     if (!turn) return 0;
     if (!g->img && nk_tex_scale_budget_used() + gl_page_bytes(e, factor) > nk_tex_scale_config()->budget_bytes) return 0;
-    if (turn->given && s_gl_turns < GL_TURNS_PER_PRESENT) {
-        s_gl_turns++;
+    if (turn->given) {
         turn->given = 0;
         turn->last = ++s_gl_turn;
         return 1;
@@ -448,9 +450,9 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
                 s_cnt_gl_built++;
             }
         }
-        if (again) {
+        if (again && t->state != GL_TILE_VALID) {
             s_gl_failed = (uint32_t)s_gl_present;
-            s_gl_rest = t->state == GL_TILE_VALID ? 0 : GL_REST;
+            s_gl_rest = GL_REST;
         }
     }
 #ifdef NK_GLYPH_GPU_MUTANT_NO_HASH_CHECK

@@ -2787,14 +2787,17 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   drawn, so the old tile is never drawn for new content. The rebuild runs on the renderer thread, not on a worker, so
   the same draws rebuild the same tiles whatever the host's speed. At most 48 draws of new or changed text per
   present can start a check or rebuild. One check can compare every tile on a changed page. Later ones wait for
-  another draw. A page whose image does not fit the budget costs nothing until it fits. No time budget exists.
+  another draw. No time budget exists.
 - **Text without memory.** When an image, a rebuild or an upload gets no memory, the game's own letters are drawn and
-  the text is tried again, never in a place of new text. Each present gives one turn, to the letter or page drawn
-  since the last turn that has waited longest. It keeps the turn until it is drawn, then goes to the back of the
-  line, so no letter waits for ever behind another, whatever the order of the draws. A try that fails is followed by
-  8 presents without a turn. At most 4 turns are used in a present, when letters that have one are drawn together.
-  Letters that waited only for their page's image need no turn once it is there, at most 48 a present. So a
-  present has at most 100 tries: 48 of new or changed text, 48 of such letters and 4 turns.
+  the text is tried again beside the 48 draws of new or changed text, not as one of them. Each present gives one
+  turn, to the letter or page drawn since the last turn that has waited longest. It is tried at its next draw, then
+  goes to the back of the line, so no letter waits for ever behind another, whatever the order of the draws. After a
+  try that fails, the next turn comes 8 presents later. Letters that waited only for their page's image need no turn
+  once it is there, at most 48 a present. While a page's image does not fit the budget, the letters already tried on
+  it cost nothing. So a present has at most 48 tries of new or changed text, 48 of such letters, and the turns not
+  used yet: one as a rule, more when letters that got theirs in earlier presents are drawn together, and never more
+  than one for each present so far. When the game rewrites the page, its next draw counts as changed text, also when
+  the letter drawn is one that waits.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
@@ -3582,6 +3585,7 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 
 The Vulkan renderer sets the initial render scale at launch (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
 run can change it from the pause menu, **Settings > Render scale** (1x to 4x, or 8x; #3391, #6385), without a relaunch.
+A session recorded with **Record the next session** has no such row (#4969): the recording could not hold the change.
 If nobody uses the row, the renderer allocates no images, copies no bytes and prints no messages for a live change.
 An Authentic run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
 
@@ -4647,10 +4651,10 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   `display-smoke-glyphs` shows the same of a whole run on the turbo and the deterministic clock, registers, memory,
   calls, guest clock and readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
-  most 48 new or changed ones per present, and up to 52 more after a lack of memory (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
-  first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
-  and on the turbo and the deterministic clock, which the host's speed does not reach, so is every guest clock value
-  (`display-smoke-glyphs`).
+  most 48 new or changed ones per present, and more after a lack of memory (section 10.13), so a scene that first
+  draws many new glyphs takes a little longer for its first frames. Not measured on a title. The VBLANK schedule, the
+  GE timing model and the media clocks are unchanged, and on the turbo and the deterministic clock, which the host's
+  speed does not reach, so is every guest clock value (`display-smoke-glyphs`).
 - **I/O speed:** unchanged.
 - **Tier:** Enhanced. **Default:** off, and in no graphics preset: only a line with `glyphs=on` turns it on, and an
   authentic run has no valid line with Ace on.
