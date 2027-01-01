@@ -1369,9 +1369,19 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 #define DISC_MODULE_LBA 0x2f00u
 static const char *s_disc_module_path;
 static uint8_t s_disc_module_head[0x100];
+static int s_disc_lookup_fails;   /* an image that can't be read now, not a file that isn't there */
+
+/* `path` names the module on the disc, however it is written: the loader turns `\\` into `/`. */
+static int is_disc_module(const char *path) {
+    const char *disc = s_disc_module_path;
+    if (!disc || !path) return 0;
+    while (*path && (*path == *disc || (*path == '/' && *disc == '\\'))) path++, disc++;
+    return *path == *disc;
+}
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
-    if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
+    if (s_disc_lookup_fails) return ISO_LOOKUP_FAILED;
+    if (is_disc_module(guest_path)) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
         return 0;
@@ -3876,6 +3886,10 @@ static void test_player_library_unload_closes_its_players(void) {
         {"disc0:/PSP_GAME/USRDIR/psmf.prx", "scePsmf_library", 0u, 0, "psmf unload: the scePsmf library beside it"},
         {"disc0:/PSP_GAME/USRDIR/sound.prx", NULL, 0u, 0, "psmf unload: any other module"},
         {"flash0:/kd/libpsmfplayer.prx", NULL, 0u, 1, "psmf unload: the SDK's file name off the disc"},
+        {"disc0:/PSP_GAME/USRDIR/libpsmfplayer.prx/sound.prx", NULL, 0u, 0, "psmf unload: a folder of the SDK's name"},
+        {"flash0:/kd/LIBPSMFPLAYER.PRX/sound.prx", NULL, 0u, 0, "psmf unload: such a folder off the disc"},
+        {"disc0:\\PSP_GAME\\libpsmfplayer.prx\\sound.prx", NULL, 0u, 0, "psmf unload: such a folder, backslashes"},
+        {"disc0:\\PSP_GAME\\sound.prx\\LibPsmfPlayer.prx", NULL, 0u, 1, "psmf unload: the SDK's name, backslashes"},
     };
     sr_hle_test_module_reset();
     expect(sr_hle_test_psmf_players_used() == 0u, "psmf unload: no player at the start");
@@ -3914,18 +3928,57 @@ static void test_player_library_unload_closes_its_players(void) {
     const uint32_t renamed = rt_load(s_disc_module_path, 0u);
     expect(rt_lifecycle(sr_hle_test_unload_module, renamed, 0u, 0u, 0u) == renamed && s_mpi_resets == before_two + 2u,
            "mpeg: the library under another file name resets MPEG");
-    /* nk_psp_container.c checks the wrapper length. A bad header or a failed
-     * second read gives no evidence that the SDK file name is right. */
+    /* nk_psp_container.c checks the wrapper length. A bad header, a failed second read or a failed
+     * lookup gives no evidence that the SDK file name is right. What the file said when the module was loaded
+     * stands; a module that could not be read then is asked again. */
     s_disc_module_path = "disc0:/PSP_GAME/USRDIR/mpeg.prx";
-    for (unsigned i = 0; i < 4; i++) {
-        player_library_head(0x80u, "other_library");
-        const uint32_t uid = rt_load(s_disc_module_path, 0u);
-        if (i == 0) s_disc_module_head[4] = 4;    /* inside the wrapper */
-        if (i == 1) s_disc_module_head[7] = 0xff; /* past the file */
-        if (i == 2) s_disc_module_head[5] = 1;    /* unreadable */
-        if (i == 3) s_disc_module_head[0x80] = 0;
+    unsigned mpeg_resets = before_two + 2u;
+    for (unsigned i = 0; i < 5; i++) {
+        for (unsigned known = 0; known < 3; known++) {   /* never, when it was loaded, when it goes */
+            uint32_t uid = 0u;
+            for (unsigned going = 0; going < 2; going++) {
+                player_library_head(0x80u, "sceMpeg_library");
+                if (known != going + 1u) {
+                    if (i == 0) s_disc_module_head[4] = 4;    /* inside the wrapper */
+                    if (i == 1) s_disc_module_head[7] = 0xff; /* past the file */
+                    if (i == 2) s_disc_module_head[5] = 1;    /* unreadable */
+                    if (i == 3) s_disc_module_head[0x80] = 0;
+                    s_disc_lookup_fails = i == 4;
+                }
+                if (!going) uid = rt_load(i == 4 && known != 1 ? "flash0:/mpeg.prx" : s_disc_module_path, 0u);
+                else
+                    expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
+                           "mpeg: a library with an unreadable file unloads");
+                s_disc_lookup_fails = 0;
+            }
+            mpeg_resets += known != 0;
+            expect(s_mpi_resets == mpeg_resets, known == 0   ? "mpeg: an unknown library keeps live state"
+                                                : known == 1 ? "mpeg: a library known when it was loaded stays known"
+                                                             : "mpeg: a library known only later resets MPEG");
+        }
+    }
+    /* A direct save state (#2146) holds it: the disc can't be read while it loads and after.
+     * MUTANT: hle_module_state_walk leaves `brings` out. */
+    player_library_head(0x80u, "sceMpeg_library");
+    const uint32_t stated = rt_load(s_disc_module_path, 0u);
+    SrStateIo kept = {0};
+    hle_module_state_walk(&kept);
+    sr_hle_test_module_reset();
+    s_disc_lookup_fails = 1;
+    SrStateIo given = {.loading = 1, .in = kept.out, .in_len = kept.out_len};
+    hle_module_state_walk(&given);
+    free(kept.out);
+    expect(!kept.failed && !given.failed && rt_lifecycle(sr_hle_test_unload_module, stated, 0u, 0u, 0u) == stated &&
+               s_mpi_resets == ++mpeg_resets, "mpeg: a loaded state knows the library without the disc");
+    s_disc_lookup_fails = 0;
+    /* A module in a folder of the library's name isn't the library. */
+    static const char *const folders[] = {"disc0:/PSP_GAME/USRDIR/mpeg.prx/sound.prx", "flash0:/kd/mpeg.prx/sound.prx"};
+    for (size_t i = 0; i < sizeof(folders) / sizeof(folders[0]); i++) {
+        s_disc_module_path = i ? NULL : folders[i];
+        player_library_head(0u, NULL);
+        const uint32_t uid = rt_load(folders[i], 0u);
         expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid &&
-                   s_mpi_resets == before_two + 2u, "mpeg: unknown disc header keeps live state");
+                   s_mpi_resets == mpeg_resets, "mpeg: a module in a folder named mpeg.prx keeps MPEG");
     }
     const unsigned after_mpeg = s_mpi_resets;
     for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
@@ -3954,6 +4007,23 @@ static void test_player_library_unload_closes_its_players(void) {
         expect(sr_syscall(&cpu, 0x9b71a274u) == (CASES[i].closes ? 0x80616001u : 0u),
                "psmf unload: a player that is gone can't be deleted, a living one can");
         s_disc_module_path = NULL;
+    }
+    /* A started module in a folder of the library's name is no second copy of it, also when the disc can't be
+     * read at the end: the library's player goes with the library, and the next movie gets one. */
+    for (int fails = 0; fails < 2; fails++) {
+        static const char folder[] = "flash0:/kd/libpsmfplayer.prx/sound.prx", library[] = "flash0:/kd/libpsmfplayer.prx";
+        const uint32_t other = rt_load(folder, 0u), uid = rt_load(library, 0u);
+        expect(rt_lifecycle(sr_hle_test_start_module, other, 0u, 0u, 0u) == other &&
+                   rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid && player_library_create() == 0u,
+               "psmf unload: both modules start and the player is made");
+        s_disc_lookup_fails = fails;
+        expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                   rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid && sr_hle_test_psmf_players_used() == 0u,
+               "psmf unload: a module in a folder of the library's name doesn't hold the player");
+        expect(player_library_create() == 0u, "psmf unload: the next movie gets its player");
+        s_disc_lookup_fails = 0;
+        sr_hle_test_module_reset();
+        sr_hle_loadexec_reset_guest_state();
     }
     sr_hle_test_module_reset();
 }
@@ -14709,17 +14779,19 @@ static void test_utility_av_module_state(void) {
     /* #6290: shared ownership across unloads is inferred. PSP-HLE-MPEG-LIFECYCLE-001
      * covers Finish with a live handle, not mixed modules. */
     s_disc_module_path = "disc0:/PSP_GAME/USRDIR/movie.prx";
-    for (int trial = 0; trial < 5; trial++) {
+    for (int trial = 0; trial < 9; trial++) {
         const int disc_first = trial & 1;
         player_library_head(trial < 2 ? 0x40u : 0x80u, "sceMpeg_library");
+        if (trial > 6) s_disc_module_head[5] = 1;   /* unreadable from the start */
         const unsigned resets = s_mpi_resets;
         const uint32_t uid = rt_load(s_disc_module_path, 0u);
         expect(uid && !(uid >> 31) && rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid &&
                    utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x303u) == 0u &&
                    mpeg_create(1, 0, 0, 0, 0, 0, 0) == 0u, "mpeg: two owners and a live handle");
         for (int last = 0; last <= 1; last++) {
-            /* A failed read cannot rule out the started owner. */
-            if (trial == 4) s_disc_module_head[5] = (uint8_t)!last;
+            /* A failed read or lookup can't rule out the started owner. */
+            if (trial == 4 || trial > 6) s_disc_module_head[5] = (uint8_t)!last;
+            s_disc_lookup_fails = trial == 5 || trial == 6;
             if (disc_first != last)
                 expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                            rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid, "mpeg: disc unload");
@@ -14728,6 +14800,7 @@ static void test_utility_av_module_state(void) {
             expect(s_mpi_resets == resets + last && s_mpi_live == (unsigned)!last,
                    "mpeg: only the last owner releases the handle");
         }
+        s_disc_lookup_fails = 0;
     }
     s_disc_module_path = NULL;
 

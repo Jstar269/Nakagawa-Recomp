@@ -13,7 +13,12 @@
 
 int iso_init(void);
 /* Resolve a guest path to a physical LBA or opaque multi-extent token and
- * total byte size. Tokens last until the image changes. Returns 0 on success. */
+ * total byte size. Tokens last until the image changes. Returns 0 on success,
+ * ISO_LOOKUP_ABSENT when the disc has no such file (so when this run has no disc, or
+ * the name is another device's), and ISO_LOOKUP_FAILED when that can't be told: the
+ * image can't be opened, or a folder or an entry on the way can't be read. */
+#define ISO_LOOKUP_ABSENT (-1)
+#define ISO_LOOKUP_FAILED (-2)
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size);
 /* 1 when the path names a folder on the disc, also with a slash at the end, or the root
  * ("disc0:/"); 0 for a file or a name that is not there. The folder's entries are not read. */

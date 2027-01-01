@@ -337,6 +337,15 @@ typedef enum {
     MODULE_EXPORTS_MEDIA
 } ModuleExports;
 
+/* The library with handles of its own that a module without an image here is a copy of. UNKNOWN is a
+ * module whose file could not be looked up or read (module_brings). */
+typedef enum {
+    MODULE_BRINGS_UNKNOWN = 0,
+    MODULE_BRINGS_NONE,
+    MODULE_BRINGS_MPEG,
+    MODULE_BRINGS_PSMF_PLAYER
+} ModuleBrings;
+
 typedef struct {
     uint32_t uid;
     char path[256];
@@ -359,6 +368,7 @@ typedef struct {
      * fixed address has it too, or 0 when its module info records none. */
     int runtime_placed;
     ModuleExports exports;
+    ModuleBrings brings;   /* as its file said when it was loaded: a later lookup can fail */
     uint32_t gp;
     const SrModuleCode *code;
     /* `library_passed_over`: the last start left the weak library to the instance of this module
