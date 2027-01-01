@@ -2785,12 +2785,16 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   that content reuses the decode), compares each tile's texels
   with the ones it was built from, keeps the tiles whose texels are unchanged and rebuilds the rest when they are
   drawn, so the old tile is never drawn for new content. The rebuild runs on the renderer thread, not on a worker, so
-  the same draws rebuild the same tiles whatever the host's speed. At most 48 draws per present can start a check
-  or rebuild. One check can compare every tile on a changed page. Later requests wait for another draw, as do
-  tiles refused for lack of budget until the image fits. When a page's image can't be made, the page asks for it again one
-  present later. When one rectangle can't be rebuilt or uploaded, only that rectangle waits. Each further failure
-  doubles the wait, up to 64 presents. These repeats have one place a present of their own beside the 48, and
-  a rectangle whose text changed is tried at once.
+  the same draws rebuild the same tiles whatever the host's speed. At most 48 draws of new or changed text per
+  present can start a check or rebuild. One check can compare every tile on a changed page. Later ones wait for
+  another draw. A page whose image does not fit the budget costs nothing until it fits. No time budget exists.
+- **Text without memory.** When an image, a rebuild or an upload gets no memory, the game's own letters are drawn and
+  the text is tried again, never in a place of new text. Each present gives one turn, to the letter or page drawn
+  since the last turn that has waited longest. It keeps the turn until it is drawn, then goes to the back of the
+  line, so no letter waits for ever behind another, whatever the order of the draws. A try that fails is followed by
+  8 presents without a turn. At most 4 turns are used in a present, when letters that have one are drawn together.
+  Letters that waited only for their page's image need no turn once it is there, at most 48 a present. So a
+  present has at most 100 tries: 48 of new or changed text, 48 of such letters and 4 turns.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
@@ -4643,7 +4647,7 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   `display-smoke-glyphs` shows the same of a whole run on the turbo and the deterministic clock, registers, memory,
   calls, guest clock and readback count included (section 10.13).
 - **Timing:** differs. A rectangle is checked or rebuilt on the renderer thread, the thread the guest runs on, at
-  most 48 per present (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
+  most 48 new or changed ones per present, and up to 52 more after a lack of memory (section 10.13), so a scene that first draws many new glyphs takes a little longer for its
   first frames. Not measured on a title. The VBLANK schedule, the GE timing model and the media clocks are unchanged,
   and on the turbo and the deterministic clock, which the host's speed does not reach, so is every guest clock value
   (`display-smoke-glyphs`).

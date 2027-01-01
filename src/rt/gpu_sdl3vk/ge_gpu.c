@@ -429,8 +429,6 @@ typedef struct {
     /* Sharp game text (glyph_recon.h, glyph_gpu.inc): the rebuilt glyph rectangles of this page, in
      * a host-only image beside the guest-resolution one. NULL until a draw's rectangle is rebuilt. */
     struct GlSet *gl;
-    uint32_t gl_retry_at;        /* after a failure of the page's image: gl_wait */
-    uint8_t gl_retry_delay;
     /* The texture dump (gegpu_texdump_start): the dump stretch and the content this entry was last
      * looked at in, so each content is written at most once a stretch; dump_retry when it was
      * skipped for a reason that ends (a movie at its address, its address changing every frame), so
