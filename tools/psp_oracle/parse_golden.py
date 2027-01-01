@@ -112,10 +112,14 @@ AUDIO_OUT_COUNTS = {
 }
 
 
+def _scalar_fields(out_count: int) -> set[str]:
+    return {"result", *(f"out{i}" for i in range(out_count))}
+
+
 def _validate_scalar_shape(sequence: SequenceReport,
                            out_counts: dict[str, int]) -> None:
     for case_id, record in sequence.results.items():
-        expected = {"result", *(f"out{i}" for i in range(out_counts[case_id]))}
+        expected = _scalar_fields(out_counts[case_id])
         optional = dict(sequence.spec.fail_optional_fields).get(case_id, frozenset())
         actual = set(dict(record.values))
         if record.status == "FAIL" and actual == expected - optional:
@@ -7048,6 +7052,17 @@ EXPECTED_CTRL_CASES = [
     "ctrl-delay-calibration",
 ]
 
+CTRL_CLOCK_OUT_COUNTS = {
+    "ctrl-ts-pairs": 7,
+    "ctrl-ts-vcount": 7,
+    "clock-snapshot": 7,
+    "delay-10ms": 4,
+    "ctrl-zero-count": 1,
+    "ctrl-peek-read": 4,
+    "ctrl-clock-freqs": 2,
+    "ctrl-delay-calibration": 1,
+}
+
 
 @dataclass(frozen=True)
 class CtrlClockReport:
@@ -7115,27 +7130,25 @@ def parse_ctrl_clock_output(text: str, *, require_complete: bool = True) -> Ctrl
         if any(indices[i] > indices[i + 1] for i in range(len(indices) - 1)):
             raise ProtocolError(f"ctrl/clock cases out of order: {actual_order}")
 
+    words = {cid: _io_fields(active_test_id, r, _scalar_fields(CTRL_CLOCK_OUT_COUNTS[cid]), set())
+             for cid, r in results.items()}
     cpu_mhz = 0
     bus_mhz = 0
     delay_us = 0
 
-    if "ctrl-clock-freqs" in results:
-        v = dict(results["ctrl-clock-freqs"].values)
-        cpu_mhz = int(v.get("out0", "0"), 0)
-        bus_mhz = int(v.get("out1", "0"), 0)
+    if "ctrl-clock-freqs" in words:
+        cpu_mhz = _int_field(words["ctrl-clock-freqs"], "out0")
+        bus_mhz = _int_field(words["ctrl-clock-freqs"], "out1")
 
-    if "clock-snapshot" in results:
-        v = dict(results["clock-snapshot"].values)
-        cpu_mhz = int(v.get("out5", "0"), 0)
-        bus_mhz = cpu_mhz // 2 if cpu_mhz > 0 else 0
+    if "clock-snapshot" in words:
+        cpu_mhz = _int_field(words["clock-snapshot"], "out5")
+        bus_mhz = cpu_mhz // 2
 
-    if "ctrl-delay-calibration" in results:
-        v = dict(results["ctrl-delay-calibration"].values)
-        delay_us = int(v.get("out0", "0"), 0)
+    if "ctrl-delay-calibration" in words:
+        delay_us = _int_field(words["ctrl-delay-calibration"], "out0")
 
-    if "delay-10ms" in results:
-        v = dict(results["delay-10ms"].values)
-        delay_us = int(v.get("out2", "0"), 0)
+    if "delay-10ms" in words:
+        delay_us = _int_field(words["delay-10ms"], "out2")
 
     # Completeness is a property of the observed case sequence, never of the
     # caller's strictness flag.
@@ -7183,6 +7196,17 @@ EXPECTED_CELLS = [
 # then reports 15, so the sentinel is cross-checkable against the protocol.
 TERMINAL_CELL = "fpu-done"
 SEMANTIC_CELLS = [cid for cid in EXPECTED_CELLS if cid != TERMINAL_CELL]
+FPU_OUT_COUNTS = {
+    "fpu-boot-fcr31": 1,
+    **{f"fpu-cvt-rm{mode}": 12 for mode in range(4)},
+    "fpu-ccast-trunc": 12,
+    "fpu-cvt-s-w": 6,
+    **{f"fpu-flag-{flag}": 2 for flag in ("overflow", "div0", "invalid", "underflow", "inexact")},
+    "fpu-ftz-contrast": 4,
+    "fpu-signed-zero": 6,
+    "fpu-nan-payload": 6,
+    TERMINAL_CELL: 1,
+}
 FPU_EXPECTED_TERMINAL_COUNT = len(SEMANTIC_CELLS)
 FPU_SPEC = StreamSpec(
     test_id=FPU_EXPECTED_TEST_ID,
@@ -7220,21 +7244,19 @@ def parse_fpu_vector_output(text: str, *, require_complete: bool = True) -> FpuV
     exactly the shape the transport defect produces.
     """
     sequence = parse_sequence(text, FPU_SPEC, require_complete=require_complete)
+    _validate_scalar_shape(sequence, FPU_OUT_COUNTS)
     fpu_results = sequence.results
 
     if "fpu-boot-fcr31" not in fpu_results:
         raise ProtocolError("missing required fpu-boot-fcr31 diagnostic cell")
 
     boot_rec = fpu_results["fpu-boot-fcr31"]
-    val_dict = dict(boot_rec.values)
-    boot_fcr = int(val_dict.get("result", "0"), 0)
+    boot_fcr = int(dict(boot_rec.values)["result"], 0)
     enables = (boot_fcr >> 7) & 0x1F
 
     ftz_delta = 0
     if "fpu-ftz-contrast" in fpu_results:
-        ftz_rec = fpu_results["fpu-ftz-contrast"]
-        ftz_dict = dict(ftz_rec.values)
-        ftz_delta = int(ftz_dict.get("result", "0"), 0)
+        ftz_delta = int(dict(fpu_results["fpu-ftz-contrast"].values)["result"], 0)
 
     # Completeness is a property of the observed cell sequence, never of the
     # caller's strictness flag.  ``require_complete`` only decides whether an

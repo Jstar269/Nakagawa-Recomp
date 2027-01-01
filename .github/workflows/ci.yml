@@ -518,61 +518,16 @@ jobs:
         run: |
           set -euo pipefail
           export_dir="${RUNNER_TEMP:?}/public-export-candidate"
-          log="$(mktemp "$RUNNER_TEMP/export.XXXXXXXX")"
-          set +e
-          python tools/build_public_export.py --export-dir "$export_dir" --public-safe-profile 2>&1 | tee "$log"
-          status=("${PIPESTATUS[@]}")
-          set -e
-          test "${status[1]}" -eq 0
-          rc="${status[0]}"
-          output="$(cat "$log")"
-          if [ "$rc" -eq 0 ]; then
-            echo "export cleared without the trusted ledger; the candidate audit must fail closed" >&2
+          rc=0
+          python tools/build_public_export.py --export-dir "$export_dir" --public-safe-profile || rc=$?
+          # The tool ends with 3 for one outcome only: no publication gate blocked the export, and
+          # the candidate audit's only finding is the trusted ledger this job does not have. 0 would
+          # be a cleared export. Nothing a gate prints can change the status (docs/CI.md).
+          if [ "$rc" -ne 3 ]; then
+            echo "the export must stop at the named fail-closed candidate audit (status 3), not with status $rc" >&2
             exit 1
           fi
-          test "$rc" -eq 1
-          # Every publication gate must pass first, and the expected failure must
-          # come from the candidate audit that follows. A gate's printed output
-          # (the unprotected SBOM check's, say) can hold any line, but it cannot
-          # remove the lines the tool prints itself: a [FAIL] status line for
-          # an earlier gate, the [FAILED CLOSED] line when any gate failed, or
-          # what comes after the tool's last pass line. These checks read output
-          # only; code run in this job could still change files on disk, and
-          # the control against a changed audit is the trusted attestation.
-          if grep -qF "[FAILED CLOSED] Public-export gates failed" <<<"$output"; then
-            echo "a publication gate failed before the candidate audit ran" >&2
-            exit 1
-          fi
-          marker='[ALL GATES PASSED] Public-export gates verified.'
-          last="$(grep -nxF "$marker" <<<"$output" | tail -n 1 | cut -d: -f1 || true)"
-          if [ -z "$last" ]; then
-            echo "a publication gate failed before the candidate audit ran" >&2
-            exit 1
-          fi
-          gates="$(head -n "$last" <<<"$output")"
-          audit="$(tail -n "+$((last + 1))" <<<"$output")"
-          if grep -q '^\[FAIL\] ' <<<"$gates"; then
-            echo "a publication gate failed before the candidate audit ran" >&2
-            exit 1
-          fi
-          # Only a finished export with the candidate audit's single refusal counts.
-          refusal="PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: "
-          refusal+="no externally trusted provenance ledger supplied via --provenance-ledger; the candidate's "
-          refusal+="own ledger cannot attest its own provenance, so attestation claims are unverified and the "
-          refusal+="audit cannot clear them (the release flow must supply the trusted ledger)"
-          if ! tail -n 5 <<<"$audit" | awk -v refusal="$refusal" '
-            NR == 1 && $0 == "[START] Candidate-Tree Audit" { ok++ }
-            NR == 2 && sub(/^\[FAIL\] Candidate-Tree Audit elapsed=[0-9]+\.[0-9]+s: /, "") && $0 == refusal { ok++ }
-            NR == 3 && /^publication audit: FAIL \(1 findings across [1-9][0-9]* candidate files, candidate content\)$/ { ok++ }
-            NR == 4 && /^ERROR: exported candidate failed the candidate-tree public audit before promotion/ { ok++ }
-            NR == 5 && /^\[END\] Public export elapsed=[0-9]+\.[0-9]+s$/ { ok++ }
-            END { exit ok != 5 }
-          ' || [ "$(head -n 1 <<<"$audit")" != "[START] Public export" ] ||
-               [ "$(grep -Ec '^(\[FAIL\]|ERROR:) ' <<<"$audit")" -ne 2 ]; then
-            echo "export failed for a reason other than the named fail-closed candidate audit" >&2
-            exit 1
-          fi
-          if [ -e "$export_dir" ]; then
+          if [ -e "$export_dir" ] || [ -L "$export_dir" ]; then
             echo "an uncleared candidate must never occupy the requested export path (#293)" >&2
             exit 1
           fi

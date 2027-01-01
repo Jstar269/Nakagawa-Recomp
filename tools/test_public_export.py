@@ -290,6 +290,56 @@ class TestPublicExport(unittest.TestCase):
                 self.assertFalse(gate.passed)
                 self.assertIn(f"publish_audit exited {code}", gate.detail)
 
+    def test_only_the_missing_ledger_ends_with_its_own_status(self):
+        """Hosted CI accepts exit status 3 and nothing else, so only this one outcome may give it."""
+        refusal = "PROVENANCE_UNVERIFIED: assets/public_provenance_ledger.json: no trusted ledger\n"
+        end = "publication audit: FAIL (1 findings across 10 candidate files, candidate content)\n"
+        ledger = Path("trusted.json")
+
+        def status(stderr, *, code=1, stdout="", trusted=None, at_path="", gate=True):
+            child = subprocess.CompletedProcess([], code, stdout, stderr)
+            with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                target = Path(tmp) / "export"
+                if at_path == "folder":
+                    target.mkdir()
+                elif at_path == "link":
+                    try:
+                        target.symlink_to(Path(tmp) / "missing")
+                    except OSError as error:
+                        self.skipTest(f"this account cannot make a symbolic link: {error}")
+                args = ["export", "--public-safe-profile", "--export-dir", str(target)]
+                stack.enter_context(mock.patch.object(
+                    sys, "argv", args + (["--trusted-ledger", str(trusted)] if trusted else [])))
+                gates = [build_public_export.GateResult("gate", gate, "checked")]
+                stack.enter_context(mock.patch.object(build_public_export, "run_all_publication_gates", return_value=gates))
+                stack.enter_context(mock.patch.object(
+                    build_public_export, "export_sanitized_public_tree",
+                    side_effect=lambda **kwargs: kwargs["audit_candidate"](ROOT).passed))
+                stack.enter_context(mock.patch.object(build_public_export.subprocess, "run", return_value=child))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                return build_public_export.main()
+
+        self.assertEqual(status(refusal + end), 3)
+        self.assertEqual(status("", code=0), 0)
+        for name, report, options in (
+            ("a gate blocked", refusal + end, {"gate": False}),
+            ("a ledger was supplied", refusal + end, {"trusted": ledger}),
+            ("the audit was stopped", refusal + end, {"code": -9}),
+            ("the audit was misused", refusal + end, {"code": 2}),
+            ("a second finding", refusal + refusal + end.replace("1 findings", "2 findings"), {}),
+            ("a second summary", refusal + end + end.replace("1 findings", "3 findings"), {}),
+            ("another finding", refusal.replace("UNVERIFIED", "MISSING") + end, {}),
+            ("another file", refusal.replace("ledger.json", "ledgerXjson") + end, {}),
+            ("no files", refusal + end.replace("10 candidate", "0 candidate"), {}),
+            ("no end", refusal, {}), ("no finding", end, {}), ("a crash", "Traceback\n" + refusal + end, {}),
+            ("more output", refusal + end, {"stdout": "Wrote audit manifest\n"}),
+            ("a folder at the path", refusal + end, {"at_path": "folder"}),
+        ):
+            with self.subTest(name):
+                self.assertEqual(status(report, **options), 1)
+        with self.subTest("a link to nothing at the path"):
+            self.assertEqual(status(refusal + end, at_path="link"), 1)
+
     def test_only_completed_source_history_findings_are_informational(self):
         with tempfile.TemporaryDirectory() as tmp:
             _init_synthetic_repo(Path(tmp), sensitive=False)
@@ -300,11 +350,49 @@ class TestPublicExport(unittest.TestCase):
             (root / "large.txt").write_bytes(b"x" * (500 * 1024))
             _git(["add", "large.txt"], root)
             _git(["commit", "-qm", "large blob"], root)
+            # Every kind of ref and object a report can name, and a tag that is called like a branch.
+            _git(["tag", "-am", "release", "v1"], root)
+            _git(["tag", "-am", "a tag of a tag", "origin/main", "v1"], root)
+            for name, target in (("remotes/origin/main", "HEAD~1"), ("tags/file", "HEAD:safe.txt"),
+                                 ("tags/folder", "HEAD^{tree}")):
+                _git(["update-ref", f"refs/{name}", target], root)
             report = history_audit.generate_full_history_audit_report(root)
+            _git(["checkout", "-q", "--detach"], root)
+            for row in report["baseline"]["ref_sample"]:
+                _git(["update-ref", "-d", row.split("\t")[1]], root)
+            detached = history_audit.generate_full_history_audit_report(root)
+        self.assertEqual(detached["baseline"]["total_refs"], 0)
         blob = report["large_blobs"][0]
+        base = report["baseline"]
+        found = report["findings"][0]
+        self.assertTrue(found["commit"].startswith("blob:"))
+
+        def refs(change):
+            return dict(report, baseline=dict(base, ref_sample=[change(row) for row in base["ref_sample"]]))
+
+        def counted(**counts):
+            return dict(report, baseline=dict(base, **counts))
+
+        def reviewed(**change):
+            return dict(report, reviewed_findings=[dict(found, reason="checked", **change)],
+                        summary=dict(report["summary"], reviewed_findings=1))
+
+        # The smallest count that holds the commits, and the tree, the three blobs and the two tags the rows name.
+        least = base["total_commits"] + 1 + 3 + 2
+        other = "blob:" + "0" * 12
         good = build_public_export.GateResult("other", True, "checked")
         for rc, body, expected in (
             (0, clean, 0), (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
+            (1, detached, 0), (1, counted(total_objects=least), 0), (1, counted(total_objects=least - 1), 1),
+            (1, counted(total_commits=1), 1), (1, counted(git_commit_main="0" * 40), 1),
+            (1, counted(ref_sample=base["ref_sample"][:-1] + base["ref_sample"][:1]), 1),
+            (1, counted(ref_sample=[base["ref_sample"][0]] * len(base["ref_sample"])), 1),
+            (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v..lock")), 1),
+            (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v1.lock")), 1),
+            (1, refs(lambda row: "0" * 24 + row if row.endswith("/v1") else row), 1),
+            (1, dict(report, large_blobs=[dict(blob, sha=blob["sha"] + "0" * 24)]), 1),
+            (1, dict(report, findings=[dict(found, commit="blob:" + base["git_commit_main"][:12])]), 1),
+            (1, reviewed(commit=other), 0), (1, reviewed(), 1),
             (1, dict(report, baseline=dict(report["baseline"], total_commits=50, total_objects=1)), 1),
             (1, dict(report, baseline=dict(report["baseline"], git_commit_main="")), 1),
             (1, dict(report, baseline=dict(report["baseline"], ref_sample=[None])), 1),

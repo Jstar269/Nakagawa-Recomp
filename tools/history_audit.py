@@ -310,7 +310,7 @@ def get_repository_baseline(repo_root: Path = ROOT, raw_objects: list[str] | Non
         raw_objects = _object_listing(repo_root)
     ref_list = _git(["for-each-ref"], repo_root=repo_root).splitlines()
     try:
-        main_sha = _git(["rev-parse", "origin/main"], repo_root=repo_root).strip()
+        main_sha = _git(["rev-parse", "refs/remotes/origin/main"], repo_root=repo_root).strip()
     except Exception:
         try:
             main_sha = _git(["rev-parse", "HEAD"], repo_root=repo_root).strip()

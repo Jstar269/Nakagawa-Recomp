@@ -216,9 +216,23 @@ class HistoryFindings(GateResult):
     """A completed scan found sensitive history."""
 
 
+class UnattestedCandidate(GateResult):
+    """The candidate audit's only finding is that no trusted ledger was supplied."""
+
+
+#: The exit status for an :class:`UnattestedCandidate` and nothing at the requested path. Hosted CI holds no
+#: trusted ledger, so it expects exactly this; every other failure is 1, and argparse's own is 2.
+EXIT_NOT_ATTESTED = 3
+#: publish_audit's whole output for that one finding.
+_UNATTESTED = re.compile(
+    r"PROVENANCE_UNVERIFIED: assets/public_provenance_ledger\.json: [^\n]+\n"
+    r"publication audit: FAIL \(1 findings across [1-9][0-9]* candidate files, candidate content\)")
+
 # Git reports full SHA-1 or SHA-256 ids. HistoryFinding.to_dict shortens them.
 _GIT_ID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
-_REF_ROW = re.compile(rf"{_GIT_ID} (?:commit|tree|blob|tag)\trefs/[^\x00-\x20\x7f]+")
+# One git for-each-ref line, with a name git check-ref-format accepts.
+_REF_ROW = re.compile(rf"{_GIT_ID} (?:commit|tree|blob|tag)\t"
+                      r"(?!.*(?:\.\.|@\{|//|/\.|\.lock(?:/|$)|[./]$))refs/[^\x00-\x20\x7f~^:?*\[\\]+")
 
 
 def _history_finding(row: object) -> bool:
@@ -233,6 +247,41 @@ def _large_blob(row: object) -> bool:
             and re.fullmatch(_GIT_ID, row["sha"]) is not None
             and type(row.get("size")) is int and row["size"] >= 500 * 1024
             and isinstance(row.get("path"), str) and bool(row["path"].strip()))
+
+
+def _one_history(baseline: dict, findings: list[dict], reviewed: list[dict], large: list[dict],
+                 large_count: int) -> bool:
+    """Whether the rows and the counts of a report can describe one history.
+
+    Git lists each ref once, in name order, and gives every id one length. The baseline is the listed
+    ``origin/main``. A finding is open or reviewed, never both. The commits, trees, blobs and tags the rows
+    name are among the objects counted, and each is of one kind only. Whether an object, a path or a ref
+    really exists is not checked: that would be the scan again. A repository without a ref is possible (a
+    detached ``HEAD``).
+    """
+    refs = [row.split(maxsplit=2) for row in baseline["ref_sample"]]
+    names = [name for _, _, name in refs]
+    main = baseline["git_commit_main"]
+    ids = [object_id for object_id, _, _ in refs] + [row["sha"] for row in large]
+    ids += [main] if main != "unknown" else []
+    named: dict[str, set[str]] = {
+        kind: {object_id[:12] for object_id, listed, _ in refs if listed == kind}
+        for kind in ("commit", "tree", "blob", "tag")}
+    named["blob"] |= {row["sha"][:12] for row in large}
+    named["commit"] |= {main[:12]} if main != "unknown" else set()
+    for row in findings + reviewed:
+        kind, _, object_id = row["commit"].rpartition(":")
+        # A row without the blob prefix is a commit's message, or a gitlink: a commit of another repository.
+        if kind or row["path"] == "<commit_message>":
+            named[kind or "commit"].add(object_id)
+    commits = baseline["total_commits"]
+    others = max(1, len(named["tree"])) + max(large_count, len(named["blob"])) + len(named["tag"])
+    return (names == sorted(set(names)) and len({len(object_id) for object_id in ids}) <= 1
+            and all(object_id == main for object_id, _, name in refs if name == "refs/remotes/origin/main")
+            and not ({(row["commit"], row["code"], row["path"]) for row in findings}
+                     & {(row["commit"], row["code"], row["path"]) for row in reviewed})
+            and len(set().union(*named.values())) == sum(map(len, named.values()))
+            and len(named["commit"]) <= commits and commits + others <= baseline["total_objects"])
 
 
 def history_audit_gate_result(data: dict) -> GateResult:
@@ -274,13 +323,13 @@ def history_audit_gate_result(data: dict) -> GateResult:
             or any(not _history_finding(row) or not isinstance(row.get("reason"), str)
                    or not row["reason"].strip() for row in reviewed)
             or not isinstance(large, list) or type(large_count) is not int or len(large) != min(10, large_count)
-            or baseline["total_commits"] + large_count > baseline["total_objects"]
             or not all(map(_large_blob, large))
             or len({row["sha"] for row in large}) != len(large)
             or large != sorted(large, key=lambda row: row["size"], reverse=True)
             or data.get("status") != ("FAIL" if total else "OK")
             or not isinstance(findings, list) or len(findings) != total
             or not all(map(_history_finding, findings))
+            or not _one_history(baseline, findings, reviewed, large, large_count)
             or dict(Counter(row["category"] for row in findings)) != categories):
         return GateResult("Full-History Audit", False, "history_audit report is incomplete or inconsistent")
     definite = categories.get("DEFINITE_SECRET", 0)
@@ -404,7 +453,8 @@ def run_candidate_audit(candidate_root: Path, trusted_ledger: Path | None = None
     candidate-controlled evidence and can never be the attestation anchor.
     ``--provenance-ledger`` therefore must supply the release-controlled ledger
     regenerated from the private detailed development ledger; without it the
-    candidate-tree audit fails closed with PROVENANCE_UNVERIFIED.
+    candidate-tree audit fails closed with PROVENANCE_UNVERIFIED, an
+    :class:`UnattestedCandidate` when that is all it found.
     """
     audit_script = ROOT / "tools" / "publish_audit.py"
     if not audit_script.is_file():
@@ -435,7 +485,8 @@ def run_candidate_audit(candidate_root: Path, trusted_ledger: Path | None = None
         return GateResult("Candidate-Tree Audit", False, f"publish_audit exited {res.returncode}")
     detail = (res.stdout.strip() or res.stderr.strip()).splitlines()
     detail = detail[-3:] if detail else ["candidate-tree audit failed"]
-    return GateResult("Candidate-Tree Audit", False, "\n".join(detail))
+    unattested = trusted_ledger is None and _UNATTESTED.fullmatch((res.stdout + res.stderr).strip())
+    return (UnattestedCandidate if unattested else GateResult)("Candidate-Tree Audit", False, "\n".join(detail))
 
 
 def _index_snapshot(repo_root: Path) -> tuple[str, list[tuple[str, str, bytes]]]:
@@ -876,6 +927,12 @@ def main() -> int:
     if args.verify_only or not args.export_dir:
         return 0
 
+    audits: list[GateResult] = []
+
+    def audit_candidate(root: Path) -> GateResult:
+        audits.append(run_candidate_audit(root, trusted_ledger=args.trusted_ledger))
+        return audits[-1]
+
     print("[START] Public export", flush=True)
     start = time.monotonic()
     success = export_sanitized_public_tree(
@@ -886,12 +943,13 @@ def main() -> int:
         # BEFORE promotion (export_sanitized_public_tree promotes only on
         # audit pass), so an uncleared candidate never occupies the release
         # path and nothing has to be quarantined out of it afterwards.
-        audit_candidate=lambda root: run_candidate_audit(
-            root, trusted_ledger=args.trusted_ledger
-        ),
+        audit_candidate=audit_candidate,
     )
     print(f"[END] Public export elapsed={time.monotonic() - start:.2f}s", flush=True)
     if not success:
+        # lexists: a link to nothing at the requested path is something there too.
+        if audits and isinstance(audits[-1], UnattestedCandidate) and not os.path.lexists(args.export_dir):
+            return EXIT_NOT_ATTESTED
         return 1
 
     if args.dry_run:

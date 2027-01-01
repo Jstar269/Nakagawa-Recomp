@@ -3488,15 +3488,15 @@ NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf
         free(out);
         return NK_ERROR_GENERIC;
     }
-    /* Only the settings database owns its folder. Other paths must already have one. */
-    bool folder_ready = true;
+    /* Only the settings database owns its folder. Other paths must already have one. This
+       call also refuses a folder that is a link, so only the open below says whether it can be used. */
     if (result == NK_ERROR_FILE_NOT_FOUND && nk_pad_mappings_path(tmp_path, sizeof(tmp_path)) == NK_OK &&
         strcmp(path, tmp_path) == 0) {
         *strrchr(tmp_path, nk_platform_path_separator()) = '\0';
-        folder_ready = nk_platform_mkdir_p_private(tmp_path);
+        (void)nk_platform_mkdir_p_private(tmp_path);
     }
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-    FILE *f = folder_ready && n > 0 && (size_t)n < sizeof(tmp_path) ? nk_fopen_utf8(tmp_path, "wb") : NULL;
+    FILE *f = n > 0 && (size_t)n < sizeof(tmp_path) ? nk_fopen_utf8(tmp_path, "wb") : NULL;
     if (!f) {
         free(out);
         diag_set(diag_buf, diag_buf_sz, "the folder cannot be written to");

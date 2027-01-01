@@ -4516,70 +4516,30 @@ class PublicExportJobTests(unittest.TestCase):
         self.assertIn("security_publication == 'true' ||", export)
         self.assertIn("github.event_name == 'workflow_dispatch'", export)
         self.assertIn("python tools/build_public_export.py --export-dir", export)
-        self.assertIn('--public-safe-profile 2>&1 | tee "$log"', export)
-        self.assertIn('status=("${PIPESTATUS[@]}")', export)
-        self.assertIn('rc="${status[0]}"', export)
-        self.assertIn('test "${status[1]}" -eq 0', export)
-        self.assertIn("PROVENANCE_UNVERIFIED", export)
-        # Review 2387-0087347807fa N-A: a failed gate whose text named PROVENANCE_UNVERIFIED passed.
-        # The gates' part must hold no [FAIL] line, and the token is searched only after the last pass line.
-        for line in ("marker='[ALL GATES PASSED] Public-export gates verified.'",
-                     'last="$(grep -nxF "$marker" <<<"$output" | tail -n 1 | cut -d: -f1 || true)"',
-                     'gates="$(head -n "$last" <<<"$output")"',
-                     'audit="$(tail -n "+$((last + 1))" <<<"$output")"',
-                     "if grep -q '^\\[FAIL\\] ' <<<\"$gates\"; then",
-                     'if ! tail -n 5 <<<"$audit" | awk'):
-            self.assertIn(line, export)
-        self.assertNotIn('grep -q "PROVENANCE_UNVERIFIED" <<<"$output"', export)
-        # Review 2387 (Fable) R2: a gate failing after a forged pass line landed in the audit half.
-        self.assertIn('if grep -qF "[FAILED CLOSED] Public-export gates failed" <<<"$output"; then', export)
-        self.assertLess(export.index("[FAILED CLOSED] Public-export gates failed"), export.index("marker='"))
-        self.assertEqual(export.count('echo "a publication gate failed before the candidate audit ran" >&2'), 3)
         job = "\n".join(self.blocks["public_export"])
         self.assertIn("fetch-depth: 0", job)
         self.assertIn('python-version: "3.15.3"', job)
 
-    def test_export_accepts_only_the_candidate_refusal_with_a_complete_log(self) -> None:
+    def test_export_accepts_only_the_status_of_the_candidate_refusal(self) -> None:
+        # What ends with that status is test_public_export.test_only_the_missing_ledger_ends_with_its_own_status.
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
         script = _step_script(_named_step("\n".join(self.blocks["public_export"]), self.EXPORT_STEP))
-        passed = "[ALL GATES PASSED] Public-export gates verified.\n"
-        reason = ("no externally trusted provenance ledger supplied via --provenance-ledger; the candidate's "
-                  "own ledger cannot attest its own provenance, so attestation claims are unverified and the "
-                  "audit cannot clear them (the release flow must supply the trusted ledger)")
-        refusal = (passed + "[START] Public export\n[START] Candidate-Tree Audit\n"
-                   "[FAIL] Candidate-Tree Audit elapsed=1.20s: PROVENANCE_UNVERIFIED: "
-                   f"assets/public_provenance_ledger.json: {reason}\n"
-                   "publication audit: FAIL (1 findings across 10 candidate files, candidate content)\n"
-                   "ERROR: exported candidate failed the candidate-tree public audit before promotion.\n")
-        end = "[END] Public export elapsed=2.50s"
-        refused = refusal + end
-        stub = """
-        python() { echo "$report"; return "$rc_export"; }
-        tee() { command tee "$@"; return "$rc_tee"; }
-        """
-        for report, export, tee, ok in (
-            (refused, 1, 0, True), (refused, 0, 0, False), (refused, 1, 1, False),
-            (refused, 137, 0, False), (refused, 2, 0, False), (refusal, 1, 0, False),
-            (refusal + "[FAIL] Another gate\n" + end, 1, 0, False),
-            (refused.replace("[START] Candidate", "ERROR: failed export\n[START] Candidate"), 1, 0, False),
-            (refused + "\n[FAIL] Later error", 1, 0, False),
-            (refused.replace("1 findings", "2 findings"), 1, 0, False),
-            (refused.replace(reason, "candidate audit interrupted"), 1, 0, False),
-            (refused.replace("ledger.json", "ledgerXjson"), 1, 0, False),
-            (refused.replace("10 candidate", "0 candidate"), 1, 0, False),
-            (refused.replace("[START] Public export\n", ""), 1, 0, False),
-            (refused.replace("[FAIL] Candidate-Tree", "[FAIL] Other"), 1, 0, False),
-            ("[FAIL] Publication Audit\n" + refused, 1, 0, False),
-            ("PROVENANCE_UNVERIFIED\n" + passed + "other error", 1, 0, False),
-        ):
-            with self.subTest(report=report, export=export, tee=tee), tempfile.TemporaryDirectory() as temp:
-                result = subprocess.run([bash, "-c", stub + script], text=True, capture_output=True,
-                                        env=dict(os.environ, RUNNER_TEMP=temp, report=report,
-                                                 rc_export=str(export), rc_tee=str(tee)))
+        # Review 2387-0087347807fa N-A, R2: nothing that is printed may stand in for the status.
+        printed = ("[ALL GATES PASSED] Public-export gates verified.\n[FAIL] Candidate-Tree Audit elapsed=1.20s: "
+                   "PROVENANCE_UNVERIFIED\n[END] Public export elapsed=2.50s\nexit status 3")
+        stub = 'python() { echo "$printed"; eval "$make"; return "$rc_export"; }\n'
+        for export, make, ok in ((3, "", True), *((code, "", False) for code in (0, 1, 2, 4, 127, 137)),
+                                 (3, "mkdir", False), (3, "ln -s missing", False)):
+            with self.subTest(export=export, make=make), tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run(
+                    [bash, "-c", stub + script], text=True, capture_output=True,
+                    env=dict(os.environ, RUNNER_TEMP=temp, printed=printed, rc_export=str(export),
+                             MSYS="winsymlinks:lnk", make=make and make + ' "$RUNNER_TEMP/public-export-candidate"'))
                 self.assertEqual(result.returncode == 0, ok, result.stderr)
-                self.assertIn(report, result.stdout)
+                self.assertIn(printed, result.stdout)
+                self.assertEqual(bool(os.listdir(temp)), bool(make), result.stderr)
 
     def test_public_export_job_is_ungated_by_path(self) -> None:
         block = self.blocks["public_export"]

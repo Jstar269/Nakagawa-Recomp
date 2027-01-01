@@ -37,6 +37,7 @@ void sr_oor(uint32_t address, uint32_t value, int store) {
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -4391,7 +4392,24 @@ static void test_pad_mappings_replace(void) {
     assert(load_mappings(text, &fake, log, sizeof(log)) == 1);
     assert(strcmp(fake.lines[0], mapping) == 0);
     assert(nk_remove_utf8(text) == 0);
+#if !defined(_WIN32)
+    struct stat made;
+    assert(stat(SR_SELFTEST_BUILD_ROOT "/input-path-probe/config", &made) == 0 && (made.st_mode & 077) == 0);
+#endif
     assert(nk_platform_remove_empty_dir(SR_SELFTEST_BUILD_ROOT "/input-path-probe/config"));
+#if !defined(_WIN32)
+    /* The folder may be a link the user made to one of their own. */
+    assert(nk_platform_mkdir_p(SR_SELFTEST_BUILD_ROOT "/input-path-probe/own"));
+    assert(symlink("own", SR_SELFTEST_BUILD_ROOT "/input-path-probe/config") == 0);
+    assert(nk_pad_mappings_save(text, mapping, diag, sizeof(diag)) == NK_OK);
+    assert(load_mappings(SR_SELFTEST_BUILD_ROOT "/input-path-probe/own/gamecontrollerdb.txt", &fake,
+                         log, sizeof(log)) == 1);
+    assert(nk_remove_utf8(text) == 0);
+    assert(nk_platform_remove_empty_dir(SR_SELFTEST_BUILD_ROOT "/input-path-probe/own"));
+    /* A link to nothing is no folder. */
+    assert(nk_pad_mappings_save(text, mapping, diag, sizeof(diag)) == NK_ERROR_IO && diag[0] != '\0');
+    assert(unlink(SR_SELFTEST_BUILD_ROOT "/input-path-probe/config") == 0);
+#endif
     assert(nk_platform_remove_empty_dir(unused));
     assert(nk_platform_set_app_data_dir_override(NULL));
 }

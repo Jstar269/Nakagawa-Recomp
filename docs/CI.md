@@ -141,7 +141,7 @@ The jobs:
   again, so that no gate waits for the export audit (see
   [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)). Its 30-minute limit is twice the
   longest completed run on the shared machine in #6268 (893 seconds). Each check logs its start
-  and elapsed time. The step streams the log and checks the same lines for the required refusal.
+  and elapsed time.
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
@@ -2883,9 +2883,9 @@ though it is not a required check. `GateCodeTests` in `tools/test_ci_trust_verdi
 of those tools gains a local
 import or a `tools/` script it runs that is not protected, or pre-commit gains a hook that is not.
 `tools/verify_sbom.py`, which the public-export job runs to check the SBOM, is exempt: it does not decide
-which files may be published, and it loads the analyzer and code generator. That step accepts its expected
-`PROVENANCE_UNVERIFIED` failure only when the tool printed no `[FAILED CLOSED]` line and no gate's `[FAIL]`
-line, and the token follows the tool's last `[ALL GATES PASSED]` line. So a gate's printed output cannot
+which files may be published, and it loads the analyzer and code generator. That step accepts only exit status 3
+of `tools/build_public_export.py`. The tool returns it when no gate blocked the export, `PROVENANCE_UNVERIFIED`
+was the candidate audit's only finding, and nothing is at the requested path. So a gate's printed output cannot
 turn a failed gate into the expected result. Code that runs in the pull request's own job could still change
 files on disk, which no output check sees; the control against a changed audit is the trusted attestation's
 own run of the default branch's audit.
@@ -3642,7 +3642,7 @@ developer runs locally, without private inputs:
   runs the publication gates, generates the public-safe candidate, and audits
   the candidate-tree staging bytes. Hosted CI holds no trusted ledger, so the
   export must fail closed with `PROVENANCE_UNVERIFIED` and promote nothing; the
-  step asserts that named boundary and the #293 immutability rule (no candidate
+  step asserts that named boundary (exit status 3) and the #293 immutability rule (no candidate
   at the requested path). Clearing a candidate belongs to the release flow and
   requires the release-controlled trusted ledger.
 
