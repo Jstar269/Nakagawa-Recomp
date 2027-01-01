@@ -16,6 +16,7 @@
 #endif
 
 #include "nk_overlay.h"
+#include "../../src/core/nk_shared_helpers.h"
 #include "../../src/rt/ace.h" /* every part on, for the pause caption; ace.c is included at the end */
 #include "nk_ui_draw.h"
 #include "nk_ui_text.h"
@@ -350,6 +351,15 @@ static void test_ace(void) {
     action = frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_LEFT);
     CHECK(action.kind == NK_OVERLAY_ACT_SET_READOUT && action.value == 0, "left turns it off");
     nk_ui_destroy(ui);
+    {
+        static const int expected[] = {1, 2, 3, 4, 8};
+        static const int launcher[] = NK_RENDER_SCALE_CHOICES;
+        static const int overlay[] = NK_OVERLAY_RENDER_SCALES;
+        CHECK(sizeof(launcher) == sizeof(expected) && sizeof(overlay) == sizeof(expected) &&
+              !memcmp(launcher, expected, sizeof(expected)) && !memcmp(overlay, expected, sizeof(expected)),
+              "the launcher and overlay offer the same five render scales in order");
+    }
+
     /* The render scale's row (ge_gpu.h, #3391): none in an authentic run (a zeroed model); in an
        Enhanced or Ace run left and right step along 1x to 4x and 8x and stop at the ends, Confirm wraps,
        and a refused change says what to do in place of the description. */

@@ -101,8 +101,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   there, once a pack is set.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x or 8x, with no restart. You see it when you resume: the paused
-  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the
-  scale you picked: it starts with it next time, and its Enhanced options page shows it as **Render scale**, where
+  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. On Android the choice
+  lasts until you close the game. On other systems the game keeps it under **Render scale** in Enhanced options, where
   **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
   pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
@@ -156,9 +156,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
   render scale, checked against the game's own bytes. A page with a rebuilt rectangle
   costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB, at 8x 16 MB), taken from the
-  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 rectangles are checked or rebuilt per
-  frame, on the game's thread. Text drawn as triangles, or from a page in VRAM, is drawn as the game made it. The
-  rules are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
+  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 draws per present can start a check or
+  rebuild on the game's thread. One check can cover a page. Text drawn as triangles or from a page in VRAM
+  stays as the game made it. The rules are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
 - **Finer Bezier and spline patches (Finer patches).** A part of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers it as **Finer patches** (2x, 3x, 4x or Off), for the library or for one game,
   and the launch line carries it as `tess=`. It is not on by choosing Enhanced or Ace, because it changes the frames
@@ -175,8 +175,9 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   offers it as **Supersampling** (2x, 4x, 4x anyway or Off), for the library or for one game, and the launch line
   carries it as `ssaa=`. At a render scale of 3x or more (the Resolution row's, or the graphics preset's), 4x runs at
   2x and the row says why: "About 16 times the graphics work at this resolution; may stutter. Runs at 2x; pick 4x
-  anyway." **4x anyway** keeps 4x at any render scale. A settings file from before this choice existed that has 4x
-  runs at 2x at those render scales until 4x anyway is picked. It draws every frame at 2 or 4 times the render scale
+  anyway." **4x anyway** asks for 4x where the GPU can fit it. If you start below 3x and switch to 3x or
+  higher while playing, both 4x choices run at 2x there until the next start, if 2x fits. Older settings files
+  with 4x use plain 4x. Supersampling draws every frame at 2 or 4 times the render scale
   on each axis and shows each pixel as the average of
   its samples, which smooths jagged edges; the frames the game can read back do not change. It costs the GPU 4
   times (2x) or 16 times (4x) the drawing work of the render scale alone, on top of it, and GPU memory for the
@@ -1666,7 +1667,8 @@ with no options it opens the launcher window and your usual library.
 - **Everything in one folder:** RecompLauncher passes its own data folder (`recompdata` in the game's folder) as
   `--user-data-root`, so the library, builds, settings (`config\settings.json`), saves (`saves\`), logs (`logs\`)
   and cheats (`cheats\UCUS98701.ini`) stay there, separate from the library of a Nakagawa you start yourself.
-- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x or 8x, in Enhanced and Ace), picture scaling,
+- **Settings in RecompLauncher:** The player's settings file accepts internal resolutions of 1x, 2x, 3x, 4x and 8x
+  for Enhanced and Ace. The window, picture scaling,
   V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
   player's own settings, written into that `settings.json`; the player reads them when the game starts.
   RecompLauncher also turns off the player's update check at start, since it brings each release itself. It keeps the

@@ -177,6 +177,7 @@
 #define MOVIE_HALF_PIXELS (DRAW_W * FB_H / 2)
 #define MAX_SCALE GEGPU_RENDER_SCALE_MAX
 static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE; only gegpu_set_render_scale changes it */
+static uint32_t s_image_limit, s_storage_range;
 static int s_scale_picked;  /* the scale it was last given in this run, for a graphics restart (#5857); 0: none */
 #define PICKED_SCALE_TRIES (SDL3VK_RESTART_TRIES - 2u)   /* the tries that come back at it whatever happened */
 #define SCL_W ((uint32_t)(FB_W * s_scale))   /* device-pixel canvas */
@@ -191,7 +192,7 @@ static int s_tscale = 1;
  * chain keeps s_scale, so guest VRAM, every readback and every GE decision are those of a run
  * without it. 1 is off. */
 static int s_ssaa = 1;
-static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3x or 4x (gegpu_set_render_scale) */
+static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3x or above (gegpu_set_render_scale) */
 #define TSCL_W ((uint32_t)(FB_W * s_tscale))
 #define TSCL_H ((uint32_t)(FB_H * s_tscale))
 #define MAX_VERTS  131072
@@ -1185,7 +1186,7 @@ static int twin_depth_make(DepthEnt *d);
 static void twin_note_write(uint64_t *wgen, uint64_t *tgen, int mirrored, const char *site);
 static void twin_blit(VkImage src, VkImageLayout *src_layout, VkImage dst, VkImageLayout *dst_layout,
                       VkImageAspectFlags aspect, VkImageLayout rest, uint32_t n,
-                      const VkOffset2D *off, const VkExtent2D *ext);
+                      const VkOffset2D *off, const VkExtent2D *ext, int32_t k);
 static int twin_seed_target(struct Target *t, int seeding);
 static void ssaa_resolve(struct Target *t);
 static int twin_seed_depth(DepthEnt *d, int seeding);
@@ -1403,9 +1404,13 @@ static int ge_vk_failed(VkResult vr, const char *call) {
 enum { LOSE_NOWHERE, LOSE_SUBMIT, LOSE_SLOT_WAIT, LOSE_DRAIN_WAIT, LOSE_PRESENT_SUBMIT,
        LOSE_READBACK_WAIT, LOSE_READBACK_POLL, LOSE_IMAGE_MEMORY };
 #ifdef SR_GPU_COHERENCE_SELFTEST
-static int s_selftest_lose = LOSE_NOWHERE;
+static int s_selftest_lose = LOSE_NOWHERE, s_selftest_skip_submits;
 static int selftest_loses(int at) {
     if (s_selftest_lose != at) return 0;
+    if (at == LOSE_SUBMIT && s_selftest_skip_submits > 0) {
+        s_selftest_skip_submits--;
+        return 0;
+    }
     s_selftest_lose = LOSE_NOWHERE;
     sdl3vk_device_lost_made_up();
     return 1;
@@ -1564,11 +1569,12 @@ static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fm
     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (image_has_words(fmt, usage)) ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-    const VkResult vr_create = vkCreateImage(s_dev, &ici, NULL, img);
+    const int too_large = w > s_image_limit || h > s_image_limit;
+    const VkResult vr_create = too_large ? VK_ERROR_FORMAT_NOT_SUPPORTED : vkCreateImage(s_dev, &ici, NULL, img);
     if (vr_create != VK_SUCCESS) {
         *img = VK_NULL_HANDLE;
         *mem = VK_NULL_HANDLE;
-        fail->call = "vkCreateImage";
+        fail->call = too_large ? "maxImageDimension2D" : "vkCreateImage";
         fail->vr = vr_create;
         return 0;
     }
@@ -6048,7 +6054,7 @@ static int target_patch_vram_dirty(Target *t, const BoxSpan *dirty) {
                 ext[i] = (VkExtent2D){ copies[i].imageExtent.width, copies[i].imageExtent.height };
             }
             twin_blit(t->img, &t->layout, t->timg, &t->tlayout, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ci, off, ext);
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ci, off, ext, s_ssaa);
         }
         twin_note_write(&t->wgen, &t->tgen, mirrored, "a CPU-write patch");
     }
@@ -6516,9 +6522,8 @@ static void twin_note_write(uint64_t *wgen, uint64_t *tgen, int mirrored, const 
  * Records into the open command buffer. Both images end in `rest`. */
 static void twin_blit(VkImage src, VkImageLayout *src_layout, VkImage dst, VkImageLayout *dst_layout,
                       VkImageAspectFlags aspect, VkImageLayout rest, uint32_t n,
-                      const VkOffset2D *off, const VkExtent2D *ext) {
+                      const VkOffset2D *off, const VkExtent2D *ext, int32_t k) {
     static VkImageBlit blits[PATCH_PARTS];
-    const int32_t k = s_tscale / s_scale;
     if (n > PATCH_PARTS) n = PATCH_PARTS;
     for (uint32_t i = 0; i < n; i++) {
         VkImageBlit *b = &blits[i];
@@ -6585,7 +6590,7 @@ static int twin_seed_target(Target *t, int seeding) {
     VkOffset2D o = { 0, 0 };
     VkExtent2D e = { SCL_W, SCL_H };
     twin_blit(t->img, &t->layout, t->timg, &t->tlayout, VK_IMAGE_ASPECT_COLOR_BIT,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1u, &o, &e);
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1u, &o, &e, s_ssaa);
     t->tgen = t->wgen;
     t->tseed++;
     if (!seeding) {
@@ -6601,7 +6606,7 @@ static int twin_seed_depth(DepthEnt *d, int seeding) {
     VkOffset2D o = { 0, 0 };
     VkExtent2D e = { SCL_W, SCL_H };
     twin_blit(d->img, &d->layout, d->timg, &d->tlayout, VK_IMAGE_ASPECT_DEPTH_BIT,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1u, &o, &e);
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1u, &o, &e, s_ssaa);
     d->tgen = d->wgen;
     if (!seeding) {
         if (!s_cnt_twin_reseed++)
@@ -15475,6 +15480,13 @@ static VkImage        s_wide_img;
 static VkDeviceMemory s_wide_mem;
 static VkImageLayout  s_wide_layout;
 static uint32_t       s_wide_w, s_wide_h;
+static int            s_wide_limited;
+
+/* Both wings have the same width, in groups of four guest pixels (ge_wide_set_wing). */
+static int wide_wing_limit(int scale) {
+    const uint32_t cols = s_image_limit / (uint32_t)scale;
+    return cols > DRAW_W ? (int)((cols - DRAW_W) / 2u & ~3u) : 0;
+}
 static unsigned long  s_cnt_wide_present = 0, s_cnt_wide_black = 0;
 
 static void wide_image_free(int wait_presents) {
@@ -15506,9 +15518,16 @@ static void wide_blit(VkImage src, int32_t sx0, int32_t sx1, int32_t dx0, int32_
  * TRANSFER_SRC_OPTIMAL on the GE chain (submitted ahead of the presenter's work), or NULL when
  * Fill is off or the picture cannot be made: the frame is then presented alone. */
 static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h) {
-    const int d = ge_wide_wing();
-    if (d <= 0) return VK_NULL_HANDLE;
-    const int sc = present_scale(t);
+    const int wing = ge_wide_wing();
+    if (wing <= 0) return VK_NULL_HANDLE;
+    const int sc = present_scale(t), limit = wide_wing_limit(sc);
+    const int d = wing < limit ? wing : limit;
+    if (d < wing && !s_wide_limited) {
+        fprintf(stderr, "gegpu: Fill width limited to %d pixels (device limit %u)\n", (DRAW_W + 2 * d) * sc,
+                s_image_limit);
+        s_wide_limited = 1;
+    }
+    if (!d) return VK_NULL_HANDLE;
     const uint32_t w = (uint32_t)(DRAW_W + 2 * d) * (uint32_t)sc, h = (uint32_t)FB_H * (uint32_t)sc;
     if (!s_wide_img || s_wide_w != w || s_wide_h != h) {
         wide_image_free(1);
@@ -15546,8 +15565,10 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h) 
     if (wg) {
         to_layout(s_cmd, wg->t.img, VK_IMAGE_ASPECT_COLOR_BIT, &wg->t.layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        wide_blit(wg->t.img, 0, dw, 0, (int32_t)h);
-        wide_blit(wg->t.img, dw, 2 * dw, dw + cw, (int32_t)h);
+        /* The two wings meet at the original width. Keep the columns nearest the frame. */
+        const int32_t mid = wing * sc;
+        wide_blit(wg->t.img, mid - dw, mid, 0, (int32_t)h);
+        wide_blit(wg->t.img, mid, mid + dw, dw + cw, (int32_t)h);
     } else {
         /* The centre is blitted after the clear: order the two writes. */
         VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -15827,11 +15848,11 @@ static uint64_t ssaa_bytes(int scale, int f, unsigned depth_bpp) {
     return bytes;
 }
 
-/* The largest factor of `want` (4, then 2) whose twin fits: each side at most `max_dim`, and
- * ssaa_bytes within `budget`. 1 when neither fits. `why` gets the reason the request did not fit
+/* The largest factor of `want` (4, then 2) whose twin fits: sides within `max_dim`, shader depth
+ * within `range`, ssaa_bytes within `budget`. 1 when neither fits. `why` gets the reason it did not fit
  * (empty when it did) and, when nothing fits, the reason the last factor tried did not. */
 static int ssaa_choose(int want, int scale, uint32_t max_dim, uint64_t budget, unsigned depth_bpp,
-                       char *why, size_t cap) {
+                       uint64_t range, char *why, size_t cap) {
     if (cap) why[0] = '\0';
     char last[160] = "";
     for (int f = want; f > 1; f /= 2) {
@@ -15842,6 +15863,11 @@ static int ssaa_choose(int want, int scale, uint32_t max_dim, uint64_t budget, u
         if (w > max_dim || h > max_dim) {
             snprintf(buf, sizeof(buf), "%dx at render scale %dx needs %ux%u images, and this GPU's "
                      "largest is %u", f, scale, w, h, max_dim);
+            no = buf;
+        } else if ((uint64_t)w * h * 2u > range) {
+            snprintf(buf, sizeof(buf), "%dx at render scale %dx needs %llu bytes for shader depth, "
+                     "over the %llu byte range", f, scale, (unsigned long long)w * h * 2u,
+                     (unsigned long long)range);
             no = buf;
         } else if (need > budget) {
             snprintf(buf, sizeof(buf), "%dx at render scale %dx needs about %llu MB of GPU memory, "
@@ -15892,7 +15918,8 @@ static int ssaa_fit(int want, int scale, char *why, size_t cap) {
     if (s_ssaa_test_budget) budget = s_ssaa_test_budget;
     if (s_ssaa_test_dim) max_dim = s_ssaa_test_dim;
 #endif
-    return ssaa_choose(want, scale, max_dim, budget, DEPTH_BPP, why, cap);   /* D16, D32: depth=32 */
+    return ssaa_choose(want, scale, max_dim, budget, DEPTH_BPP,
+                       s_dst_interlock ? s_storage_range : UINT64_MAX, why, cap);
 }
 
 /* ---- the render scale, changed while the game runs (#3391) -------------------------------------
@@ -16136,6 +16163,25 @@ static int scale_set_copy(ScaleSet *n) {
     if (!rescale_step() || !cmd_begin()) return 0;
     to_layout(s_cmd, n->snap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->snap.layout, cr);
     if (n->tsnap.img) to_layout(s_cmd, n->tsnap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->tsnap.layout, cr);
+    if (!cmd_submit_wait(SR_PERF_GE_INIT)) return 0;
+    if (!s_twin) return 1;
+
+    /* Seed the new twins before touching the live views or their generations. */
+    if (!rescale_step() || !cmd_begin()) return 0;
+    const VkOffset2D origin = { 0, 0 };
+    const VkExtent2D extent = { (uint32_t)(FB_W * n->scale), (uint32_t)(FB_H * n->scale) };
+    for (int i = 0; i < MAX_TGT; i++) {
+        ScaleImage *src = &n->color[i], *dst = &n->tcolor[i];
+        if (dst->img && src->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            twin_blit(src->img, &src->layout, dst->img, &dst->layout, VK_IMAGE_ASPECT_COLOR_BIT,
+                      cr, 1u, &origin, &extent, n->ssaa);
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        ScaleImage *src = &n->depth[i], *dst = &n->tdepth[i];
+        if (dst->img && src->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            twin_blit(src->img, &src->layout, dst->img, &dst->layout, VK_IMAGE_ASPECT_DEPTH_BIT,
+                      zr, 1u, &origin, &extent, n->ssaa);
+    }
     return cmd_submit_wait(SR_PERF_GE_INIT);
 }
 
@@ -16182,7 +16228,11 @@ static void scale_set_exchange(ScaleSet *n) {
         DepthEnt *d = &s_deps[i];
         if (!d->used) continue;
         SCALE_SWAP_IMAGE(n->depth[i], d->img, d->mem, d->view, d->layout);
-        if (d->timg) SCALE_SWAP_IMAGE(n->tdepth[i], d->timg, d->tmem, d->tview, d->tlayout);
+        if (d->timg) {
+            SCALE_SWAP_IMAGE(n->tdepth[i], d->timg, d->tmem, d->tview, d->tlayout);
+            d->wgen++;
+            if (d->tlayout != VK_IMAGE_LAYOUT_UNDEFINED) d->tgen = d->wgen;
+        }
     }
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
@@ -16198,6 +16248,11 @@ static void scale_set_exchange(ScaleSet *n) {
         if (t->rmw_set) rmw_descriptor_point(t->rmw_set, t->view);
         if (!t->timg) continue;
         SCALE_SWAP_IMAGE(n->tcolor[i], t->timg, t->tmem, t->tview, t->tlayout);
+        t->wgen++;
+        if (t->tlayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            t->tgen = t->wgen;
+            t->tseed++;
+        }
         SCALE_SWAP_IMAGE(n->resolve[i], t->rimg, t->rmem, no_view, t->rlayout);
         for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], 0u, t->tview, s_smp[v]);
         if (t->trmw_set) rmw_descriptor_point(t->trmw_set, t->tview);
@@ -16249,11 +16304,13 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
     if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 8x");
     if (scale == s_scale) { s_scale_picked = scale; return 1; }
+    if (ge_wide_wing() > wide_wing_limit(scale))
+        return rescale_refused(err, err_cap, "the Fill picture exceeds this GPU's image limit");
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_rescale_steps = 0;
 #endif
     /* Supersampling keeps what the run asked for where it fits at the new scale, else the largest
-     * factor that does. 4x at 3x and 4x is what the launcher itself lowers to 2x (its
+     * factor that does. 4x at 3x and above is what the launcher itself lowers to 2x (its
      * PLAYER_SSAA_GUARD_SCALE) unless the player chose "4x anyway". The launch line has only the
      * factor, so a run started below 3x is lowered with either choice. Where not even 2x fits, the
      * change is refused: it would turn a part of the run off for good. */
@@ -16299,21 +16356,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
         for (int i = 0; i < s_tex_n; i++) tex_gl_free(&s_tex[i]);
         s_glyphs = s_scale >= NK_GLYPH_MIN_FACTOR;
     }
-    /* Each twin starts from its authentic image. A failure leaves them behind it, as a write they
-     * missed does: the next pass seeds them again. */
-    if (s_twin) {
-        for (int i = 0; i < MAX_TGT; i++) s_tgts[i].wgen++;
-        for (int i = 0; i < MAX_DEP; i++) s_deps[i].wgen++;
-        if (cmd_begin()) {
-            for (int i = 0; i < MAX_TGT; i++)
-                if (s_tgts[i].used && s_tgts[i].gpu_valid && s_tgts[i].layout != VK_IMAGE_LAYOUT_UNDEFINED)
-                    (void)twin_seed_target(&s_tgts[i], 1);
-            for (int i = 0; i < MAX_DEP; i++)
-                if (s_deps[i].used && s_deps[i].layout != VK_IMAGE_LAYOUT_UNDEFINED) (void)twin_seed_depth(&s_deps[i], 1);
-            (void)cmd_submit_wait(SR_PERF_GE_INIT);
-        }
-        if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
-    }
+    if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
     if (s_smooth_lines) ace_set_lines_scale(s_scale);
     fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
             (double)(SDL_GetTicksNS() - started) / 1e6);
@@ -16822,6 +16865,10 @@ static int gegpu_init_parts(void) {
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(s_pdev, &props);
+    s_image_limit = props.limits.maxImageDimension2D;
+    s_storage_range = props.limits.maxStorageBufferRange;
+    s_dst_interlock = vi.dst_read == SDL3VK_DST_READ_INTERLOCK;
+    s_wide_limited = 0;
     /* The host depth buffer (s_depth_fmt): D32_SFLOAT for an Enhanced or Ace run whose line carries
      * depth=32 on a device that can render to it and copy it, else the PSP's D16. */
     s_depth_fmt = VK_FORMAT_D16_UNORM;
@@ -16983,7 +17030,6 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
-    s_dst_interlock = vi.dst_read == SDL3VK_DST_READ_INTERLOCK;
     if (s_dst_interlock) {
         VkAttachmentReference zref0 = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         VkSubpassDescription zsub = sub;

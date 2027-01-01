@@ -45992,6 +45992,44 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     assert(app && back);
     snprintf(path, sizeof(path), "%s%cauthentic-1x-settings.json", native_test_get_root(), nk_platform_path_separator());
 
+    /* Before #6385, only 2x to 4x could have changed Authentic's picture (#6091). */
+    for (int schema = 1; schema <= 2; schema++) {
+        for (int perf = 0; perf <= 1; perf++) {
+            static const int scales[] = {2, 3, 4, 8};
+            for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+                const int scale = scales[i];
+                char json[256];
+                snprintf(json, sizeof(json), "{\"schema_version\":%d,\"resolution_scale\":%d,"
+                         "\"performance_mode\":%s,\"title_play\":{\"TEST98101\":{\"mode\":\"authentic\","
+                         "\"render_scale\":%d}}}", schema, scale, perf ? "true" : "false", scale);
+                write_text_file(path, json);
+                assert(player_app_load_settings(app, path) == NK_OK);
+                assert(app->settings.performance_mode == perf && app->settings.resolution_scale == scale);
+                for (int title = 0; title <= 1; title++) {
+                    const char *id = title ? "TEST98101" : "TEST98102";
+                    player_play_resolve(&app->settings, id, &r);
+                    assert(r.mode == (scale == 8 ? PLAYER_PLAY_AUTHENTIC : PLAYER_PLAY_ENHANCED));
+                    bool own = false;
+                    assert(player_settings_title_render_scale(&app->settings, id, &own) == scale);
+                    if (scale == 8 && title) assert(own && r.chosen == PLAYER_PLAY_AUTHENTIC);
+                    assert((r.on ? r.render_scale : 1) == (perf || scale == 8 ? 1 : scale));
+                }
+            }
+        }
+    }
+
+    /* Both loaders must reject a wide integer whose low 32 bits are 8. */
+    for (int i = 0; i < 2; i++) {
+        const char *value = i ? "-4294967288" : "4294967304";
+        char json[192];
+        snprintf(json, sizeof(json), "{\"schema_version\":2,\"resolution_scale\":%s,"
+                 "\"title_play\":{\"TEST98101\":{\"render_scale\":%s}}}", value, value);
+        write_text_file(path, json);
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(!player_settings_title_play(&app->settings, "TEST98101"));
+        assert(app->settings.resolution_scale == 1);
+    }
+
     /* The library plays in Authentic at 3x: every game that follows it moves, a new one too. */
     authentic_1x_load(app, path, 3, "custom", "authentic", "");
     assert(app->settings.enhanced.library == PLAYER_PLAY_ENHANCED && app->settings.resolution_scale == 3);

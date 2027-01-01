@@ -19,6 +19,7 @@
  *   abutting-edge updating only the shared edge of the second cell rebuilds just that tile and leaves
  *              the first sprite byte-identical in a warm cache;
  *   gradient   fade bars of one colour (shallow, steep, four texels, two) and a box shadow draw without a reversal along their rows and columns;
+ *   budget     a page that did not fit gets another chance as soon as it fits;
  *   cap        more new rectangles in one present than NK_GLYPH_PER_PRESENT: exactly that many are
  *              rebuilt, the rest draw as before and are rebuilt by the next present;
  *   pool       the texture descriptor pool has a set for every image an entry can hold;
@@ -691,6 +692,32 @@ static int gst_cell_gradient(void) {
     return 1;
 }
 
+static int gst_cell_budget(void) {
+    /* A 512-square page costs 64 MiB at 8x (contract 10.13). */
+    static uint32_t page[512 * 512], glyphs[GST_W * GST_H];
+    gst_reset();
+    gst_page(glyphs, 0, 1, 0x00FFFFFFu);
+    for (int y = 0; y < GST_H; y++) memcpy(page + 512 * y, glyphs + GST_W * y, GST_W * 4u);
+    memcpy(SR_HOST(GST_PAGE), page, sizeof(page));
+    sr_gpu_vram_dirty(GST_PAGE, sizeof(page));
+    gst_state(GST_PAGE, 512, 512);
+    const uint64_t bytes = 512ull * 512 * 4 * s_scale * s_scale;
+    const uint64_t room = nk_tex_scale_config()->budget_bytes - nk_tex_scale_budget_used();
+    const uint64_t refused = s_cnt_gl_budget, bound = s_cnt_gl_bound, built = s_cnt_gl_built;
+    if (room < bytes || !nk_tex_scale_budget_take(room)) return gst_fail("budget", "cannot fill the budget");
+    int ok = gst_cell(0, 20.0f, 20.0f);
+    s_cnt_present_cpu++;
+    ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_budget == refused + 1 && s_cnt_gl_bound == bound;
+    nk_tex_scale_budget_give(bytes - 1);
+    ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_budget == refused + 1 && s_cnt_gl_bound == bound;
+    nk_tex_scale_budget_give(room - (bytes - 1));
+    if (!ok) return gst_fail("budget", "expected one refusal until the page fits");
+    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != bound + 1 || s_cnt_gl_built != built + 1)
+        return gst_fail("budget", "the unchanged tile did not return when space was available");
+    printf("gpu glyph selftest: PASS budget: one refusal until the page fits at %dx\n", s_scale);
+    return 1;
+}
+
 static int gst_cell_cap(void) {
     static uint32_t page[GST_BLOB_W * 16];
     const int cells = NK_GLYPH_PER_PRESENT + 12;
@@ -826,7 +853,7 @@ int gegpu_glyph_selftest(void) {
     }
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
              gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_between() && gst_cell_gradient() &&
-             gst_cell_cap() && gst_cell_live_scale();
+             gst_cell_cap() && gst_cell_budget() && gst_cell_live_scale();
     if (ok) {
         /* No guest byte moved: the page and the CLUT are what the CPU left. */
         static uint32_t page[GST_W * GST_H];

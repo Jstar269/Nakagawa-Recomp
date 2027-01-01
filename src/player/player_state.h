@@ -524,7 +524,7 @@ typedef enum {
     PLAYER_PART_SSAA,          /* supersampling (#2073, section 10.21): 0 off, or the factor 2 or 4 per
                                   axis on top of the render scale, or PLAYER_SSAA_4_ANYWAY. Host
                                   presentation only; off in a fresh file and in every preset. 4 runs
-                                  at 2 at a render scale of 3x or 4x (player_ssaa_factor) */
+                                  at 2 at a render scale of 3x and above (player_ssaa_factor) */
     PLAYER_PART_MIPS,          /* host-built mip chains (section 11.3.8): 0 off, 1 on. Appended; the
                                   SR_ACE line carries mips=on, right after twin, only when on; off in
                                   a fresh file */
@@ -657,10 +657,10 @@ typedef struct {
     int render_scale;          /* the render scale the session runs at, when on: the title's own,
                                   else player_settings_enhanced_render_scale; 1 in Performance mode */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
-                                  of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
+                                  of 3x and above: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
 
-/* Supersampling's "4x anyway" (owner, 2026-11-15): 4x kept at a render scale of 3x or 4x, where
+/* Supersampling's "4x anyway" (owner, 2026-11-15): 4x kept at a render scale of 3x and above, where
    plain 4x runs at 2x. A value no factor has; settings.json writes it "4-anyway". */
 #define PLAYER_SSAA_4_ANYWAY 0x104
 /* The render scales from which plain 4x runs at 2x: 3x and 4x make the twin 9 to 16 times the
@@ -4212,7 +4212,7 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * ";depth=32" follows load, before ssaa, with the 32-bit depth part on, in either tier; a missing
  * depth is the PSP's 16 bits.
  * ";ssaa=2" or ";ssaa=4" follows with the Supersampling part on, in either tier: the resolved
- * factor, so plain 4x at a render scale of 3x or 4x writes ";ssaa=2" (player_ssaa_factor).
+ * factor, so plain 4x at a render scale of 3x and above writes ";ssaa=2" (player_ssaa_factor).
  * ";peak=limit" follows ssaa, before texpack, with the Unclipped sound part on, in either tier;
  * a missing peak is off.
  * ";glyphs=on" follows peak, before texpack, with the Sharp game text part on, in either tier; a

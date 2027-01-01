@@ -155,13 +155,17 @@ static GlSet *gl_tiles_for(TexEnt *e, int factor) {
     return g;
 }
 
+static uint64_t gl_page_bytes(const TexEnt *e, int factor) {
+    return (uint64_t)e->w * e->h * factor * factor * 4u;
+}
+
 /* The set's image, made when its first tile passes the checks: transparent, so no texel is ever read before a
  * tile wrote it (a draw binds the image only over a valid tile, but the sampler's neighbours at an edge are
  * then transparent at worst). */
 static int gl_image_for(TexEnt *e, GlSet *g) {
     if (g->img) return 1;
     const uint32_t sw = (uint32_t)(e->w * g->factor), sh = (uint32_t)(e->h * g->factor);
-    const uint64_t bytes = (uint64_t)sw * sh * 4u;
+    const uint64_t bytes = gl_page_bytes(e, g->factor);
     if (!nk_tex_scale_budget_take(bytes)) {
         s_cnt_gl_budget++;
         return 0;
@@ -224,7 +228,7 @@ static int gl_store(GlSet *g, const GlTile *t, const uint32_t *px) {
     return upload_finish(&upload, SR_PERF_GE_TEXTURE_UPLOAD);
 }
 
-/* Rectangles checked or rebuilt this present, at most NK_GLYPH_PER_PRESENT (a count, not a time). */
+/* Requests starting work this present. One gl_sync can compare every tile on a page. */
 static uint64_t s_gl_present = UINT64_MAX;
 static int s_gl_ops;
 static int gl_take_op(void) {
@@ -320,11 +324,14 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     }
     GlSet *g = e->gl;
     GlTile *t = g ? gl_find(g, x0, y0, w, h) : NULL;
+    /* A memory refusal lasts only while the page cannot fit. Another tile may have made it. */
+    const int retry = t && t->verdict == NK_GLYPH_REFUSE_MEMORY &&
+                      (g->img || nk_tex_scale_budget_used() + gl_page_bytes(e, f) <= nk_tex_scale_config()->budget_bytes);
 #ifdef NK_GLYPH_GPU_MUTANT_NO_HASH_CHECK
     if (!t) {   /* gpu-glyph-mutant: a tile is bound for whatever content the page holds now */
 #else
     const int fresh = g && g->synced_gen == GL_KEY(e);
-    if (!(t && fresh && t->entry_gen == GL_KEY(e))) {
+    if (retry || !(t && fresh && t->entry_gen == GL_KEY(e))) {
 #endif
         /* New, stale, or the page changed since the tiles were compared: the page is decoded once per content. */
         if (!gl_take_op()) return 0;
@@ -338,7 +345,7 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
             gl_sync(e);
             t = gl_find(g, x0, y0, w, h);
         }
-        if (!t || t->entry_gen != GL_KEY(e)) {
+        if (retry || !t || t->entry_gen != GL_KEY(e)) {
             if (!t) t = gl_add(g, x0, y0, w, h);
             if (!t) {
                 s_cnt_gl_full++;

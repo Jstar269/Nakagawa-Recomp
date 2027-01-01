@@ -1255,7 +1255,7 @@ What each mode may change (#6091):
 
 | What | Authentic | Enhanced | Ace |
 | --- | --- | --- | --- |
-| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x, and 8x (3840x2176) on a computer | As Enhanced |
+| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x, and 8x (3840x2176) | As Enhanced |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
 | Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
@@ -1896,8 +1896,8 @@ still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"
 default Enhanced parts.
 
 `"authentic_draws_at_1x": true` says that the file is from a player in which Authentic always draws at 1x (#6091). Up
-to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the key has a `"resolution_scale"` above
-1, what played in Authentic moves to Enhanced at that scale with every part off, so it is drawn as before:
+to v0.1.0 Authentic drew at the Resolution row's scale. A file without the key moves Authentic to Enhanced
+only when `"resolution_scale"` was 2, 3 or 4. Every part starts off so the picture stays the same:
 
 - The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
   game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
@@ -1911,7 +1911,8 @@ One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), wh
 Performance mode holds a moved game at 1x while it is on, like every game; the scale it keeps is the one that was
 chosen.
 
-At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there, unless v0.1.0
+At 1x nothing moves. A stored 8 also keeps the mode because earlier players ignored that scale. The preference
+is available in Enhanced and Ace. The next save writes the key, so a return to Authentic lasts unless v0.1.0
 saves the file in between: it drops the key, and the next start moves the player once more. An older player reads the
 file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
 
@@ -2764,7 +2765,7 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   before any decode, so the feature never causes a renderer readback. Nothing is written to guest memory, the CLUT or
   a texture source.
 - **How it draws.** The first rectangle of a page that passes every check makes a host-only image beside the cache
-  entry's own, the page's size times the render scale (a side times the scale may not pass 2048 texels; a larger page
+  entry's own, the page's size times the render scale (a side times the scale may not pass 4096 texels; a larger page
   is drawn as the game made it), transparent, and each tile goes to its own place in it. A page whose rectangles are
   all refused makes no image, takes no descriptor set and does no synchronous clear; it keeps a table of
   tiles (about 28 KiB of host memory) recording its refusals. The texture descriptor pool has a set for the image (one more per entry when glyphs are on). It shares the
@@ -2784,9 +2785,9 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   that content reuses the decode), compares each tile's texels
   with the ones it was built from, keeps the tiles whose texels are unchanged and rebuilds the rest when they are
   drawn, so the old tile is never drawn for new content. The rebuild runs on the renderer thread, not on a worker, so
-  the same draws rebuild the same tiles whatever the host's speed. The work is bounded by a count: at most 48
-  rectangles are checked or rebuilt per present, and a draw past the count is drawn as the game made it and offered
-  again by the next draw. No time budget exists.
+  the same draws rebuild the same tiles whatever the host's speed. At most 48 draws per present can start a check
+  or rebuild. One check can compare every tile on a changed page. Later requests wait for another draw, as do
+  tiles refused for lack of budget until the image fits. No time budget exists.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
@@ -3276,12 +3277,12 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
   player picked **4x anyway** (owner decision, 2026-11-15, #2623). The render scale is the session's: the graphics
   preset's where one is chosen, else the Resolution row's. The rule is applied once, where the player resolves a
   title's parts (`player_play_resolve` and `player_ssaa_factor` in `src/player/player_state.c`), so the launch line,
-  the pages and the player's log agree; the runtime is unchanged and runs whatever factor the line names. The row
+  the pages and the player's log agree; the runtime checks whether that factor fits. The row
   steps 2x, 4x, 4x anyway, Off, and `settings.json` keeps 4x anyway as `"4-anyway"`, for the library and for each
   game. Where plain 4x is shown at those render scales the row's sentence warns: "About 16 times the graphics work
   at this resolution; may stutter. Runs at 2x; pick 4x anyway."; with 4x anyway it reads "About 16 times the
   graphics work at this resolution; may stutter. You chose 4x anyway." A settings file from before the guard keeps
-  its `"4"`, which is plain 4x: it launches as 2x at render scale 3x or 4x and the row warns until 4x anyway is
+  its `"4"`, which is plain 4x: it launches as 2x at render scale 3x and above and the row warns until 4x anyway is
   picked. A launch it lowers prints `[PLAYER] Supersampling 4x runs at 2x at render scale <n>x: 4x anyway is not
   chosen`. `test_ssaa_guard` (`test_player_state`), `test_ssaa_warning_rows` (`test_player_screens`) and
   `test_next_ui_enhanced_page_warns_for_supersampling_4x_at_4x` (`test_player_ui.py`) pin it. At 8x (#6385) the
@@ -3310,10 +3311,11 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
   presenter). 4x gives more shades than 2x can. A nearest-filtered sprite drawn one texel per guest pixel shows
   the authentic image at every pixel, since each guest pixel's samples hold the same texel (ssaa-sprite, at
   render scales 1 and 2). Present-source captures follow the shown image, so they hold the averaged picture.
-- **Size check.** At start the renderer checks the twin's images against the GPU: each side at most the device's
+- **Size check.** At launch and on a change of render scale, each side of the twin must fit the device's
   largest image, framebuffer and viewport (`maxImageDimension2D`, `maxFramebufferWidth` and `Height`,
-  `maxViewportDimensions`), and an estimate of the memory the factor holds within half of the largest
-  device-local memory heap. The estimate counts four render targets (two display buffers and two others), each
+  `maxViewportDimensions`). The estimated memory for the factor must fit in half of the largest
+  device-local memory heap. With interlock the shader depth buffer (two bytes per twin pixel) must also fit
+  `maxStorageBufferRange`. The estimate counts four render targets (two display buffers and two others), each
   with its twin and depth twin at the twin's scale (2 bytes a depth sample, 4 with `depth=32`, section 10.20) and
   its average at the render scale, the twin snapshot, and at 4x the halving step. If 4x does not fit and 2x does, the run uses 2x and says so in one
   `ACE_MODE: ssaa 2 (asked for 4: <reason>)` line; if nothing fits, supersampling is unavailable for the run
@@ -3596,13 +3598,14 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   says `Needs the Vulkan renderer.` when that renderer does not run, `Only Enhanced and Ace can change this.` in an
   Authentic run and `Couldn't change it. Try a lower scale.` for every other reason. The log has the exact reason:
   `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in GPU memory, so a card close to full can
-  refuse a change that a relaunch at that scale would take.
+  refuse a change that a relaunch at that scale would take. With Fill, the wider picture must fit the device's
+  image limit too. At launch or when the window grows, the renderer narrows the wings to fit and logs it.
 - **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
   were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
-  2x while the scale is 3x or 4x, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
+  2x while the scale is 3x or above, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
   line has only the factor (section 10.21). So a run with 4x anyway drops to 2x there until the next start, which
-  draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
-  fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
+  draws 4x where it fits. A run started at 3x or above keeps the launch factor (2x from a plain 4x) where it
+  fits. The renderer refuses a change if even 2x does not fit. Sharp game text drops its rebuilt glyphs and builds them at the
   new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
   the next start. Smooth lines need nothing made at the start, so they follow the scale (section 10.29).
 - **After a graphics restart (#5857).** The renderer starts again as the launch did and then changes to the scale the
@@ -3630,7 +3633,10 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
   on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
-  Vulkan validation layer. `live-scale-owed` changes the scale between the steps of the depth and overlap scripts
+  Vulkan validation layer. At 8x the test checks device limits separately and expects a refusal if 2x cannot fit.
+  `live-scale-fill` checks the cropped picture and a refused change with a 4096-pixel limit. `live-scale-submit`
+  loses the device on each submission in turn, including the one that seeds the twin.
+  `live-scale-owed` changes the scale between the steps of the depth and overlap scripts
   (`depth-partial-users`, `depth-partial-order`, `overlap-order`): the depth rows and columns, pictures and stores that
   only an image holds at that moment must still reach the game as `ge.c` leaves them. `live-scale-lost` loses the device at a picked scale, twice in a row and inside a change, and compares the frames after each restart with that scale's. `gpu-glyph-selftest` checks the
   glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
@@ -4624,7 +4630,7 @@ The feature of section 10.13 (#2110). Its presentation is described there; this 
   after its `GLYPHS: on` line, one line naming it as guest-visible, on through the launch line's `glyphs` key and not
   admitted under section 11.2. The `glyph-recon-selftest` settings cell pins it, and the report carries `glyphs`.
 - **What it changes:** the frame a present commits, wherever a sprite draw used a rebuilt glyph at a render scale of 2
-  to 4.
+  to 8.
 - **VRAM bytes:** differ in those frames, at those draws' pixels.
 - **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them.
   Texture readbacks and render-to-texture results are unchanged: a render target is never a page, and a page in VRAM

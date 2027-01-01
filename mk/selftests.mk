@@ -2064,6 +2064,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --scale 2 --twin native --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --validation --twin 1 --case live-scale-submit
+	$(GPU_COHERENCE_RUN) --validation --scale 8 --case live-scale-fill
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-heavy
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-slow

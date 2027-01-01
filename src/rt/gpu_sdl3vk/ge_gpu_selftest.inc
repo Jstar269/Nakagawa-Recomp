@@ -16711,7 +16711,7 @@ static int coherence_run_ssaa_limit(void) {
         const uint32_t dim = k_cells[i].dim ? k_cells[i].dim : 16384u;
         const uint64_t budget = k_cells[i].budget ? k_cells[i].budget
                                                   : ssaa_bytes(k_cells[i].scale, 2, 2u);
-        const int got = ssaa_choose(k_cells[i].want, k_cells[i].scale, dim, budget, 2u, why, sizeof(why));
+        const int got = ssaa_choose(k_cells[i].want, k_cells[i].scale, dim, budget, 2u, UINT64_MAX, why, sizeof(why));
         const int says = k_cells[i].says[0] ? strstr(why, k_cells[i].says) != NULL : why[0] == '\0';
         if (got != k_cells[i].expect || !says) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL cell %u: want %d at scale %d (side %u, budget %llu MB) "
@@ -16720,6 +16720,48 @@ static int coherence_run_ssaa_limit(void) {
                     k_cells[i].says);
             ok = 0;
         }
+    }
+    /* Even a caller that missed the limit cannot send an oversized image to Vulkan. */
+    const uint32_t limit = s_image_limit;
+    s_image_limit = 4096;
+    for (int i = 0; i < 2; i++) {
+        ImageFail fail;
+        VkImage img;
+        VkDeviceMemory mem;
+        if (make_image_quiet(i ? 4097 : 1, i ? 1 : 4097, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT, &img, &mem, &fail)) {
+            vkDestroyImage(s_dev, img, NULL);
+            vkFreeMemory(s_dev, mem, NULL);
+            ok = 0;
+        } else if (img || mem || strcmp(fail.call, "maxImageDimension2D")) ok = 0;
+    }
+    s_image_limit = limit;
+    if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL image creation limit\n", name);
+    /* Vulkan VkPhysicalDeviceLimits.maxStorageBufferRange applies to the whole interlock
+     * depth buffer. At 8x, 4x needs 272 MiB and 2x needs 68 MiB, even with D32. */
+    const int interlock = s_dst_interlock;
+    const uint32_t range = s_storage_range, dim = s_ssaa_test_dim;
+    const uint64_t budget = s_ssaa_test_budget;
+    s_ssaa_test_dim = 16384;
+    s_ssaa_test_budget = 1ull << 40;
+    s_dst_interlock = 1;
+    s_storage_range = 128u << 20;
+    const int lower = ssaa_fit(4, 8, why, sizeof why);
+    const int reason = strstr(why, "shader depth") != NULL;
+    s_storage_range = 68u << 20;
+    const int exact = ssaa_fit(2, 8, why, sizeof why);
+    s_storage_range--;
+    const int none = ssaa_fit(4, 8, why, sizeof why);
+    s_dst_interlock = 0;
+    const int snapshot = ssaa_fit(4, 8, why, sizeof why);
+    s_dst_interlock = interlock;
+    s_storage_range = range;
+    s_ssaa_test_dim = dim;
+    s_ssaa_test_budget = budget;
+    if (lower != 2 || !reason || exact != 2 || none != 1 || snapshot != 4) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL shader depth limits chose %d/%d/%d/%d\n",
+                name, lower, exact, none, snapshot);
+        ok = 0;
     }
     /* The estimate grows with the factor's square (the resolve images at the render scale do not):
      * 4x holds more than three times what 2x does, and a 32-bit depth format more than 16-bit. */
@@ -19561,6 +19603,11 @@ static void rtt_scan_edge(const uint32_t *img, uint32_t w, uint32_t h, uint32_t 
 
 static int coherence_run_rtt_scale_at(int offset) {
     const char *name = offset ? "rtt-scale-offset" : "rtt-scale";
+    if (s_scale >= 5 && s_scale <= 7) {
+        printf("gpu coherence selftest: SKIP %s at %dx: no comparison is defined for this unselectable scale\n",
+               name, s_scale);
+        return 1;
+    }
     /* rtt-scale-offset: Q is the 128 x 68 sub-rectangle at (192, 100) of a target of stride 512, read
      * through a texture address inside it (the texel offset in texsize.zw), not its own target. */
     const uint32_t qx0 = offset ? 192u : 0u, qy0 = offset ? 100u : 0u;
@@ -19719,7 +19766,7 @@ static int coherence_run_rtt_scale_at(int offset) {
         /* A PSP's own filter (psp_exact: this run is Authentic) places a coordinate on sixteenths of a guest
          * texel. Up to 4x that is a step for each of the four device columns of a Q pixel; at 8x two columns
          * share a step, so each ramp comes as two halves. An Enhanced run has no such lattice. */
-        const uint32_t halves = psp_exact((int)s) && s > 4u ? 2u : 1u, ramp = 4u / halves;
+        const uint32_t halves = psp_exact((int)s) && s == 8u ? 2u : 1u, ramp = 4u / halves;
         steps_want *= halves;
         const uint32_t rise = e.y_last - e.y_first;             /* the edge never moves up, or e.bad */
         const int even = e.minjump == ramp && e.maxjump == ramp && e.steps + halves >= steps_want &&
@@ -26671,22 +26718,22 @@ static int coherence_run_host_depth(void) {
  * frame must equal the fixed run's at the scale in force: what the game reads, and every device
  * pixel shown. T and Z are only in the GPU's images until the end, so they show that a change
  * carries what guest memory does not have. Each change must leave guest VRAM as it was, byte for
- * byte. Then, at 2x, a change to 4x is made to fail at each step that can fail (s_selftest_rescale_fail):
+ * byte. Then, at 2x, changes to 4x and 8x are made to fail at each step that can fail (s_selftest_rescale_fail):
  * each is refused with a reason, keeps the old scale and its objects, and the next frame still
  * equals the fixed run's. The harness's object and validation checks find what a change leaks.
- * Pixels drawn at 4x and read by the game only after a change must be the fixed 4x run's (ls_carry), a
+ * Pixels drawn at 4x or 8x and read by the game only after a change must be the fixed run's (ls_carry), a
  * draw with unchanged GE state must not keep the old scale (ls_same_state), a blend that could read the
  * snapshot taken before a change must take a new one (ls_snapshot), and Widescreen Fill's picture, wings included, must hold the same guest pixels after each change
  * (ls_wings). With a forced supersampling budget (`--ssaa-budget-mb`) that no factor fits at 4x, the
- * run checks only that the change to 4x is refused and supersampling stays on (ls_ssaa_limit). */
-#define LS_FRAMES 8
+ * run checks that changes to 4x and 8x are refused and supersampling stays on (ls_ssaa_limit). */
+#define LS_FRAMES 10
 #define LS_A 0x00100000u
 #define LS_B 0x00060000u
 #define LS_T 0x00010000u
 #define LS_Z 0x000B0000u
 #define LS_LIST 0x00101000u
 #define LS_VTX 0x00102000u
-static const int k_ls_scale[LS_FRAMES] = { 1, 2, 4, 3, 1, 8, 2, 1 };
+static const int k_ls_scale[LS_FRAMES] = { 1, 2, 4, 3, 1, 4, 2, 1, 8, 1 };
 static const int k_ls_fixed[] = { 1, 2, 3, 4, 8 };         /* the scales with a fixed run */
 
 typedef struct { uint64_t a[LS_FRAMES], b[LS_FRAMES], shown[LS_FRAMES], t, z; } LsRef;
@@ -26873,17 +26920,39 @@ static int ls_ref_path(char *out, size_t cap, int scale) {
     return 0;
 }
 
-/* Frame f's scale: 8x is 4x where supersampling does not fit at 8x on this device, as the change to it is
- * refused there (ls_ssaa_limit has that rule's own check). */
-static int ls_scale(int f) {
-    char why[320];
-    return k_ls_scale[f] == 8 && s_ssaa > 1 && ssaa_fit(2, 8, why, sizeof why) <= 1 ? 4 : k_ls_scale[f];
+/* Contract 10.21, independent of ssaa_fit: the 2x twin at 8x is 8192 by 4352.
+ * Four colour/depth pairs, one snapshot and four quarter-size resolves. */
+static int ls_8x_fits(void) {
+    if (ace_requested()->ssaa <= 1) return 1;
+    VkPhysicalDeviceProperties props;
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceProperties(s_pdev, &props);
+    vkGetPhysicalDeviceMemoryProperties(s_pdev, &mem);
+    const VkPhysicalDeviceLimits *l = &props.limits;
+    const uint64_t pixels = 8192ull * 4352u;
+    const uint64_t need = pixels * (4u * (4u + (s_depth32 ? 4u : 2u)) + 4u + 4u);
+    if (l->maxImageDimension2D < 8192 || l->maxFramebufferWidth < 8192 || l->maxFramebufferHeight < 8192 ||
+        l->maxViewportDimensions[0] < 8192 || l->maxViewportDimensions[1] < 8192 ||
+        (s_dst_interlock && l->maxStorageBufferRange < pixels * 2u) ||
+        (s_ssaa_test_dim && s_ssaa_test_dim < 8192)) return 0;
+    for (uint32_t i = 0; i < mem.memoryHeapCount; i++)
+        if ((mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mem.memoryHeaps[i].size / 2 >= need)
+            return 1;
+    return 0;
 }
 
 static int coherence_run_live_scale_ref(void) {
     const char *name = "live-scale-ref";
     char path[600], err[160];
     LsRef r;
+    if (s_scale == 8 && !ls_8x_fits()) {
+        printf("gpu coherence selftest: SKIP live-scale-ref 8x: 2x supersampling exceeds device limits\n");
+        return 1;
+    }
+    if (s_scale == 8 && ace_requested()->ssaa == 2 && s_ssaa != 2) {
+        fprintf(stderr, "gpu coherence selftest [live-scale-ref]: FAIL 2x supersampling fits at 8x but was refused\n");
+        return 0;
+    }
     if (!ls_ref_path(path, sizeof path, s_scale) || !ls_begin()) return 0;
     for (int f = 0; f < LS_FRAMES; f++) {
         if (f == 3) ls_cpu_write();
@@ -26924,18 +26993,18 @@ static int ls_check(const LsRef *want, int f, int first, const char *when) {
     return 0;
 }
 
-/* Pixels drawn at 4x and read by the game only after a change to another scale: guest memory gets the
- * bytes the fixed 4x run gives it, sloped edges included, so the change kept the pixel of each guest
+/* Pixels drawn at 4x or 8x and read by the game only after a change: guest memory gets the
+ * bytes the fixed run gives it, sloped edges included, so the change kept the pixel of each guest
  * pixel's cell that guest memory takes. */
-static int ls_carry(const LsRef *at4) {
+static int ls_carry(const LsRef *fixed, int from) {
     char err[160] = "";
     for (int s = 1; s < 4; s++) {
         uint64_t a = 0, b = 0;
-        if (!gegpu_set_render_scale(4, err, sizeof err) || ge_run_list(ls_frame_list(5, 0), 0) != 0 ||
+        if (!gegpu_set_render_scale(from, err, sizeof err) || ge_run_list(ls_frame_list(5, 0), 0) != 0 ||
             !gegpu_set_render_scale(s, err, sizeof err) || !ls_sync_hash(LS_A, 3u, &a) || !ls_sync_hash(LS_B, 1u, &b) ||
-            a != at4->a[5] || b != at4->b[5]) {
-            fprintf(stderr, "gpu coherence selftest [live-scale]: pixels drawn at 4x and read at %dx: A's guest memory %s, "
-                    "B's %s (%s)\n", s, a == at4->a[5] ? "equal" : "DIFFERS", b == at4->b[5] ? "equal" : "DIFFERS", err);
+            a != fixed->a[5] || b != fixed->b[5]) {
+            fprintf(stderr, "gpu coherence selftest [live-scale]: pixels drawn at %dx and read at %dx: A's guest memory %s, "
+                    "B's %s (%s)\n", from, s, a == fixed->a[5] ? "equal" : "DIFFERS", b == fixed->b[5] ? "equal" : "DIFFERS", err);
             return 0;
         }
     }
@@ -27016,8 +27085,12 @@ static int ls_snapshot(void) {
 
 /* Fill's picture of one frame (the wing canvases, their depth and the frame between them) read again
  * after each change of scale, with no draw in between; then a frame drawn into the changed canvases. */
-static int ls_wings(void) {
-    static const int k_scale[4] = { 2, 4, 3, 1 };
+static int ls_wings(int fits) {
+    static const int k_scale[] = { 2, 4, 3, 1, 8, 1 };
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(s_pdev, &props);
+    const int wide = fits && props.limits.maxImageDimension2D >= (480 + 2 * WIDE_D) * 8;
+    if (!wide) printf("gpu coherence selftest: SKIP live-scale Fill at 8x: exceeds device limits\n");
     const size_t vw = WIDE_VRAM_SIZE / 4u, px = (size_t)512 * FB_H;
     uint32_t *frame = (uint32_t *)malloc((vw + px) * 4u), *wing = frame ? frame + vw : NULL;
     uint32_t *pic = (uint32_t *)malloc((size_t)(480 + 2 * GE_WIDE_MAX_WING) * FB_H * 4u);
@@ -27027,7 +27100,7 @@ static int ls_wings(void) {
     ge_wide_set_wing(WIDE_D);
     for (int i = 0; ok && i < 2; i++) {
         ok = wide_frame(1, 0, frame, wing) && ge_wide_drawn(WIDE_FB);
-        for (int k = 0; ok && k < (i ? 1 : 4); k++)
+        for (int k = 0; ok && k < (i ? 1 : wide ? 6 : 4); k++)
             ok = (i || gegpu_set_render_scale(k_scale[k], err, sizeof err)) &&
                  gegpu_wide_present_read(WIDE_FB, 3, 512, pic, &cols) &&
                  wide_picture_check("after a change of scale", pic, cols, frame, wing, 1);
@@ -27041,28 +27114,103 @@ static int ls_wings(void) {
     return ok;
 }
 
+/* Vulkan's maxImageDimension2D applies to the whole Fill picture, including both wings.
+ * The 8x canvas fits in 4096 pixels, but 21:9 Fill does not. */
+static int ls_fill_limit(void) {
+    const uint32_t limit = s_image_limit;
+    const size_t frame_words = WIDE_VRAM_SIZE / 4u;
+    const size_t canvas_words = 512u * FB_H;
+    uint32_t *frame = (uint32_t *)malloc((frame_words + canvas_words) * 4u);
+    uint32_t *canvas = frame ? frame + frame_words : NULL;
+    uint32_t *pic = (uint32_t *)malloc((480 + 2 * GE_WIDE_MAX_WING) * FB_H * 4u);
+    char err[160] = "";
+    int cols = 0;
+    int ok = frame && pic && s_scale == 8;
+    s_image_limit = 4096;
+
+    /* At launch and after a resize, keep the 16 guest columns nearest each side of the frame. */
+    const int wings[] = { WIDE_D, ge_wide_wing_for(32, 9) };
+    for (int i = 0; ok && i < 2; i++) {
+        const int d = ge_wide_set_wing(wings[i]);
+        ok = wide_frame(1, 0, frame, canvas) && ge_wide_drawn(WIDE_FB) &&
+             gegpu_wide_present_read(WIDE_FB, 3, 512, pic, &cols) && cols == 512 && s_wide_w == 4096;
+        for (int y = 0; ok && y < FB_H; y++) {
+            const uint32_t *row = pic + y * 512, *wing = canvas + y * 512 + d;
+            ok = !memcmp(row, wing - 16, 16 * 4u) && !memcmp(row + 16, frame + y * 512, 480 * 4u) &&
+                 !memcmp(row + 496, wing, 16 * 4u);
+        }
+        ge_wide_shown(WIDE_FB);
+    }
+    ok = ok && gegpu_set_render_scale(1, err, sizeof err);
+    ge_wide_set_wing(ge_wide_wing_for(21, 9));
+    ok = ok && !gegpu_set_render_scale(8, err, sizeof err) && err[0] && s_scale == 1 && s_scale_picked == 1;
+    ge_wide_set_wing(0);
+    s_image_limit = limit;
+    free(frame);
+    free(pic);
+    if (!ok) fprintf(stderr, "gpu coherence selftest [live-scale-fill]: FAIL Fill limit at %dx, width %d (%s)\n",
+                     s_scale, cols, err);
+    else puts("gpu coherence selftest: PASS live-scale-fill limited both wings and refused an oversized change");
+    return ok;
+}
+
 static int ls_ssaa_limit(void) {
     char err[160] = "";
     const int was = s_scale, ssaa = s_ssaa;
     uint64_t a, b, shown;
     int ok = ssaa > 1 && ls_begin() && ls_frame(0, 1, &a, &b, &shown) &&
+             !gegpu_set_render_scale(8, err, sizeof err) && err[0] && s_scale == was && s_ssaa == ssaa &&
              !gegpu_set_render_scale(4, err, sizeof err) && err[0] && s_scale == was && s_ssaa == ssaa &&
              s_tscale == was * ssaa && ace_effective()->ssaa == ssaa && ls_frame(1, 0, &a, &b, &shown);
     if (ok) printf("gpu coherence selftest: PASS %-22s a change supersampling does not fit is refused (%s)\n", "live-scale", err);
-    else fprintf(stderr, "gpu coherence selftest [live-scale]: with a small supersampling budget the change to 4x left "
+    else fprintf(stderr, "gpu coherence selftest [live-scale]: with a small supersampling budget the changes left "
                  "scale %d (was %d), ssaa %d (was %d), reason '%s'\n", s_scale, was, s_ssaa, ssaa, err);
     coherence_reset_targets();
     coherence_reset_depths();
     return ok;
 }
 
+static int ls_fail_steps(int to, const LsRef *ref, int *refusals) {
+    const char *name = "live-scale";
+    char err[160];
+    const int twin = s_twin;
+    int ok = gegpu_set_render_scale(2, err, sizeof err);
+    for (int step = 1; ok; step++) {
+        const Target *a = target_find_by_fba(LS_A);
+        const VkImage img = a ? a->img : VK_NULL_HANDLE;
+        s_selftest_rescale_fail = step;
+        const int took = gegpu_set_render_scale(to, err, sizeof err);
+        const int steps = s_selftest_rescale_steps;
+        s_selftest_rescale_fail = 0;
+        if (took) {                          /* past the last step: this one went through */
+            if (steps >= step || steps < 10) {
+                fprintf(stderr, "gpu coherence selftest [%s]: a change took although step %d of %d failed\n", name,
+                        step, steps);
+                ok = 0;
+            }
+            break;
+        }
+        (*refusals)++;
+        if (steps != step || s_scale != 2 || s_scale_picked != 2 || !err[0] || !img || a->img != img || s_twin != twin) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a change that failed at step %d left scale %d, reason '%s', "
+                    "A's image %s\n", name, step, s_scale, err, a && a->img == img ? "kept" : "replaced");
+            ok = 0;
+        }
+        /* The clear of T's frame-3 bytes is long applied: any later frame draws as its fixed run's. */
+        ok = ok && ls_check(&ref[2], 3 + step % (LS_FRAMES - 3), 0, "after a refused change");
+    }
+    return ok && ls_check(&ref[to], 5, 0, "after the refusals") && gegpu_set_render_scale(1, err, sizeof err);
+}
+
 static int coherence_run_live_scale(void) {
     const char *name = "live-scale";
     if (s_ssaa_test_budget) return ls_ssaa_limit();
+    const int fits = ls_8x_fits();
     static LsRef ref[GEGPU_RENDER_SCALE_MAX + 1];
     char path[600], err[160];
     for (size_t n = 0; n < sizeof k_ls_fixed / sizeof k_ls_fixed[0]; n++) {
         const int s = k_ls_fixed[n];
+        if (s == 8 && !fits) continue;
         FILE *i = ls_ref_path(path, sizeof path, s) ? fopen(path, "rb") : NULL;
         const int got = i && fread(&ref[s], sizeof ref[s], 1, i) == 1;
         if (i) fclose(i);
@@ -27070,14 +27218,27 @@ static int coherence_run_live_scale(void) {
     }
     uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
     int ok = vram && ls_begin(), changes = 0, refusals = 0, top = 0;
-    const int depth_float = s_depth32, twin = s_twin, want_ssaa = s_ssaa;
+    const int depth_float = s_depth32, want_ssaa = s_ssaa;
     for (int f = 0; ok && f < LS_FRAMES; f++) {
         if (f == 3) ls_cpu_write();          /* held by T across the change to 3x */
         memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
-        const int to = ls_scale(f);
+        const int to = k_ls_scale[f];
+        if (to == 8 && !fits) {
+            const int ssaa = s_ssaa;
+            if (gegpu_set_render_scale(8, err, sizeof err) || !err[0] || s_scale != 1 ||
+                s_scale_picked != 1 || s_ssaa != ssaa || memcmp(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES)) {
+                fprintf(stderr, "gpu coherence selftest [live-scale]: FAIL expected refusal at 8x\n");
+                ok = 0;
+            } else {
+                printf("gpu coherence selftest: SKIP live-scale 8x: 2x supersampling exceeds device limits\n");
+                ok = ls_check(&ref[1], f, 0, "after the 8x refusal");
+            }
+            continue;
+        }
         top = to > top ? to : top;
         changes += to != s_scale;
-        if (!gegpu_set_render_scale(to, err, sizeof err) || s_scale != to || gegpu_render_scale_row() != to) {
+        if (!gegpu_set_render_scale(to, err, sizeof err) || s_scale != to || gegpu_render_scale_row() != to ||
+            (to == 8 && ace_requested()->ssaa > 1 && s_ssaa != 2)) {
             fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx was refused (%s)\n", name, f, to, err);
             ok = 0;
         } else if (memcmp(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES) != 0) {
@@ -27095,38 +27256,16 @@ static int coherence_run_live_scale(void) {
                 GEGPU_RENDER_SCALE_MAX);
         ok = 0;
     }
-    for (int step = 1; ok; step++) {
-        const Target *a = target_find_by_fba(LS_A);
-        const VkImage img = a ? a->img : VK_NULL_HANDLE;
-        s_selftest_rescale_fail = step;
-        const int took = gegpu_set_render_scale(4, err, sizeof err);
-        const int steps = s_selftest_rescale_steps;
-        s_selftest_rescale_fail = 0;
-        if (took) {                          /* past the last step: this one went through */
-            if (steps >= step || steps < 10) {
-                fprintf(stderr, "gpu coherence selftest [%s]: a change took although step %d of %d failed\n", name,
-                        step, steps);
-                ok = 0;
-            }
-            break;
-        }
-        refusals++;
-        if (s_scale != 2 || !err[0] || !img || a->img != img || s_twin != twin) {
-            fprintf(stderr, "gpu coherence selftest [%s]: a change that failed at step %d left scale %d, reason '%s', "
-                    "A's image %s\n", name, step, s_scale, err, a && a->img == img ? "kept" : "replaced");
-            ok = 0;
-        }
-        /* The clear of T's frame-3 bytes is long applied: any later frame draws as its fixed run's. */
-        ok = ok && ls_check(&ref[2], 3 + step % (LS_FRAMES - 3), 0, "after a refused change");
-    }
-    ok = ok && ls_check(&ref[4], 5, 0, "after the refusals") && gegpu_set_render_scale(1, err, sizeof err);
+    ok = ok && ls_fail_steps(4, ref, &refusals);
+    if (ok && fits) ok = ls_fail_steps(8, ref, &refusals);
     uint64_t t = 0, z = 0;
     if (ok && (!ls_end(&t, &z) || t != ref[1].t || z != ref[1].z)) {
         fprintf(stderr, "gpu coherence selftest [%s]: T's guest memory %s, Z's %s, after %d changes\n", name,
                 t == ref[1].t ? "is equal" : "DIFFERS", z == ref[1].z ? "is equal" : "DIFFERS", changes);
         ok = 0;
     }
-    ok = ok && ls_carry(&ref[4]) && ls_same_state() && ls_snapshot() && ls_wings();
+    ok = ok && ls_carry(&ref[4], 4) && (!fits || ls_carry(&ref[8], 8)) && ls_same_state() && ls_snapshot() &&
+         ls_wings(fits);
     if (ok && (s_depth32 != depth_float || s_ssaa != want_ssaa || s_cnt_twin_reseed ||
                (s_ssaa > 1 && ace_effective()->ssaa != s_ssaa))) {
         fprintf(stderr, "gpu coherence selftest [%s]: the run's parts changed: depth32 %d, ssaa %d (was %d), %lu twin "
@@ -30100,6 +30239,53 @@ static int lsl_restart(const char *what, int scale, int ssaa, const uint64_t wan
             "supersampling %d (want %d), the picture %s\n", what, back, s_scale, scale, s_ssaa, ssaa,
             got == want[scale] ? "equal" : "DIFFERS");
     return 0;
+}
+
+/* Count the actual submissions of a change with one drawn target, then lose each in turn.
+ * The last one seeds the twin. Section 10.25 requires the old choice even on that loss. */
+static int coherence_run_live_scale_submit(void) {
+    char err[160];
+    unsigned long submits = 0;
+    const uint32_t addr = 0x00101000u, sprites = PARITY_GRID * PARITY_GRID;
+    if (!s_twin) {
+        printf("gpu coherence selftest: SKIP live-scale-submit: the host twin is unavailable\n");
+        return 1;
+    }
+    if (!gegpu_set_render_scale(2, err, sizeof err)) return 0;
+    for (unsigned long n = 0; n <= submits; n++) {
+        parity_vertices(addr, sprites);
+        parity_fill_background(LOST_BASE);
+        if (ge_run_list(parity_list(LOST_BASE, addr, 2u | (3u << 4), PARITY_FIXA, PARITY_FIXB, sprites, 0), 0) ||
+            !scale_quiesce()) return 0;
+        Target *t = target_find_by_fba(vram_off(LOST_BASE));
+        if (!t || !t->timg || !t->gpu_valid) return 0;
+        const VkImage old = t->img, twin = t->timg;
+        const unsigned long before = s_replay_stats.queue_submits;
+        if (n) {
+            s_selftest_skip_submits = (int)n - 1;
+            s_selftest_lose = LOSE_SUBMIT;
+        }
+        const int took = gegpu_set_render_scale(8, err, sizeof err);
+        if (!n) {
+            submits = s_replay_stats.queue_submits - before;
+            /* Read and upload colour and depth, prepare the snapshots, seed the twin. */
+            if (!took || submits != 6 || !gegpu_set_render_scale(2, err, sizeof err)) {
+                fprintf(stderr, "gpu coherence selftest [live-scale-submit]: FAIL expected six submissions, got %lu (%s)\n",
+                        submits, err);
+                return 0;
+            }
+            continue;
+        }
+        if (took || !sdl3vk_device_lost() || !err[0] || s_scale != 2 || s_scale_picked != 2 ||
+            t->img != old || t->timg != twin) {
+            fprintf(stderr, "gpu coherence selftest [live-scale-submit]: FAIL loss %lu of %lu: took=%d scale=%d picked=%d\n",
+                    n, submits, took, s_scale, s_scale_picked);
+            return 0;
+        }
+        if (sdl3vk_device_restart(&k_lost_users) != 1 || s_scale != 2 || !s_twin) return 0;
+    }
+    printf("gpu coherence selftest: PASS live-scale-submit lost each of %lu submissions from 2x to 8x\n", submits);
+    return 1;
 }
 
 static int coherence_run_live_scale_lost(void) {
@@ -33791,6 +33977,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
         if (strcmp(only, "live-scale-owed") == 0) return coherence_run_live_scale_owed();
+        if (strcmp(only, "live-scale-fill") == 0) return ls_fill_limit();
+        if (strcmp(only, "live-scale-submit") == 0) return coherence_run_live_scale_submit();
         if (strcmp(only, "live-scale-lost") == 0) return coherence_run_live_scale_lost();
         if (strcmp(only, "live-scale-heavy") == 0) return coherence_run_live_scale_heavy();
         if (strcmp(only, "live-scale-slow") == 0) return coherence_run_live_scale_slow(0);
