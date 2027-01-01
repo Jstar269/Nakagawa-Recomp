@@ -437,6 +437,8 @@ class WalkedVariableTests(unittest.TestCase):
     NOT_HELD: dict[str, str] = {
         "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
         "the scheduler resumes outside a thread": "s_cur",
+        "the start arguments of a program, held only until its first thread has copied them; no thread runs before that": (
+            "s_root_args s_root_args_size"),
         "lengths of the configured route and the executable's fixed variable tables": (
             "s_route_nsteps s_route_legacy_nseg s_var_fixed_table_count"),
         "what is under way: a display list, its finish or signal, DMA, an interrupt, a thread's end; a state waits for it": (
