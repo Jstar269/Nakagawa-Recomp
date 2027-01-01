@@ -898,7 +898,7 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
                                 sizing(NK_UI_SIZE_FIT, 0.0f), NK_UI_SPACE_3);
     buttons.align_x = NK_UI_ALIGN_CENTER;
     buttons.padding_top = NK_UI_SPACE_2;
-    if (nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_BUTTONS, &buttons, NULL)) {
+    if (!sr_dialog_ui_progress_only() && nk_ui_begin_container(ui, ACE_UI_ID_DIALOG_BUTTONS, &buttons, NULL)) {
         static const char *const yes_no[] = { NK_UI_STR(RUNTIME_DIALOG_YES), NK_UI_STR(RUNTIME_DIALOG_NO) };
         const int count = d->yesno ? 2 : 1;
         for (int i = 0; i < count; i++) {
@@ -937,7 +937,7 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
     char controls[128];
     snprintf(controls, sizeof(controls), "%s%s", scrolls ? NK_UI_STR(RUNTIME_DIALOG_HINT_SCROLL) : "",
              d->yesno ? NK_UI_STR(RUNTIME_DIALOG_HINT_CHOOSE) : NK_UI_STR(RUNTIME_DIALOG_HINT));
-    if (plan->hint)
+    if (plan->hint && !sr_dialog_ui_progress_only())
         nk_ui_text(ui, ACE_UI_ID_DIALOG_HINT,
                    fit_line(ui, controls, &hint, inner), &hint);
     nk_ui_end_container(ui);

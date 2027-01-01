@@ -391,5 +391,38 @@ class WindowsHeaderNameTests(unittest.TestCase):
                           for use in self.names_used(text)], [])
 
 
+class AndroidLibraryTests(unittest.TestCase):
+    """A game's package for Android is built for API 29 (``ANDROID_TITLE_API`` in tools/nk_cli.py), where the C
+    library doesn't declare these functions yet. A direct call compiles on a PC and breaks every Android build."""
+
+    # From the C library headers of NDK 30.0.16248370: __INTRODUCED_IN(30) and later, without the library's own
+    # names that start with two underscores.
+    NEWER = re.compile(
+        r"\b(?:renameat2|memfd_create|mlock2|sem_clockwait|statx|(?:cnd|mtx|thrd|tss)_\w+|pidfd_\w+|process_madvise|"
+        r"backtrace\w*|p(?:read|write)v(?:64)?v?2|close_range|copy_file_range|memset_explicit|"
+        r"posix_spawn_file_actions_addf?chdir\w*|epoll_pwait2\w*|localtime_rz|mktime_z|tz(?:alloc|free)|strerrorname_np|"
+        r"timespec_getres|lchmod|mseal|pthread_[gs]etaffinity_np|"
+        r"pthread_(?:cond_clockwait|mutex_clocklock|rwlock_clock(?:rd|wr)lock)|_Fork|android_crash_detail_\w+|"
+        r"android_fdsan_set_error_level_from_property|qsort_r|sig2str|str2sig|free_(?:aligned_)?sized|"
+        r"sched_[gs]etattr|clone3)\s*\(")
+
+    def calls(self, sources: Mapping[str, str]) -> list[str]:
+        return [f"{path}: {call[0]}" for path, text in sorted(sources.items())
+                for call in self.NEWER.finditer(WindowsHeaderNameTests.COMMENT_OR_LITERAL.sub(" ", text))]
+
+    def test_the_check_sees_direct_calls_only(self) -> None:
+        self.assertEqual(self.calls({"a.c": "moved = !renameat2(a, b, c, d, 1);\n"}), ["a.c: renameat2("])
+        self.assertEqual(self.calls({"a.c": "/* renameat2(2) */ syscall(SYS_renameat2, a, b, c, d, 1);\n"}), [])
+        newer = ("pthread_cond_clockwait(", "pthread_mutex_clocklock(", "pthread_rwlock_clockrdlock(",
+                 "pthread_rwlock_clockwrlock(", "_Fork(", "tzalloc(", "tzfree(", "android_crash_detail_register(")
+        older = ("pthread_cond_timedwait(", "pthread_mutex_timedlock(", "pthread_rwlock_timedrdlock(", "fork(",
+                 "tzset(", "android_fdsan_set_error_level(")
+        self.assertEqual(self.calls({"a.c": "; ".join(older + newer)}), [f"a.c: {call}" for call in newer])
+
+    def test_the_runtime_calls_nothing_newer_than_api_29(self) -> None:
+        # hle_io.c leaves its statx call out on Android.
+        self.assertEqual(self.calls(tree_sources(scopes=("src/rt", "src/core"))), ["src/rt/hle_io.c: statx("])
+
+
 if __name__ == "__main__":
     unittest.main()

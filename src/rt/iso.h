@@ -49,7 +49,11 @@ typedef struct IsoDirEntry {
     uint32_t size;
     int is_dir;
     int is_symlink;
+    int incomplete; /* iso_list skipped damaged entries in this folder */
 } IsoDirEntry;
+
+/* Reads bytes from `offset` in the sector `lba`; returns how many. */
+typedef int (*IsoReadFn)(uint32_t lba, uint32_t offset, void *buffer, uint32_t length);
 
 /* Return one cached child of a directory.  1=entry, 0=end, -1=invalid/not a directory. */
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out);

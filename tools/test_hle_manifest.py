@@ -569,6 +569,7 @@ class PowerRegistrationOwnershipTests(unittest.TestCase):
         0x04B7766E,                                                              # scePowerRegisterCallback
         0xDFA8BAF8, 0xDB9D28DD,                                                  # both spellings of UnregisterCallback
         0xD6D016EF, 0xCA3D34C1,                                                  # scePowerLock and scePowerUnlock
+        0x78A1A796,                                                              # suspend required
         0x2085D15D, 0x1E490401, 0x0AFD0D8B, 0x87440F5E,                          # battery and power online
         0xFEE03A2F, 0xBD681969, 0xEA382A27, 0xB1A52C83, 0x9BADB3EB,              # measured clock alias, Int and Float getters (PSP-3000 6.61 oracle 2026-10-15, PSP-HLE-POWER-001)
         0xB4432BC8, 0x8EFB3FA2, 0x843FBF43,                                      # charging status, battery life time, CPU clock setter (PSP-3000 6.61, 2026-10-24)
@@ -2455,6 +2456,8 @@ class LiveManifestTests(unittest.TestCase):
                                "sceKernelExtendThreadStack's function, and the first stack coming back after it",
         "h_StartModule": "its library is registered by the instance uid=0x%x; %s "
                          "(uOFW-read, not PSP-measured)",
+        "h_NetAdhocctlDisconnect": "sceNetAdhocctlDisconnect with the WLAN switch off: PPSSPP-derived, not "
+                                   "PSP-measured",
     }
 
     def test_a_recorded_handler_does_not_report_itself_as_unmeasured(self) -> None:

@@ -197,7 +197,7 @@ typedef struct {
     const char *name;
     uint16_t deps[5];
 } UtilityModuleInfo;
-enum { UTILITY_NET_COMMON = 0x100u, UTILITY_NET_INET = 0x102u };
+enum { UTILITY_NET_COMMON = 0x100u, UTILITY_NET_INET = 0x102u, UTILITY_NP_COMMON = 0x400u };
 static const UtilityModuleInfo s_utility_modules[] = {
     {UTILITY_NET_COMMON, "net_common", {0}},
     {0x101, "net_adhoc", {0}},
@@ -224,7 +224,7 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {PSP_AV_MODULE_MP4, "av_mp4", {PSP_AV_MODULE_AVCODEC, 0}},
     {0x3fe, "me_stuff", {0}},
     {0x3ff, "me_core", {0}},
-    {0x400, "np_common", {0}},
+    {UTILITY_NP_COMMON, "np_common", {0}},
     {0x401, "np_service", {0}},
     {0x402, "np_matching2", {0}},
     {0x403, "np_unk_0x403", {0}},
@@ -233,6 +233,9 @@ static const UtilityModuleInfo s_utility_modules[] = {
     {0x601, "unk_0x601", {0}},
 };
 #define UTILITY_MODULE_COUNT (sizeof(s_utility_modules) / sizeof(s_utility_modules[0]))
+/* A loaded NP_COMMON also records whether sceNpInit ran. Unload and LoadExec
+ * clear the module byte. The USB bus shares the saved USB mask with modules 1 to 5. */
+enum { MODULE_LOADED = 1, NP_INITIALIZED = 2, USB_BUS_STARTED = 1u << 5 };
 static uint8_t s_utility_module_loaded[UTILITY_MODULE_COUNT];
 static unsigned s_utility_usb_loaded;
 
@@ -249,6 +252,13 @@ int hle_utility_inet_modules_loaded(void) {
            s_utility_module_loaded[common] && s_utility_module_loaded[inet];
 }
 
+int hle_utility_adhoc_modules_loaded(void) {
+    const int common = utility_module_index(UTILITY_NET_COMMON);
+    const int adhoc = utility_module_index(0x101u);
+    return common >= 0 && adhoc >= 0 &&
+           s_utility_module_loaded[common] && s_utility_module_loaded[adhoc];
+}
+
 static uint32_t utility_module_load(const char *api, uint32_t module, int av_api) {
     int index = utility_module_index(module);
     if (index < 0)
@@ -260,7 +270,7 @@ static uint32_t utility_module_load(const char *api, uint32_t module, int av_api
         int dep = utility_module_index(info->deps[d]);
         if (dep < 0 || !s_utility_module_loaded[dep]) return SCE_ERROR_AV_LIBRARY_NOT_FOUND;
     }
-    s_utility_module_loaded[index] = 1u;
+    s_utility_module_loaded[index] = MODULE_LOADED;
     fprintf(stderr, "%s: recognized %s (utility module state loaded)\n", api, info->name);
     fflush(stderr);
     return 0;
@@ -351,7 +361,7 @@ static uint32_t h_UtilityUnloadNetModule(CpuState *s) {
 /* sceUtilityLoadUsbModule(n) numbers its modules 1 to 5 (PSPSDK psputility_usbmodules.h:
  * PSPCM, ACC, MIC, CAM, GPS), an order that does not follow the 0x108 and 0x2xx IDs of the
  * utility-module table above, and which table ID each loads is unmeasured, so their state is
- * kept here rather than guessed into the table. The USB functions themselves are not provided.
+ * kept here. Loading a module does not start the bus.
  * The error mapping is inferred from the generic utility-module API, not measured. */
 static uint32_t utility_usb_module(uint32_t id, int load) {
     if (id < 1u || id > 5u) return SCE_ERROR_MODULE_BAD_ID;
@@ -367,6 +377,56 @@ static uint32_t utility_usb_module(uint32_t id, int load) {
 }
 static uint32_t h_UtilityLoadUsbModule(CpuState *s) { return utility_usb_module(A0, 1); }
 static uint32_t h_UtilityUnloadUsbModule(CpuState *s) { return utility_usb_module(A0, 0); }
+
+/* pspautotests 0db6fab6 net/npauth/ticketparam.expected records this first
+ * call after loading COMMON, INET and NP_COMMON. It does not sign anyone in. */
+static uint32_t h_NpInit(CpuState *s) {
+    (void)s;
+    const int np = utility_module_index(UTILITY_NP_COMMON);
+    if (np < 0 || s_utility_module_loaded[np] != MODULE_LOADED || !hle_utility_inet_modules_loaded())
+        return hle_unmodelled_stop("sceNpInit", "only the first call with all three modules loaded is recorded");
+    s_utility_module_loaded[np] = NP_INITIALIZED;
+    fprintf(stderr, "sceNpInit: initialized offline without signing in\n");
+    return 0;
+}
+
+/* PSPSDK pspusb.h and samples/usb/storage/main.c start the bus separately
+ * from any device driver. No cable or accessory is attached. The USB answers here and below
+ * are PSPSDK-based, not PSP-measured. */
+static int usb_bus_name(uint32_t addr) {
+    char name[sizeof("USBBusDriver")];
+    return !(addr & 0x80000000u) && guest_cstr(addr, name, sizeof name) && !strcmp(name, "USBBusDriver");
+}
+
+static uint32_t usb_bus_change(CpuState *s, int start) {
+    const char *api = start ? "sceUsbStart" : "sceUsbStop";
+    if (!usb_bus_name(A0) || A1 || A2)
+        return hle_unmodelled_stop(api, "only USBBusDriver without arguments is supported");
+    if (((s_utility_usb_loaded & USB_BUS_STARTED) != 0) == start)
+        return hle_unmodelled_stop(api, "repeated bus request");
+    if (start) s_utility_usb_loaded |= USB_BUS_STARTED;
+    else s_utility_usb_loaded &= ~USB_BUS_STARTED;
+    fprintf(stderr, "%s: USB bus %s without a cable (PSPSDK-based, not PSP-measured)\n", api,
+            start ? "started" : "stopped");
+    return 0;
+}
+static uint32_t h_UsbStart(CpuState *s) { return usb_bus_change(s, 1); }
+static uint32_t h_UsbStop(CpuState *s) { return usb_bus_change(s, 0); }
+static uint32_t h_UsbGetDrvState(CpuState *s) {
+    if (!usb_bus_name(A0)) return hle_unmodelled_stop("sceUsbGetDrvState", "only USBBusDriver is supported");
+    return (s_utility_usb_loaded & USB_BUS_STARTED) ? 1u : 2u;
+}
+
+/* PSPSDK pspusbacc.h: both queries return BUS_DRIVER_NOT_STARTED without
+ * an accessory. GetInfo also checks its eight-byte user buffer. */
+static uint32_t h_UsbAccGetAuthStat(CpuState *s) {
+    return hle_controlled_refusal(s, 0x80243007u);
+}
+static uint32_t h_UsbAccGetInfo(CpuState *s) {
+    if (!A0 || (A0 & 0x80000000u)) return hle_controlled_refusal(s, 0x80243002u);
+    if (!sr_guest_span_writable(A0, 8u)) return hle_unmodelled_stop("sceUsbAccGetInfo", "invalid buffer");
+    return hle_controlled_refusal(s, 0x80243007u);
+}
 
 /* sceUtilitySavedata: real persistence on a virtual memory stick (src/rt/savedata.c). */
 uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size);
@@ -448,7 +508,7 @@ static int dialog_poll(char *name, int cap, SrReplayDialogLive live) {
 #define SCE_ERROR_UTILITY_WRONG_TYPE     0x80110005u
 static int utility_slot_active_locked(void);    /* fwd: asks the holder's own state machine */
 /* The vblank count when the holder's start-up (InitStart) or shutdown (ShutdownStart) began.
- * Either step completes on the next vblank the scheduler delivers (utility_slot_settle_locked).
+ * The install takes several frames (utility_slot_settle_locked).
  * One value serves every type, as only the slot's holder has a step in progress. Written under
  * dialog_lock. */
 static uint32_t s_utility_step_vcount;
@@ -486,8 +546,8 @@ int utility_slot_busy(void) {
  *
  * Nested ranges, per dialog (#1386): the common result word (+0x1c) and the message dialog's
  * buttonPressed (+0x240, only from the 0x244 version on) lie inside the block this proves, and
- * they are the only guest words the message, netconf, gamedata-install and game-sharing handlers
- * write. None of them writes through a pointer out of the block; netconf reads its ad hoc
+ * so do the install outputs through +0x587 (+0x597 for the longer block).
+ * None writes through a pointer out of the block. Netconf reads its ad hoc
  * parameter's group name through one, a span it checks first (netconf_begin). The savedata
  * operation does follow pointers (its buffers, lists and size info) and checks each as a
  * complete span before it writes (src/rt/savedata.c). The OSK's field array and strings are
@@ -807,6 +867,7 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
         dialog_unlock();
         return claim;
     }
+    if (d->kind == UTILITY_GAMEDATA) hle_gamedata_reset_locked();
     d->param = param;
     d->param_size = MEM_R32(param);      /* the version the caller's size check just proved */
     d->result = 0;
@@ -815,7 +876,9 @@ static uint32_t utility_dialog_init(UtilityDialog *d, uint32_t param) {
     d->status = 1;
     d->work_started = d->work_done = d->aborted = d->updates = d->adhoc_pending = 0;
     s_utility_step_vcount = sr_display_vcount();
-    MEM_W32(param + 0x1c, 0);
+    if (d->kind == UTILITY_GAMEDATA) {
+        if (MEM_R32(param + 0x30) <= 1u) MEM_W32(param + 0x55c, 0);
+    } else MEM_W32(param + 0x1c, 0);
     dialog_unlock();
     html_viewer_notice_gives_way();
     return 0;
@@ -843,18 +906,18 @@ static uint32_t msg_dialog_default_answer(uint32_t options) {
  * reads as U+FFFD. `max` units with the terminator. */
 #define MSG_DIALOG_MESSAGE_AT    0x3cu
 #define MSG_DIALOG_MESSAGE_BYTES 0x200u
-static void msg_dialog_read_message(uint32_t param, uint16_t *out, int max) {
+static void dialog_read_text(uint32_t addr, uint32_t bytes, uint16_t *out, int max) {
     int n = 0;
     uint32_t i = 0;
-    while (i < MSG_DIALOG_MESSAGE_BYTES && n < max - 1) {
-        const uint32_t c = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + i);
+    while (i < bytes && n < max - 1) {
+        const uint32_t c = MEM_R8(addr + i);
         if (!c) break;
         uint32_t more = c < 0x80u ? 0u : (c & 0xE0u) == 0xC0u ? 1u
                       : (c & 0xF0u) == 0xE0u ? 2u : (c & 0xF8u) == 0xF0u ? 3u : 4u;
         uint32_t cp = more == 0u ? c : more == 1u ? (c & 0x1Fu) : more == 2u ? (c & 0x0Fu) : (c & 0x07u);
-        int whole = more != 4u && more < MSG_DIALOG_MESSAGE_BYTES - i;
+        int whole = more != 4u && more < bytes - i;
         for (uint32_t j = 1; whole && j <= more; j++) {
-            const uint32_t t = MEM_R8(param + MSG_DIALOG_MESSAGE_AT + i + j);
+            const uint32_t t = MEM_R8(addr + i + j);
             if ((t & 0xC0u) != 0x80u) whole = 0;
             else cp = (cp << 6) | (t & 0x3Fu);
         }
@@ -927,51 +990,16 @@ static int msg_dialog_open_session(uint32_t param, uint32_t param_size) {
                             "cancel this dialog (PPSSPP-derived, not PSP-measured)\n");
         }
     }
-    msg_dialog_read_message(param, text, MSGDIALOG_TEXT_MAX);
+    dialog_read_text(param + MSG_DIALOG_MESSAGE_AT, MSG_DIALOG_MESSAGE_BYTES, text, MSGDIALOG_TEXT_MAX);
     if (getenv("SR_DLGLOG"))
         fprintf(stderr, "MsgDialog: open in the window: type=%" PRIu32 " error=0x%08" PRIx32
                 " options=0x%08" PRIx32 "\n", MEM_R32(param + 0x34), MEM_R32(param + 0x38), options);
     return dialog_msg_open(text, error_mode, MEM_R32(param + 0x38), options, no_cancel);
 }
 
-/* sceUtilityGamedataInstall copies the disc's PSP_GAME/INSDIR to the Memory Stick and writes a
- * PARAM.SFO for it (#3387). The runtime does not do that install yet: it would be a save-data
- * write whose behaviour is not measured on a PSP (the one capture, PSP-HLE-UTILITY-DIALOG-001
- * boot 206, recorded no result word; the attended case, -005, is NOT_RUN), and the execution
- * contract keeps such writes out (docs/ARCHITECTURE.md, "Current execution contract").
- *
- * So the install is declined, at the Update that would start it: nothing is copied, no folder or
- * PARAM.SFO is created, and the dialog finishes CANCELLED, result 1 in the common result word
- * (+0x1c), the answer for a gamedata install that stopped without installing. Result 1 for that
- * case is PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
- * 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, Core/Dialog/PSPGamedataInstallDialog.cpp
- * PSPGamedataInstallDialog::Abort writes common.result = 1, and Core/Dialog/PSPDialog.h names it
- * SCE_UTILITY_DIALOG_RESULT_CANCEL. PPSSPP reaches it through Abort; ending at FINISHED with it
- * through Update follows this runtime's shared dialog model (INIT, RUNNING, FINISHED after
- * Update, SHUTDOWN, NONE; utility_dialog_update), which Game Sharing and the netconf refusals
- * also use, and that status sequence is UNMEASURED for this dialog. A PSP measurement of the
- * install supersedes both. A game told CANCELLED knows its data is not installed; result 0, which
- * the runtime once answered after copying nothing, told it the opposite.
- *
- * Each decline is named on stderr with GAMEDATA_INSTALL_UNMEASURED; the emulator-derived result
- * is named once per run. With a person at the window (dialog_ui_host) the window says the
- * install is not supported and the dialog stays RUNNING until they confirm it; with nobody there
- * (a hidden, headless or automated run, or a window that cannot draw the dialog) the dialog
- * finishes on the next Update, as every other dialog keeps its answer at once there, and so it
- * does when the window cannot open the notice because another dialog holds it. The notice and
- * the log say only what the runtime knows: what a game does with a cancelled install is its own
- * (Hot Shots Tennis plays on; one that needs the data may not). Returns 1 when the notice is
- * open in the window. */
-static const char k_gamedata_notice[] =
-    NK_UI_STR(RUNTIME_DIALOG_INSTALL);
+/* Unrecognized requests keep the named refusal. */
+static const char k_gamedata_notice[] = NK_UI_STR(RUNTIME_DIALOG_INSTALL);
 static int gamedata_install_decline(void) {
-    static int s_derived_logged;
-    if (!s_derived_logged) {
-        s_derived_logged = 1;
-        fprintf(stderr, "sceUtilityGamedataInstall: a declined install finishes with result %u "
-                "(CANCEL), PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 22ceb12c0afa, "
-                "PSPGamedataInstallDialog::Abort)\n", (unsigned)UTILITY_DIALOG_RESULT_CANCEL);
-    }
     uint16_t text[MSGDIALOG_TEXT_MAX];
     size_t n = 0;
     for (; k_gamedata_notice[n] && n + 1u < MSGDIALOG_TEXT_MAX; n++)
@@ -987,6 +1015,163 @@ static int gamedata_install_decline(void) {
             : host ? "the window could not open the notice (another dialog is open), no notice shown"
                    : "nobody at the window to tell, no notice shown");
     return shown;
+}
+
+/* #3387, PSP-3000 6.61 (comment 8195154905). The INSDIR route was reported by
+ * pataport (Alessio Giacobbe, 6d8eae1a). The PSP copied about 2.1 MB/s.
+ * Model one 32 KiB cluster per Update and estimate the time left at 60 Updates/s. */
+#define INSTALL_SOURCE "disc0:/PSP_GAME/INSDIR"
+#define INSTALL_ACCESS_UNMEASURED 0x80110385u
+#define INSTALL_FULL_UNMEASURED   0x80110383u
+uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
+                                   char game[17], IsoReadFn read_disc);
+uint32_t sr_savedata_install_step(uint32_t *copied, int *done);
+
+static struct {
+    enum { INSTALL_START, INSTALL_ASK, INSTALL_COPY, INSTALL_CLOSE, INSTALL_ABORT } phase;
+    IsoDirEntry files[99]; /* savedata file list capacity */
+    char game[17];
+    unsigned count;
+    uint32_t aborted_at;
+    uint64_t total, copied;
+    int visible, done;
+} s_gdi;
+
+void hle_gamedata_reset_locked(void) {
+    sr_savedata_install_cancel();
+    memset(&s_gdi, 0, sizeof(s_gdi));
+}
+
+static uint32_t gamedata_begin(uint32_t p) {
+    IsoDirEntry file;
+    int listed;
+    while ((listed = iso_list(INSTALL_SOURCE, s_gdi.count, &file)) == 1) {
+        if (file.is_dir || file.is_symlink || file.incomplete ||
+            s_gdi.count == sizeof(s_gdi.files) / sizeof(s_gdi.files[0]))
+            return INSTALL_ACCESS_UNMEASURED;
+        char path[sizeof(INSTALL_SOURCE) + sizeof(file.name)];
+        snprintf(path, sizeof(path), INSTALL_SOURCE "/%s", file.name);
+        uint32_t size;
+        /* iso_list gives a physical sector. A split file needs its lookup token. */
+        if (iso_lookup(path, &file.lba, &size) || file.size != size) return INSTALL_ACCESS_UNMEASURED;
+        s_gdi.files[s_gdi.count++] = file;
+        s_gdi.total += size;
+    }
+    if (listed || !s_gdi.total) return INSTALL_ACCESS_UNMEASURED;
+    return sr_savedata_install_begin(p, s_gdi.files, s_gdi.count, s_gdi.game, iso_read);
+}
+
+static uint32_t gamedata_copy(uint32_t p, uint32_t size) {
+    uint32_t n;
+    uint32_t error = sr_savedata_install_step(&n, &s_gdi.done);
+    if (error) return error;
+    s_gdi.copied = s_gdi.done ? s_gdi.total : s_gdi.copied + n;    /* an existing folder counts nothing */
+    uint64_t left = s_gdi.total - s_gdi.copied;
+    uint64_t us = left * 1000000u / (60u * 32768u);
+    uint32_t percent = (uint32_t)(100u * s_gdi.copied / s_gdi.total);
+    if (s_gdi.done) {
+        if (size == 0x598u) MEM_W32(p + 0x594, s_gdi.count);
+        sr_saves_claims_game_name(s_gdi.game);
+        fprintf(stderr, "sceUtilityGamedataInstall: finished with %u files. Generated PARAM.SFO lacks PSP hashes.\n", s_gdi.count);
+    } else if (percent == 100) percent = 99; /* empty files still to publish */
+    MEM_W32(p + 0x55c, percent);
+    MEM_W32(p + 0x560, (uint32_t)us);
+    MEM_W32(p + 0x564, (uint32_t)(us >> 32));
+    if (s_gdi.visible && percent < 100) {
+        char line[96];
+        if (us) snprintf(line, sizeof(line), NK_UI_STR(RUNTIME_DIALOG_INSTALL_PROGRESS),
+                         (unsigned)percent, (unsigned)((us + 59999999u) / 60000000u));
+        else snprintf(line, sizeof(line), "%u%%", (unsigned)percent);
+        sr_dialog_ui_progress(line, percent);
+    }
+    return 0;
+}
+
+static int gamedata_window(uint32_t param, const char *words, int question) {
+    uint16_t text[MSGDIALOG_TEXT_MAX] = {0};
+    if (question) dialog_read_text(param + 0x58, 128, text, MSGDIALOG_TEXT_MAX);
+    unsigned n = 0;
+    while (text[n]) n++;
+    if (n) text[n++] = '\n';
+    while (*words && n + 1 < MSGDIALOG_TEXT_MAX) text[n++] = (unsigned char)*words++;
+    text[n] = 0;
+    return dialog_msg_open(text, 0, 0, question ? MSG_DIALOG_OPTION_YESNO : 0, 0);
+}
+
+/* Guest thread, outside dialog_lock. A window that cannot ask never consents. */
+static int gamedata_step(uint32_t p, uint32_t size, uint32_t *result) {
+    if (s_gdi.phase == INSTALL_START) {
+        uint32_t mode = MEM_R32(p + 0x30);
+        if (mode > 1 || !MEM_R8(p + 0x34)) {
+            *result = UTILITY_DIALOG_RESULT_CANCEL;
+            s_gdi.phase = INSTALL_CLOSE;
+            return !gamedata_install_decline();
+        }
+        if (mode == 1) {
+            if (!dialog_ui_host() || !gamedata_window(p, NK_UI_STR(RUNTIME_DIALOG_INSTALL_ASK), 1)) {
+                fprintf(stderr, "sceUtilityGamedataInstall: no confirmation window. Install cancelled.\n");
+                *result = UTILITY_DIALOG_RESULT_CANCEL;
+                return 1;
+            }
+            s_gdi.phase = INSTALL_ASK;
+            return 0;
+        }
+        s_gdi.phase = INSTALL_COPY;
+    }
+    if (s_gdi.phase == INSTALL_ASK || s_gdi.phase == INSTALL_CLOSE) {
+        int answer = dialog_poll(NULL, 0, dialog_msg_poll_live);
+        if (answer == SR_DIALOG_PENDING) return 0;
+        if (s_gdi.phase == INSTALL_CLOSE) return 1;
+        if (answer != 1) {
+            *result = UTILITY_DIALOG_RESULT_CANCEL;
+            return 1;
+        }
+        s_gdi.phase = INSTALL_COPY;
+        s_gdi.visible = gamedata_window(p, "0%", 0);
+        if (s_gdi.visible) sr_dialog_ui_progress("0%", 0);
+        return 0;
+    }
+    if (s_gdi.phase == INSTALL_ABORT) {
+        *result = UTILITY_DIALOG_RESULT_CANCEL;
+        return sr_display_vcount() - s_gdi.aborted_at >= 30;
+    }
+    if (!s_gdi.count) *result = gamedata_begin(p);
+    if (!*result) *result = gamedata_copy(p, size);
+    if (!*result && !s_gdi.done) return 0;
+    if (*result) {
+        sr_savedata_install_cancel();
+        if (*result == UTILITY_DIALOG_RESULT_CANCEL) {
+            if (s_gdi.visible) sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
+            s_gdi.phase = INSTALL_CLOSE;
+            return !gamedata_install_decline();
+        }
+        fprintf(stderr, "sceUtilityGamedataInstall: %s (0x%08" PRIx32 ", UNMEASURED)\n",
+                *result == INSTALL_FULL_UNMEASURED ? "MEMSTICK_FULL" : "INSDIR_ACCESS_ERROR", *result);
+    }
+    if (!s_gdi.visible) return 1;
+    sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
+    s_gdi.phase = INSTALL_CLOSE;
+    return !gamedata_window(p, *result ? NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED) : NK_UI_STR(LIBRARY_DONE), 0);
+}
+
+static uint32_t h_GamedataDialogAbort(CpuState *s) {
+    (void)s;
+    dialog_lock();
+    utility_slot_settle_locked();
+    uint32_t error = s_utility_slot != UTILITY_GAMEDATA ? SCE_ERROR_UTILITY_WRONG_TYPE :
+        s_gamedata_dialog.status != 2 || s_gamedata_dialog.work_done || s_gdi.phase == INSTALL_CLOSE
+            ? SCE_ERROR_UTILITY_INVALID_STATUS : 0;
+    dialog_unlock();
+    if (error) {
+        fprintf(stderr, "sceUtilityGamedataInstallAbort: wrong state (0x%08" PRIx32 ", UNMEASURED)\n", error);
+        return error;
+    }
+    if (s_gdi.phase == INSTALL_ASK || s_gdi.visible)
+        sr_replay_dialog_abandon(sr_msgdialog_overlay_abandon);
+    sr_savedata_install_cancel();
+    s_gdi.phase = INSTALL_ABORT;
+    s_gdi.aborted_at = sr_display_vcount();
+    return 0;
 }
 
 /* sceUtilityNetconf's block (PSPSDK psputility_netconf.h, pspUtilityNetconfData): the action at
@@ -1132,6 +1317,27 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
     if (d->status == 2 && d->updates < MSG_DIALOG_ABORT_UPDATE) d->updates++;
+    if (d->kind == UTILITY_GAMEDATA && d->status == 2 && !d->work_done) {
+        d->work_started = 1;
+        generation = d->generation;
+        param = d->param;
+        param_size = d->param_size;
+        result = d->result;
+        dialog_unlock();
+        int done = gamedata_step(param, param_size, &result);
+        dialog_lock();
+        if (generation == d->generation) {
+            d->result = result;
+            d->work_done = done;
+            if (done && s_gdi.phase == INSTALL_ABORT) {
+                d->status = 3;
+                MEM_W32(param + 0x1c, result);
+            }
+            if (done) memset(&s_gdi, 0, sizeof(s_gdi));
+        }
+        dialog_unlock();
+        return 0;
+    }
     if (d->status == 2 && d->aborted) {
         if (d->updates == MSG_DIALOG_ABORT_UPDATE) {
             d->status = 3;
@@ -1146,12 +1352,10 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         param_size = d->param_size;
         generation = d->generation;
         kind = d->kind;
-    } else if (d->status == 2 && (d->kind == UTILITY_MSG || d->kind == UTILITY_GAMEDATA) &&
-               !d->work_done) {
+    } else if (d->status == 2 && d->kind == UTILITY_MSG && !d->work_done) {
         /* A message dialog the window shows stays RUNNING until the person answers; each
          * Update polls the answer (#3389; this branch and the poll below are copied from
-         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). The gamedata install's
-         * notice (gamedata_install_decline) waits the same way until the person confirms it. On a
+         * pataport 8c47d59a, Danilo Civati's, with the calls renamed). On a
          * PSP a visible message dialog reports status 2 until it ends (pspautotests
          * tests/utility/msgdialog/abort.expected); how long that is with nobody pressing is
          * the person's doing, not a measured count. */
@@ -1184,16 +1388,13 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * A V1 block has no buttonPressed. */
         const int answer = dialog_poll(NULL, 0, dialog_msg_poll_live);
         if (answer == SR_DIALOG_PENDING) return 0;     /* still choosing */
-        /* The gamedata notice has no answer to hand over: it finishes CANCELLED, nothing
-         * installed, however it was closed. Its block has no buttonPressed. */
-        const int notice = kind == UTILITY_GAMEDATA;
-        if (!notice && param_size >= 0x244u) {
+        if (param_size >= 0x244u) {
             if (answer) MEM_W32(param + 0x240, (uint32_t)answer);
             else default_answer = msg_dialog_unshown_answer(param);
         }
         dialog_lock();
         if (generation == d->generation) {
-            d->result = notice ? UTILITY_DIALOG_RESULT_CANCEL : 0u;
+            d->result = 0;
             d->default_answer = default_answer;
             d->work_done = 1;
         }
@@ -1201,12 +1402,6 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         return 0;
     }
     if (param) {
-        /* A gamedata install is declined: nothing is copied or created, the person is told in
-         * the window when one is there, and the dialog finishes CANCELLED (#3387). */
-        if (kind == UTILITY_GAMEDATA) {
-            result = UTILITY_DIALOG_RESULT_CANCEL;
-            if (gamedata_install_decline()) msg_waiting = 1;
-        }
         /* Game Sharing sends a program from the game disc to another console, and Nakagawa never
          * shares anything built from a user's game (AGENTS.md section 5), so the dialog never
          * sends. It finishes as a PSP's did with no receiver: the dialog reported a communication
@@ -1214,7 +1409,7 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
          * 0x80110703 (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01; the person pressed Circle to leave
          * it). Neither is 0 or 1, so no caller takes it for a program that was sent: Hot Shots
          * Tennis starts its disc file transfer when it reads 1 at +0x4c (#3365). */
-        else if (kind == UTILITY_GAMESHARING) {
+        if (kind == UTILITY_GAMESHARING) {
             result = GAMESHARING_RESULT_NO_RECEIVER;
             fprintf(stderr, "sceUtilityGameSharing: refused: Game Sharing sends a program from the "
                     "game disc to another console, which Nakagawa never does; the dialog finishes "
@@ -1287,7 +1482,7 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;
     }
-    d->status = 4;                       /* NONE on the next vblank (utility_slot_settle_locked) */
+    d->status = 4;                       /* utility_slot_settle_locked completes shutdown */
     s_utility_step_vcount = sr_display_vcount();
     dialog_unlock();
     /* Nobody is left to answer a request that is still open: a late answer is discarded (as
@@ -1473,7 +1668,6 @@ static uint32_t utility_storage_init(UtilityDialog *d, uint32_t param) {
     return utility_dialog_init(d, param);
 }
 static uint32_t h_GamedataDialogInit(CpuState *s) { return utility_storage_init(&s_gamedata_dialog, A0); }
-/* The install itself is declined at its first Update (gamedata_install_decline, #3387). */
 UTILITY_DIALOG_HANDLERS(h_GamedataDialog, s_gamedata_dialog)
 /* pspautotests utility/dialog/sizes skips valid requests. Neither dialog can
  * take the slot here. Return only the measured size errors and idle status. */
@@ -1498,6 +1692,22 @@ static uint32_t h_NpSigninStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILIT
  * htmlviewer.expected (rev 1a9e6c31, recorded on a PSP): "shot=WRONG_TYPE" at boot, while a message
  * dialog runs, and after it. */
 static uint32_t h_ScreenshotStatus(CpuState *s) { (void)s; return SCE_ERROR_UTILITY_WRONG_TYPE; }
+
+/* PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 22ceb12c0a,
+ * Core/HLE/sceUtility.cpp, the five calls below. Neither dialog can own the slot. */
+static uint32_t h_InactiveDialog(CpuState *s) {
+    (void)s;
+    static uint32_t noted[5];
+    for (unsigned i = 0; i < sizeof noted / sizeof noted[0]; ++i) {
+        if (noted[i] == sr_import_nid) break;
+        if (!noted[i]) {
+            noted[i] = sr_import_nid;
+            fprintf(stderr, "%s: WRONG_TYPE (PPSSPP-derived, not PSP-measured)\n", hle_import_name(sr_import_nid));
+            break;
+        }
+    }
+    return SCE_ERROR_UTILITY_WRONG_TYPE;
+}
 static uint32_t h_SharingDialogInit(CpuState *s) { return utility_storage_init(&s_sharing_dialog, A0); }
 UTILITY_DIALOG_HANDLERS(h_SharingDialog, s_sharing_dialog)
 uint32_t s_osk_param = 0;
@@ -1519,18 +1729,9 @@ static int utility_slot_active_locked(void) {
     default:                       return 0;
     }
 }
-/* Apply the holder's frame-driven steps (#1386): once a vblank has been delivered since its
- * InitStart, start-up has completed (INIT -> RUNNING, the OSK's INIT -> VISIBLE); once one has
- * been delivered since its ShutdownStart, the shutdown has completed (SHUTDOWN -> NONE, the
- * OSK's FINISHED -> NONE) and the slot is free for the next InitStart. The scheduler delivers
- * vblanks while a guest polls, so a dialog never waits on a GetStatus call or a call count.
- *
- * The one-vblank steps are a model: how many vblanks a PSP takes is UNMEASURED. The captures of
- * 2026-11-12 (PSP-HLE-UTILITY-DIALOG-001, not acceptance-eligible) saw savedata (mode 22) reach
- * RUNNING at vblank 6 or 7 after InitStart, netconf at 44 and gamedata install at 48, and savedata
- * reach NONE one or two vblanks after it reported FINISHED, with ShutdownStart in between. No guest that polls
- * GetStatus can tell a shorter step from a longer one by the states it sees, only by the frames
- * it counts. Caller holds dialog_lock. */
+/* Startup and shutdown advance on vblank, even when the guest never polls (#1386).
+ * Installs use the timing in #3387. Other dialogs still model one frame per step.
+ * Caller holds dialog_lock. */
 static void utility_dialog_settle(UtilityDialog *d) {
     if (d->status == 1) {
         d->status = 2;
@@ -1547,7 +1748,13 @@ void utility_slot_settle_locked(void) {
         break;
     case UTILITY_SLOT_MSG:         utility_dialog_settle(&s_msg_dialog); break;
     case UTILITY_SLOT_NETCONF:     utility_dialog_settle(&s_net_dialog); break;
-    case UTILITY_SLOT_GAMEDATA:    utility_dialog_settle(&s_gamedata_dialog); break;
+    case UTILITY_SLOT_GAMEDATA: {
+        /* 0.78 s to RUNNING. SHUTDOWN was still visible on the next frame. */
+        uint32_t elapsed = sr_display_vcount() - s_utility_step_vcount;
+        if (elapsed >= (s_gamedata_dialog.status == 1 ? 47u : 3u))
+            utility_dialog_settle(&s_gamedata_dialog);
+        break;
+    }
     case UTILITY_SLOT_GAMESHARING: utility_dialog_settle(&s_sharing_dialog); break;
     case UTILITY_SLOT_OSK:
         if (s_osk_status == OSK_INIT) {
@@ -1958,11 +2165,17 @@ void hle_register_utility_dialog_handlers(void) {
     sr_hle_register(0x24ac31eb, "sceUtilityGamedataInstallInitStart", h_GamedataDialogInit);
     sr_hle_register(0x4aecd179, "sceUtilityGamedataInstallUpdate", h_GamedataDialogUpdate);
     sr_hle_register(0xb57e95d9, "sceUtilityGamedataInstallGetStatus", h_GamedataDialogStatus);
+    sr_hle_register(0x180f7b62, "sceUtilityGamedataInstallAbort", h_GamedataDialogAbort);
     sr_hle_register(0x32e32dcb, "sceUtilityGamedataInstallShutdownStart", h_GamedataDialogShutdown);
     sr_hle_register(0xcdc3aa41u, "sceUtilityHtmlViewerInitStart", h_HtmlViewerInit);
     sr_hle_register(0xbda7d894, "sceUtilityHtmlViewerGetStatus", h_HtmlViewerStatus);
     sr_hle_register(0x05afb9e4u, "sceUtilityHtmlViewerUpdate", h_HtmlViewerUpdate);
     sr_hle_register(0xf5ce1134u, "sceUtilityHtmlViewerShutdownStart", h_HtmlViewerShutdown);
+    sr_hle_register(0xf3fbc572u, "sceUtilityNpSigninUpdate", h_InactiveDialog);
+    sr_hle_register(0xe19c97d6u, "sceUtilityNpSigninShutdownStart", h_InactiveDialog);
+    sr_hle_register(0xab083ea9u, "sceUtilityScreenshotUpdate", h_InactiveDialog);
+    sr_hle_register(0xf9e0008cu, "sceUtilityScreenshotShutdownStart", h_InactiveDialog);
+    sr_hle_register(0x86a03a27u, "sceUtilityScreenshotContStart", h_InactiveDialog);
     sr_hle_register(0x16d02af0u, "sceUtilityNpSigninInitStart", h_NpSigninInit);
     sr_hle_register(0x86abdb1bu, "sceUtilityNpSigninGetStatus", h_NpSigninStatus);
     sr_hle_register(0x0251b134u, "sceUtilityScreenshotInitStart", h_ScreenshotInit);
@@ -1980,6 +2193,12 @@ void hle_register_utility_module_handlers(void) {
     sr_hle_register(0xe49bfe92, "sceUtilityUnloadModule", h_UtilityUnloadModule);
     sr_hle_register(0x1579a159, "sceUtilityLoadNetModule", h_UtilityLoadNetModule);
     sr_hle_register(0x64d50c56, "sceUtilityUnloadNetModule", h_UtilityUnloadNetModule);
+    sr_hle_register(0x857b47d3u, "sceNpInit", h_NpInit);
+    sr_hle_register(0xae5de6afu, "sceUsbStart", h_UsbStart);
+    sr_hle_register(0xc2464fa0u, "sceUsbStop", h_UsbStop);
+    sr_hle_register(0x112cc951u, "sceUsbGetDrvState", h_UsbGetDrvState);
+    sr_hle_register(0x79a1c743u, "sceUsbAccGetAuthStat", h_UsbAccGetAuthStat);
+    sr_hle_register(0x0cd7d4aau, "sceUsbAccGetInfo", h_UsbAccGetInfo);
     sr_hle_register(0x0d5bc6d2, "sceUtilityLoadUsbModule", h_UtilityLoadUsbModule);
     sr_hle_register(0xf64910f0, "sceUtilityUnloadUsbModule", h_UtilityUnloadUsbModule);
     sr_hle_register(0x4b85c861, "sceUtilityOskUpdate", h_OskUpdate);
@@ -2041,6 +2260,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     }
     memset(s_msg_pipes, 0, sizeof s_msg_pipes);
     memset(s_vtimers, 0, sizeof s_vtimers);
+    s_vtimer_live = 0u;
     s_vtimer_in_handler = 0u;
     hle_sync_reset();
     mbx_table_reset();
@@ -2053,6 +2273,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     memset(s_memstick_callbacks, 0, sizeof(s_memstick_callbacks));
     s_memstick_callback_count = 0u;
     s_exit_cb_uid = 0u;
+    s_rtc_cb_uid = UINT32_MAX;
     s_exit_request_pending = 0;
     s_exit_request_deadline_us = 0u;
     memset(s_utility_module_loaded, 0, sizeof(s_utility_module_loaded));
@@ -2122,13 +2343,14 @@ void sr_hle_loadexec_reset_guest_state(void) {
 int hle_dialog_state_quiet(char *why, size_t cap) {
     dialog_lock();
     const int waiting = s_dlg_list_waiting != 0u ||
-        (s_msg_dialog.status == 2 && s_msg_dialog.work_started && !s_msg_dialog.work_done) ||
-        (s_gamedata_dialog.status == 2 && s_gamedata_dialog.work_started && !s_gamedata_dialog.work_done);
+        (s_msg_dialog.status == 2 && s_msg_dialog.work_started && !s_msg_dialog.work_done);
+    const int installing = s_gamedata_dialog.status == 2 && !s_gamedata_dialog.work_done;
     const int network = s_net_dialog.adhoc_pending;
     dialog_unlock();
     if (waiting) snprintf(why, cap, "a dialog waits for an answer in the window");
+    else if (installing) snprintf(why, cap, "a game data install is in progress");
     else if (network) snprintf(why, cap, "a dialog connects to other players");
-    return !waiting && !network;
+    return !waiting && !installing && !network;
 }
 
 static int dialog_block_ok(int kind, int status, uint32_t param, uint32_t size) {
@@ -2139,8 +2361,7 @@ static int dialog_block_ok(int kind, int status, uint32_t param, uint32_t size) 
            size == versions[2]) && sr_guest_span_readable(param, size) && sr_guest_span_writable(param, size);
 }
 
-/* A finished message may have been aborted before its first Update. Other
- * dialogs finish only on an Update after the work returned. */
+/* A message or game data install can be aborted before its first Update. */
 static int dialog_progress_ok(const UtilityDialog *d) {
     if (d->adhoc_pending || d->adhoc_action || d->adhoc_phase || d->adhoc_group ||
         d->updates > MSG_DIALOG_ABORT_UPDATE || (d->work_done && !d->work_started)) return 0;
@@ -2151,6 +2372,10 @@ static int dialog_progress_ok(const UtilityDialog *d) {
     if (d->kind == UTILITY_MSG) {
         if (d->result || d->default_answer > 2 ||
             (d->default_answer && (!d->work_done || d->param_size < 0x244u))) return 0;
+    } else if (d->kind == UTILITY_GAMEDATA) {
+        if (d->aborted || d->default_answer || (d->result && (!d->work_done ||
+            (d->result != UTILITY_DIALOG_RESULT_CANCEL && d->result != INSTALL_FULL_UNMEASURED &&
+             d->result != INSTALL_ACCESS_UNMEASURED)))) return 0;
     } else {
         /* What the finished work leaves: no receiver for Game Sharing, cancelled for the others. */
         const uint32_t result = d->kind == UTILITY_GAMESHARING ? GAMESHARING_RESULT_NO_RECEIVER
@@ -2165,6 +2390,8 @@ static int dialog_progress_ok(const UtilityDialog *d) {
     }
     if (d->work_started != d->work_done) return 0;
     if (!d->work_done) return d->status == 2 && !d->updates;
+    if (d->kind == UTILITY_GAMEDATA && d->result == UTILITY_DIALOG_RESULT_CANCEL &&
+        d->status >= 3 && d->updates == 1) return 1;
     return d->updates >= (d->status == 2 ? 1u : 2u);
 }
 

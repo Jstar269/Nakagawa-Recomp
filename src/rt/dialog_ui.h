@@ -288,6 +288,12 @@ static inline int dialog_hit_target(const DialogHitMap *h, double x, double y) {
 int sr_dialog_ui_msg_open(const uint16_t *text, int error_mode, uint32_t error_code,
                           uint32_t options, int no_cancel);
 
+/* Turn the open message into a progress window (#3387): `line`, then a bar at `percent`. It has
+ * no button, and no press answers it or carries over to the next dialog. */
+void sr_dialog_ui_progress(const char *line, unsigned percent);
+/* 1 while the open message only shows progress. */
+int sr_dialog_ui_progress_only(void);
+
 /* Open the save list. Returns 1 when the request was opened: the message dialog's host is set
  * (sr_msgdialog_overlay_host), no dialog is open and there is a row. */
 int sr_savelist_overlay_open_request(SaveListMode mode, const SaveListEntry *rows, int count,

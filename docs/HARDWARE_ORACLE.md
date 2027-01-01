@@ -1132,6 +1132,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `PSP-IO-EOF-002` | `umd-eof-state-before`, `umd-eof-a-open`, `umd-eof-a-seek-past`, `umd-eof-a-read-past`, `umd-eof-a-seek-negative`, `umd-eof-a-seek-wide`, `umd-eof-b-open`, `umd-eof-b-seek-past`, `umd-eof-b-read-past`, `umd-eof-b-seek-negative`, `umd-eof-b-seek-wide`, `umd-eof-raw-open`, `umd-eof-raw-seek-past`, `umd-eof-raw-read-end`, `umd-eof-state-after`, `io-umd-eof-done` | File sizes, the last sector's number and the bytes read; writes (UMD media is read-only); `umd1:`, `isofs:` and ISO files on the Memory Stick; other discs | MEASURED (`io-umd-eof`) |
   | `PSP-HLE-UTILITY-NONE-001` | `utility-none-savedata`, `utility-none-msgdialog`, `utility-none-netconf`, `utility-none-gamedata`, `utility-none-sharing`, `hle-utility-none-done` | Every call after an `InitStart` (the INIT, RUNNING, FINISHED and SHUTDOWN states and their timing); a process in game context | MEASURED (`hle-utility-none`) |
 
+  Disc dates remain unmeasured (#6331). The runtime leaves the three dates empty and logs this once per API
+  and kind of entry. The missing comparison needs all 88 bytes from both `sceIoGetstat` and `sceIoDread` for
+  `UMD_DATA.BIN` and `PSP_GAME`, alongside their ISO directory records from the same disc. Keep those bytes private.
+
   What the records establish, on this console and this disc:
   - *Seeks on a `disc0:` file (#1380).* On both files, from position 8: `sceIoLseek` 16 past the end from
     `SEEK_END`, 0x1000 past the end from `SEEK_SET`, -1 from `SEEK_SET`, one before the start from `SEEK_END`,
@@ -2603,6 +2607,11 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `sceAudioSRCChReserve` | 4 channels `0x80000003`, any other number than 2 `0x80000104`; the samples as Output2; the rates 44101 and 64000 `0x8026000A`, 0 and 8000 are taken |
   | the two families on one output | `sceAudioSRCChRelease` ends an Output2 reservation, and the Output2 calls work on an SRC one |
 
+  #6289 also reports that automatic reserve skips playing channels. Output2 checks samples before busy,
+  and SRC checks four channels before a bad length. After a waiter dies the length and format stay busy too.
+  Nakagawa frees that waiter (#5649). The order of checks for a format change on an unreserved channel
+  playing a one-shot still needs a PSP run.
+
 - **PSP-3000 run of `ge-exact-prims` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 452, case 290 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `06475bfa4f91`. Complete and acceptance-eligible: 991 records with
   the done record, all PASS. Each picture was drawn until two draws with no menu frame between them were the same. The
@@ -2724,7 +2733,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   - **Registering a callback notifies it at once**: its count goes up by one, with the argument 0.
   - Taking a callback out drops none of its waiting notifications.
   - A callback that was deleted while it was registered, or whose thread has ended, can still be taken out once, with 0.
-    Registering it again gives `0x80000100`. Whether another one can be registered before it is taken out wasn't asked.
+    Registering it again gives `0x80000100`. The runtime keeps the UID until removal. The probe did not try a
+    different live callback between deletion and removal.
   - A refused call leaves the callback and its waiting notifications as they were.
 - **PSP-3000 run of `ge-region` (2026-12-29 UTC)**: one PSP-3000, one launch on boot 505 in the game context, case 304 in
   `tests/fixtures/psp_oracle/probe_ge_sample.c` at `66c2337765be`. It is complete and acceptance-eligible: 469 records
@@ -2781,6 +2791,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   | --- | --- | --- | --- |
   | `PSP-AT3-005` | `at3-starts-*` (boots 458 and 482) | where an ATRAC3plus track starts: `sceAtracSetData` refuses the probe's made-up silent frames with `0x80630002`; other start offsets; another console | MEASURED: 433 records and the done record, all PASS |
 
+  For ATRAC3plus, Nakagawa reports `ATRAC3PLUS_FACT_UNMEASURED` for a missing or four-byte fact chunk
+  and for different offsets in a twelve-byte chunk. These need frames a PSP accepts (#6158).
+
   What it establishes (#5634, #5685). Every sample of the ATRAC3 tracks was found in the reference play, and none
   differs. For every shape of the fact chunk, with D as the start offset of the file:
 
@@ -2830,8 +2843,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     refused with `0x80630011`. What follows the last pass comes from that buffer, wrong frames too.
   - #6158 names two more answers of this program. `sceAtracSetLoopNum` after the end gives `0x80630021`, and the
     track stays ended. A changed loop count never takes back what a streamed track has asked
-    for: the next places in the file stay as they were until the loop ends. Nakagawa answers
-    as the PSP does for the first, and not yet for the second (`atrac_refit_ring`).
+    for. Nakagawa keeps the file requests through the loop end (`t-lower` and `t-raise`).
+    The same rule for context writes, mono tracks and ATRAC3plus is inferred.
   - After a replacement returns `0x80630008`, the previous track is at position 0 and the
     next decode gives 955 samples. The state of a SAS-bound ID on refusal is unmeasured.
 - **PSP-3000 run of `ge-signal-handlers` (2026-12-28 UTC)**: one PSP-3000, XMB context, one launch on boot 461, case
@@ -6962,6 +6975,7 @@ so. Not measured: a Create with an empty name, and what `sceNetAdhocctlGetParame
 WLAN switch off, an earlier capture (boot 315, `e8f144a2e`) shows event 0 (error) with `0x80410B03` at once after each
 Create, Connect and Scan, and the state staying 0. The runtime answers so when the console profile's
 `wlan_switch` is 0 and neither Online play nor Local play is on (`adhocctl_start` in `src/rt/hle_network.c`).
+The event after Disconnect with the switch off remains unmeasured; the runtime sends event 2, as PPSSPP does.
 
 ### PSP-HLE-UTILITY-DIALOG-001 captures 2026-11-12
 

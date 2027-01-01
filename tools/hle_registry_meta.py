@@ -578,7 +578,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
             "PSPAutotests tests/sysmem/memblock.expected lines 9 and 25 to 33 (774dfddc467ae0cbb7d3d8b22fc271f74135cd38, a third-party recording made on a PSP): type 1 allocates, and a second type-1 block lies its size rounded up to 0x100 below the first",
         ],
-        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
+        "limitation": "types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; both allocation calls return partition block IDs (memblock.expected, Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)",
     },
     "h_AtracGetAtracID": {
         "status": "partial",
@@ -856,10 +856,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004",
             "PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop",
             "tests/native/hle_thread_selftest.c:test_atrac_loop_after_end_6158",
+            "tests/native/hle_thread_selftest.c:test_at3_loop_requests_6158",
             "tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num",
             "tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id",
         ],
-        "limitation": "the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured. A looped track that has ended also answers 0x80630021 (maintainer report, boot 462, whole ATRAC3 track, count 1, #6158). This last answer is inferred for streams, ATRAC3+ and other counts",
+        "limitation": "the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured. A looped track that has ended also answers 0x80630021 (maintainer report, boot 462, whole ATRAC3 track, count 1, #6158). This last answer is inferred for streams, ATRAC3+ and other counts. Changing the count during playback keeps file requests through the loop end (boot 462, t-lower and t-raise)",
     },
     "h_AtracGetContextAddress": {
         "status": "partial",
@@ -890,11 +891,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_GetMemoryBlockAddr": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/sysmem/memblock.expected at e614d1e0 (the addresses of blocks of 1 to 0x10001 bytes)",
+            "PSPAutotests tests/sysmem/memblock.expected at e614d1e0 (size deltas and a partition block before and after free)",
+            "uOFW src/kd/sysmem/memblock.c (sceKernelGetMemoryBlockAddr writes the block head)",
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias",
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
         ],
-        "limitation": "takes only the ids of sceKernelAllocMemoryBlock: that recording gives 0 for an id of sceKernelAllocPartitionMemory, also after it was freed, where this gives 0x800200cb; the refusal of a bad output pointer is not measured",
+        "limitation": "both kinds of ID return 0. The null head after free and the bad output pointer code follow uOFW. The recording shows only the return code after free",
     },
     "h_FreeMemoryBlock": {
         "status": "partial",
@@ -903,7 +905,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias",
             "tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live",
         ],
-        "limitation": "takes only the ids of sceKernelAllocMemoryBlock: that recording frees a block of sceKernelAllocPartitionMemory with it too, where this gives 0x800200cb",
+        "limitation": "either kind of block can be freed once. Rescheduling during a free is unmeasured",
     },
     "h_DisplayWaitVblankStartMulti": {
         "status": "partial",
@@ -1177,7 +1179,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes",
             "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
         ],
-        "limitation": "the recorded sizes and the one dialog slot are reproduced; the parameter block's fields and the refusal while another dialog is active are not measured for this dialog",
+        "limitation": "the recorded sizes and the one dialog slot are reproduced; a busy slot is unmeasured for this dialog",
     },
     "h_SharingDialogInit": {
         "status": "partial",
@@ -1254,7 +1256,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_net_core_without_network",
             "PSPAutotests tests/net (70e72391, recorded on a PSP): sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000) returns 0 in every net test with no access point connected, and again after sceNetTerm (net/adhoc/socketids)",
         ],
-        "limitation": "the library's state and its pool (from the user partition) only: no network stack, no socket and no host network API; the SceNetCallout and SceNetNetintr threads are not created; the PSP results were recorded with the WLAN switch on, and with the console profile's switch off sceNetInit still returns 0 (UNMEASURED; PPSSPP does not consult the switch either); the pool-size and priority codes, the pool's placement and the Init failure codes follow PPSSPP (a behaviour reference, UNMEASURED); a second Init without Term starts over with one pool, but checks its arguments before releasing the first pool, unlike PPSSPP (the PSP's order is UNMEASURED); a pool size whose 256-byte rounding passes 4 GB is refused with NO_MEMORY; core re-Init while Inet is active stops by name",
+        "limitation": "Only the library state and user pool are modelled. No sockets or Net threads are started. PSP-HLE-ADHOCCTL-SWITCH-001 recorded success with WLAN off at priorities 42. Pool placement and argument errors follow PPSSPP. A second Init checks arguments before replacing the pool. Rounding past 4 GB gives NO_MEMORY. Init while Inet is active stops by name.",
     },
     "h_NetAdhocctlInit": {
         "status": "partial",
@@ -2072,6 +2074,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "writes min(num, 18) styles in index order from the served registry values, of which the capture shows only the first; an index whose font is not served, a library that is not live and an unwritable array stop the run by name",
     },
+    "h_PowerIsSuspendRequired": {
+        "status": "partial",
+        "evidence": ["PSPSDK psppower.h", "tests/native/hle_thread_selftest.c:test_idle_system_calls"],
+        "limitation": "Not measured on a PSP. No suspend required in either normal power state. The low battery threshold is unknown.",
+    },
     "h_PowerGetBatteryLifeTime": {
         "status": "partial",
         "evidence": [
@@ -2253,6 +2260,41 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_utility_av_module_state",
         ],
         "limitation": "module state only: the codes for a bad id and for a module that is not loaded are not measured; no firmware module is unloaded",
+    },
+    "h_UsbStart": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Not measured on a PSP. Only USBBusDriver with no arguments. A second start stops by name.",
+    },
+    "h_UsbStop": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h and samples/usb/storage/main.c", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Not measured on a PSP. Only a running USBBusDriver with no arguments.",
+    },
+    "h_UsbGetDrvState": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusb.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Not measured on a PSP. Only USBBusDriver. This says nothing about a cable or device.",
+    },
+    "h_UsbAccGetAuthStat": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Not measured on a PSP. No accessory is attached. Returns 0x80243007.",
+    },
+    "h_UsbAccGetInfo": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspusbacc.h", "tests/native/hle_thread_selftest.c:test_usb_without_accessory"],
+        "limitation": "Not measured on a PSP. No accessory is attached. Null and kernel pointers return 0x80243002. A short buffer stops.",
+    },
+    "h_NpInit": {
+        "status": "partial",
+        "evidence": ["pspautotests 0db6fab6 tests/net/npauth/ticketparam.expected", "tests/native/hle_thread_selftest.c:test_offline_imports"],
+        "limitation": "First offline init with COMMON, INET and NP_COMMON loaded. No account or service.",
+    },
+    "h_InactiveDialog": {
+        "status": "partial",
+        "evidence": ["hrydgard/ppsspp 22ceb12c0a sceUtility.cpp", "tests/native/hle_thread_selftest.c:test_idle_system_calls"],
+        "limitation": "PPSSPP-derived, not PSP-measured. Only WRONG_TYPE for unopened screenshot and sign-in dialogs.",
     },
     "h_UtilityLoadUsbModule": {
         "status": "partial",
@@ -3220,6 +3262,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/gpu/ge/queue.expected (2ed7c9c5, recorded on a PSP): an id naming no list (0, or a dequeued list) returns 0x80000100, updating an enqueued list returns 0",
             "tests/native/hle_thread_selftest.c:test_ge_update_stall_unknown_id",
+            "PSP-GE-SIGNAL-002 in-stall (suspend), tests/native/hle_thread_selftest.c:test_ge_signal_handler_dispatch",
             "tests/native/hle_thread_selftest.c:test_ge_guest_sentinel",
         ],
         "limitation": "a list the runtime already ran to its END returns 0 as a deliberate no-op (a GU ring buffer issues one update per chunk), where the 'Completed' cell returns 0x80000020; the 'Same stackAddr' cells that depend on the compiled SDK version are not compared (#341)",
@@ -3560,7 +3603,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering",
             "tests/native/hle_thread_selftest.c:test_mbx_has_no_host_table_limits",
         ],
-        "limitation": "a NULL name and the attributes 0x200, 0x300, 0x900 and 0x1200 make a mailbox here, where that recording refuses them with 0x80020001 and 0x80020191; the answer inside an interrupt handler is unmeasured (#339, #341)",
+        "limitation": "a NULL name returns 0x80020001. Attributes 0x200, 0x300, 0x900 and 0x1200 return 0x80020191. The full attribute mask and interrupt context are unmeasured (#339, #341)",
     },
     "h_DeleteMbx": {
         "status": "partial",
@@ -3603,7 +3646,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering",
             "tests/native/hle_thread_selftest.c:test_mbx_send_already_queued_packet",
         ],
-        "limitation": "an empty mailbox without a message pointer gives the bad-pointer code here, where that recording gives 0x800201b2; what a bad pointer gives while a packet waits is unmeasured (#339, #341)",
+        "limitation": "an empty mailbox returns 0x800201b2 even without a message pointer. The bad pointer code when a packet waits is unmeasured (#339, #341)",
     },
     "h_CancelReceiveMbx": {
         "status": "partial",
@@ -3649,8 +3692,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-VTIMER-001 and PSP-HLE-VTIMER-003)",
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
+            "tests/native/hle_thread_selftest.c:test_vtimer_full_due_list",
         ],
-        "limitation": "the option struct is ignored, as on a PSP (pspautotests vtimers/create.expected at 2ed7c9c5, recorded on a PSP: every declared size creates the same timer), and an unreadable one stops the run by name; 64 creates in a row are measured (PSP-HLE-VTIMER-003), so the table holds 64, while the same PSP-recorded output shows 1024 creates succeed; a NULL name is accepted here, where that output shows 0x80020001; the no-slot code 0x80020190 is unmeasured; the microsecond unit is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
+        "limitation": "a NULL name returns 0x80020001. The option size is ignored. An unreadable option stops the run by name. The table holds 1024 timers as recorded. The PSP limit and the no-slot code 0x80020190 are unmeasured (#325)",
     },
     "h_StartVTimer": {
         "status": "partial",
@@ -3660,7 +3704,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
         ],
-        "limitation": "id 0 gives 0x800201be here, where that recording gives 0x800201bf; the base, the system time at Start, and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)",
+        "limitation": "ID 0 returns 0x800201bf. The base, the system time at Start, and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)",
     },
     "h_StopVTimer": {
         "status": "partial",
@@ -3670,7 +3714,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_vtimer_lifecycle",
             "tests/native/hle_thread_selftest.c:test_vtimer_measured_limits_and_base",
         ],
-        "limitation": "id 0 gives 0x800201be here, where that recording gives 0x800201bf; the microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
+        "limitation": "ID 0 returns 0x800201bf. The microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)",
     },
     "h_DeleteVTimer": {
         "status": "partial",
@@ -3757,7 +3801,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_audio_src_matches_the_measured_contract",
             "tests/native/hle_thread_selftest.c:test_audio_src_plays_every_psp_rate",
         ],
-        "limitation": "PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. Error precedence is unmeasured (#5800)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured a busy slot (0x80268002, including Output2), counts 0 (0x80000104), 65 and 4096 (accepted), 48000 Hz and formats 1 (0x80000104) and 4 (0x80000003). PSPAutotests tests/audio/output2/{reserve,frequency}.expected (59f23c04) shows 17..4111 ignoring bit 31, nine rates, 0 as 44100 Hz, 0x8026000a for bad rates and 0x80000104 for invalid formats except 4. audio-calls (captured, #6289) checks channels before samples. Rate before busy is inferred.",
     },
     "h_AudioSRCChRelease": {
         "status": "partial",
@@ -3767,7 +3811,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_audio_src_matches_the_measured_contract",
             "tests/native/hle_thread_selftest.c:test_audio_src_release_refuses_while_queued",
         ],
-        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). Refusing another API's reservation is unmeasured.",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0 after output and 0x80260008 without a reservation. It did not check the queue. With samples queued, release returns 0x80268002 and keeps the slot (PSPAutotests tests/audio/output2/release.expected, 49ed32cd, corroboration only, #5799). audio-calls (captured, #6289) releases idle Output2.",
     },
     "h_AudioSRCOutputBlocking": {
         "status": "partial",
@@ -3778,17 +3822,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_audio_src_null_output_waits_for_the_queue",
             "tests/native/hle_thread_selftest.c:test_audio_src_matches_the_measured_contract",
         ],
-        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block; what an unreadable buffer gives is unmeasured; rates other than 44100 Hz use a band-limited converter to the mixer (#339)",
+        "limitation": "PSP-HLE-AUDIO-SRC-001 measured 0x80260008 without a reservation and the sample count for a played block. audio-calls (captured, #6289) confirms the 0xFFFFF bound. Playing Output2 through SRC is inferred. Unreadable buffers are unmeasured. Rates other than 44100 Hz use a band-limited converter (#339)",
     },
     # sceVaudio* (#286) plays through the SRC slot above.
+    "h_VaudioSetAlcMode": {
+        "status": "partial",
+        "evidence": ["PSPSDK pspvaudio.h", "tests/native/hle_thread_selftest.c:test_offline_imports"],
+        "limitation": "Not measured on a PSP. Only ALC_OFF. Normalization stops by name.",
+    },
     "h_VaudioChReserve": {
         "status": "partial",
-        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference and are unmeasured on a PSP",
+        "limitation": "reserves the SRC slot with the SRC reserve's exclusion (0x80268002) and its rates (0 plays at 44100 Hz; others than the PSP's nine 0x8026000a); the sample counts 256, 576, 1024, 1152 and 2048 (others 0x80000104), stereo format 2 only (others 0x80000108) and the second-reserve word 0x80000021 follow the public reference. After Output2 blocks a reservation, the next reserve still gives 0x80000021 (PSPAutotests blocking/vaudio.expected, 49ed32cd)",
         "evidence": ["tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot"],
     },
     "h_VaudioChRelease": {
         "status": "partial",
-        "limitation": "waits for queued sound and returns 0, or 0x80260008 without a reservation (PSPAutotests tests/audio/blocking/vaudio.expected, 49ed32cd, corroboration only, #5799). Refusing an SRC reservation and further outputs or releases during the wait is unmeasured.",
+        "limitation": "waits for queued sound and returns 0, or 0x80260008 without a reservation (PSPAutotests tests/audio/blocking/vaudio.expected, 49ed32cd, corroboration only, #5799). Idle Output2 releases (sceaudio/reserve.expected). Refusing an SRC reservation and further outputs or releases during the wait is unmeasured.",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_vaudio_plays_through_the_src_slot",
             "tests/native/hle_thread_selftest.c:test_vaudio_reserved_again_under_a_waiting_thread",
@@ -3809,8 +3858,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tools/psp_oracle/manifest.json:PSP-AUDIO-001",
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-ch-release, audio-ch-query-released",
+            "PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp sceAudioChRelease (refusal codes)",
         ],
-        "limitation": "the cells release channel 0 after the two valid blocking-output calls and query it after release; a release clears the channel's length, format and volumes; the out-of-range (0x80260003) and not-reserved (0x80260008) refusals follow PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp sceAudioChRelease and are unmeasured, as are other channel-state release results (#341)",
+        "limitation": "the cells release channel 0 after the two valid blocking-output calls and query it after release; a release clears the channel's length, format and volumes; audio-calls (captured, #6289) gives 0x80260003 for channel 8 and 0x80260008 for a second release. A killed waiter frees the channel here, unlike the PSP (#5649)",
     },
     "h_AudioChReserve": {
         "status": "partial",
@@ -3818,8 +3868,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tools/psp_oracle/manifest.json:PSP-AUDIO-001",
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-ch-reserve",
+            "PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceAudio.cpp GetFreeChannel (search order)",
         ],
-        "limitation": "audio-ch-reserve measures a successful reservation of channel 0 for 1024 stereo samples; automatic channel selection, invalid size or format, duplicate reservation, and exhaustion/error precedence are unmeasured (#341)",
+        "limitation": "audio-ch-reserve measures a successful reservation of channel 0 for 1024 stereo samples; audio-calls (captured, #6289) checks channel, length and format in order. Automatic choice skips playing channels (PSPAutotests blocking/channels.expected)",
     },
     "h_AudioRestLen": {
         "status": "partial",
@@ -3832,7 +3883,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-002",
             "tests/fixtures/psp_oracle/probe_hle_measure.c:hle_ashort_measure",
         ],
-        "limitation": "serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer; the runtime's blocking output returns with one block queued too, as PSP-HLE-AUDIO-REST-002 measures for 256 and 768 frames (#6095), F in the guest-time model, while a host device that takes blocks of its own size can leave less at that moment (#279); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)",
+        "limitation": "PSP-HLE-AUDIO-REST-001 and -002 find both calls equal after normal output. Only the channel starting the mixer loses 64 frames. After a NULL drain RestLen counts one block and RestLength reads zero (PSPAutotests blocking/channels.expected and contend.expected, 49ed32cd, and audio-calls, captured). Host device pulls can lower the count.",
     },
     "h_AudioOutput2Rest": {
         "status": "partial",
@@ -3849,8 +3900,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tools/psp_oracle/manifest.json:PSP-AUDIO-001",
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-output-blocking",
+            "PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp sceAudioOutput2OutputBlocking (volume limit)",
         ],
-        "limitation": "audio-out2-output-blocking measures one valid silent 1024-sample block at volume 0x8000 and makes no acoustic claim; volumes above 0xFFFFF are refused with 0x8026000b following PPSSPP caa91b54b535 Core/HLE/sceAudio.cpp, unmeasured; an unreadable buffer returns audio_output's 0x80000103 to the guest, a host contract that is unmeasured; the sample count it returns, and 0 for a NULL buffer, follow PSPAutotests tests/audio/sceaudio/output.expected (49ed32cd, corroboration only) (#5652); the not-reserved code is not covered (#341)",
+        "limitation": "audio-out2-output-blocking measures one silent block. audio-calls (captured, #6289) checks volume through 0xFFFFF before reservation and takes SRC blocks. NULL drains and returns 0 (PSPAutotests sceaudio/output.expected). Unreadable buffers are unmeasured.",
     },
     "h_AudioOutput2Release": {
         "status": "partial",
@@ -3860,7 +3912,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSP-AUDIO-001 cell: audio-out2-release",
             "docs/HARDWARE_ORACLE.md",
         ],
-        "limitation": "audio-out2-release measures success after the queue drains; the documented #311 cell measures 0x80268002 while samples remain queued and preserves the reservation; releasing when not reserved is not measured (#341)",
+        "limitation": "audio-out2-release measures success after the queue drains; the documented #311 cell measures 0x80268002 while samples remain queued and preserves the reservation; release also works on SRC (inferred from audio-calls, #6289)",
     },
     "h_AudioOutput2Reserve": {
         "status": "partial",
@@ -3869,7 +3921,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cell: audio-out2-reserve",
         ],
-        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation. PSPAutotests tests/audio/output2/reserve.expected (59f23c04) records the duplicate refusal and 17..4111 samples ignoring bit 31. Error precedence is unmeasured (#341)",
+        "limitation": "audio-out2-reserve measures a valid 1024-sample reservation. PSPAutotests tests/audio/output2/reserve.expected (59f23c04) records the duplicate refusal and 17..4111 samples ignoring bit 31. audio-calls (captured, #6289) checks samples before busy.",
     },
     "h_AudioOutputBlocking": {
         "status": "partial",
@@ -3878,7 +3930,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/fixtures/psp_oracle/probe.c:run_audio_query",
             "PSP-AUDIO-001 cells: audio-ch-output-blocking-0, audio-ch-output-blocking-1",
         ],
-        "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; mono, other volumes, invalid buffers, and error precedence are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)",
+        "limitation": "the cells exercise two maximum-volume outputs with a valid silent stereo buffer and record timing and rest-length values, not audible output; audio-calls (captured, #6289) checks volume, channel and busy in order and drains on NULL. Invalid buffers are unmeasured; a channel of 8 or more (0x80260003) and an unreserved channel (0x80260001) are refused following PPSSPP caa91b54b535, corroborated by PSPAutotests output.expected for channel -1 and unreserved channel 5 (#341); while another thread waits in an output on the channel the call returns 0x80260002 at once and plays nothing, as PSPAutotests tests/audio/blocking/contend.expected (49ed32cd, corroboration only) records (#5649)",
     },
     "h_AudioOutputPanned": {
         "status": "partial",
@@ -3888,7 +3940,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_audio_regular_output_refuses_bad_volumes",
             "tests/native/hle_thread_selftest.c:test_audio_regular_output_refuses_bad_channels",
         ],
-        "limitation": "The PPSSPP-derived volume check agrees with both records. Volume 0x10000 gives 0x8026000b and -1 is accepted. Mixer output and timing are unmeasured.",
+        "limitation": "audio-calls (captured, #6289) confirms the PPSSPP-derived volume check before channel and busy. Volume 0x10000 gives 0x8026000b and -1 is accepted. Mixer output and timing are unmeasured.",
     },
     "h_AudioOutput": {
         "status": "partial",
@@ -3899,7 +3951,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "only): the length for a first output and for NULL data, 0x80260002 for one straight after "
             "it, 0x8026000b for a volume of 65536 and up, and the length for a negative one",
         ],
-        "limitation": "the non-blocking output with one volume; no PSP measurement of this API; a "
+        "limitation": "audio-calls (captured, #6289) checks volume before channel and busy. A "
         "negative volume plays at the channel's own, PPSSPP-derived (caa91b54b535 "
         "`Core/HLE/__sceAudio.cpp` `__AudioEnqueue`) (#5652)",
     },
@@ -3910,10 +3962,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "channel, no reservation, and the channel, sample count, format and volume codes",
             "tests/native/hle_thread_selftest.c:test_audio_oneshot_output",
         ],
-        "limitation": "which code a call with two faults gets, an unreadable "
-                      "buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are "
-                      "taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host "
-                      "mixer's queue of 262144 frames is dropped with a log line",
+        "limitation": "audio-calls (captured, #6289) checks volume, channel, samples and format in order. A second sound replaces the first. Unreadable buffers and counts above 65536 are unmeasured.",
     },
     # sceAudioOutputPannedBlocking (#341): no PSP record measures this API. The refusal codes
     # follow PPSSPP as a behaviour reference; PSPAutotests output.expected corroborates the
@@ -3943,9 +3992,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "a run reported by name) follow PPSSPP caa91b54b535; PSPAutotests output.expected (ea71108f) "
         "records this API's volume refusals and its length on a reserved channel, but records the "
         "bad-channel and unreserved-channel cells for sceAudioOutputBlocking only; there is no PSP "
-        "measurement of this API (no docs/HARDWARE_ORACLE.md or tools/psp_oracle/manifest.json "
-        "record); the blocking duration and wake timing, the mixer result, a busy channel, unequal "
-        "left and right volumes and the volume-before-channel order stay unmeasured (#341)",
+        "measurement of this API. The audio-calls capture (#6289) confirms volume before channel, "
+        "a busy channel refusal and a NULL drain. Exact blocking duration and wake timing, "
+        "the mixer result and unequal volumes stay unmeasured (#341)",
     },
     "h_GeEdramGetAddr": {
         "status": "complete",
@@ -3977,17 +4026,17 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
-            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+            "PSP-HLE-RTC-CALLBACK-001, boots 456 and 478",
         ],
-        "limitation": "boot 456 found a taken slot. One free slot in a game and release on callback deletion are inferred. No alarm delivery",
+        "limitation": "One slot. Registration notifies once with argument zero. No alarm delivery.",
     },
     "h_RtcUnregisterCallback": {
         "status": "partial",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_rtc_callback_and_alarm",
-            "#5334, hle-rtc-callback, boot 456 (menu, no alarm set)",
+            "PSP-HLE-RTC-CALLBACK-001, boots 456 and 478",
         ],
-        "limitation": "compares the UID only. Successful removal without cancelling a notification is inferred. No alarm delivery",
+        "limitation": "Removal compares the UID even after deletion or owner exit and keeps pending notifications. An empty slot matches -1. No alarm delivery.",
     },
     "h_RtcIsAlarmed": {
         "status": "partial",
@@ -4774,11 +4823,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-REGISTRY-001: registry-category-*)",
-            "PSPAutotests tests/misc/reg.expected at e614d1e0 (0 for DATA/FONT and CONFIG/PREMO)",
+            "PSPAutotests tests/misc/reg.expected at e614d1e0 (DATA/FONT, CONFIG/PREMO, missing DATA/FANT in mode 2, root paths and a bad registry handle)",
             "tests/native/hle_thread_selftest.c:test_sysreg_virtual_registry",
             "tests/native/hle_thread_selftest.c:test_sysreg_write_model",
         ],
-        "limitation": "opens a category of the measured tree with 512 project-bounded handles; an open of a missing category creates it in either mode, cutting new names to 26 bytes (measured on PSP-3000 6.6.1, 2026-10-09, read-only enumeration for mode 1); the recording's other answers are not modeled: 0x80082718 for a missing category under DATA in mode 2, 0x80082716 for no name and for /, 0x80082715 for a bad registry handle; the console's failure to reopen such a cut name is not modeled either; write semantics and the errno-class codes are not hardware measured",
+        "limitation": "a bad registry handle returns 0x80082715, an empty path or / returns 0x80082716 and a missing child of /DATA in mode 2 returns 0x80082718. Under /CONFIG both modes create missing categories and cut names to 26 bytes. Only mode 1 was measured there. The console failed to reopen the cut name. The runtime allows 512 handles. Writes and errno codes are unmeasured",
     },
     "h_RegCloseCategory": {
         "status": "partial",
@@ -6653,7 +6702,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: wlan-state)",
             "tests/native/hle_thread_selftest.c:test_wlan_state_with_the_switch_on",
         ],
-        "limitation": "this status covers the PSP-KERNEL-SEM-001 wlan-state cell only: sceWlanGetSwitchState (0xd7763699) and then sceWlanDevIsPowerOn (0x93440b11), the two NIDs this handler serves, each called with no argument, return 1 with the console's WLAN switch on; PSP-KERNEL-SEM-001 recorded that on one PSP-3000 (system software 6.61, ARK-5.1.0) in one acceptance-eligible launch in the game context (boot 84, the probe built from 0c3cf0da, 2026-10-31), and the selftest makes the same two calls in that order through sr_syscall with the default console profile, whose switch is on; the answer with the switch off, which the runtime takes for both calls from the console profile's wlan_switch setting, a switch moved during a run, the power state while a WLAN or network library is running, and the XMB context are not measured by the record and not reviewed here (#2807)",
+        "limitation": "PSP-KERNEL-SEM-001 covers the wlan-state cell only. In an acceptance-eligible run on one PSP-3000 in game context (boot 84, 0c3cf0da) the two NIDs this handler serves return 1 with the switch on. PSP-HLE-ADHOCCTL-SWITCH-001 also records 1 in XMB context and 0 with the switch off. The profile's wlan_switch overrides the play mode default. Moving the switch during play is not reviewed here (#2807).",
     },
     "h_DcacheWritebackAll": {
         "status": "partial",
@@ -6757,21 +6806,19 @@ for _kind, _oracle_cell, _selftest_cell, *_kind_handlers in _UTILITY_NONE_KINDS:
             ),
         }
 
-# The gamedata install's first Update while RUNNING declines the install (#3387): nothing is copied
-# from PSP_GAME/INSDIR and nothing is created on the Memory Stick, and the dialog finishes with the
-# common result 1 (CANCEL) instead of the result 0 it once gave after copying nothing.
+# The later game-context run is separate from the idle calls above.
 HANDLER_METADATA["h_GamedataDialogUpdate"]["limitation"] += (
-    "; after an InitStart, the first Update while RUNNING declines the install (#3387): nothing is "
-    "copied from PSP_GAME/INSDIR and no folder or PARAM.SFO is created, the decline is named on "
-    "stderr (GAMEDATA_INSTALL_UNMEASURED), a person at the window is told in a notice, and the "
-    "dialog finishes with the common result 1 (CANCEL); result 1 for a gamedata install that "
-    "stopped without installing is PPSSPP-derived, not PSP-measured (derived-translated from "
-    "hrydgard/ppsspp 22ceb12c0afa96a801a48feb4f9f69bcbb986d19, "
-    "Core/Dialog/PSPGamedataInstallDialog.cpp PSPGamedataInstallDialog::Abort), and the status "
-    "sequence to it (RUNNING, then FINISHED at the next Update) is the runtime's shared dialog "
-    "model, UNMEASURED for this dialog (selftest: "
-    "test_gamedata_install_declines_and_run_goes_on, test_gamedata_install_notice_in_window)"
+    ". After InitStart, modes 0 and 1 copy flat PSP_GAME/INSDIR files and write PARAM.SFO "
+    "(#3387, PSP-3000, comment 8195154905, test_gamedata_install). The window asks before "
+    "copying in mode 1. Decline and Abort give result 1. Timing is approximate. The SFO lacks "
+    "PSP hashes. Access and space errors are UNMEASURED."
 )
+HANDLER_METADATA["h_GamedataDialogAbort"] = {
+    "status": "partial",
+    "evidence": ["tests/native/hle_thread_selftest.c:test_gamedata_install"],
+    "limitation": "Abort during copying keeps the progress and cancels the install (#3387, PSP-3000, "
+                  "comment 8195154905). Wrong-state errors and aborts outside mode 0 are unmeasured.",
+}
 
 # Opt-in online ad hoc handlers (#1139): PPSSPP-derived, not PSP-measured; fail closed with
 # 0x80010086 unless SR_ADHOC_ENABLED=1.
@@ -6829,6 +6876,12 @@ for _adhoc_handler in _ADHOC_ONLINE_HANDLERS:
             "unless SR_ADHOC_ENABLED=1 (#1139)"
         ),
     }
+
+for _adhoc_handler in ("h_NetAdhocInit", "h_NetAdhocTerm"):
+    HANDLER_METADATA[_adhoc_handler]["limitation"] = (
+        "PSP-HLE-ADHOCCTL-SWITCH-001 also covers offline startup and shutdown after COMMON, ADHOC and Net. "
+        "Other offline calls keep the named refusal (0x80010086). Online play follows PPSSPP."
+    )
 
 # The public NID corpus covers more games than the private route in #4323.
 OFFLINE_STOPS = {
@@ -7125,6 +7178,8 @@ SUBSYSTEM_BY_PREFIX = {
     # --- utility dialogs and impose ---
     "sceImpose": "utility",
     "sceUtility": "utility",
+    "sceUsb": "utility",
+    "sceNpInit": "utility",
     # --- kernel: interrupts ---
     "sceKernelCpuResumeIntr": "kernel_interrupt",
     "sceKernelCpuSuspendIntr": "kernel_interrupt",

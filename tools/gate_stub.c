@@ -283,6 +283,8 @@ int      ge_capture_exit_due(void) { return 0; }
 void     ge_capture_exit_set_deferred(int deferred) { (void)deferred; }
 /* No GPU, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void     sr_texdump_exit_finish(void) {}
+/* No Memory Stick and no utility dialog, so no install to end with the run (savedata.c). */
+void     sr_savedata_install_cancel(void) {}
 /* The gate never loads a cheat file (sr_cheats_init lives in gui.c, which it does not link), so
  * no patch waits for the start and the run's end has no hold counts to give; cheats.c says the
  * same with no cheat set. */

@@ -337,6 +337,7 @@ folder. The `saves` folder holds:
 | `.<DISC_ID>-remove-<date>`, which your file manager may hide | a game's saves while a removal deletes them. If Nakagawa or the PC stops then, the next start puts them all back, or, once their deletion has begun, deletes the rest and says so in the library. It deletes only when the backup made before the removal is still there and reads whole, or you chose to go without one. If it isn't, or something else is unclear, it deletes nothing and names the folder. The folder also stays when a save in it couldn't be deleted. You can delete it yourself (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
+| `.nakagawa-install/` | game data while it is copied from a disc; empty between installs |
 
 **How much fits.** The shared stick holds 32 GB: saves, data installs, homebrew and anything else in the
 `Memory Stick` folder, for all games together. The free space of the drive it is on limits it too. When either
@@ -605,8 +606,8 @@ Before play, Nakagawa backs up the game's saves if they changed since the last a
 On the shared Memory Stick these are only this game's saves, so another game's saves never start or
 fill one. A game whose saves aren't there yet, and on Android every game, has them in a folder of its
 own, and the same rules hold for it. Files that a disc game installed in `PSP/GAME` are not in the
-backup: the game can copy them from its disc again. The same goes for installed data that you copied from
-a PSP, which keeps it beside the saves in `PSP/SAVEDATA`. Nakagawa checks for a folder with `PARAM.SFO`,
+backup: the game can copy them from its disc again. The same goes for game data installed beside the saves in
+`PSP/SAVEDATA`, including data you copied from a PSP. Nakagawa checks for a folder with `PARAM.SFO`,
 game data besides the pictures and sound, and no subfolders. It treats it as installed data only if every
 file except `PARAM.SFO` matches a file in the disc's `PSP_GAME/INSDIR` by name, size and contents.
 If the comparison fails, Nakagawa treats the folder as a save.
@@ -1237,6 +1238,19 @@ data breaks plain-file asset lookups. `SYSDIR/EBOOT.BIN` supplies the PSP
 header/BSS metadata while `place_game_here/EBOOT.elf` remains the flat
 translation input. Do not replace the flat input mechanically until the
 repacker preserves its current memory layout.
+
+When a game asks to install data, Nakagawa copies the files in `PSP_GAME/INSDIR` from the disc
+image to `PSP/SAVEDATA/<gameName><dataName>` and writes `PARAM.SFO`. The install supports up to
+99 files with names of up to 15 bytes and no subfolders. Some games ask first.
+Without a window, Nakagawa declines requests that need confirmation. The copy is made in
+`.nakagawa-install`, beside the Memory Stick's own folder. Every file is compared with the disc before
+the finished folder moves to the Memory Stick in one step. An existing folder is never changed: when it
+holds the same files the install ends normally, otherwise it is declined. A copy that was cut off is
+thrown away at the next install of the same files. On a drive that keeps no lasting file numbers, such as an
+exFAT card in Linux, it stays there until you delete it. An install needs a drive that can move a folder
+without replacing another one, and a Memory Stick folder that is not the top folder of a drive. Without
+them it ends with an error and nothing is installed. `PARAM.SFO` lacks the PSP's own hashes, so use the
+install on this computer.
 
 For automated or pre-loaded runs that require installed game data:
 

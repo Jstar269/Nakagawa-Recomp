@@ -710,7 +710,7 @@ read. The list and the counts come from the user's own disc, so they stay privat
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
 `SR_CODE_CAPTURE=<folder>` makes such a stop also write one capture to the folder, and print one more
-line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`. The capture
+line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap check=... [lo,hi) target=...`. The capture
 holds the target and the main RAM around it, up to 64 KiB on each side, that no executable span and
 no bound module owns. A bound translation of earlier captures owns only the words it translated. A
 call into the rest of its image, an entry no earlier target led to, is captured again. That capture
@@ -725,11 +725,13 @@ python tools/code_capture.py info <folder>           # the images the captures m
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
 0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
 word that only looks like code is never translated. The translation's identity is the words it
-translated, as for the overlays of #1938. At instruction-cache maintenance the runtime binds it only
-while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around the code does not
-matter. When one of those words differs, the translation is unbound, and a call there stops again and
-writes a capture of the new bytes. Captures of the same address with different bytes stay separate
-images, and they swap as memory changes. A captured target the build cannot translate is named
+translated, as for the overlays of #1938. On instruction-cache maintenance, the runtime
+binds the translation if memory holds exactly those words (`CODE_OVERLAY_BOUND`). It does so at startup too
+when it loaded the program from an ELF. A packaged program is a flat image that doesn't say which zeros the
+ELF loaded, so nothing is bound there at startup (#6295). A lookup checks
+them again. If a word differs, a call there stops and captures the new bytes. Cache maintenance
+unbinds the old translation. Data beside the code does not matter. Captures of the same address
+with different bytes stay separate images, and they swap on cache maintenance. A captured target the build cannot translate is named
 (`captured target 0x... has no translation`), and a call to it still stops by name.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
@@ -741,8 +743,9 @@ The player's launcher sets `SR_CODE_CAPTURE` for every title it starts, to the t
 cache). A value you set yourself is kept, and an empty one turns the capture off where the platform
 keeps empty variables. The player's BUILD GAME and REBUILD GAME (`nk_cli.py build-package`)
 try to translate each capture in that folder (#4010). The next run can take the call once
-instruction-cache maintenance binds a translation with matching words. This translation in the player's build is Experimental: it is shown on synthetic captures
-only, not yet measured on a retail title (#1933). Each capture must parse and carry the name the
+instruction-cache maintenance binds a translation with matching words. This translation in the player's build
+is Experimental. Tests use synthetic captures. A retail run remains unverified (#1933).
+Each capture must parse and carry the name the
 runtime gives its bytes. The build's preflight refuses a damaged or misnamed file as
 `PACKAGE_CODE_CAPTURE_INVALID` before anything is built, and the player shows the refusal on its
 **Build not started** card: the message names the file and its folder and says to remove it, then
@@ -763,9 +766,9 @@ non-zero:
 
 - `BRINGUP_CAPTURE_BOUND: <n> rounds reached; last capture <file>`: the last round still stopped at
   a new capture. Raise `--capture-rounds`.
-- `BRINGUP_CAPTURE_NOT_BOUND`: the run stopped at a capture its own build translated. The
-  translation did not bind, because memory did not hold the captured words when the game called
-  them, so another round would build the same thing.
+- `BRINGUP_CAPTURE_NOT_BOUND`: the run stopped at a capture its own build translated. The capture
+  line says whether the code words matched at the stop (`check=matched` or `check=different`).
+  `check=unchecked` means no translation covered that target. Older logs give no check result.
 - `BRINGUP_CAPTURE_MISSING`: the run named a capture the folder does not hold.
 
 **Data withdrawn from a fixed-address image.** An image without relocation evidence (an overlay
@@ -3382,16 +3385,30 @@ python tools/hle_manifest.py --ppsspp-gaps /path/to/ppsspp
 - Check first which module owns the function. If the game ships the library, its own code runs
   ([LLE first](../AGENTS.md#6-correctness-and-evidence)).
 
-What a game may still miss, and why:
+The four startup stops in #6328 have different limits. Check the arguments and the game's next call in the log.
+The disc reports name the imports but do not show how the games use their results.
 
-| Group | What it needs |
+| Game | What the runtime can answer offline |
 | --- | --- |
-| Thread events, redirected standard output, remote control callbacks, power requests | An event or a device state that the runtime doesn't have |
-| When the clock was last set or reset | A history. A made-up date would mislead the game |
-| Deleting registry entries | Rules for writes to the PSP's settings |
-| Microphone, camera, GPS, infrared and other USB devices | A device. A call must not claim that one is running |
-| Screenshot and sign-in windows | A window of our own. Only the size checks of `utility/dialog/sizes.expected` answer |
-| A list's saved registers (`sceGeGetStack`) | The PSP's full register frame |
+| UCES01531 | `sceUsbStart("USBBusDriver", 0, NULL)` starts the bus alone. `sceUsbGetDrvState` reports 1 until `sceUsbStop` and 2 otherwise. Other drivers and repeated requests stop. See PSPSDK `pspusb.h` and `samples/usb/storage/main.c`. |
+| ULES01302 | `sceVaudioSetAlcMode(0)` leaves normalization off (PSPSDK `pspvaudio.h`). Other modes stop. |
+| ULJM05637 | The first `sceNpInit` after loading COMMON, INET and NP_COMMON returns 0 (pspautotests `net/npauth/ticketparam.expected`). It makes no connection and signs nobody in. Other cases stop. |
+| ULJM05800 | `scePauth_98B83B5D` still stops by name. There is no recorded offline error for this operation. |
+
+What a game may still miss (#6266). The dialog answers marked PPSSPP come from
+`hrydgard/ppsspp` at `22ceb12c0a`. The log identifies them on first use. They have no PSP recording here.
+
+| Group | What works or is missing |
+| --- | --- |
+| Microphone | `sceAudioInput` and `sceAudioInputBlocking` check arguments. Capture, extended setup, completion and USB microphone calls stop. |
+| Power | No suspend is required under normal power (PSPSDK `psppower.h`). Power requests, their status, cancellation and battery temperature still stop. |
+| Thread events and remote control | Thread event handlers and remote callbacks need event delivery. |
+| Redirected output | Standard output and error need a pipe that receives writes. |
+| Clock history | A made-up adjustment or reset date would mislead the game. |
+| Registry | Deletion needs rules for writes to PSP settings. |
+| USB and infrared | Both `sceUsbAcc` queries report no accessory (0x80243007, PSPSDK `pspusbacc.h`). Cable state, activation, waits, camera, GPS and infrared remain unsupported. |
+| Screenshot and sign-in | Invalid sizes and idle status follow pspautotests `utility/dialog`. Update, shutdown and screenshot continuation return WRONG_TYPE (PPSSPP). Opening either window still stops. |
+| A list's saved registers | `sceGeGetStack` reports depth. Asking for the saved registers still stops. |
 | Protected content and console values | A value that only the user's own console has |
 | Network services | A supported service and the user's opt-in (#4323) |
 

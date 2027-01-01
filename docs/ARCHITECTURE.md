@@ -820,6 +820,9 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   `vhtfm`, for the other widths under a prefix, for `vmmul`, `vmscl` and `vmmov` into a transposed matrix, and for the
   other functions whose prefix reaches the last lane alone. `vcrs.t` reads both operands before it writes (issue #40).
 - **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
+- **Issue #6246:** When a program loads below `0x10000`, interpreted and translated data accesses
+  below that physical address stop as `null-data-pointer` and report the original guest address.
+  Instruction fetch still uses the registered spans. LLE address exceptions take precedence.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
@@ -1370,8 +1373,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
 | Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
 | Mutexes, lightweight mutexes, mailboxes, with their waiters and queued messages | `s_mutexes` and `s_mbx_table`, `src/rt/hle.c`; `s_lwwait`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
-| Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
-| Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
+| Fixed, variable and thread-local pools, the volatile region's lock and their waiters | `s_fpl_table` and `s_vpl_table` in `src/rt/hle.c`, `s_tlspls` and `s_volatile_locked` in `src/rt/hle_kernel_memory.c` | held (`POOL`) |
+| Callbacks and the exit and RTC registrations | `s_callbacks` in `hle.c`, `s_exit_cb_uid` in `hle_kernel_module.c` and `s_rtc_cb_uid` in `hle_rtc.c` | held in `CALB` version 2, refused while a callback runs |
 | VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
 | System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
 | Loaded modules, their images, where their code is bound, export and variable links, the imports whose module is gone | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports`, `s_var_links` and `s_unlinked_imports`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`); refused by the module's name once one has had two images at the same time (#3974) |

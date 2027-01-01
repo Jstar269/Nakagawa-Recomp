@@ -46,6 +46,18 @@ uint32_t h_PowerGetBatteryLifeTime(CpuState *s) { (void)s; return s_power_extern
 static int s_power_battery_low = 0;
 uint32_t h_PowerIsLowBattery(CpuState *s) { (void)s; return s_power_battery_low ? 1u : 0u; }
 
+/* PSPSDK psppower.h: 0 when no suspend is required. Neither normal
+ * power state above requires one. The low battery threshold is unknown.
+ * PSPSDK-based, not PSP-measured. */
+static uint32_t h_PowerIsSuspendRequired(CpuState *s) {
+    (void)s;
+    if (s_power_battery_low) return sr_hle_unmodelled_stop("scePowerIsSuspendRequired", "low battery");
+    static int noted;
+    if (!noted) fprintf(stderr, "scePowerIsSuspendRequired: no (PSPSDK-based, not PSP-measured)\n");
+    noted = 1;
+    return 0;
+}
+
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_power_set_low_battery(int low) { s_power_battery_low = low != 0; }
 void sr_hle_test_power_set_external(int external) { s_power_external = external != 0; }
@@ -316,6 +328,7 @@ void sr_hle_power_register_callback(void) {
  * title imports route here instead of being unregistered. The Int alias 0xbd681969 is not a battery
  * getter; sr_hle_power_register_clock registers it. */
 void sr_hle_power_register_battery(void) {
+    sr_hle_register(0x78a1a796, "scePowerIsSuspendRequired", h_PowerIsSuspendRequired);
     sr_hle_register(0x2085d15d, "scePowerGetBatteryLifePercent", h_PowerGetBatteryLifePercent);
     sr_hle_register(0x1e490401, "scePowerIsBatteryCharging", h_PowerIsBatteryCharging);
     sr_hle_register(0x0afd0d8b, "scePowerIsBatteryExist", h_PowerIsBatteryExist);

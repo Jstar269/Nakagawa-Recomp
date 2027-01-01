@@ -270,9 +270,9 @@ class CaptureTranslation(unittest.TestCase):
                       descriptor)
 
     def test_a_capture_whose_bytes_differ_is_not_bound(self):
-        # The runtime binds the translation only while memory digests to its identity
-        # (overlay_spans_resident). Data beside the code is not part of it; code is.
+        # #1933 and #6295. Compare every translated word, skipping the data between runs.
         module, _ = translate(code_capture.group_captures([capture()])[0])
+        self.assertEqual(module.capture_words, b"".join(struct.pack("<I", ROUTINE[pc]) for pc in sorted(ROUTINE)))
         own = (module.overlay_check_len, module.overlay_check_fnv1a64)
         self.assertEqual(resident_digest(module, window()), own)
         self.assertEqual(resident_digest(module, window({DATA: 0x13572468, DATA + 4: 7})), own,

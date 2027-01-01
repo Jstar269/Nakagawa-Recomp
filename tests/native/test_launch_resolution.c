@@ -10940,6 +10940,7 @@ static void test_memstick_layout(const char *base, char sep) {
     assert(nk_memstick_layout_is_reserved_name("kept copies"));
     assert(nk_memstick_layout_is_reserved_name(".nakagawa-stick.lock"));
     assert(nk_memstick_layout_is_reserved_name(".nakagawa-claims"));
+    assert(nk_memstick_layout_is_reserved_name(".nakagawa-install"));
     assert(!nk_memstick_layout_is_reserved_name("ULUS99999"));
     assert(!nk_memstick_layout_is_reserved_name("XABC12345"));
     assert(!nk_memstick_layout_is_reserved_name("unidentified"));

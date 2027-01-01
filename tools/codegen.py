@@ -3340,13 +3340,15 @@ def _vfpu_interp_stmt(addr, w):
             "sr_end(s, 0u, 0); return; }")
 
 
-def _vfpu_mem_interp_stmt(addr, w):
+def _vfpu_mem_interp_stmt(addr, w, options):
     """The interpreter fallback for a VFPU load or store (lvl/lvr/svl/svr, lv.q, sv.q).
 
     The interpreter refuses a span that is not wholly guest-readable or writable with
     SR_VFPU_ACCESS_REFUSED (nothing accessed, no prefix consumed); that stops the run as
     the out-of-range access it is, not as a missing encoding on issue #326."""
-    return (f"s->pc={G(addr)}; {{ int _vr = sr_vfpu_interp(s,0x{w:08x}u); "
+    guard = (f"(void)SR_DATA_ADDRESS({R(rs(w))} + {simm(w & ~3)}); "
+             if options.null_page_guard else "")
+    return (f"{guard}s->pc={G(addr)}; {{ int _vr = sr_vfpu_interp(s,0x{w:08x}u); "
             "if (_vr == SR_VFPU_ACCESS_REFUSED) { "
             f"fprintf(stderr, \"VFPU_ACCESS_OUT_OF_RANGE: pc=0x{addr:08x} word=0x{w:08x}\\n\"); "
             f"sr_unimplemented({G(addr)}, \"VFPU load or store outside guest memory\"); "
@@ -3678,7 +3680,7 @@ def vfpu_effect(addr, w, lle_cpu=None, delay_branch_pc=None, *, options=None):
             guard = (f"if (sr_cpu_guard_access(s, {simm(w & ~3)}, {width}u, {int(op >= 0x3a)}, "
                      f"{G(addr)}, {branch}, {int(delay_branch_pc is not None)}u)) "
                      "{ sr_end(s, 0u, 0); return; } ")
-        return guard + _vfpu_mem_interp_stmt(addr, w), None, 0
+        return guard + _vfpu_mem_interp_stmt(addr, w, options), None, 0
     return handler(addr, w, options, delay_branch_pc)
 
 def _vfpu_control_immediate(addr, w, options, delay_branch_pc):
@@ -4108,7 +4110,7 @@ def _vfpu_left_right_effect(addr, w, options, delay_branch_pc):
     # Guest code pages are not guaranteed to remain mapped in the runtime image.
     # Pass the instruction captured from the ELF directly instead of asking dispatch
     # to reread it from MEM[pc] (which can be zero after loader/data overlays).
-    run = _vfpu_mem_interp_stmt(addr, w)
+    run = _vfpu_mem_interp_stmt(addr, w, options)
     return run, (base if op == 0x3d else None), (16 if op == 0x3d else 0)
 def _vfpu_quad_memory_effect(addr, w, options, delay_branch_pc):
     op = w >> 26
@@ -4130,11 +4132,11 @@ def _vfpu_lvq(addr, w, options, delay_branch_pc):
         return (f"{{ uint32_t _a = {base}; if (sr_cpu_guard_access(s, _a, 16u, 0, "
                 f"{G(addr)}, {branch}, {in_delay}u)) {{ sr_end(s, 0u, 0); return; }} "
                 f"if((_a&15u)==0 && sr_guest_span_readable(_a,16u)){{ {parts} }}else{{"
-                f"{_vfpu_mem_interp_stmt(addr, w)} }} }}"), None, 0
+                f"{_vfpu_mem_interp_stmt(addr, w, options)} }} }}"), None, 0
     # The whole 16-byte span must be readable before any destination lane commits.
     parts = " ".join(f"s->vi[{idx[i]}] = MEM_R32(_a + {i*4});" for i in range(4))
     return (f"{{ uint32_t _a = {base}; if((_a&15u)==0 && sr_guest_span_readable(_a,16u)){{ {parts} }}else{{"
-            f"{_vfpu_mem_interp_stmt(addr, w)} }} }}"), None, 0
+            f"{_vfpu_mem_interp_stmt(addr, w, options)} }} }}"), None, 0
 
 
 def _vfpu_svq(addr, w, options, delay_branch_pc):
@@ -4149,10 +4151,10 @@ def _vfpu_svq(addr, w, options, delay_branch_pc):
         return (f"{{ uint32_t _a = {base}; if (sr_cpu_guard_access(s, _a, 16u, 1, "
                 f"{G(addr)}, {branch}, {in_delay}u)) {{ sr_end(s, 0u, 0); return; }} "
                 f"if((_a&15u)==0 && sr_guest_span_writable(_a,16u)){{ {parts} }}else{{"
-                f"{_vfpu_mem_interp_stmt(addr, w)} }} }}"), base, 16
+                f"{_vfpu_mem_interp_stmt(addr, w, options)} }} }}"), base, 16
     parts = " ".join(f"MEM_W32_PC(_a + {i*4}, s->vi[{idx[i]}], {G(addr)});" for i in range(4))
     return (f"{{ uint32_t _a = {base}; if((_a&15u)==0 && sr_guest_span_writable(_a,16u)){{ {parts} }}else{{"
-            f"{_vfpu_mem_interp_stmt(addr, w)} }} }}"), base, 16  # sv.q
+            f"{_vfpu_mem_interp_stmt(addr, w, options)} }} }}"), base, 16  # sv.q
 
 
 _VFPU_QUAD_MEMORY_FORMS = {0x36: _vfpu_lvq, 0x3E: _vfpu_svq}
@@ -5448,7 +5450,7 @@ def _plain_line(addr, w, trace_w, lle_cpu=None, delay_branch_pc=None, options=No
         # runtime guest code pages may be unmapped or overlaid and cannot be reread by PC.
         if (w >> 26) not in _VFPU_FALLBACK_OPCODES:
             raise
-        eff = (_vfpu_mem_interp_stmt(addr, w) if (w >> 26) in (0x35, 0x36, 0x3d, 0x3e)
+        eff = (_vfpu_mem_interp_stmt(addr, w, options) if (w >> 26) in (0x35, 0x36, 0x3d, 0x3e)
                else _vfpu_interp_stmt(addr, w))
         saddr, ssize = None, 0
     if _UNVERIFIED_VFPU_COLLECTING[0] and (w >> 26) in _UNVERIFIED_VFPU_OPCODES:
@@ -7173,6 +7175,7 @@ class RuntimeModuleTranslation:
     # analyze.static_coverage of the module's own link space (None when untranslatable).
     coverage: dict | None = None
     overlay_check_fnv1a64: int = 0
+    capture_words: bytes = b""
     # A shared module is named by its bytes, not its place in the build, and goes in its
     # own translation unit, so every game carrying the same module compiles the same file.
     shared: bool = False
@@ -7593,6 +7596,7 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
     module.functions = [fn for fn, _ in kept]
     module.texts = [text for _, text in kept]
     module.spans = identity
+    module.capture_words = b"".join(image.data[lo - image.load:hi - image.load] for lo, hi in identity)
     if module.unsupported_reason is None and identity:
         module.link_low, module.link_high = identity[0][0], identity[-1][1]
     bodies = {a for a, _ in module.functions}
@@ -8120,6 +8124,14 @@ def runtime_module_descriptor_lines(module):
         lines.extend(f"    {{ 0x{lo:08x}u, 0x{hi:08x}u }},"
                      for lo, hi in module.overlay_check_spans)
         lines.append("};")
+    capture = ""
+    if module.capture_words:
+        capture = f", sr_m{k}_capture"
+        lines.append(f"static const uint32_t sr_m{k}_capture[] = {{")
+        for offset in range(0, len(module.capture_words), 32):
+            words = struct.iter_unpack("<I", module.capture_words[offset:offset + 32])
+            lines.append("    " + " ".join(f"0x{word:08x}u," for word, in words))
+        lines.append("};")
     reason = c_string(module.unsupported_reason) if module.unsupported_reason else "NULL"
     records = []
     if module.non_code:
@@ -8155,7 +8167,7 @@ def runtime_module_descriptor_lines(module):
         f"    {funcs}, {len(module.functions)}u, {spans}, {len(module.spans)}u,",
         f"    0x{module.overlay_check_len:08x}u, 0x{module.overlay_check_fnv1a64:016x}ull,",
         f"    {var_imports}, {len(module.var_imports)}u, "
-        f"{check_spans}, {len(module.overlay_check_spans)}u",
+        f"{check_spans}, {len(module.overlay_check_spans)}u{capture}",
         "};",
         "",
     ] + records
@@ -9137,6 +9149,9 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out.append("    extern void sr_cheats_register_patch(void);")
         main_out.append("    sr_cheats_register_patch();")
     main_out.append("    sr_exec_span_reset();")
+    if options.null_page_guard:
+        main_out.extend(("#ifdef SR_HAS_EXEC_SPAN_REGISTRY",
+                         "    sr_interp_data_guard = sr_null_page_checked;", "#endif"))
     for module in module_translations:
         main_out.append(f"    sr_module_code_register(&sr_m{module.index}_code);")
         if module.non_code:

@@ -42,10 +42,8 @@ static uint32_t h_WlanGetEtherAddr(CpuState *s) {
     return 0;
 }
 
-/* sceWlanGetSwitchState and sceWlanDevIsPowerOn: the console profile's WLAN switch, 1 (on) unless
- * the overlay's console object sets "wlan_switch": 0. Both answer 1 on the PSP-3000 6.61 oracle
- * with its switch on (PSP-KERNEL-SEM-001 wlan-state, 2026-10-31); what DevIsPowerOn answers with
- * the switch off is UNMEASURED, so it follows the switch. */
+/* PSP-HLE-ADHOCCTL-SWITCH-001: both queries follow the switch. It is on unless the console
+ * profile sets "wlan_switch" to 0. */
 static uint32_t wlan_switch_on(void) {
     sreg_ensure_loaded();
     return s_console.wlan_switch_set ? s_console.wlan_switch : 1u;
@@ -95,10 +93,7 @@ static uint32_t h_NetEtherNtostr(CpuState *s) {
  * call leaves the first pool in place (the PSP's order is UNMEASURED). The library's two threads
  * (SceNetCallout, SceNetNetintr) are not created.
  *
- * Every recording above was made with the WLAN switch on (pspautotests net/inet/offline: "The WLAN
- * switch must be on"), which is the console profile's default. With the profile's switch off
- * (sceWlanGetSwitchState 0) sceNetInit still returns 0 here: that case is UNMEASURED, and PPSSPP
- * does not consult the switch either. */
+ * PSP-HLE-ADHOCCTL-SWITCH-001 also records success with the switch off and priorities 42. */
 static struct {
     int inited;
     uint32_t pool_uid;  /* the user-partition block holding the pool */
@@ -153,8 +148,8 @@ static uint32_t h_NetInit(CpuState *s) {
     if (s_netinet_inited)
         return hle_unmodelled_stop("sceNetInit", "while sceNetInet is initialized (UNMEASURED re-init order)");
     if (s_netlib.inited) net_derived_note(NET_NOTE_REINIT, "again without sceNetTerm starts over with one pool");
-    sreg_ensure_loaded();
-    if (s_console.wlan_switch_set && !s_console.wlan_switch)
+    if (!wlan_switch_on() && (pool_size != 0x20000u || callout_pri != 42u || A2 != 0x1000u ||
+                              netintr_pri != 42u || stack_arg(s, 0) != 0x1000u))
         net_derived_note(NET_NOTE_SWITCH_OFF, "returns 0 with the WLAN switch off (PPSSPP does not consult it)");
     if (s_netlib.inited && s_netlib.pool_uid != NET_POOL_NONE) free_block(s_netlib.pool_uid);
     s_netlib.inited = 0;
@@ -2562,6 +2557,17 @@ static uint32_t h_NetAdhocctlDisconnect(CpuState *s) {
         sched_service_kick(s_adhocctl.thread_uid);
         return 0u;
     }
+    if (!wlan_switch_on()) {
+        /* The event with the switch off is PPSSPP-derived, not PSP-measured (hrydgard/ppsspp
+         * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceNetAdhoc.cpp
+         * NetAdhocctl_Disconnect): event 2 follows without a group, whatever the switch says. */
+        static int noted;
+        if (!noted) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceNetAdhocctlDisconnect with the WLAN switch off: PPSSPP-derived, "
+                            "not PSP-measured (#4084)\n");
+        }
+    }
     s_adhocctl.request = ADHOCCTL_REQ_DISCONNECT;
     s_adhocctl.request_due = sched_vtime_us() + ADHOCCTL_DISCONNECT_US;
     sched_service_kick(s_adhocctl.thread_uid);
@@ -3359,9 +3365,14 @@ static uint32_t adhoc_pdp_recv_raw(int id, uint8_t src_mac[6], uint16_t *sport, 
     return 0u;
 }
 
+/* PSP-HLE-ADHOCCTL-SWITCH-001, adhocsw-init and adhocsw-term, both switch
+ * positions. Starting the library alone grants no access to sockets. */
 static uint32_t h_NetAdhocInit(CpuState *s) {
-    if (!adhoc_online_mode()) return hle_adhoc_refuse_offline(s);
-    adhoc_log_ppsspp_tier_once();
+    if (adhoc_online_mode()) {
+        adhoc_log_ppsspp_tier_once();
+    } else if (!s_netlib.inited || !hle_utility_adhoc_modules_loaded() || s_adhoc.inited) {
+        return hle_adhoc_refuse_offline(s);
+    }
     if (s_adhoc.inited) return SCE_NET_ADHOC_ERROR_ALREADY_INITIALIZED;
     s_adhoc.inited = 1;
     s_adhoc.gen++;
@@ -3369,7 +3380,7 @@ static uint32_t h_NetAdhocInit(CpuState *s) {
 }
 
 static uint32_t h_NetAdhocTerm(CpuState *s) {
-    if (!adhoc_online_mode()) return hle_adhoc_refuse_offline(s);
+    if (!adhoc_online_mode() && !s_adhoc.inited) return hle_adhoc_refuse_offline(s);
     for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
         if (s_adhoc.slots[i].used) adhoc_close_slot_internal(i + 1);
     }
@@ -5908,8 +5919,8 @@ void hle_register_unregistered_import_network_1(void) {
      * sha1(name) as tools/nid_corpus.json records for its pspsdk-sourced names. With no network
      * stack they refuse under the offline network policy, with the runtime's documented
      * SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED (0x80010086). The code is not a measured ad
-     * hoc result; PSP-visible ad hoc state and errors are unmeasured. sceNetAdhocctl's
-     * lone-console calls are the exception (h_NetAdhocctlInit, #1139 phase 1a); its Join, game-mode
+     * hoc result. Exceptions are the measured startup and shutdown (#4084) and sceNetAdhocctl's
+     * lone-console calls (h_NetAdhocctlInit, #1139 phase 1a). Its Join, game-mode
      * and name-lookup calls stay refused: no lone-console recording covers them. */
     sr_hle_register_unsupported(0x7f75c338u, "sceNetAdhocGameModeCreateMaster", 0x80010086u);
     sr_hle_register_unsupported(0x3278ab0cu, "sceNetAdhocGameModeCreateReplica", 0x80010086u);

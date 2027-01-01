@@ -1185,9 +1185,11 @@ static inline void sr_native_memset(uint32_t dest, uint8_t val, uint32_t size, u
  * offset faults there. A zero-based image occupies that range in this arena, where the same
  * access would read the image's first bytes and run on. Generated code for such an image
  * defines SR_NULL_PAGE_GUARD (tools/codegen.py), and its data accesses stop by name instead
- * (#363). Runtime code keeps the plain accessors: it reads the image for its own reasons and
- * reports the bad guest pointers it is handed. */
+ * (#363). The interpreter checks guest data accesses too. Runtime reads of the image,
+ * including instruction fetch, keep the plain accessors. */
 #define SR_PSP_UNMAPPED_END 0x00010000u
+typedef uint32_t (*SrInterpDataGuard)(uint32_t address, const char *function);
+extern SrInterpDataGuard sr_interp_data_guard;  /* set by the low image's sr_register_all */
 __attribute__((noreturn, cold)) void sr_null_data_pointer(uint32_t address, const char *function);
 static inline uint32_t sr_null_page_checked(uint32_t address, const char *function) {
     if (__builtin_expect(SR_PHYS(address) < SR_PSP_UNMAPPED_END, 0))
@@ -1259,10 +1261,13 @@ void  sr_mem_reset(void);              /* LoadExec: zero guest RAM and retire ex
 #define SR_GUEST_ARENA_SIZE 0x0c000000u
 #endif
 bool  sr_mem_adopt_arena(uint8_t *arena, size_t size);
-void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len);
+void  sr_load_segment(uint32_t vaddr, const void *data, uint32_t len); /* NULL data fills with zeros */
+void  sr_loaded_span_note(uint32_t start, uint32_t end); /* an ELF loaded these bytes, zero-filled data included */
+int   sr_loaded_span(uint32_t start, uint32_t end); /* an ELF loaded every byte in [start, end) */
 uint32_t sr_loaded_end(void);   /* highest guest address the loader wrote (module end incl. BSS) */
 uint32_t sr_loaded_base(void);  /* lowest guest address the loader wrote; UINT32_MAX when none */
 void  sr_loaded_end_set(uint32_t end); /* host loader seed for a new package program */
+void  sr_savedata_install_cancel(void); /* drop an unfinished game data install, as every end of a run does */
 
 /* Backing store for the game's newlib allocation API (see tools/codegen.py custom
  * stubs). The retail memalign/realloc bodies edit dlmalloc metadata directly, so every
@@ -1861,6 +1866,7 @@ typedef struct SrModuleCode {
      * and only that, identifies it (tools/codegen.py translate_runtime_module). */
     const SrModuleSpan *overlay_check_spans;
     uint32_t noverlay_check_spans;
+    const uint32_t *capture_words;    /* translated words in check order, for captures only */
 } SrModuleCode;
 
 typedef enum SrModuleBindResult {
@@ -2119,6 +2125,7 @@ int  sr_module_code_resumable(uint32_t body);
 /* 1 when a bound image covers pc and that image is the translation of code captures (#1933):
  * tools/code_capture.py names each such image code_capture_<load>_<fnv1a64>. */
 int  sr_module_code_capture_covers(uint32_t pc);
+const char *sr_module_code_capture_check(uint32_t pc);
 void sr_module_code_reset(void);   /* drop every registration and binding (fixtures) */
 /* Instruction-cache maintenance over guest [lo, hi): unbind each code overlay there whose
  * identifying bytes are no longer in memory, then bind each one whose bytes are. Returns
@@ -3596,7 +3603,7 @@ void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
  * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
  * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
  * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
-#define SR_SCHED_VTIMER_DUE_MAX 64u
+#define SR_SCHED_VTIMER_DUE_MAX 1024u
 typedef struct {
     uint64_t deadline;
     uint32_t uid;

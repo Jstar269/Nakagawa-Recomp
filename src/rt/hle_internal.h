@@ -142,10 +142,6 @@ _Static_assert(HLE_MAX_PARTITION_BLOCKS <= SR_SCHED_ARENA_HIGH_BLOCK_MAX,
 /* 1 when the partition can record one more block (hle.c). */
 int partition_block_record_free(void);
 
-typedef struct { uint32_t uid, backing_uid; } HleMemoryBlock;
-/* Every memory block holds a partition block, so this table never fills before that one. */
-#define HLE_MAX_MEMORY_BLOCKS HLE_MAX_PARTITION_BLOCKS
-
 /* Free list for partition memory reuse. Real PSP firmware (SysMem) keeps partition
  * blocks sorted by address and uses First-Fit from the bottom (PSP_SMEM_Low)
  * coalescing adjacent free blocks on release.
@@ -543,7 +539,6 @@ typedef struct {
     uint32_t arg;
     uint32_t owner_thread_uid;
     int used;
-    int rtc_registered;
     int pending;
     uint32_t notify_count;
     uint32_t notify_arg;
@@ -600,6 +595,7 @@ typedef struct {
     int riffTooSmall;             /* it claims more than the RIFF holds, there or not (#5930) */
     int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
     uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
+    int streamLoops;              /* loop count governing requests until the loop end */
     int streamWraps;              /* ring: loop refills queued and not yet reached */
     uint32_t streamWrapEnd;       /* ring: file offset the first queued loop refill follows */
     /* Host-side FIFO view of the same guest ring. The PSP stream may split one
@@ -746,15 +742,14 @@ enum { MEMSTICK_CALLBACK_MAX = 32 };
  * so no game relies on the output.
  *
  * Other assumptions, not measured:
- *   - The limit above 64 timers and the no-slot CreateVTimer error are unmeasured.
+ *   - The limit above 1024 timers and the no-slot CreateVTimer error are unmeasured.
  *   - A size word of 0 writes nothing. That is the status-write rule the sema, event-flag and
  *     mailbox calls share, not a VTimer-specific citation.
  *
  * The Wide getter and the two time setters are below their own header, after GetVTimerTime; the
  * handler family is below its own header. */
-/* The PSP-3000 accepted 64 creates in a row without a refusal (PSP-HLE-VTIMER-003), so the table
- * holds 64 timers. What the console does past 64 is unmeasured. */
-#define VTIMER_MAX 64
+/* PSPAutotests tests/threads/vtimers/create.expected at e614d1e0 records 1024 live timers. */
+#define VTIMER_MAX 1024
 #define VTIMER_INFO_SIZE 0x48u        /* PSPSDK SceKernelVTimerInfo, 72 bytes */
 
 typedef struct {
@@ -1255,7 +1250,6 @@ uint32_t user_partition_size(void);
 uint32_t user_partition_top(void);
 uint32_t partition_gap_bytes(uint32_t *largest);
 extern int s_nblocks;
-extern HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 extern FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 extern int s_nfree_blocks;
 uint32_t alloc_block(uint32_t size);
@@ -1325,6 +1319,7 @@ enum { HLE_NETCONF_ADHOC_FAILED = -1, HLE_NETCONF_ADHOC_WAITING = 0, HLE_NETCONF
 int hle_net_online_play(void);
 int hle_net_netconf_adhoc_step(int action, uint32_t group_addr, int *phase, uint32_t *error);
 int hle_utility_inet_modules_loaded(void);
+int hle_utility_adhoc_modules_loaded(void);
 /* sceReg handles (hle_system.c): closed at LoadExec; the registry stays. */
 void hle_sysreg_loadexec_reset(void);
 void sr_hle_umd_loadexec_reset(void);  /* LoadExec: drop the UMD callback, drive at entry state */
@@ -1436,6 +1431,7 @@ int another_record_references_image(const LoadedModule *mod);
 int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
                               const char **file_out);
 extern uint32_t s_exit_cb_uid;
+extern uint32_t s_rtc_cb_uid;
 extern int s_exit_request_pending;
 extern uint64_t s_exit_request_deadline_us;
 int sr_utf8_to_wide_alloc(const char *src, wchar_t **out);
@@ -1511,6 +1507,7 @@ extern unsigned s_dlg_work_started, s_dlg_work_done;
 extern UtilityDialog s_msg_dialog;
 extern UtilityDialog s_net_dialog;
 extern UtilityDialog s_gamedata_dialog;
+void hle_gamedata_reset_locked(void);
 extern UtilityDialog s_sharing_dialog;
 void utility_dialogs_reset_locked(void);
 void hle_htmlviewer_reset_locked(void);
@@ -1535,6 +1532,7 @@ int sr_thread_dispatch_callback_uid(uint32_t thread_uid, CpuState *cpu, uint32_t
 int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, const char *owner, uint32_t *fatal_target);
 extern uint32_t s_vcount_fwd;
 extern VTimer s_vtimers[VTIMER_MAX];
+extern unsigned s_vtimer_live;
 VTimer *vtimer_lookup(uint32_t uid);
 extern uint32_t s_vtimer_in_handler;
 uint32_t io_guest_path(uint32_t guest_addr, char *out, size_t capacity);
@@ -1637,6 +1635,7 @@ void io_memstick_changed(void);
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
+int io_memstick_card_takes(uint64_t bytes);
 uint32_t io_async_complete_fd(uint32_t fd);
 void io_async_dispatch_tick(void);
 void hle_register_iofilemgr_handlers(void);

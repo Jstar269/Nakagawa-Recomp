@@ -9193,13 +9193,14 @@ def _bringup_captures(folder: Path) -> list[Path]:
 
 _CODE_CAPTURE_STOP_RE = re.compile(
     r"CODE_CAPTURE: (?:wrote|already holds) (code_capture_[0-9a-f]{8}_[0-9a-f]{16}\.nkcap) "
+    r"(?:check=(matched|different|unchecked) )?"
 )
 
 
 def _bringup_capture_stop(launch_output: str | None) -> str | None:
     """The capture the run stopped at (src/rt/recomp.c code_capture_note), or None."""
-    names = _CODE_CAPTURE_STOP_RE.findall(launch_output or "")
-    return names[-1] if names else None
+    matches = _CODE_CAPTURE_STOP_RE.findall(launch_output or "")
+    return matches[-1][0] if matches else None
 
 
 CODE_CAPTURE_INVALID = "PACKAGE_CODE_CAPTURE_INVALID"
@@ -9351,7 +9352,8 @@ def _bringup_capture_rounds(st: Any) -> int:
         rc = _bringup_launch(st)
         if rc is not None:
             return rc
-        stopped = _bringup_capture_stop(st.launch_output)
+        captures = _CODE_CAPTURE_STOP_RE.findall(st.launch_output or "")
+        stopped, check = captures[-1] if captures else (None, "")
         if stopped is None and "code_capture" not in st.report:
             return _bringup_finish(st)
         named_stop, message = "NONE", None
@@ -9360,10 +9362,14 @@ def _bringup_capture_rounds(st: Any) -> int:
         elif stopped in {path.name for path in translated}:
             outcome = "CAPTURE_ALREADY_TRANSLATED"
             named_stop = "BRINGUP_CAPTURE_NOT_BOUND"
+            reason = {
+                "matched": "the code words matched at the stop",
+                "different": "the code words differed at the stop",
+                "unchecked": "no translation covered the target",
+            }.get(check, "no word check was reported")
             message = (
                 f"{named_stop}: round {round_number} stopped at {stopped}, which its build "
-                "translated; the translation did not bind (guest memory did not hold the captured "
-                "words when the game called them), so another round would stop there again"
+                f"translated; no translation took the call ({reason})"
             )
         elif not (folder / stopped).is_file():
             outcome = "CAPTURE_MISSING"

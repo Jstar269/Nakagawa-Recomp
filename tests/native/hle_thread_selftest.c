@@ -75,6 +75,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include "fbcap.h"            /* capture API this harness stubs (stub presenter) */
 #include "iso.h"
 #include "title_config.h"
+#include "vfs_path.h"           /* the private names directly under PSP/SAVEDATA */
 #include "nid_names.h"
 #include "nk_psp_amctrl.h"
 #include "nk_psp_keystore.h"
@@ -97,6 +98,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include "nk_platform.h"        /* per-user data directory override for the font cache */
 #include "atrac3p_bridge.h"    /* the ATRAC tests decode their own reference */
 #include "audio_resample.h"
+#include "videorec.h"
 #include "vfpu_tables.h"        /* sr_vfpu_sha256: enhancement data-file digests */
 #include "../../src/core/nk_shared_helpers.h" /* nk_sha256_*: the oracle artifact digest */
 #include "guest_interp.h"      /* SrGuestInterpCallBoundary: the dispatch entries defined below */
@@ -128,6 +130,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>            /* AT_FDCWD */
+#include <sys/file.h>         /* flock */
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -814,6 +817,14 @@ void sr_audio_replace_silent_queue(int ch, int frames, int hold) {
     }
 }
 
+static int s_audio_refuse_clear;
+int sr_audio_discard_channel(int ch) {
+    if (s_audio_refuse_clear) return 0;
+    s_audio_sim_q[ch] = 0;
+    s_audio_sim_dry[ch] = 1;
+    return 1;
+}
+
 int sr_audio_queued(int ch) {
     if (s_audio_sim_pull > 0 && ch >= 0 && ch < 9) {
         s_audio_queue_calls++;
@@ -1366,9 +1377,21 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
 /* One module file on the disc, by its path and its first bytes (test_player_library_unload_closes_its_players). */
 #define DISC_MODULE_LBA 0x2f00u
 static const char *s_disc_module_path;
+#define GDI_DISC "disc0:/PSP_GAME/INSDIR"
+static IsoDirEntry s_install_files[2];
+static int s_install_count = -1;
 static uint8_t s_disc_module_head[0x80];
 
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+    for (int i = 0; i < s_install_count; i++) {
+        char path[300];
+        snprintf(path, sizeof(path), GDI_DISC "/%s", s_install_files[i].name);
+        if (guest_path && !strcmp(path, guest_path)) {
+            *out_lba = s_install_files[i].lba;
+            *out_size = s_install_files[i].size;
+            return 0;
+        }
+    }
     if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
@@ -1516,6 +1539,12 @@ int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
     return -1;
 }
 int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
+    if (guest_path && !strcmp(guest_path, GDI_DISC)) {
+        if (s_install_count < 0) return -1;
+        if (index >= (unsigned)s_install_count) return 0;
+        *out = s_install_files[index];
+        return 1;
+    }
     if (s_disc_image_enabled) return disc_image_list(guest_path, index, out);
     if (s_umd_io_synthetic_enabled && guest_path && index == 0u &&
         (strcmp(guest_path, "disc0:/") == 0 ||
@@ -1523,12 +1552,12 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
          strcmp(guest_path, "disc0:/PSP_GAME/SYSDIR") == 0))
         return 0;
     if (s_umd_io_synthetic_enabled && guest_path && strcmp(guest_path, "disc0:/FOLDERS") == 0) {
-        if (index > 0u) return 0;
+        if (index > 1u) return 0;
         memset(out, 0, sizeof(*out));
-        strcpy(out->name, "FOLDER");
+        strcpy(out->name, index ? "ITEM.BIN" : "FOLDER");
         out->lba = 0x2345u;
         out->size = 2048u;
-        out->is_dir = 1;
+        out->is_dir = !index;
         return 1;
     }
     if (guest_path && strcmp(guest_path, "disc0:/data/menu/text") == 0) {
@@ -1625,6 +1654,11 @@ uint32_t sr_loaded_end(void) { return s_fixture_loaded_end; }
 /* The main image's lowest loaded address; UINT32_MAX (nothing loaded) by default. */
 static uint32_t s_fixture_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return s_fixture_loaded_base; }
+#ifndef SR_HLE_AOT_BOUNDARY_TEST
+int sr_loaded_span(uint32_t start, uint32_t end) {
+    return start >= s_fixture_loaded_base && end > start && end <= s_fixture_loaded_end;
+}
+#endif
 
 int g_hle_depth;
 jmp_buf g_hle_jmp;
@@ -9602,7 +9636,12 @@ static void test_io_getstat_disc_folder(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = list;
     cpu.r[5] = entry;
-    expect(list < 64u && sr_hle_test_io_dread(&cpu) == 1u, "sceIoDread lists the disc folder");
+    /* #6331: no PSP record pairs disc dates with these stats. Check the warning only. */
+    rt_capture_begin();
+    expect(list < 64u && sr_syscall(&cpu, 0xe3eb004cu) == 1u, "sceIoDread lists the disc folder");
+    cpu.r[4] = list;
+    cpu.r[5] = entry + 0x200u;
+    expect(sr_syscall(&cpu, 0xe3eb004cu) == 1u, "sceIoDread lists the disc file");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = list;
     (void)sr_hle_test_io_dclose(&cpu);
@@ -9622,6 +9661,12 @@ static void test_io_getstat_disc_folder(void) {
                (MEM_R32(MS_CELL_STAT) & 0xf000u) == 0x2000u &&
                MEM_R32(MS_CELL_STAT + 8u) == 2048u,
            "sceIoGetstat still reports a disc file as a file");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceIoDread: disc folder dates are unmeasured") &&
+               strstr(log, "sceIoDread: disc file dates are unmeasured") &&
+               strstr(log, "sceIoGetstat: disc file dates are unmeasured") &&
+               count_occurrences(log, "sceIoGetstat: disc folder dates are unmeasured") == 1,
+           "both calls identify missing disc dates once per kind of entry");
     expect(ms_cell_path_call(MS_CELL_GETSTAT, "disc0:/FOLDERS/NONE", MS_CELL_STAT) == 0x80010002u &&
                ms_cell_path_call(MS_CELL_GETSTAT, "disc0:", MS_CELL_STAT) == 0x80010002u &&
                ms_cell_path_call(MS_CELL_GETSTAT, "ms0:/FOLDERS/FOLDER", MS_CELL_STAT) ==
@@ -14616,6 +14661,112 @@ static void test_watchdog_wait_object_names(void) {
            "watchdog names: a deleted object is no longer described");
 }
 
+/* PSPSDK 4f7dddd7, pspusb.h, pspusbacc.h and samples/usb/storage/main.c.
+ * Starting the bus and plugging in an accessory are separate operations. */
+static void test_usb_without_accessory(void) {
+    const uint32_t start = 0xae5de6afu, stop = 0xc2464fa0u, state = 0x112cc951u;
+    const uint32_t auth = 0x79a1c743u, info = 0x0cd7d4aau, name = 0x08900000u;
+    CpuState cpu;
+    reset_fixture();
+    loadexec_reset_with_threads();
+    title_hle_write_cstr(name, "USBBusDriver");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 2, "USB bus starts stopped");
+    rt_capture_begin();
+    expect(rt_import_call(&cpu, start, name) && cpu.r[2] == 0, "sceUsbStart starts the bus alone");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 1, "USB bus driver is running");
+    expect(rt_import_call(&cpu, auth, 0) && cpu.r[2] == 0x80243007u, "no USB accessory to authenticate");
+    MEM_W32(name + 32, 17);
+    MEM_W32(name + 36, 29);
+    expect(rt_import_call(&cpu, info, name + 32) && cpu.r[2] == 0x80243007u &&
+           MEM_R32(name + 32) == 17 && MEM_R32(name + 36) == 29, "no USB accessory data written");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceUsbStart") && strstr(log, "sceUsbAccGetAuthStat") &&
+           strstr(log, "sceUsbAccGetInfo") && strstr(log, "0x80243007"), "USB log names the absent accessory");
+    expect(rt_import_call(&cpu, info, 0) && cpu.r[2] == 0x80243002u, "null USB info pointer");
+    expect(rt_import_call(&cpu, info, name | 0x80000000u) && cpu.r[2] == 0x80243002u, "kernel USB info pointer");
+    expect(rt_import_call(&cpu, info, SR_GUEST_RAM_END - 4) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "short USB info span stops");
+    expect(rt_import_call(&cpu, start, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a second bus start is unmeasured");
+    expect(rt_import_call(&cpu, stop, name) && cpu.r[2] == 0, "USB bus stops");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == 2, "bus stopped after sceUsbStop");
+    expect(rt_import_call(&cpu, stop, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a second bus stop is unmeasured");
+    if (!sr_hle_test_is_registered(start) || !sr_hle_test_is_registered(state)) return;
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    for (int reg = 5; reg <= 6; ++reg) {
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = name;
+        cpu.r[reg] = 1;
+        expect(sr_syscall(&cpu, start) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "USB start with arguments stops");
+    }
+    title_hle_write_cstr(name, "USBCamDriver");
+    expect(utility_module_call(&cpu, start, name) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "camera start stops");
+    expect(rt_import_call(&cpu, state, name) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "a camera driver has no bus state");
+    title_hle_write_cstr(name, "USBBusDriver");
+    (void)utility_module_call(&cpu, start, name | 0x80000000u);
+    MEM_W8(SR_GUEST_RAM_END - 1, 'U');
+    (void)utility_module_call(&cpu, start, SR_GUEST_RAM_END - 1);
+    expect(sr_hle_test_unmodelled_stops() == stops + 6 && utility_module_call(&cpu, state, name) == 2,
+           "unmodelled arguments, driver and bad names leave the bus stopped");
+    expect(utility_module_call(&cpu, start, name) == 0, "bus restarts");
+    loadexec_reset_with_threads();
+    expect(utility_module_call(&cpu, state, name) == 2, "LoadExec drops the USB bus");
+}
+
+/* #6328. pspautotests 0db6fab6 net/npauth/ticketparam.expected records one
+ * offline init after COMMON, INET and NP_COMMON. PSPSDK pspvaudio.h defines ALC_OFF. */
+static void test_offline_imports(void) {
+    const uint32_t init = 0x857b47d3u, alc = 0xcbd4ac51u;
+    CpuState cpu;
+    reset_fixture();
+    loadexec_reset_with_threads();
+    rt_capture_begin();
+    for (unsigned missing = 0; missing <= 3; ++missing) {
+        if (missing != 0) expect(utility_module_call(&cpu, 0x1579a159u, 1) == 0, "load COMMON");
+        if (missing != 1) expect(utility_module_call(&cpu, 0x1579a159u, 3) == 0, "load INET");
+        if (missing != 2) expect(utility_module_call(&cpu, NID_SCE_UTILITY_LOAD_MODULE, 0x400) == 0, "load NP");
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        expect(rt_import_call(&cpu, init, 0) && cpu.r[2] == (missing == 3 ? 0 : SCE_KERNEL_ERROR_NOT_IMPLEMENTED) &&
+               sr_hle_test_unmodelled_stops() == stops + (missing != 3), "sceNpInit needs all three modules");
+        if (missing == 3)
+            expect(rt_import_call(&cpu, init, 0) && sr_hle_test_unmodelled_stops() == stops + 1,
+                   "a second sceNpInit stops");
+        loadexec_reset_with_threads();
+    }
+    expect(rt_import_call(&cpu, alc, 0) && cpu.r[2] == 0, "sceVaudioSetAlcMode accepts ALC_OFF");
+    expect(rt_import_call(&cpu, alc, 1) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "ALC processing stops");
+    expect(rt_import_call(&cpu, alc, 2) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED, "unknown ALC mode stops");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "sceNpInit: initialized offline") != NULL, "NP log reports offline initialization");
+    expect(strstr(log, "sceVaudioSetAlcMode: automatic level control is off") != NULL, "ALC log reports off");
+    rt_capture_begin();
+    expect(!rt_import_call(&cpu, 0x98b83b5du, 0), "no invented Pauth result");
+    expect(strstr(rt_capture_end(), "scePauth_98B83B5D") != NULL, "Pauth stops by name");
+}
+
+/* PSPSDK psppower.h and, for WRONG_TYPE, hrydgard/ppsspp 22ceb12c0a sceUtility.cpp. */
+static void test_idle_system_calls(void) {
+    CpuState cpu;
+    const uint32_t dialogs[] = {0xab083ea9u, 0xf9e0008cu, 0x86a03a27u, 0xf3fbc572u, 0xe19c97d6u};
+    expect(rt_import_call(&cpu, 0x78a1a796u, 0) && cpu.r[2] == 0, "suspend is not required");
+    sr_hle_test_power_set_low_battery(1);
+    expect(rt_import_call(&cpu, 0x78a1a796u, 0) && cpu.r[2] == SCE_KERNEL_ERROR_NOT_IMPLEMENTED,
+           "low battery alone cannot establish the suspend threshold");
+    sr_hle_test_power_set_low_battery(0);
+    rt_capture_begin();
+    expect(!rt_import_call(&cpu, 0x7fa406ddu, 0), "no invented power request state");
+    for (unsigned i = 0; i < sizeof dialogs / sizeof dialogs[0]; ++i)
+        expect(rt_import_call(&cpu, dialogs[i], 1) && cpu.r[2] == 0x80110005u,
+               "an unopened screenshot or sign-in dialog returns WRONG_TYPE");
+    const char *log = rt_capture_end();
+    expect(strstr(log, "scePowerIsRequest") != NULL, "power request query stops by name");
+    expect(strstr(log, "sceUtilityScreenshotUpdate: WRONG_TYPE (PPSSPP-derived, not PSP-measured)") &&
+           strstr(log, "sceUtilityNpSigninUpdate: WRONG_TYPE (PPSSPP-derived, not PSP-measured)"),
+           "the dialog log identifies its source");
+}
+
 static void test_utility_usb_module_state(void) {
     const uint32_t load = 0x0d5bc6d2u, unload = 0xf64910f0u;
     CpuState cpu = {0};
@@ -15226,7 +15377,7 @@ static void test_console_profile_identity(void) {
            "a configured identity in the overlay is the MAC address and OpenPSID reported");
 
     expect(profile_call(0x93440b11u, 0u) == 1u && profile_call(0xd7763699u, 0u) == 1u,
-           "the WLAN switch and power state read 1 by default (measured with the switch on)");
+           "a saved identity without a switch keeps WLAN on");
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -15283,17 +15434,21 @@ static void test_console_profile_identity(void) {
     sysreg_restart();
 }
 
+static void wlan_on_profile(void) {
+    static const char on[] =
+        "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
+        "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
+        "\"open_psid_hex\": \"00112233445566778899aabbccddeeff\", \"wlan_switch\": 1}}";
+    expect(sysreg_write_file(SYSREG_SCRATCH_FILE, on, sizeof(on) - 1u), "write the WLAN-on profile");
+    sysreg_restart();
+}
+
 /* sceWlanGetSwitchState (0xd7763699) and sceWlanDevIsPowerOn (0x93440b11), the one handler
  * h_WlanOn: the wlan-state cell of PSP-KERNEL-SEM-001 (#2807). The record (docs/HARDWARE_ORACLE.md,
  * case kernel-semantics: a PSP-3000 on system software 6.61 with ARK-5.1.0, PSPLink 3.2.1, boot 84,
  * game context, one acceptance-eligible launch of the probe built from 0c3cf0da, 2026-10-31) calls
  * sceWlanGetSwitchState and then sceWlanDevIsPowerOn, neither with an argument, and records both
- * results: each answered 1 with the console's WLAN switch on.
- *
- * Here the production path makes the same two calls in the same order through sr_syscall, with no
- * registry overlay present, so the console profile is the default one, whose switch is on. The
- * answer with the switch off is not in the record: the runtime takes it from the profile's
- * "wlan_switch" setting for both calls (test_console_profile_identity), unmeasured. */
+ * results: each answered 1 with the console's WLAN switch on. */
 #define NID_WLAN_GET_SWITCH_STATE 0xd7763699u
 #define NID_WLAN_DEV_IS_POWER_ON  0x93440b11u
 
@@ -15302,7 +15457,7 @@ static void test_wlan_state_with_the_switch_on(void) {
     sr_hle_init();
     sysreg_scratch_clean();
     sysreg_env(SYSREG_SCRATCH_FILE);
-    sysreg_restart();
+    wlan_on_profile();
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     const uint32_t switch_state = sr_syscall(&cpu, NID_WLAN_GET_SWITCH_STATE);
@@ -15549,8 +15704,32 @@ static void test_sysreg_virtual_registry(void) {
     expect(r == SYSREG_E_NOT_FOUND, "a category path without its leading '/' is refused as not found");
     (void)sysreg_open_category(reg, "/CONFIG//SYSTEM", 1u, &r);
     expect(r == SYSREG_E_NOT_FOUND, "a category path with an empty component is refused as not found");
+    /* PSPAutotests tests/misc/reg.expected at e614d1e0. */
+    (void)sysreg_open_category(reg, "", 2u, &r);
+    expect(r == 0x80082716u, "an empty category path returns 0x80082716");
     (void)sysreg_open_category(reg, "/", 1u, &r);
-    expect(r == SYSREG_E_NOT_FOUND, "the bare root path names no category");
+    expect(r == 0x80082716u, "the bare root path names no category");
+    (void)sysreg_open_category(reg, "/", 2u, &r);
+    expect(r == 0x80082716u, "the root path returns 0x80082716 in mode 2");
+    (void)sysreg_open_category(reg, "/DATA/FANT", 2u, &r);
+    expect(r == 0x80082718u && MEM_R32(SYSREG_OUT) == 0u, "mode 2 refuses a missing DATA category");
+    (void)sysreg_open_category(reg, "/DATA/FANT/", 2u, &r);
+    expect(r == 0x80082718u, "one trailing slash leaves the category unchanged");
+    (void)sysreg_open_category(reg, "CONFIG", 2u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "a relative path keeps its error in mode 2");
+    (void)sysreg_open_category(reg, "/DATA/FONT/extra", 2u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "a missing font entry keeps its own error");
+    (void)sysreg_open_category(reg, "/DATA/FANT", 1u, &r);
+    expect(r == SYSREG_E_NOT_FOUND, "mode 1 still finds no such DATA category");
+    uint32_t font = sysreg_open_category(reg, "/DATA/FONT", 2u, &r);
+    expect(r == 0u && font != 0u, "mode 2 opens an existing DATA category");
+    (void)sysreg_open_category(0x12345678u, "/DATA/FONT", 2u, &r);
+    expect(r == 0x80082715u, "a bad registry handle cannot open DATA/FONT");
+    (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, font, 0u, 0u, 0u, 0u);
+    /* Only mode 1 under /CONFIG is measured (PSP-REGISTRY-001). Keep the mode-2 model. */
+    uint32_t added = sysreg_open_category(reg, "/CONFIG/NEW", 2u, &r);
+    expect(r == 0u && added != 0u && sysreg_keys_num(config) == 24u, "mode 2 still creates a CONFIG child");
+    (void)sysreg_call(NID_SCE_REG_CLOSE_CATEGORY, added, 0u, 0u, 0u, 0u);
     memset(long_text, 'A', sizeof(long_text) - 1u);
     long_text[0] = '/';
     long_text[sizeof(long_text) - 1u] = '\0';
@@ -15560,7 +15739,7 @@ static void test_sysreg_virtual_registry(void) {
     MEM_W8((SR_GUEST_RAM_END - 0x1u), 'C');
     expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, reg, (SR_GUEST_RAM_END - 0x2u), 1u, SYSREG_OUT, 0u) == SYSREG_E_ILLEGAL_ADDR,
            "a category name that runs off guest memory is refused with ILLEGAL_ADDR");
-    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, 0x12345678u, SYSREG_NAME, 1u, SYSREG_OUT, 0u) == SYSREG_E_BAD_HANDLE,
+    expect(sysreg_call(NID_SCE_REG_OPEN_CATEGORY, 0x12345678u, SYSREG_NAME, 1u, SYSREG_OUT, 0u) == 0x80082715u,
            "sceRegOpenCategory refuses a bad registry handle");
 
     /* Unknown keys, bad handles and spans on the key calls. */
@@ -16556,6 +16735,7 @@ static void test_net_inet_lifecycle_without_network(int stop_at_socket) {
 }
 
 static int resolver_test_start_inet_stack(void) {
+    wlan_on_profile();
     return net_call(0x1579a159u /* LoadNetModule */, 1u /* COMMON */, 0, 0, 0, 0) == 0u &&
            net_call(0x1579a159u /* LoadNetModule */, 3u /* INET */, 0, 0, 0, 0) == 0u &&
            net_call(0x39af39a6u /* NetInit */, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
@@ -16615,8 +16795,7 @@ static void test_net_resolver_lifecycle_without_network(int stop_at_socket) {
                net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                sr_hle_test_unmodelled_stops() == stops + 3u,
            "Resolver lifecycle: the unmeasured WLAN-off cell stops by name");
-    sysreg_scratch_clean();
-    sysreg_restart();
+    wlan_on_profile();
 
     const int resolver_ready = net_call(NID_RESOLVER_INIT, 0, 0, 0, 0, 0) == 0u;
     expect(resolver_ready && sr_hle_test_net_inited() && sr_hle_test_net_pool_uid() == pool,
@@ -17543,6 +17722,7 @@ static void test_net_core_without_network(void) {
     sr_hle_init();
     hle_net_reset();
     sr_hle_test_net_note_reset();
+    wlan_on_profile();
     /* Section 7: each PPSSPP-derived sceNetInit cell logs its label the first time it answers. */
     static char net_log[4096];
     FILE *net_capture = NULL;
@@ -17630,8 +17810,7 @@ static void test_net_core_without_network(void) {
            "sceNetInit with a pool size near 4 GB: NO_MEMORY, nothing initialized");
     free_block(keep);
 
-    /* The recordings were made with the WLAN switch on. With the profile's switch off sceNetInit
-     * still returns 0: the chosen behaviour for an UNMEASURED case (PPSSPP does not consult it). */
+    /* PSP-HLE-ADHOCCTL-SWITCH-001 used priorities 42. These priorities remain unmeasured with WLAN off. */
     static const char switch_off[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, "
         "\"categories\": [], \"keys\": [], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
@@ -17641,6 +17820,18 @@ static void test_net_core_without_network(void) {
            "the switch-off overlay is written");
     sysreg_restart();
     expect(profile_call(0xd7763699u, 0u) == 0u, "the profile's WLAN switch reads off");
+    /* Vary each argument of adhocsw-init alone. Only the recorded call needs no note. */
+    for (int vary = -1; vary < 5; vary++) {
+        uint32_t args[] = {POOL, 42, 0x1000u, 42, 0x1000u};
+        if (vary >= 0) args[vary]++;
+        sr_hle_test_net_note_reset();
+        rt_capture_begin();
+        const uint32_t rc = net_call(NID_NET_INIT, args[0], args[1], args[2], args[3], args[4]);
+        const char *note = strstr(rt_capture_end(), "returns 0 with the WLAN switch off");
+        expect(rc == 0u && (note != NULL) == (vary >= 0), "WLAN-off NetInit labels only unmeasured arguments");
+        expect(net_call(NID_NET_TERM, 0, 0, 0, 0, 0) == 0u, "end Net between WLAN-off calls");
+    }
+    sr_hle_test_net_note_reset();
     net_capturing = hle_data_stderr_capture_begin(&net_capture, &net_saved_fd);
     expect(net_call(NID_NET_INIT, POOL, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u && sr_hle_test_net_inited(),
            "sceNetInit with the WLAN switch off returns 0 (UNMEASURED; the switch-on result is kept)");
@@ -18354,6 +18545,7 @@ static int adh_startup(void) {
 
 static void test_adhocctl_lone_console(void) {
     const uint32_t loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_main_fn);
     expect(s_adh_done, "adhocctl: the lone-console fixture ran to its end");
     adh_fixture_end(loaded_end);
@@ -18395,9 +18587,19 @@ static void adh_loadexec_new_fn(CpuState *cpu) {
  * each get event 0 with 0x80410B03 at once, with the state 0 before, in and after the handler. */
 static void adh_switch_off_fn(CpuState *cpu) {
     uint32_t state;
-    expect(profile_call(0xd7763699u, 0u) == 0u, "adhocctl, switch off: sceWlanGetSwitchState reads 0");
-    expect(adh_startup() && adh_get_state(&state) == 0u && state == 0u,
-           "adhocctl, switch off: sceNetInit, Init, AddHandler and GetState answer 0, state 0");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 0u && profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 0u,
+           "adhocctl, switch off: switch and power read 0");
+    expect(adh(0x1579a159u, 1, 0, 0) == 0u && adh(0x1579a159u, 2, 0, 0) == 0u,
+           "adhocsw-load: load COMMON and ADHOC");
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 42, 0x1000u, 42, 0x1000u) == 0u &&
+               adh(ADH_NID_CONNECT, adh_name(0, ""), 0, 0) == 0x80410b08u,
+           "adhocsw-init: Net starts and empty Connect before Init fails");
+    expect(adh(0xe1d621d7u, 0, 0, 0) == 0u && !sr_hle_net_online_session(),
+           "adhocsw-init: AdhocInit succeeds without opening a session");
+    MEM_W32(ADH_ID, 0u);
+    title_hle_write_cstr(ADH_ID + 4u, "NKOR00000");
+    expect(adh_init(0x2000u, 0x20u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0, 0) == 0u &&
+               adh_get_state(&state) == 0u && state == 0u, "adhocsw-handler: Init and AddHandler leave state 0");
     const uint32_t thread = sr_hle_test_adhocctl_thread();
     const uint32_t stops = sr_hle_test_unmodelled_stops();
     const struct { const char *what; uint32_t nid, name; } calls[] = {
@@ -18426,14 +18628,19 @@ static void adh_switch_off_fn(CpuState *cpu) {
         if (calls[i].nid == ADH_NID_SCAN) {
             adh_expect_size("adhocctl, switch off: GetScanInfo", ADH_NID_SCAN_INFO, 0u, 0u);
         } else {
+            /* The event is PPSSPP-derived, not PSP-measured. */
             expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh_state() == 0u,
                    "adhocctl, switch off: Disconnect returns 0, state 0");
             adh_delay_until(cpu, sched_vtime_us() + ADH_DISCONNECT_US + ADH_SLACK_US);
+            expect(s_adh_events == n + 2u && ADH_AT(n + 1u).event == 2 && ADH_AT(n + 1u).error == 0u &&
+                       adh_state() == 0u, "adhocctl, switch off: event 2 follows Disconnect");
         }
     }
-    expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
-               adh(ADH_NID_NET_TERM, 0u, 0u, 0u) == 0u,
-           "adhocctl, switch off: no call stopped the run, and Term and sceNetTerm answer 0");
+    expect(sr_hle_test_unmodelled_stops() == stops && adh(ADH_NID_DEL_HANDLER, 0, 0, 0) == 0u &&
+               adh(ADH_NID_TERM, 0, 0, 0) == 0u, "adhocsw-term: remove the handler and end control");
+    expect(adh(0xa62c6f57u, 0, 0, 0) == 0u, "adhocsw-term: AdhocTerm succeeds offline");
+    expect(adh(ADH_NID_NET_TERM, 0, 0, 0) == 0u && adh(0x64d50c56u, 2, 0, 0) == 0u &&
+               adh(0x64d50c56u, 1, 0, 0) == 0u, "adhocsw-term: end Net and unload ADHOC and COMMON");
     s_adh_done = 4;
 }
 
@@ -18463,9 +18670,34 @@ static uint32_t adh_switch_off_begin(void) {
     return loaded_end;
 }
 
+/* Only the startup with both modules and Net is recorded. Missing prerequisites
+ * and a second Init keep the offline refusal. Neither switch position opens sockets. */
+static void adh_offline_init(void) {
+    const uint32_t load = 0x1579a159u, unload = 0x64d50c56u, init = 0xe1d621d7u, term = 0xa62c6f57u;
+    const uint32_t refused = 0x80010086u;
+    expect(adh(load, 1, 0, 0) == 0u && adh(load, 2, 0, 0) == 0u &&
+               adh(init, 0, 0, 0) == refused, "offline AdhocInit needs Net");
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 42, 0x1000u, 42, 0x1000u) == 0u,
+           "adhocsw-init: start Net with WLAN on");
+    for (uint32_t module = 1; module <= 2; module++) {
+        expect(adh(unload, module, 0, 0) == 0u && adh(init, 0, 0, 0) == refused &&
+                   adh(load, module, 0, 0) == 0u, "offline AdhocInit needs both modules");
+    }
+    expect(adh(ADH_NID_CONNECT, adh_name(0, ""), 0, 0) == 0x80410b08u &&
+               adh(init, 0, 0, 0) == 0u, "adhocsw-init: empty Connect before Init and AdhocInit with WLAN on");
+    expect(adh(init, 0, 0, 0) == refused && adh(0x6f92741bu, 0, 0, 0) == refused,
+           "offline AdhocInit still refuses a second Init and PDP creation");
+    expect(adh(term, 0, 0, 0) == 0u && adh(term, 0, 0, 0) == refused &&
+               adh(ADH_NID_NET_TERM, 0, 0, 0) == 0u && adh(unload, 2, 0, 0) == 0u &&
+               adh(unload, 1, 0, 0) == 0u, "offline AdhocTerm ends the library once");
+}
+
 static void test_adhocctl_switch_off(void) {
     extern void sr_hle_test_set_adhoc_transport(NkAdhocTransport *t);
-    uint32_t loaded_end = adh_switch_off_begin();
+    uint32_t loaded_end = adh_fixture_begin();
+    adh_offline_init();
+    adh_fixture_end(loaded_end);
+    loaded_end = adh_switch_off_begin();
     adh_run(ADH_MAIN_ENTRY, adh_switch_off_fn);
     expect(s_adh_done == 4, "adhocctl, switch off: the fixture ran to its end");
     adh_fixture_end(loaded_end);   /* takes the overlay away again */
@@ -18566,6 +18798,7 @@ static void adh_teardown_fn(CpuState *cpu) {
 
 static void test_adhocctl_teardown(void) {
     uint32_t loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_loadexec_old_fn);
     expect(s_adh_done == 1 && tcb_by_uid(s_adh_loadexec_thread) != NULL,
            "adhocctl LoadExec: the old program stops with the library's thread alive");
@@ -18581,6 +18814,7 @@ static void test_adhocctl_teardown(void) {
     adh_fixture_end(loaded_end);
 
     loaded_end = adh_fixture_begin();
+    wlan_on_profile();
     adh_run(ADH_MAIN_ENTRY, adh_teardown_fn);
     expect(s_adh_done == 1, "adhocctl teardown: the fixture ran to its end");
     adh_fixture_end(loaded_end);
@@ -18648,7 +18882,8 @@ static void test_adhocctl_nickname_from_profile(void) {
     static const char overlay[] =
         "{\"schema\": \"nakagawa.psp-system-registry-overlay\", \"schema_version\": 1, \"categories\": [],"
         " \"keys\": [{\"category\": \"/CONFIG/SYSTEM\", \"name\": \"owner_name\", \"type\": \"str\","
-        " \"value_hex\": \"4e4b5445535400\"}]}";
+        " \"value_hex\": \"4e4b5445535400\"}], \"console\": {\"wlan_mac_hex\": \"00a1b2c3d4e5\", "
+        "\"open_psid_hex\": \"00112233445566778899aabbccddeeff\", \"wlan_switch\": 1}}";
     const uint32_t loaded_end = adh_fixture_begin();
     expect(sysreg_write_file(SYSREG_SCRATCH_FILE, overlay, sizeof(overlay) - 1u),
            "adhocctl nickname: the owner_name overlay is written");
@@ -18691,6 +18926,7 @@ static int run_adhocctl_handler_fault_child(void) {
     char log[MAX_PATH];
     if (!adh_fault_log(log, sizeof(log), getenv("SR_FLIGHT_OUTPUT")) || !freopen(log, "w", stderr)) return 96;
     (void)adh_fixture_begin();
+    wlan_on_profile();
     sr_flight_test_reset(SR_FLIGHT_CLASS_FATAL, 8u);   /* SR_FLIGHT_OUTPUT is the parent's */
     adh_run(ADH_MAIN_ENTRY, adh_fault_fn);
     return s_adh_done ? s_adh_done : 98;
@@ -18756,6 +18992,8 @@ static void test_adhoc_online_play_init_contract(void) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_net_reset();
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u && profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 1u,
+           "Online play defaults to WLAN on");
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x20000u; /* sceNetInit */
@@ -18831,9 +19069,13 @@ static void test_adhoc_offline_refusal_stays_closed(void) {
         {0x8db83fdcu, "sceNetAdhocctlGetPeerInfo"},
     };
     const uint32_t loaded_end = adh_fixture_begin();
-    hle_test_setenv("SR_ADHOC_ENABLED", NULL);
-    hle_test_setenv("SR_ADHOC_SERVER", "socom.cc");
     hle_net_reset();
+    hle_test_setenv("SR_ADHOC_ENABLED", "1");
+    hle_test_setenv("SR_ADHOC_SERVER", "");
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "the WLAN switch is on without a server");
+    nk_offline_force_for_test(true);
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u, "Go offline leaves the switch where it is");
+    nk_offline_force_for_test(false);
     for (int pass = 0; pass < 5; pass++) {
         const char *en_vals[5] = {NULL, "0", "off", "false", "00"};
         hle_test_setenv("SR_ADHOC_ENABLED", en_vals[pass]);
@@ -21609,6 +21851,8 @@ static void lp_run(const char *enabled, const char *server, const char *host, in
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_LOCAL_PLAY_HOST", host);
     hle_net_reset();
+    expect(profile_call(NID_WLAN_GET_SWITCH_STATE, 0u) == 1u &&
+               profile_call(NID_WLAN_DEV_IS_POWER_ON, 0u) == 1u, "the WLAN switch is on with and without Local play");
     s_lp_wait_connected = wait;
     adh_run(ADH_P2_MAIN, lp_main_fn);
     hle_net_reset();
@@ -26431,9 +26675,8 @@ static int osk_guest_out_is(int field, const uint16_t *units, int count) {
     return MEM_R16(out + (uint32_t)count * 2u) == 0;
 }
 
-/* One frame of a polling title: GetStatus, then the frame's vblank. A dialog's start-up and
- * shutdown complete on the vblank after they begin (#1386), never on a GetStatus call, so a
- * title that polls once per frame sees every state. */
+/* One frame of a polling title: GetStatus, then the frame's vblank. Startup and
+ * shutdown advance on vblanks, never on GetStatus calls. */
 static void utility_end_frame(void) {
     sr_display_advance_vcount(1u);
 }
@@ -27172,10 +27415,20 @@ static uint32_t utility_status(CpuState *cpu, uint32_t nid) {
     utility_end_frame();
     return status;
 }
+/* Poll at the start and advance to the frame of the next transition (#3387). */
+static uint32_t utility_transition(CpuState *cpu, uint32_t nid) {
+    uint32_t status = utility_status(cpu, nid);
+    if (nid == NID_GAMEDATA_DIALOG_STATUS) {
+        if (status == 1) sr_display_advance_vcount(46);
+        if (status == 4) sr_display_advance_vcount(2);
+    }
+    return status;
+}
+
 static int utility_poll_to_finished(CpuState *cpu, uint32_t update, uint32_t status);
 
-/* A zeroed parameter block whose common result field (+0x1c) holds a sentinel: an InitStart
- * that takes the block writes 0 there, so a refused one is visible by the sentinel staying. */
+/* A zeroed block with a sentinel in common.result. A refused InitStart leaves it alone.
+ * Gamedata also leaves it alone on success until FINISHED. */
 static void utility_param_block(uint32_t addr, uint32_t size) {
     for (uint32_t off = 0; off < size; off += 4u) MEM_W32(addr + off, 0u);
     MEM_W32(addr, size);
@@ -27390,9 +27643,10 @@ static void test_utility_dialog_single_slot(void) {
                  "and ShutdownStart during INIT and RUNNING returns INVALID_STATUS",
                  dialogs[i].name);
         expect(utility_call(&cpu, init, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u &&
+                   MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) ==
+                       (init == NID_GAMEDATA_DIALOG_INIT ? UTILITY_RESULT_UNTOUCHED : 0u) &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, NID_SAVEDATA_DIALOG_STATUS) == 0x80110005u &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
@@ -27414,7 +27668,7 @@ static void test_utility_dialog_single_slot(void) {
         expect(MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 1u,
                "sceUtilityNetconf with no network finishes CANCEL, not 0 (connected)");
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
     }
@@ -27739,10 +27993,10 @@ static void utility_savedata_block(void) {
 }
 
 /* Poll a started dialog the way a game does, GetStatus and then Update while RUNNING, until it
- * reports FINISHED. Eight frames bound the test, not the dialog. */
+ * reports FINISHED. The install skips the remaining start-up frames. */
 static int utility_poll_to_finished(CpuState *cpu, uint32_t update, uint32_t status) {
     for (int frame = 0; frame < 8; frame++) {
-        const uint32_t st = utility_status(cpu, status);
+        const uint32_t st = utility_transition(cpu, status);
         if (st == 3u) return 1;
         if (st == 2u) (void)utility_call(cpu, update, 0u);
         else if (st != 1u) return 0;
@@ -27889,7 +28143,7 @@ static void test_utility_dialog_refused_cancel(void) {
                  "and still moves on to RUNNING", dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].init, block) == 0u &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
         if (works) (void)utility_call(&cpu, dialogs[i].update, 0u); /* its work has started */
@@ -27914,7 +28168,7 @@ static void test_utility_dialog_refused_cancel(void) {
                  "to NONE after ShutdownStart", dialogs[i].name);
         expect(utility_poll_to_finished(&cpu, dialogs[i].update, dialogs[i].status) &&
                    utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         /* Nothing may write into the block once the dialog is back at NONE. */
@@ -28520,7 +28774,7 @@ static void test_utility_dialog_status_sequence(void) {
                  "still reports INIT, then RUNNING", dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].init, block) == 0u &&
                    utility_call(&cpu, dialogs[i].update, 0u) == 0x80110001u &&
-                   utility_status(&cpu, dialogs[i].status) == 1u &&
+                   utility_transition(&cpu, dialogs[i].status) == 1u &&
                    utility_status(&cpu, dialogs[i].status) == 2u,
                what);
         sr_hle_test_osk_slot_reset();
@@ -28542,7 +28796,7 @@ static void test_utility_dialog_status_sequence(void) {
         snprintf(what, sizeof(what), "%s: ShutdownStart at FINISHED, then SHUTDOWN and NONE",
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0u &&
-                   utility_status(&cpu, dialogs[i].status) == 4u &&
+                   utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         sr_hle_test_osk_slot_reset();
@@ -28664,8 +28918,8 @@ static void test_utility_dialog_frame_driven_status(void) {
                    utility_call(&cpu, dialogs[i].status, 0u) == 1u &&
                    utility_call(&cpu, dialogs[i].status, 0u) == 1u,
                what);
-        utility_end_frame();
-        snprintf(what, sizeof(what), "%s: after a vblank with no poll the dialog is RUNNING",
+        sr_display_advance_vcount(dialogs[i].init == NID_GAMEDATA_DIALOG_INIT ? 47u : 1u);
+        snprintf(what, sizeof(what), "%s: after startup with no poll the dialog is RUNNING",
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].status, 0u) == 2u, what);
         sr_hle_test_osk_slot_reset();
@@ -30448,7 +30702,7 @@ static void test_played_recording_dialogs_and_date(void) {
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u,
            "played recording: the next program starts a gamedata install");
-    for (int frame = 0; frame < 4 && utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
+    for (int frame = 0; frame < 4 && utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) != 2u; frame++) { }
     (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
     expect(sr_dialog_ui_active(), "played recording: the gamedata notice opens in the window");
     sr_hle_test_exit_request_reset();
@@ -34260,7 +34514,7 @@ static void test_utility_dialog_wrong_states_unmeasured_types(void) {
                  dialogs[i].name);
         expect(utility_call(&cpu, dialogs[i].shutdown, 0u) == 0x80110001u, what);
         snprintf(what, sizeof(what), "%s reports SHUTDOWN, then NONE", dialogs[i].name);
-        expect(utility_status(&cpu, dialogs[i].status) == 4u &&
+        expect(utility_transition(&cpu, dialogs[i].status) == 4u &&
                    utility_status(&cpu, dialogs[i].status) == 0u,
                what);
         snprintf(what, sizeof(what), "%s Update at NONE is INVALID_STATUS", dialogs[i].name);
@@ -35551,10 +35805,7 @@ static void test_audio_regular_contract_safety(void) {
  *   tests/audio/sceaudio/reserve.expected at ea71108f00933712c4662276261b39cd42249b1e (reference
  *   output recorded on a PSP; corroborative here) gives 7 for channels -9, -7, -2, -1 and
  *   0x80000000 with every channel free, and 0x80260005 once all eight are reserved.
- * - Partly occupied (the second block): the downward search order is
- *   PPSSPP-derived, not PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- *   Core/HLE/sceAudio.cpp, GetFreeChannel runs from PSP_AUDIO_CHANNEL_MAX - 1 down); reserve.expected
- *   records no such cell.
+ * - Partly occupied: PSP-HLE-AUDIO-CALLS-001 (captured) for -1, inferred for other negatives.
  * A game that reserves one channel with -1 and another by number then gets both. */
 static void test_audio_reserve_auto_channel_order(void) {
     CpuState cpu;
@@ -35578,7 +35829,7 @@ static void test_audio_reserve_auto_channel_order(void) {
            "recorded: AudioChReserve(-1) with all eight reserved returns 0x80260005");
     for (uint32_t ch = 0u; ch < 8u; ch++)
         (void)audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, ch, 0u, 0u);
-    /* PPSSPP-derived tier: the search order once some channels are held. */
+    /* audio-calls (captured) confirms -1 with some channels held. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0xffffffffu, 1024u, 0u) == 7u,
            "AudioChReserve(-1) with every channel free takes channel 7, the highest");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
@@ -35693,6 +35944,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
     expect(s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
            "contend: a second Output2 output is refused as busy and plays nothing");
     expect(s_contend_got[1] == 0x80268002u, "contend: Output2 is not released under a waiting thread");
+    expect(s_contend_got[2] == 0x80268002u, "#6289: SRC sees the Output2 waiter too");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "contend: Output2 releases after the wait");
 
@@ -35705,6 +35957,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
                    s_contend_got[0] == AUDIO_CONTEND_BUSY && s_audio_push_calls == 1u,
                "contend: a second SRC output is refused as busy and plays nothing");
         expect(s_contend_got[2] == 0x80268002u, "contend: SRC is not released under a waiting thread");
+        expect(s_contend_got[1] == 0x80268002u, "#6289: Output2 sees the SRC waiter too");
         /* The NULL output (#5800) waits as the channel's one thread too, and gives it back.
          * MUTANT: do not record it in audio_block_until_played -- the second one waits as well.
          * MUTANT: leave the record behind -- the output after it is refused as busy. */
@@ -35724,7 +35977,7 @@ static void test_audio_second_thread_on_one_output_is_refused(void) {
 
 /* A thread terminated while it waits in an output gives the channel back (#5649): its call never
  * returns, so without that the channel would answer busy for the rest of the run. Real threads on
- * the real scheduler. What a PSP does here is unmeasured.
+ * the real scheduler. The PSP keeps release busy (audio-calls, captured, #6289).
  *
  * MUTANT: drop the hle_audio_release_thread call in sr_hle_release_thread_resources -- the output
  *   after the termination is refused as busy.
@@ -36487,6 +36740,8 @@ static void test_audio_src_release_refuses_while_queued(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 2u) == 0u &&
                audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x7fffu, AUDIO_CONTEND_BUF, 0u) == 64u,
            "SRC plays 64 samples");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+           "#6289: Output2 cannot release queued SRC");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u &&
                audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 64u, 0u, 0u) == 0x80268002u,
            "SRC release with sound queued returns busy and keeps the slot");
@@ -36767,9 +37022,8 @@ static void test_audio_output2_calls_on_an_src_reservation(void) {
     reset_fixture();
 }
 
-/* The Output2/SRC blocking outputs accept volumes up to 0xFFFFF (PPSSPP-derived, unmeasured
- * on a PSP: hrydgard/ppsspp caa91b54b535 Core/HLE/sceAudio.cpp, "0xFFFFF, not 0xFFFF"), not
- * just up to the 0x8000 unity gain. A game that plays its
+/* PSP-HLE-AUDIO-CALLS-001 (captured) confirms Output2 and SRC accept
+ * volumes up to 0xFFFFF. A game that plays its
  * sound at 0xFFFF must get its block mixed, not 0x8026000B: a sound thread that ignores the
  * error never blocks and starves every lower-priority thread. Above the bound the call still
  * refuses and submits nothing; -1 is refused too, because the volume is compared unsigned.
@@ -37143,19 +37397,24 @@ static void test_audio_src_matches_the_measured_contract(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
            "and releases, leaving nothing reserved");
 
-    /* Releasing through the other API is unmeasured: it is refused, and the reservation stays. */
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+    /* PSP-HLE-AUDIO-CALLS-001 (captured), PSPAutotests sceaudio/reserve.expected
+     * (49ed32cd). Check both directions, including the SRC converter. */
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 22050u, 2u) == 0u,
            "SRC reserves for the cross-API check");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
-           "an Output2 release does not free an SRC reservation");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
-           "the SRC reservation survived and now releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, SRC_BUF, 0u) == 1024u &&
+               s_audio_push_frames == 2048, "Output2 uses the SRC rate");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
+           "Output2 releases SRC");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "SRC is free after Output2 released it");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 512u, 0u, 0u) == 0u,
            "Output2 reserves for the other direction");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
-           "an SRC release does not free an Output2 reservation");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u,
-           "the Output2 reservation survived and now releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x8000u, SRC_BUF, 0u) == 512u &&
+               s_audio_push_frames == 512, "SRC plays Output2 at 44100 Hz");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u,
+           "SRC releases Output2");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "Output2 is free after SRC released it");
 
     /* A 48000 Hz reservation is accepted and converted to the 44100 Hz mixer rate while the
      * guest-visible return stays in source frames. */
@@ -37832,6 +38091,7 @@ static void test_audio_host_hold_is_per_channel(void) {
         const uint32_t ch = i & 1u;
         (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, ch, 0x80008000u, AUDIO_SIM_BUF);
         const uint32_t rest = audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, ch, 0u, 0u);
+        if (i < 2u) expect(rest == (ch ? 256u : 192u), "only the output that starts the mixer loses 64 frames");
         if (rest > max_rest[ch]) max_rest[ch] = rest;
     }
     expect(s_audio_sim_pulls >= 400u, "the device pulled throughout the two-channel run");
@@ -37916,6 +38176,165 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
  * MUTANT: AUDIO_TAKEN_FRAMES is 0, or Output2 gets it too -- a first rest and a second wait differ. */
 static uint64_t s_one_block_us;
 static void audio_one_block_wait(uint32_t us) { s_vtime_us += us; s_one_block_us += us; }
+
+/* #6289, PSP-3000 audio-calls (boot 488, captured) and PSPAutotests 49ed32cd,
+ * tests/audio/blocking/{channels,contend,vaudio}.expected and sceaudio/output.expected. */
+static void test_audio_calls_6289(void) {
+    CpuState cpu;
+    AudioSimRun r;
+    const uint32_t vol = 0x8000u, buf = AUDIO_SIM_BUF;
+    audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 64, -1, 0u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 63u, 0u) == 0x80260003u,
+           "a taken channel wins over a bad length");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 1u) == 0x80260003u,
+           "a taken channel wins over a bad format");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x100000u, buf, 0u) == 0x8026000bu,
+           "Output2 checks volume before reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING, 0x100000u, buf, 0u) == 0x8026000bu,
+           "SRC checks volume before reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 64000u, 2u) == 0x80000104u,
+           "SRC checks length before rate");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 44100u, 4u) == 0x80000003u,
+           "SRC checks channels before length");
+    expect(audio_dispatch(&cpu, 0x8c1009b2u, 0u, vol, 0u) == 4096u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 4096u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+           "a non-blocking NULL block counts only for RestLen");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 0u,
+           "release clears the NULL count");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0u, "Output2 reserves");
+    /* Preserve the existing isolation for cases outside blocking/vaudio.expected.
+     * No PSP evidence for Vaudio output on Output2 or a reserve refused by SRC. */
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_OUTPUT_BLOCKING, vol, buf, 0u) == 0x80260008u,
+           "Vaudio cannot play on Output2");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 16u, 0u, 0u) == 0x80000104u,
+           "Output2 checks length before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 16u, 44100u, 2u) == 0x80000104u,
+           "SRC checks length before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 44100u, 4u) == 0x80000003u,
+           "SRC checks channels before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 64u, 64000u, 2u) == 0x8026000au,
+           "SRC checks rate before busy");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 64000u, 2u) == 0x8026000au,
+           "a bad rate does not claim Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 16u, 44100u, 2u) == 0x80000104u,
+           "a bad length does not claim Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80268002u,
+           "Output2 blocks Vaudio");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0u, "Output2 releases");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80000021u,
+           "Vaudio remembers the refused reservation");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_OUTPUT_BLOCKING, vol, buf, 0u) == 0x80260008u,
+           "the refused reservation cannot play");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0x80260008u,
+           "the refused reservation has no channel to release");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 44100u, 2u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0x80268002u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 1024u, 44100u, 2u) == 0u,
+           "only an Output2 refusal leaves Vaudio claimed here");
+    expect(audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u, "Vaudio releases");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RELEASE, 0u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_VAUDIO_CH_RESERVE, 256u, 48000u, 2u) == 0u,
+           "Vaudio releases idle Output2 (sceaudio/reserve.expected)");
+    audio_sim_end();
+
+    /* PSP-HLE-AUDIO-CALLS-001 covers replacement. Host refusal is a local fallback. */
+#if NK_HAS_SPAWN
+    for (int refused = 0; refused <= 1; refused++) {
+        audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 64, -1, 0u, &r);
+        s_det_clock = 1;
+        uint32_t pixels[16 * 16] = {0};
+        expect(sr_videorec_test_start(HLE_BUILD_ROOT "/hle_oneshot", "raw"), "start the one-shot recording");
+        sr_videorec_frame(pixels, 16, 16, 64, SR_CAP_ORDER_BGRX);
+        sr_videorec_vblank(1, s_vtime_us);
+        memset(SR_HOST(buf), 1, 4096 * 4);
+        expect(audio_oneshot(7, 4096, 0, vol, vol, buf) == 7, "record the first sound");
+        memset(SR_HOST(buf), 2, 64 * 4);
+        s_audio_refuse_clear = refused;
+        expect(audio_oneshot(7, 64, 0, vol, vol, buf) == 7, "record the second sound");
+        s_audio_refuse_clear = 0;
+        expect(s_audio_sim_q[7] == (refused ? 4160 : 64), "host queues the second sound if clearing fails");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 7, 0, 0) ==
+                   (refused ? 4096u : 64u), "guest counts the first sound if clearing fails");
+        for (unsigned v = 2; v <= 7; v++) sr_videorec_vblank(v, s_vtime_us + (v - 1) * 16683u);
+        expect(sr_videorec_finish() == 1, "finish the one-shot recording");
+        FILE *wav = fopen(HLE_BUILD_ROOT "/hle_oneshot/audio.wav", "rb");
+        int ok = wav && !fseek(wav, 44, SEEK_SET);
+        const int start = refused ? 4096 : 0;
+        for (int i = 0; ok && i < 4160 * 4; i++)
+            ok = fgetc(wav) == (i < start * 4 ? 1 : i < (start + 64) * 4 ? 2 : 0);
+        if (wav) fclose(wav);
+        expect(ok, refused ? "WAV appends the second sound" : "WAV replaces the first sound");
+        sr_videorec_test_reset();
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+#endif
+    for (int model = 0; model <= 1; model++) {
+        audio_sim_begin(AUDIO_SIM_REGULAR, 4096u, 64, -1, 0u, &r);
+        s_det_clock = model;
+        expect(audio_oneshot(7u, 4096u, 0u, vol, vol, buf) == 7u, "one-shot starts on 7");
+        const uint32_t free_ch = audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 64u, 0u);
+        expect(free_ch == 6u, "automatic reserve skips a one-shot");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, free_ch, 0u, 0u) == 0u, "release automatic channel");
+        expect(audio_oneshot(7u, 64u, 0u, vol, vol, buf + 0x08000000u) == 0x80000103u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 7u, 0u, 0u) == 4032u,
+               "a refused replacement leaves the sound alone");
+        expect(audio_oneshot(7u, 64u, 0u, vol, vol, buf) == 7u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 7u, 0u, 0u) == 64u,
+               "the new one-shot replaces the rest of the old one");
+        expect(s_audio_sim_q[7] == 64, "the host keeps only the replacement");
+        expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 7u, 64u, 0u) == 7u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u &&
+                   audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 64u, 0u) == 6u,
+               "automatic reserve skips the released sound through its last 64 frames");
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+
+    audio_sim_begin(AUDIO_SIM_REGULAR, 2048u, 64, -1, 0u, &r);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 7u, 2048u, 0u) == 7u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 7u, vol, buf) == 2048u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 7u, 0u, 0u) == 0u,
+           "release while playing");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 2048u, 0u) == 6u,
+           "automatic reserve skips a released regular block");
+    audio_sim_advance(50000u);
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, -1u, 2048u, 0u) == 7u,
+           "automatic reserve takes the drained channel again");
+    audio_sim_end();
+
+    const uint32_t drains[] = {NID_SCE_AUDIO_OUTPUT_BLOCKING, 0x13f592bcu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING};
+    for (unsigned i = 0; i < 3u; i++) {
+        audio_sim_begin(i == 2 ? AUDIO_SIM_OUTPUT2 : AUDIO_SIM_REGULAR, 4096u, 0, -1, 0u, &r);
+        s_det_clock = 1;
+        sr_hle_test_audio_wait_hook(audio_one_block_wait);
+        audio_sim_outputs(1u, &r);
+        if (i == 2)
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RELEASE, 0u, 0u, 0u) == 0x80268002u,
+                   "SRC cannot release queued Output2");
+        const uint32_t got = audio_dispatch(&cpu, drains[i], i == 2 ? vol : 0u, i == 2 ? 0u : vol, 0u);
+        expect(got == (i == 2 ? 0u : 4096u) && s_audio_push_calls == 1u, "NULL adds no sound");
+        const uint64_t waited = sr_hle_test_audio_wait_total_us();
+        expect(waited >= 91000u && waited < 94000u && audio_sim_rest() == 0u,
+               i == 2 ? "Output2 drains" : i ? "panned output drains" : "regular output drains");
+        if (i != 2) {
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 4096u,
+                   "RestLen keeps one block after a drain");
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 0u,
+                   "RestLength sees silence after a drain");
+            expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SET_DATA_LEN, 0u, 2048u, 0u) == 0u &&
+                       audio_dispatch(&cpu, 0x8c1009b2u, 0u, vol, buf) == 2048u &&
+                       audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 2048u,
+                   "real output clears the drain count");
+        }
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+}
 
 static void test_audio_output_returns_with_one_block_left(void) {
     static const struct { AudioSimApi api; uint32_t frames, first; } cases[] = {
@@ -73555,6 +73974,51 @@ static int tk_at3_call(uint32_t id, uint32_t pos, uint32_t offset, uint32_t coun
     }
     return 1;
 }
+/* #6158, PSP-AT3-006, t-lower and t-raise. Compare each request through frame 9
+ * with a run that keeps the old count. The count itself changes at once. */
+static void test_at3_loop_requests_6158(void) {
+    tks_reset();
+    TksTrack t = tks_build(1u, 2u, 1024u, 0u, 4096, 8191);
+    t.size = t.data + 14u * t.align;
+    t.samples = 12000u;
+    MEM_W32(TK_FILE + 4u, t.size - 8u);
+    MEM_W32(TK_FILE + 60u, t.samples);
+    MEM_W32(TK_FILE + t.data - 4u, 14u * t.align);
+    for (int before = 0; before <= 1; before++) {
+        uint32_t requests[4][3];
+        for (int change = 0; change <= 1; change++) {
+            const uint32_t id = tk_open(t.data + 8u * t.align);
+            uint32_t pos = 0u, heard = 0u;
+            int loops = before;
+            expect(id < 8u && tks_reference(&t, 0u) &&
+                       tk_call(TK_SECOND_SET, id, TK_FILE + t.data + 10u * t.align, 3u * t.align, 0u) == 0u &&
+                       tk_call(TK_SET_LOOP, id, before, 0u, 0u) == 0u &&
+                       tks_play(id, &t, &pos, &loops, 5u, &heard), "#6158: play five frames");
+            if (change) {
+                loops = 1 - before;
+                expect(tk_call(TK_SET_LOOP, id, loops, 0u, 0u) == 0u &&
+                           tk_word(0xfaa4f89bu /* GetLoopStatus */, id) == (uint32_t)loops,
+                       "#6158: the new loop count is visible");
+            }
+            int same = 1;
+            for (unsigned i = 0; i < 4u; i++) {
+                expect(tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u,
+                       "#6158: read the next request");
+                for (unsigned k = 0; k < 3u; k++) {
+                    if (!change) requests[i][k] = MEM_R32(TK_OUT + k * 4u);
+                    else if (requests[i][k] != MEM_R32(TK_OUT + k * 4u)) same = 0;
+                }
+                expect(tks_play(id, &t, &pos, &loops, 1u, &heard), "#6158: play through the loop end");
+            }
+            expect(same, before ? "#6158: lowering keeps the loop requests" : "#6158: raising keeps the trailer requests");
+            expect(tks_play(id, &t, &pos, &loops, 14u, &heard) && pos == t.samples &&
+                       heard == t.samples + (change ? 1 - before : before) * (9u * 1024u - 69u - 4096u),
+                   "#6158: play the new number of loops and the trailer");
+            tk_close(id);
+        }
+    }
+}
+
 /* Maintainer report, boot 462. Applying the same frame rule to a ring is inferred. */
 static void test_at3_refusals(void) {
     tks_reset();
@@ -74530,6 +74994,32 @@ static void test_at3_set_data_delay_2048_1096(void) {
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
+/* #6158: PSP-AT3-005 boot 482 did not establish ATRAC3+ offsets. These
+ * checks cover the diagnostic only, without assuming a PSP return code. */
+static void test_at3plus_unknown_fact_6158(void) {
+    tks_reset();
+    sr_hle_test_atrac_refusals_reset();
+    const uint32_t sizes[] = {8u, 12u, 0u, 4u, 12u};
+    for (unsigned i = 0; i < 5u; i++) {
+        const uint32_t bytes = sizes[i], data = bytes ? 80u + bytes : 72u;
+        const uint32_t size = tk_build_at3p(2048u);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        memmove(f + data, f + 88u, size - 88u);
+        if (bytes) fixture_wr32(f + 76u, bytes);
+        if (bytes == 12u) fixture_wr32(f + 88u, i == 4u ? 1024u : 2048u);
+        fixture_wr32(f + 4u, size - 88u + data - 8u);
+        FILE *capture = NULL;
+        int saved = -1;
+        char log[1024] = "";
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
+        tk_close(tk_open(size - 88u + data));
+        tk_close(tk_open(size - 88u + data));
+        if (capturing) hle_data_stderr_capture_end(capture, saved, log, sizeof(log));
+        expect(capturing && count_occurrences(log, "ATRAC3PLUS_FACT_UNMEASURED") == (i >= 2u),
+               "#6158: name each unknown ATRAC3+ header once");
+    }
+}
+
 /* headerfields.expected and getsoundsample.expected of hrydgard/pspautotests
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (tests/audio/atrac), recorded on a PSP: which fact chunks the
  * Set calls take, and the end sample sceAtracGetSoundSample then gives. The tracks have that file's frame
@@ -74573,7 +75063,7 @@ static void test_atrac_fact_fit_3703(void) {
                 expect(ok, what);
             }
         }
-        /* at3-starts skipped ATRAC3+. Keep its unmeasured 12-byte case unchanged. */
+        /* at3-starts boot 482 refused the synthetic ATRAC3+ frames before playback. */
         const uint32_t overrun = frames * spf;
         td1096_build_at3_frames(TRACK, tag, frames, overrun, 0x400u);
         uint8_t *track = &g_mem[TRACK - 0x08000000u];
@@ -85208,14 +85698,34 @@ static void test_kernel_import_sweep_memory_blocks_and_sdk_alias(void) {
         cpu.r[5] = (SR_GUEST_RAM_END - 0x1u); /* 4-byte output crosses the guest-memory boundary */
         expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0x800200d3u,
                "sceKernelGetMemoryBlockAddr rejects an invalid output span");
+        expect(b1_call(NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR, uid, 0u, 0u, 0u) == 0x800200d3u,
+               "sceKernelGetMemoryBlockAddr rejects a NULL output");
         expect(memblock_free(uid) == 0u, "sceKernelFreeMemoryBlock releases its allocation");
         memset(&cpu, 0, sizeof(cpu));
         cpu.r[4] = uid;
         cpu.r[5] = addr_out;
-        expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0x800200cbu,
-               "sceKernelGetMemoryBlockAddr rejects a freed UID");
+        MEM_W32(addr_out, 0xdeadbeefu);
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR) == 0u && MEM_R32(addr_out) == 0u,
+               "sceKernelGetMemoryBlockAddr returns 0 and writes a null head after free");
         expect(memblock_free(uid) == 0x800200cbu, "sceKernelFreeMemoryBlock rejects a freed UID");
     }
+
+    /* PSPAutotests tests/sysmem/memblock.expected at e614d1e0, Partition usage and Invalid uids.
+     * The output word follows uOFW sceKernelGetMemoryBlockAddr and sysmem/partition.expected. */
+    const uint32_t get_head = 0x9d9a5ba1u;
+    uid = memblock_alloc(name, 1u, 0x100u, 0u);
+    uint32_t head = b1_call(get_head, uid, 0u, 0u, 0u);
+    expect(head != 0u && head == memblock_addr(uid, addr_out), "GetBlockHeadAddr takes a memory block UID");
+    expect(b1_call(0xb6d61d02u, uid, 0u, 0u, 0u) == 0u, "FreePartitionMemory takes a memory block UID");
+    expect(memblock_free(uid) == 0x800200cbu, "FreePartitionMemory already released the memory block");
+    uid = b1_call(0x237dbd4fu, 2u, name, 1u, 0x100u);
+    head = b1_call(get_head, uid, 0u, 0u, 0u);
+    expect(head != 0u && head == memblock_addr(uid, addr_out), "GetMemoryBlockAddr takes a partition UID");
+    expect(memblock_free(uid) == 0u, "FreeMemoryBlock takes a partition UID");
+    expect(memblock_free(uid) == 0x800200cbu, "a partition block can only be freed once");
+    MEM_W32(addr_out, 0xdeadbeefu);
+    expect(b1_call(NID_SCE_KERNEL_GET_MEMORY_BLOCK_ADDR, uid, addr_out, 0u, 0u) == 0u &&
+               MEM_R32(addr_out) == 0u, "a freed partition block has a null head");
 
     /* Names: NULL fails with 0x80020001; empty and longer than the name field allocate. */
     expect(memblock_alloc(0u, 1u, 0x100u, 0u) == 0x80020001u, "a NULL name returns 0x80020001");
@@ -91564,6 +92074,18 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_delete(0xdeadbeefu) == MBX_UNKNOWN_ID_ERR,
            "MBX: DeleteMbx unknown id is 0x8002019B");
 
+    /* PSPAutotests tests/threads/mbx/{create/create,poll/poll}.expected at e614d1e0. */
+    expect(b1_call(NID_MBX_CREATE, 0u, 0u, 0u, 0u) == 0x80020001u, "CreateMbx refuses a NULL name");
+    expect(selftest_mbx_create(0x200u) == 0x80020191u, "CreateMbx refuses attr 0x200");
+    expect(selftest_mbx_create(0x300u) == 0x80020191u, "CreateMbx refuses attr 0x300");
+    expect(selftest_mbx_create(0x900u) == 0x80020191u, "CreateMbx refuses attr 0x900");
+    expect(selftest_mbx_create(0x1200u) == 0x80020191u, "CreateMbx refuses attr 0x1200");
+    const uint32_t attrs[] = { 1u, 0x10u, 0x100u, 0x122u, 0x400u, 0x422u, 0x500u };
+    for (unsigned i = 0; i < sizeof attrs / sizeof attrs[0]; i++) {
+        uint32_t box = selftest_mbx_create(attrs[i]);
+        expect((int32_t)box > 0 && selftest_mbx_delete(box) == 0u, "CreateMbx accepts a recorded attribute");
+    }
+
     /* ---- 2. Empty poll is MBX_EMPTY (0x800201B2) ---- */
     uint32_t mbx = selftest_mbx_create(0);
     expect(mbx != 0 && (mbx >> 31) == 0, "MBX: CreateMbx returns a UID");
@@ -91571,6 +92093,7 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_poll(mbx, out) == MBX_EMPTY_ERR,
            "MBX: empty poll returns 0x800201B2");
     expect(MEM_R32(out) == 0xfeedfaceu, "MBX: empty poll leaves outptr untouched");
+    expect(selftest_mbx_poll(mbx, 0u) == MBX_EMPTY_ERR, "an empty mailbox needs no output pointer");
 
     /* ---- 3. FIFO circular delivery ---- */
     uint32_t m0 = MBX_MSG_BASE + 0x00u;
@@ -91582,6 +92105,8 @@ static void test_mbx_lifecycle_and_ordering(void) {
     expect(selftest_mbx_send(mbx, m0) == 0, "MBX: SendMbx #0 succeeds");
     expect(selftest_mbx_send(mbx, m1) == 0, "MBX: SendMbx #1 succeeds");
     expect(selftest_mbx_send(mbx, m2) == 0, "MBX: SendMbx #2 succeeds");
+    expect(selftest_mbx_poll(mbx, 0u) == 0x80000103u, "a queued packet still needs a writable output");
+    expect(selftest_mbx_poll(mbx, SR_GUEST_RAM_END - 1u) == 0x80000103u, "a poll needs the whole output word");
 
     /* HARDWARE_ORACLE: FIFO mailboxes link packets circularly. */
     expect(MEM_R32(m0 + 0) == m1, "MBX: FIFO circular link m0->next == m1");
@@ -93577,7 +94102,7 @@ static void test_html_viewer_notice_gives_way(void) {
         const int started = utility_call(&cpu, other[i][0], block) == 0u;
         expect(shown && started && !sr_msgdialog_overlay_active(), "viewer: the notice gives way to every other dialog");
         if (i == 0) {
-            (void)utility_status(&cpu, other[i][2]);
+            (void)utility_transition(&cpu, other[i][2]);
             expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
                    "viewer: the game data install shows its own notice");
             expect(html_viewer_ends(&cpu) && sr_msgdialog_overlay_active(), "viewer: and keeps it when the viewer ends");
@@ -103204,8 +103729,7 @@ static void rtc_other_owner(CpuState *s) {
     (void)sr_syscall(s, NID_SCE_KERNEL_SLEEP_THREAD);
 }
 
-/* #5334, hle-rtc-callback, boot 456. Use a live callback in place of the menu's clock.
- * Taking and freeing the empty slot in a game are inferred. */
+/* #5334, PSP-HLE-RTC-CALLBACK-001, boots 456 (menu) and 478 (game). */
 static void rtc_callback_runner(CpuState *s) {
     const uint32_t self = sched_current_uid();
     const uint32_t owner = rt_guest_thread(s, PROVIDER_RUNNER_ENTRY + 4u, sched_current_priority() - 1);
@@ -103216,11 +103740,17 @@ static void rtc_callback_runner(CpuState *s) {
     const uint32_t sema = oracle_syscall4(s, ORACLE_NID_CREATE_SEMA, PROVIDER_NAME, 0, 0, 1);
     expect((int32_t)sema > 0 && owner && s_rtc_other_cb, "RTC has a semaphore and another live owner");
     expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, 0, 0, 0, 0) == 0x80000025u, "RTC empty slot rejects zero");
-    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC takes another owner's callback");
-    const uint32_t bad[] = {0u, UINT32_MAX, sema, self, gone};
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, UINT32_MAX, 0, 0, 0) == 0u && s->r[2] == 0u,
+           "RTC accepts -1 when empty");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u && s->r[2] == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC notifies another owner's callback at registration");
+    const uint32_t bad[] = {0u, 1u, UINT32_MAX, sema, self, gone};
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
-        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, bad[i], 0, 0, 0) == 0x80000100u, "RTC checks UID first");
-        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, bad[i], 0, 0, 0) == 0x80000025u, "RTC removal compares only");
+        expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, bad[i], 0, 0, 0) == 0x80000100u &&
+                   s->r[2] == 0x80000100u, "RTC checks UID first");
+        expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, bad[i], 0, 0, 0) == 0x80000025u &&
+                   s->r[2] == 0x80000025u, "RTC removal compares only");
     }
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, 0, cb, 0, 0) == 0x80000100u, "RTC takes the UID in a0");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000020u,
@@ -103238,19 +103768,44 @@ static void rtc_callback_runner(CpuState *s) {
         expect(s_rtc_provider_runs == n && s_rtc_provider_last_count == n && s_rtc_provider_last_arg == n * 17u &&
                    s_rtc_provider_ran_on == self, "RTC owner gets one call with the count and latest argument");
     }
-    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC releases its slot");
+    expect(oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC refusals and the caller's polls leave the other owner's notification alone");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u && s->r[2] == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, s_rtc_other_cb, 0, 0, 0) == 1u,
+           "RTC releases its slot without cancelling the notification");
+    expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u, "notify before registration");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC reuses its slot");
-    expect(oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u &&
-           oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
-           oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 1u, "RTC release leaves a pending notification");
+    expect(oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u && s_rtc_provider_runs == 2u,
+           "RTC adds one notification without running the callback");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0x80000025u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u, "RTC release keeps both notifications");
     (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
-    expect(s_rtc_provider_runs == 3 && s_rtc_provider_last_arg == 33u, "RTC release leaves delivery to the owner");
+    expect(s_rtc_provider_runs == 3 && s_rtc_provider_last_count == 2u && s_rtc_provider_last_arg == 0u &&
+               s_rtc_provider_ran_on == self, "RTC release leaves delivery with argument zero to the owner");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_WSV_NOTIFY_CALLBACK, cb, 33, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_PROVIDER_COUNT_CB, cb, 0, 0, 0) == 2u, "RTC also keeps a later notification");
+    (void)sr_syscall(s, NID_PROVIDER_CHECK_CB);
+    expect(s_rtc_provider_runs == 4 && s_rtc_provider_last_count == 2u && s_rtc_provider_last_arg == 33u &&
+               s_rtc_provider_ran_on == self, "the later argument reaches the owner");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "RTC registers before owner exit");
     (void)oracle_syscall4(s, NID_SCE_KERNEL_WAKEUP_THREAD, owner, 0, 0, 0);
     expect(sched_is_dormant(owner), "RTC callback owner ended");
     expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000100u,
            "RTC rejects a callback whose owner ended");
-    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u, "RTC releases the slot on owner exit (inferred)");
+    expect(oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0x80000025u,
+           "RTC removes the UID once after its owner exits");
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, LATE_OBJ_DELETE_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_REGISTER_CB, cb, 0, 0, 0) == 0x80000100u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0u &&
+               oracle_syscall4(s, NID_RTC_UNREGISTER_CB, cb, 0, 0, 0) == 0x80000025u,
+           "RTC removes the UID once after callback deletion");
+    s_rtc_other_cb = oracle_syscall4(s, LATE_OBJ_CREATE_CB, PROVIDER_NAME, PROVIDER_RUNNER_ENTRY + 8u, 0, 0);
+    expect(oracle_syscall4(s, NID_RTC_REGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u, "leave the RTC slot taken");
     (void)oracle_syscall4(s, ORACLE_NID_DELETE_SEMA, sema, 0, 0, 0);
     s->r[2] = 0u;
 }
@@ -103269,8 +103824,19 @@ static void test_rtc_callback_and_alarm(void) {
     sched_run(PROVIDER_RUNNER_ENTRY, 0u, 0u);
     s_cur = -1;
     sr_test_guest_fn_reset();
-    expect(s_rtc_provider_runs == 3u, "RTC runner reached both refusals and the release");
+    expect(s_rtc_provider_runs == 4u, "RTC runner reached both refusals and both releases");
     CpuState cpu = {0};
+    SrStateIo saved = {0};
+    hle_callback_state_walk(&saved);
+    sr_hle_loadexec_reset_guest_state();
+    expect(oracle_syscall4(&cpu, NID_RTC_UNREGISTER_CB, UINT32_MAX, 0, 0, 0) == 0u,
+           "LoadExec starts with the RTC slot empty");
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_callback_state_walk(&loaded);
+    expect(!saved.failed && !loaded.failed &&
+               oracle_syscall4(&cpu, NID_RTC_UNREGISTER_CB, s_rtc_other_cb, 0, 0, 0) == 0u,
+           "a direct state keeps the RTC UID after the owner exits");
+    free(saved.out);
     const uint32_t tick = PROVIDER_NAME;
     MEM_W32(tick, 1u);
     MEM_W32(tick + 4u, 2u);
@@ -108773,6 +109339,14 @@ static void test_vtimer_lifecycle(void) {
     s_pace_on = 0;          /* turbo: guest time moves only through sr_hle_advance_time */
     s_vtime_us = 2000000u;
 
+    /* PSPAutotests tests/threads/vtimers/{create,start,stop}.expected at e614d1e0. */
+    uint32_t nameless = vt_call(NID_VT_CREATE, 0u, 0u);
+    expect(nameless == 0x80020001u, "CreateVTimer refuses a NULL name");
+    if ((int32_t)nameless > 0) (void)vt_call(NID_VT_DELETE, nameless, 0u);
+    expect(vt_call(NID_VT_START, 0u, 0u) == 0x800201bfu, "StartVTimer distinguishes UID zero");
+    expect(vt_call(NID_VT_STOP, 0u, 0u) == 0x800201bfu, "StopVTimer distinguishes UID zero");
+    expect(vt_call(NID_VT_START, 0xdeadbeefu, 0u) == VT_BAD_ID_ERR, "StartVTimer refuses an unknown UID");
+    expect(vt_call(NID_VT_STOP, 0xdeadbeefu, 0u) == VT_BAD_ID_ERR, "StopVTimer refuses an unknown UID");
     uint32_t vt = vt_create_named("vt-life");
     expect((int32_t)vt > 0, "CreateVTimer returns a valid UID");
     expect(vt_refer(vt, VT_INFO_SIZE) == 0u, "ReferVTimerStatus returns 0 on a created timer");
@@ -109081,6 +109655,7 @@ static uint32_t s_vth_uid[8], s_vth_common[8], s_vth_returns[8];
 static uint64_t s_vth_sched[8], s_vth_actual[8];
 static int s_vth_intr[8];
 static uint64_t s_vth_episodes[8];   /* VBLANK episodes served before the call */
+static uint64_t s_vth_last_episode;
 static int s_vth_cancel_inside;
 static uint32_t s_vth_cancel_self_rc, s_vth_cancel_zero_rc;
 static uint32_t s_vth_delete_uid, s_vth_delete_rc;   /* a timer the handler deletes, when set */
@@ -109116,6 +109691,7 @@ static void vth_handler_fn(CpuState *cpu) {
         s_vth_intr[n] = sched_is_intr_context();
     }
     if (n < 8u) s_vth_episodes[n] = s_vblank_episodes_served;
+    s_vth_last_episode = s_vblank_episodes_served;
     if (s_vth_cancel_inside) {
         s_vth_cancel_self_rc = vt_call(NID_VT_CANCEL_HANDLER, cpu->r[4], 0u);
         s_vth_cancel_zero_rc = vt_call(NID_VT_CANCEL_HANDLER, 0u, 0u);
@@ -109212,6 +109788,36 @@ static void test_vtimer_handler_runs_at_its_schedule_and_reschedules(void) {
     vth_run_until(2100000u);
     expect(s_vth_calls == 2u, "a cleared handler never runs again");
     expect(s_cur >= 0 && !sched_is_intr_context(), "normal context is restored after the handler");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* #6277: the deadline scan stops after s_vtimer_live timers, at once when there is none, so every way
+ * in and out of the table keeps the count. Too low, a handler never runs; too high, every time slice of
+ * a program without timers reads the whole table. */
+extern unsigned s_vtimer_live;
+static void test_vtimer_live_count(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    const unsigned before = s_vtimer_live;
+    const uint32_t gone = vt_create_named("gone"), vt = vt_create_named("kept");
+    expect(s_vtimer_live == before + 2u && vt_call(NID_VT_DELETE, gone, 0u) == 0u &&
+               vt_call(NID_VT_DELETE, gone, 0u) == VT_BAD_ID_ERR && s_vtimer_live == before + 1u,
+           "a create and a delete change the count of VTimers, a refused delete doesn't");
+    expect(vt_call(NID_VT_START, vt, 0u) == 0u && vth_set(vt, 400u, VTH_ENTRY, 0u) == 0u, "arm the one left");
+    SrStateIo saved = {0};
+    hle_vtimer_state_walk(&saved);
+    expect(!saved.failed && vt_call(NID_VT_DELETE, vt, 0u) == 0u && s_vtimer_live == before,
+           "save it, then delete it");
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    hle_vtimer_state_walk(&loaded);
+    vth_run_until(2000400u);
+    expect(!loaded.failed && s_vtimer_live == before + 1u && s_vth_calls == 1u && s_vth_uid[0] == vt,
+           "a VTimer from a loaded state counts and its handler runs");
+    free(saved.out);
+    sr_hle_loadexec_reset_guest_state();
+    expect(s_vtimer_live == 0u && sched_vtimer_next_deadline() == SCHED_WAIT_FOREVER,
+           "the next program starts with no VTimer");
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -109399,6 +110005,33 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
     expect(s_vth_calls == 4u && s_vth_uid[3] == vt && s_vth_sched[0] == 10000u &&
                s_vth_sched[1] == 15000u && s_vth_sched[2] == 45000u && s_vth_sched[3] == 46000u,
            "returns of 100 us and more count from the scheduled time as returned");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* PSPAutotests tests/threads/vtimers/create.expected at e614d1e0 records 1024 creates.
+ * Delivering all 1024 before VBLANK checks the scheduler's own due list. */
+static void test_vtimer_full_due_list(void) {
+    int saved_pace = s_pace_on;
+    vth_fixture();
+    uint32_t timers[1024];
+    unsigned armed = 0;
+    for (unsigned i = 0; i < 1024u; i++) {
+        uint32_t uid = timers[i] = vt_create_named("full");
+        if ((int32_t)uid > 0 && vt_call(NID_VT_START, uid, 0u) == 0u &&
+            vth_set(uid, 4000u, VTH_ENTRY, 0u) == 0u) armed++;
+    }
+    expect(armed == 1024u, "1024 VTimers can run at once");
+    expect((int32_t)vt_create_named("overflow") < 0, "the runtime refuses a timer beyond its table");
+    const uint64_t episodes = s_vblank_episodes_served;
+    const uint32_t token = sched_suspend_interrupts();
+    s_vbl_next_us = 2005000u;
+    s_vtime_us = 2010000u;
+    sched_resume_interrupts(token);
+    expect(s_vth_calls == 1024u && s_vth_last_episode == episodes && s_vblank_episodes_served == episodes + 1u,
+           "all 1024 due VTimers run before the pending VBLANK");
+    for (unsigned i = 0; i < 1024u; i++)
+        if ((int32_t)timers[i] > 0) (void)vt_call(NID_VT_DELETE, timers[i], 0u);
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -114928,12 +115561,7 @@ static void gamedata_block_fill(uint32_t addr, uint32_t size) {
     MEM_W32(addr, size);
     for (uint32_t off = 4u; off < size; off += 4u) MEM_W32(addr + off, gamedata_block_word(off));
 }
-/* The words of the block other than the common result word (+0x1c) that no longer hold what
- * gamedata_block_fill wrote (the size word included). Only +0x1c may change: InitStart clears it and FINISHED writes the result
- * there. A PSP's cancel writes nothing else that any source records: PPSSPP's Abort writes only
- * common.result (PSPGamedataInstallDialog::Abort, rev 22ceb12c0afa); its install writes the
- * progress and file-count words (+0x55c, +0x560, +0x564), which a declined install must not. The
- * first changed offset goes to *first. */
+/* An unsupported mode changes only the common result word at FINISHED. */
 static unsigned gamedata_block_changed(uint32_t addr, uint32_t size, uint32_t *first) {
     unsigned changed = 0u;
     *first = 0u;
@@ -115057,8 +115685,7 @@ static int run_texdump_stop_child(const char *arg) {
             gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, size);
             if (utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) != 0u)
                 return 95;
-            /* InitStart cleared the result word; any later write by the dialog replaces this. */
-            MEM_W32(UTILITY_OTHER_PARAM_ADDR + 0x1cu, UTILITY_RESULT_UNTOUCHED);
+            if (MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) != gamedata_block_word(0x1cu)) return 95;
             uint32_t update = 0xffffffffu, shutdown = 0xffffffffu;
             for (int frame = 0; frame < 16; frame++) {
                 const int update_first = strcmp(route, "gamedata-update") == 0 && frame > 0;
@@ -115066,7 +115693,7 @@ static int run_texdump_stop_child(const char *arg) {
                     const uint32_t u = utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
                     if (update == 0xffffffffu) update = u;
                 }
-                const uint32_t st = utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS);
+                const uint32_t st = utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS);
                 if (st != last && used + 4u < sizeof(seen))
                     used += (size_t)snprintf(seen + used, sizeof(seen) - used, "%s%u",
                                              used ? "," : "", (unsigned)st);
@@ -115339,15 +115966,8 @@ static void gamedata_tree_snapshot(const char *dir, const char *rel, char *out, 
     closedir(d);
 }
 
-/* #3387: sceUtilityGamedataInstall neither reports an install it did not perform nor stops the
- * run. A gamedata install dialog that reached RUNNING used to finish with result 0 after creating
- * PSP/SAVEDATA, though nothing was copied from PSP_GAME/INSDIR (fake success), and then stopped
- * the run by name at that Update (GAMEDATA_INSTALL_UNMEASURED, status 7), which ended a game whose
- * player chose to install. Now the install is declined on the production NID path, with the
- * scheduler on: each dialog goes INIT, RUNNING, FINISHED, SHUTDOWN, NONE with result 1 (CANCEL,
- * PPSSPP-derived, not PSP-measured) in the common result word, the child carries on to a second
- * dialog and exits normally, each decline is named once, the emulator-derived result once per
- * run, no stop event is written, and the Memory Stick is byte for byte as it was. */
+/* #3387: the patterned blocks ask for an unknown mode. Each refusal is visible.
+ * Neither attempt writes to the stick or stops the game. */
 static void test_gamedata_install_declines_and_run_goes_on(const char *self, const char *route) {
     static char text[65536], before[8192], after[8192];
     char root[MAX_PATH], ms[MAX_PATH], marker[MAX_PATH], events[MAX_PATH], probe[MAX_PATH],
@@ -115400,8 +116020,8 @@ static void test_gamedata_install_declines_and_run_goes_on(const char *self, con
     expect(count_occurrences(text, "GAMEDATA_INSTALL_UNMEASURED: sceUtilityGamedataInstallUpdate "
                                    "declined the install of PSP_GAME/INSDIR") == 2,
            "each declined install is named in the log, once per dialog");
-    expect(count_occurrences(text, "CANCEL), PPSSPP-derived, not PSP-measured") == 1,
-           "the emulator-derived result is named once per run");
+    expect(count_occurrences(text, "finishes CANCELLED (result 1)") == 2,
+           "both unsupported requests log the cancellation result");
     expect(strstr(text, "nobody at the window to tell, no notice shown") != NULL,
            "with nobody at the window the log says no notice was shown");
     expect(strstr(logged, "phase=stop") == NULL && strstr(text, "stopped the run") == NULL,
@@ -115422,10 +116042,637 @@ static uint32_t gamedata_ui_frame(CpuState *cpu, uint32_t pad) {
     (void)utility_call(cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
     return utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS);
 }
+/* #3387, PSP-3000 6.61, issue comment 8195154905. Request offsets are from
+ * probe_hle_measure.c::hle_ud_fill_gamedata. Failure codes are UNMEASURED. */
+#define GDI_ROOT HLE_BUILD_ROOT "/hle_install"
+#define GDI_CARD GDI_ROOT "/card"   /* the Memory Stick; beside it, the runtime's private folder */
+#define GDI_HOME GDI_ROOT "/.nakagawa-install"
+#define GDI_PARENT GDI_CARD "/PSP/SAVEDATA"
+#define GDI_SLOT GDI_PARENT "/NKORACLE0GDI1"
+#define GDI_GUEST "ms0:/PSP/SAVEDATA/NKORACLE0GDI1"
+#define GDI_NEIGHBOR GDI_PARENT "/.nakagawa-stage-notes"
+static void install_start(CpuState *cpu, unsigned mode, uint32_t size) {
+    const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
+    sr_hle_test_osk_slot_reset();
+    utility_param_block(p, 0x598u);
+    MEM_W32(p, size);
+    MEM_W32(p + 0x30, mode);
+    strcpy((char *)SR_HOST(p + 0x34), "NKORACLE0");
+    strcpy((char *)SR_HOST(p + 0x44), "GDI1");
+    strcpy((char *)SR_HOST(p + 0x58), "Test disc");
+    strcpy((char *)SR_HOST(p + 0xd8), "Test data");
+    strcpy((char *)SR_HOST(p + 0x158), "Test detail");
+    MEM_W8(p + 0x558, 5);
+    MEM_W32(p + 0x55c, ~0u);
+    MEM_W32(p + 0x594, ~0u);
+    expect(utility_call(cpu, NID_GAMEDATA_DIALOG_INIT, p) == 0u &&
+           utility_call(cpu, NID_GAMEDATA_DIALOG_STATUS, 0) == 1u &&
+           MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED && !MEM_R32(p + 0x55c),
+           "install starts at zero percent without reporting a result");
+    sr_display_advance_vcount(46u);
+    expect(utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+           utility_status(cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u, "install starts after about 0.78 s");
+}
+
+static int install_bytes(const char *path, uint32_t lba, uint32_t size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint32_t i = 0;
+    while (i < size && fgetc(f) == umd_synthetic_byte(lba * 2048u + i)) i++;
+    int ok = i == size && fgetc(f) == EOF && !ferror(f);
+    fclose(f);
+    return ok;
+}
+
+static int install_finish(CpuState *cpu, uint32_t result) {
+    const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
+    return utility_poll_to_finished(cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == result && (result || MEM_R32(p + 0x55c) == 100) &&
+           sdt_file_has(GDI_NEIGHBOR, "notes");
+}
+
+/* How many entries the private folder holds; the last one's path goes to s_install_stage. */
+static char s_install_stage[256];
+static bool install_stage_seen(const char *name, bool is_dir, void *count) {
+    (void)is_dir;
+    snprintf(s_install_stage, sizeof(s_install_stage), GDI_HOME "/%s", name);
+    ++*(int *)count;
+    return true;
+}
+static int install_stages(void) {
+    int count = 0;
+    (void)nk_platform_list_dir(GDI_HOME, install_stage_seen, &count);
+    return count;
+}
+
+static const char *install_in(const char *dir, const char *name) {
+    static char path[2][300];
+    static int turn;
+    turn ^= 1;
+    snprintf(path[turn], sizeof(path[turn]), "%s/%s", dir, name);
+    return path[turn];
+}
+
+static int install_flip(const char *path, long at) {
+    FILE *f = fopen(path, "r+b");
+    if (!f) return 0;
+    int byte = fseek(f, at, SEEK_SET) ? EOF : fgetc(f);
+    int ok = byte != EOF && !fseek(f, at, SEEK_SET) && fputc(byte ^ 1, f) != EOF;
+    return !fclose(f) && ok;
+}
+
+/* Put another folder, empty without a name, in the place of `stage`. Windows refuses while the install holds it. */
+static int install_swap(const char *stage, const char *name, const char *text) {
+    if (nk_rename_noreplace_utf8(stage, GDI_ROOT "/away")) return 0;
+    return nk_platform_mkdir_p(stage) && (!name || sdt_write(install_in(stage, name), text, strlen(text)));
+}
+
+/* Another program acts while the finished copy is compared: on the disc's last read, sector 40. */
+static enum { RACE_SFO = 1, RACE_SWAP } s_install_race;
+static int s_install_raced;
+static void install_race(uint64_t start, uint8_t *dst, uint32_t n) {
+    (void)dst;
+    (void)n;
+    char sfo[300];
+    if (!s_install_race || start != 40u * 2048u || install_stages() != 1) return;
+    snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", s_install_stage);
+    if (!nk_platform_file_exists(sfo)) return;  /* still copying */
+    /* The other folder has as many files, so only its identity gives it away. */
+    s_install_raced = s_install_race == RACE_SFO ? install_flip(sfo, 300)
+                                                 : install_swap(s_install_stage, "DATA.BIN", "mine") &&
+                                                       sdt_write(sfo, "mine", 4) &&
+                                                       sdt_write(install_in(s_install_stage, "ICON0.PNG"), "mine", 4);
+    s_install_race = 0;
+}
+
+/* Hold the folder in s_install_stage as another running Nakagawa does. */
+#ifdef _WIN32
+static HANDLE s_install_other;
+#else
+static int s_install_other;
+#endif
+static int install_hold(void) {
+#ifdef _WIN32
+    s_install_other = CreateFileA(s_install_stage, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    return s_install_other != INVALID_HANDLE_VALUE;
+#else
+    s_install_other = open(s_install_stage, O_RDONLY | O_DIRECTORY);
+    return s_install_other >= 0 && !flock(s_install_other, LOCK_EX | LOCK_NB);
+#endif
+}
+static void install_release(void) {
+#ifdef _WIN32
+    CloseHandle(s_install_other);
+#else
+    close(s_install_other);
+#endif
+}
+
+/* Another player starts an install at the same moment: it removes the new staging folder as a leftover,
+ * then holds the next one, then lets go. */
+extern void sr_savedata_test_stage_made(void (*act)(void));
+static int s_install_met;
+static void install_meet(void) {
+    const int step = s_install_met++;
+    if (step == 0) expect(install_stages() == 1 && nk_platform_remove_tree(s_install_stage, NULL), "remove it");
+    if (step == 1) expect(install_stages() == 1 && install_hold(), "hold it");
+    if (step == 2) install_release();
+}
+
+/* The drive has room again once an interrupted install is thrown away. */
+static void install_room(void) {
+    const uint32_t roomy[5] = { 1000, 6, 64000, 512, 64 };
+    sr_hle_test_set_host_capacity(roomy);
+}
+
+static int install_listing(CpuState *cpu, const char *path, const char *hidden) {
+    fd_set_path(cpu, MS_CELL_PATH, path);
+    uint32_t fd = sr_hle_test_io_dopen(cpu), rc;
+    int listed = 0, found = 0;
+    do {
+        cpu->r[4] = fd;
+        cpu->r[5] = SDT_BUF;
+        rc = sr_hle_test_io_dread(cpu);
+        const char *name = (const char *)SR_HOST(SDT_BUF + 0x58);
+        if (rc == 1 && strcmp(name, ".") && strcmp(name, "..")) {
+            if (!strcmp(name, hidden)) found = 1;
+            listed++;
+        }
+    } while (rc == 1);
+    cpu->r[4] = fd;
+    return sr_hle_test_io_dclose(cpu) || rc || found ? -1 : listed;
+}
+
+static int install_remove(void) {
+    return !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/DATA.BIN", 0) &&
+           !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/ICON0.PNG", 0) &&
+           !ms_cell_path_call(MS_CELL_REMOVE, GDI_GUEST "/PARAM.SFO", 0) &&
+           !ms_cell_path_call(0x1117c65fu /* sceIoRmdir */, GDI_GUEST, 0);
+}
+
+static void test_gamedata_install(void) {
+    const uint32_t p = UTILITY_OTHER_PARAM_ADDR;
+    const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
+    CpuState cpu;
+    nk_platform_remove_tree(GDI_ROOT, NULL);
+    (void)nk_platform_mkdir_p(GDI_ROOT);
+    char *old = sdt_root_begin(GDI_CARD);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_umd_io_synthetic_enabled = 1;
+    expect(nk_platform_mkdir_p(GDI_PARENT) && sdt_write(GDI_NEIGHBOR, "notes", 5) &&
+           sdt_write(GDI_CARD "/.nakagawa-notes", "mine", 4), "plant two player files");
+    /* #3387: Abort finishes after half a second. Here its first Update is also its last. */
+    install_start(&cpu, 0, 0x598);
+    expect(utility_call(&cpu, 0x180f7b62u, 0) == 0, "Abort before the first Update succeeds");
+    sr_display_advance_vcount(30);
+    expect(gamedata_ui_frame(&cpu, 0) == 3 && MEM_R32(p + 0x1c) == 1, "early Abort finishes");
+    SrStateIo aborted = {0};
+    hle_dialog_state_walk(&aborted);
+    expect(!aborted.failed, "save the finished early Abort");
+    sr_hle_test_osk_slot_reset();
+    SrStateIo restored = {.loading = 1, .in = aborted.out, .in_len = aborted.out_len};
+    hle_dialog_state_walk(&restored);
+    expect(!restored.failed && restored.in_pos == restored.in_len &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 3 &&
+           utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0) == 0,
+           "restore the finished early Abort before shutdown");
+    free(aborted.out);
+    s_install_count = 2;
+    s_install_files[0] = (IsoDirEntry){.name = "DATA.BIN", .lba = 20, .size = 32785};
+    s_install_files[1] = (IsoDirEntry){.name = "ICON0.PNG", .lba = 40, .size = 2048};
+    s_test_dialog_host = 1;
+    install_start(&cpu, 1, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && view->yesno && view->text[0] == 'T',
+           "install asks about the requested title");
+    sr_dialog_ui_shown_whole();
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CIRCLE_BIT) == 2 &&
+           gamedata_ui_frame(&cpu, 0) == 3 && MEM_R32(p + 0x1c) == 1 &&
+           !MEM_R32(p + 0x55c) && !nk_platform_dir_exists(GDI_SLOT), "Circle declines before copying");
+
+    s_test_dialog_host = 0;
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && MEM_R32(p + 0x55c) == 94 &&
+           MEM_R32(p + 0x560) == 1050u && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED &&
+           !sr_msgdialog_overlay_active(),
+           "silent install reports the bytes copied within the first file, and 2065 bytes left at 32 KiB per frame");
+    {
+        char why[128];
+        expect(!hle_dialog_state_quiet(why, sizeof(why)) && strstr(why, "install"),
+               "a state waits for the copy");
+        expect(utility_call(&cpu, 0x180f7b62u, 0) == 0, "install Abort accepted");
+        sr_display_advance_vcount(29);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 3 &&
+               MEM_R32(p + 0x1c) == 1 && MEM_R32(p + 0x55c) == 94 && MEM_R32(p + 0x560) &&
+               MEM_R32(p + 0x594) == ~0u && !nk_platform_dir_exists(GDI_SLOT) &&
+               !install_stages() && sdt_file_has(GDI_NEIGHBOR, "notes"),
+               "Abort keeps progress and removes the unfinished install");
+    }
+    install_start(&cpu, 1, 0x598);
+    expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+           MEM_R32(p + 0x1c) == 1 && !nk_platform_dir_exists(GDI_SLOT), "no window means no consent");
+    /* #3387: nothing on the Memory Stick is the runtime's by its name. */
+    static const char *const plain[] = { "/.nakagawa-notes", "/PSP/SAVEDATA/.nakagawa-savedata-lock",
+        "/PSP/SAVEDATA/.nakagawa-AB.install", "/PSP/SAVEDATA/.nakagawa-.nakagawa-X.install" };
+    for (unsigned i = 0; i < 4; i++) {
+        char path[300], guest[80];
+        snprintf(path, sizeof(path), GDI_CARD "%s", plain[i]);
+        snprintf(guest, sizeof(guest), "ms0:%s", plain[i]);
+        expect(sdt_write(path, "mine", 4), "plant a file with a name like the runtime's");
+        uint32_t fd = ms_cell_path_call(MS_CELL_OPEN, guest, 1);
+        expect(fd < 64 && !ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0) &&
+               !ms_cell_path_call(MS_CELL_GETSTAT, guest, 0), "the game opens and stats it");
+    }
+    expect(install_listing(&cpu, "ms0:/PSP/SAVEDATA", "") == 4, "and lists it");
+    for (unsigned i = 1; i < 4; i++) expect(!remove(install_in(GDI_CARD, plain[i] + 1)), "clear it");
+
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1 && !nk_platform_dir_exists(GDI_SLOT) &&
+           install_listing(&cpu, "ms0:/PSP/SAVEDATA", "") == 1, "a copy is staged outside the Memory Stick");
+    char first[256], staged[300];
+    strcpy(first, s_install_stage);
+    snprintf(staged, sizeof(staged), "ms0:/../.nakagawa-install/%s/DATA.BIN", strrchr(first, '/') + 1);
+    expect((int32_t)ms_cell_path_call(MS_CELL_OPEN, staged, 1) < 0 &&
+           (int32_t)ms_cell_path_call(MS_CELL_REMOVE, staged, 0) < 0, "no guest path reaches the staged file");
+    sr_hle_test_osk_slot_reset();
+    expect(!nk_platform_dir_exists(GDI_SLOT) && !install_stages(), "reset discards the partial copy");
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1, "stage it again");
+    {
+        uint64_t id = 0;
+        char text[18];
+        nk_platform_file_change_identity(s_install_stage, NULL, NULL, &id);
+        snprintf(text, sizeof(text), "%016" PRIx64 "-", id);
+        expect(!strncmp(strrchr(s_install_stage, '/') + 1, text, 17) && strlen(first) == strlen(s_install_stage) &&
+               strlen(strrchr(first, '-')) == 33 && strcmp(strrchr(first, '-'), strrchr(s_install_stage, '-')),
+               "each staging folder's name has its file ID and 128 new random bits");
+    }
+    sr_hle_test_osk_slot_reset();
+
+    /* The review's folders: none is the install's, whatever its name or its first bytes say. */
+    uint8_t part[1] = { umd_synthetic_byte(20 * 2048) };
+    const char *lookalike = GDI_PARENT "/.nakagawa-NKORACLE0GDI1.install";
+    const char *copied = GDI_HOME "/0000000000000001-0123456789abcdef0123456789abcdef";
+    expect(nk_platform_mkdir_p(lookalike) && sdt_write(install_in(lookalike, "DATA.BIN"), part, 1) &&
+           nk_platform_mkdir_p(copied) && sdt_write(install_in(copied, "DATA.BIN"), part, 1) &&
+           nk_platform_mkdir_p(GDI_HOME "/notes") && sdt_write(GDI_HOME "/notes/DATA.BIN", part, 1),
+           "plant three folders that hold a prefix of the disc's file");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_bytes(install_in(lookalike, "DATA.BIN"), 20, 1) &&
+           install_bytes(install_in(copied, "DATA.BIN"), 20, 1) && install_bytes(GDI_HOME "/notes/DATA.BIN", 20, 1) &&
+           install_stages() == 2 && install_remove(), "an install leaves every other folder alone");
+    nk_platform_remove_tree(lookalike, NULL);
+    nk_platform_remove_tree(copied, NULL);
+    nk_platform_remove_tree(GDI_HOME "/notes", NULL);
+
+    expect(nk_platform_mkdir_p(GDI_SLOT), "plant an empty destination");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 1) && !MEM_R32(p + 0x55c) && install_listing(&cpu, GDI_GUEST, "") == 0,
+           "an existing empty destination stays empty");
+    expect(sdt_write(GDI_SLOT "/.nakagawa-stage-notes", "notes", 5), "add notes inside the slot");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 1) && sdt_file_has(GDI_SLOT "/.nakagawa-stage-notes", "notes"),
+           "install never runs SAVE recovery on player notes");
+    expect(nk_platform_remove_tree(GDI_SLOT, NULL), "clear the test slot");
+
+    /* Another folder takes the staging folder's name after two Updates. */
+    for (int reset = 0; reset < 3; reset++) {
+        const char *name = reset == 2 ? NULL : reset ? "DATA.BIN" : "notes";
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1,
+               "copy the first file");
+        const int swapped = install_swap(s_install_stage, name, reset ? "" : "mine");
+        if (reset) sr_hle_test_osk_slot_reset();
+        else expect(install_finish(&cpu, swapped ? 0x80110385u : 0), "only the install's own folder is published");
+#ifdef _WIN32
+        expect(!swapped && !install_stages(), "Windows keeps the open staging folder in its place");
+#else
+        expect(swapped && install_stages() == 1 &&
+               (!name || nk_platform_get_file_size(install_in(s_install_stage, name)) == (reset ? 0 : 4)) &&
+               !nk_platform_file_exists(install_in(s_install_stage, "ICON0.PNG")) &&
+               !nk_platform_dir_exists(GDI_SLOT), "nothing is added to the other folder or deleted from it");
+#endif
+        nk_platform_remove_tree(s_install_stage, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+    }
+    /* A staged file is changed without changing its length, or a file is added. */
+    static const uint8_t blank[32785];
+    for (int change = 0; change < 4; change++) {
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 && install_stages() == 1,
+               "copy the first file");
+        const char *data = install_in(s_install_stage, "DATA.BIN");
+        const char *added = change < 2 ? NULL : install_in(s_install_stage, change == 2 ? "notes" : "PARAM.SFO");
+        expect(change == 0 ? install_flip(data, 20000)
+               : change == 1 ? !remove(data) && sdt_write(data, blank, sizeof(blank)) : sdt_write(added, "mine", 4),
+               "change one byte, put zeros in the file's place, or add a file");
+        char what[96];
+        snprintf(what, sizeof(what), "staging change %d is never published", change);
+        expect(install_finish(&cpu, 0x80110385u) && MEM_R32(p + 0x55c) < 100 && !nk_platform_dir_exists(GDI_SLOT), what);
+        expect(install_stages() == (added != NULL) && (!added || (sdt_file_has(added, "mine") &&
+               !nk_platform_file_exists(install_in(s_install_stage, "DATA.BIN")))),
+               "the staging folder goes, except for a file the install didn't make");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+    }
+    /* The same while the finished copy is compared, one step before the rename. */
+    for (int race = RACE_SFO; race <= RACE_SWAP; race++) {
+        s_install_race = race;
+        iso_set_overlay(install_race);
+        install_start(&cpu, 0, 0x598);
+        const int done = utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS);
+        iso_set_overlay(NULL);
+#ifdef _WIN32
+        const int held = race == RACE_SWAP;     /* the open folder can't be moved */
+#else
+        const int held = 0;
+#endif
+        expect(done && !s_install_race && s_install_raced == !held &&
+               MEM_R32(p + 0x1c) == (held ? 0 : 0x80110385u) && nk_platform_dir_exists(GDI_SLOT) == held &&
+               install_stages() == (race == RACE_SWAP && !held) &&
+               (held || race == RACE_SFO || sdt_file_has(install_in(s_install_stage, "DATA.BIN"), "mine")),
+               race == RACE_SFO ? "a PARAM.SFO changed during the last check is never published"
+                                : "a folder swapped in during the last check is never published or touched");
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
+    }
+    /* With no private folder possible, nothing starts. */
+    expect(sdt_write(GDI_HOME, "mine", 4), "a file takes the private folder's name");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0x80110385u) && !MEM_R32(p + 0x55c) && !nk_platform_dir_exists(GDI_SLOT) &&
+           sdt_file_has(GDI_HOME, "mine") && !remove(GDI_HOME), "an install without a private folder ends at zero");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) && !install_stages(),
+           "install again");
+#ifndef _WIN32
+    {
+        struct stat slot = {0};
+        const mode_t mask = umask(0);
+        umask(mask);
+        expect(!stat(GDI_SLOT, &slot) && (slot.st_mode & 0777) == (0777 & ~mask), "others may read it like a save");
+    }
+#endif
+    expect(install_listing(&cpu, GDI_GUEST, ".nakagawa-gdi") == 3, "the guest lists three install files");
+    expect(install_remove(), "the guest removes the files and the empty install folder");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_remove(), "the guest can install and remove it again");
+    nk_platform_remove_tree(GDI_SLOT, NULL);
+
+    /* A folder that appears between Updates wins, even if empty. */
+    for (int empty = 0; empty <= 1; empty++) {
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2 && nk_platform_mkdir_p(GDI_SLOT) &&
+               (empty || sdt_write(GDI_SLOT "/DATA.BIN", "mine", 4)), "another writer takes the slot");
+        expect(install_finish(&cpu, 1) && nk_platform_dir_exists(GDI_SLOT) &&
+               (empty ? install_listing(&cpu, GDI_GUEST, "") == 0 : sdt_file_has(GDI_SLOT "/DATA.BIN", "mine")),
+               "publication declines a late destination without replacing it");
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+    }
+    /* A stop before the staging folder, each of three chunks, the SFO, the flush or the rename. What it leaves
+     * goes at the next start. A SAVE reader from before #3387 sees no slot and no journal to recover. */
+    for (int cut = 1; cut <= 7; cut++) {
+        install_start(&cpu, 0, 0x598);
+        sr_savedata_test_fault(SDT_FAULT_FROM, cut);
+        char step[96];
+        snprintf(step, sizeof(step), "interruption at step %d leaves no destination", cut);
+        expect(install_finish(&cpu, 0x80110385u) && MEM_R32(p + 0x55c) < 100 &&
+               !nk_platform_dir_exists(GDI_SLOT) && install_stages() == (cut > 1), step);
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        sdt_param(0, "NKORACLE0", "GDI1", "DATA.BIN");
+        expect(sr_savedata_execute(SDT_PARAM) == 0x80110307u && !nk_platform_dir_exists(GDI_SLOT) &&
+               sdt_file_has(GDI_NEIGHBOR, "notes"), "ordinary LOAD has nothing to recover after interruption");
+        if (cut >= 3)
+            expect(install_bytes(install_in(s_install_stage, "DATA.BIN"), 20, cut == 3 ? 32768 : 32785),
+                   "the interrupted copy is still there");
+        if (cut == 5) expect(install_swap(s_install_stage, "DATA.BIN", "mine"), "another folder takes its name");
+        if (cut == 6) expect(sdt_write(install_in(s_install_stage, "notes"), "mine", 4), "add a file to it");
+        install_start(&cpu, 0, 0x598);
+        expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+               install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048) && install_remove(),
+               "retry after an interrupted disc copy");
+        expect(install_stages() == (cut == 5 || cut == 6) &&
+               (cut != 5 || sdt_file_has(install_in(s_install_stage, "DATA.BIN"), "mine")) &&
+               (cut != 6 || (sdt_file_has(install_in(s_install_stage, "notes"), "mine") &&
+                             !nk_platform_file_exists(install_in(s_install_stage, "DATA.BIN")))),
+               "only the interrupted copy itself is thrown away");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+        nk_platform_remove_tree(GDI_ROOT "/away", NULL);
+        nk_platform_remove_tree(GDI_SLOT, NULL);
+    }
+    /* Another running Nakagawa holds its staging folder. */
+    install_start(&cpu, 0, 0x598);
+    sr_savedata_test_fault(SDT_FAULT_FROM, 3);
+    expect(install_finish(&cpu, 0x80110385u) && install_stages() == 1, "leave an interrupted copy");
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    expect(install_hold(), "hold it as another program");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_remove() && install_stages() == 1 &&
+           install_bytes(install_in(s_install_stage, "DATA.BIN"), 20, 32768), "another program's copy stays");
+    install_release();
+    nk_platform_remove_tree(GDI_HOME, NULL);
+    sr_savedata_test_stage_made(install_meet);
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && s_install_met == 3 && install_remove() && !install_stages(),
+           "two installs that start together both succeed and leave nothing");
+    sr_savedata_test_stage_made(NULL);
+    /* A start that was cut off before the staging folder got its file ID. */
+    const char *early = GDI_HOME "/0000000000000000-0123456789abcdef0123456789abcdef";
+    for (int notes = 0; notes <= 1; notes++) {
+        expect(nk_platform_mkdir_p(early) && (!notes || sdt_write(install_in(early, "notes"), "mine", 4)),
+               "plant a staging folder without an ID");
+        install_start(&cpu, 0, 0x598);
+        expect(install_finish(&cpu, 0) && install_remove() && install_stages() == notes &&
+               (!notes || sdt_file_has(install_in(early, "notes"), "mine")), "it goes only when it is empty");
+    }
+    nk_platform_remove_tree(GDI_HOME, NULL);
+    /* While a save state loads, it stays: nothing outside the game changes until the state is proven (#2146). */
+    {
+        jmp_buf stop;
+        volatile int stopped = 0;
+        expect(nk_platform_mkdir_p(early), "plant it again");
+        install_start(&cpu, 0, 0x598);
+        sr_replay_test_set_stop(&stop);
+        sr_replay_test_set_loading(1);
+        if (setjmp(stop) == 0) (void)utility_call(&cpu, NID_GAMEDATA_DIALOG_UPDATE, 0u);
+        else stopped = 1;
+        sr_replay_test_set_loading(0);
+        sr_replay_test_set_stop(NULL);
+        sr_savedata_install_cancel();
+        expect(stopped && install_stages() == 1, "a loading save state stops before an interrupted install goes");
+        nk_platform_remove_tree(GDI_HOME, NULL);
+    }
+    const uint32_t tight[5] = { 1000, 2, 64000, 512, 64 };
+    sr_hle_test_set_host_capacity(tight);
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0x80110383u) && !nk_platform_dir_exists(GDI_HOME),
+           "an install without room for it leaves no private folder");
+    sr_hle_test_set_host_capacity(NULL);
+    /* An interrupted install takes room on the drive, so it goes before the free space is asked for. It also
+     * goes when the same install is on the Memory Stick already. */
+    for (int there = 0; there <= 1; there++) {
+        install_start(&cpu, 0, 0x598);
+        sr_savedata_test_fault(SDT_FAULT_FROM, 3);
+        expect(install_finish(&cpu, 0x80110385u) && install_stages() == 1, "leave an interrupted copy");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        if (there) expect(!nk_rename_noreplace_utf8(GDI_ROOT "/away", GDI_SLOT), "put the finished install back");
+        sr_hle_test_set_host_capacity(tight);
+        sr_savedata_test_stage_made(install_room);
+        install_start(&cpu, 0, 0x598);
+        expect(install_finish(&cpu, 0) && !install_stages(),
+               there ? "an install that is there already removes an interrupted one"
+                     : "an interrupted install takes no room from the next one");
+        sr_savedata_test_stage_made(NULL);
+        sr_hle_test_set_host_capacity(NULL);
+        if (!there) expect(!nk_rename_noreplace_utf8(GDI_SLOT, GDI_ROOT "/away"), "take the finished install away");
+    }
+    expect(install_remove(), "remove the install");
+    /* #3387: the copy, 4 clusters, is on the host's drive only once. Its free space counts at the start. */
+    {
+        const uint32_t before[5] = { 1000, 6, 64000, 512, 64 };
+        sr_hle_test_set_host_capacity(before);
+        install_start(&cpu, 0, 0x598);
+        expect(gamedata_ui_frame(&cpu, 0) == 2, "a drive with room for one and a half installs starts one");
+        sr_hle_test_set_host_capacity(tight);
+        expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) && install_remove(),
+               "and has room to finish it");
+        sr_hle_test_set_host_capacity(NULL);
+    }
+    for (int fault = 0; fault < 20; fault++) {
+        IsoDirEntry good = s_install_files[1];
+        install_start(&cpu, 0, 0x598);
+        switch (fault) {
+        case 0: s_install_count = -1; break;
+        case 1: s_install_count = 0; break;
+        case 2: s_install_files[1].size = 50000; break; /* short read at sector 64 */
+        case 3: sr_hle_test_set_memstick_card_clusters(4); break;
+        case 4: s_install_files[1].is_dir = 1; break;
+        case 5: s_install_files[1].is_symlink = 1; break;
+        case 6: strcpy(s_install_files[1].name, "param.sfo"); break;
+        case 7: strcpy(s_install_files[1].name, "data.bin"); break;
+        case 8: strcpy(s_install_files[1].name, "../OUT"); break;
+        case 9: strcpy((char *)SR_HOST(p + 0x44), "../BAD"); break;
+        case 10: s_install_files[1].incomplete = 1; break;
+        case 11: strcpy(s_install_files[1].name, ".nakagawa-prev"); break;
+        case 12: strcpy(s_install_files[1].name, "ABCDEFGHIJKLMNOP"); break;
+        case 13: memset(SR_HOST(p + 0x34), 'X', 16); break;
+        case 14: memset(SR_HOST(p + 0x44), 'Y', 20); break;
+        case 15: MEM_W8(p + 0x44, 0); break;
+        case 16: sr_hle_test_set_memstick_free_bytes(2, 0); break;
+        case 17: sr_savedata_test_fault(SDT_FAULT_ONCE, 5); break; /* SFO */
+        case 18: sr_savedata_test_fault(SDT_FAULT_ONCE, 7); break; /* folder rename */
+        case 19:
+            expect(gamedata_ui_frame(&cpu, 0) == 2, "copy the first chunk");
+            sr_hle_test_set_memstick_card_clusters(3);      /* another program fills the card meanwhile */
+            sr_hle_test_memstick_running_due(0);
+            break;
+        }
+        char what[128];
+        snprintf(what, sizeof(what), "install fault %d reports an error and leaves no slot", fault);
+        expect(utility_poll_to_finished(&cpu, NID_GAMEDATA_DIALOG_UPDATE, NID_GAMEDATA_DIALOG_STATUS) &&
+               MEM_R32(p + 0x1c) == (fault == 3 || fault == 19 ? 0x80110383u : 0x80110385u) &&
+               MEM_R32(p + 0x55c) < 100 && MEM_R32(p + 0x594) == ~0u &&
+               !nk_platform_dir_exists(GDI_SLOT) && sdt_file_has(GDI_NEIGHBOR, "notes") && !install_stages(), what);
+        if (fault == 2) expect(MEM_R32(p + 0x55c) > 0, "the read fell short after the first file");
+        if (fault == 3) expect(!strcmp((char *)SR_HOST(p + 0x570), "64 KB"), "two clusters short");
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        sr_hle_test_set_memstick_free_bytes(0, 0);
+        s_install_count = 2;
+        s_install_files[1] = good;
+        sr_hle_test_set_memstick_card_clusters(0);
+    }
+    s_test_dialog_host = 1;
+    install_start(&cpu, 1, 0x598);
+    (void)gamedata_ui_frame(&cpu, 0);
+    sr_dialog_ui_shown_whole();
+    (void)gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && sr_msgdialog_overlay_active() &&
+           MEM_R32(p + 0x55c) == 94 && sr_dialog_ui_progress_only() && view->text[0] == '9',
+           "Yes starts the visible copy");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2 && sr_msgdialog_overlay_active() &&
+           MEM_R32(p + 0x55c) == 94, "the progress window has no OK button");
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && gamedata_ui_frame(&cpu, 0) == 2 &&
+           sr_msgdialog_overlay_active() && !view->yesno && MEM_R32(p + 0x55c) == 100 &&
+           !MEM_R32(p + 0x560) && !MEM_R32(p + 0x564) && MEM_R32(p + 0x594) == 2 &&
+           !strcmp((char *)SR_HOST(p + 0x570), "0 KB") && MEM_R32(p + 0x1c) == UTILITY_RESULT_UNTOUCHED,
+           "a completed copy waits for OK before writing the result");
+    expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2 && gamedata_ui_frame(&cpu, 0) == 3 &&
+           !MEM_R32(p + 0x1c), "OK finishes the install");
+    expect(install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+           install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048), "both disc files match in full");
+    SrStateIo save = {0};
+    hle_dialog_state_walk(&save);
+    expect(!save.failed, "a finished install can be saved");
+    free(save.out);
+    const char *sfo = GDI_SLOT "/PARAM.SFO";
+    char image[4913] = {0}, zeros[3168] = {0};
+    expect(hle_test_host_file_size(sfo) == 4912 && sdt_read(sfo, image, sizeof(image)) &&
+           !memcmp(image, "\0PSF", 4) && image[16] == 8 && !strcmp(image + 264, "MS") &&
+           image[268] == 5 && !strcmp(image + 272, "Test detail") &&
+           !strcmp(image + 1296, "NKORACLE0GDI1") && !memcmp(image + 1360, zeros, sizeof(zeros)) &&
+           image[4528] == 0x41 && !strcmp(image + 4656, "Test data") && !strcmp(image + 4784, "Test disc"),
+           "the 4912-byte SFO has all eight fields and an empty file list");
+    expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0) == 0 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4 &&
+           utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0, "shutdown releases the slot on frame three");
+
+    s_test_dialog_host = 0;
+    sr_hle_test_set_memstick_card_clusters(4);
+    install_start(&cpu, 0, 0x590);
+    expect(install_finish(&cpu, 0) && MEM_R32(p + 0x594) == ~0u &&
+           MEM_R32(p + 0x578) == 4 * 32768 && !strcmp((char *)SR_HOST(p + 0x580), "128 KB"),
+           "the short request counts a matching install as free");
+    sr_hle_test_set_memstick_card_clusters(0);
+    expect(sdt_write(sfo, "other save", 10) && sdt_write(GDI_SLOT "/.nakagawa-stage-notes", "mine", 4),
+           "plant a player's SFO and notes");
+    install_start(&cpu, 0, 0x598);
+    expect(gamedata_ui_frame(&cpu, 0) == 2 && MEM_R32(p + 0x55c) == 100 && !MEM_R32(p + 0x560) &&
+           !MEM_R32(p + 0x564), "an existing folder is compared whole in the first Update");
+    expect(install_finish(&cpu, 0) && MEM_R32(p + 0x594) == 2 && sdt_file_has(sfo, "other save") &&
+           sdt_file_has(GDI_SLOT "/.nakagawa-stage-notes", "mine"),
+           "matching disc files finish without changing anything else");
+    s_install_count = 1;
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && install_bytes(GDI_SLOT "/ICON0.PNG", 40, 2048),
+           "extra files do not prevent a match");
+    s_install_count = 2;
+    s_install_files[0].lba = 21;
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 1) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+           sdt_file_has(GDI_SLOT "/.nakagawa-stage-notes", "mine"), "a changed disc leaves the slot alone");
+    s_install_files[0].lba = 20;
+    char original[2049] = {0}, edited[2048], got[2049];
+    const char *png = GDI_SLOT "/ICON0.PNG";
+    expect(sdt_read(png, original, sizeof(original)), "read the icon");
+    memcpy(edited, original, sizeof(edited));
+    edited[0] ^= 1;
+    install_start(&cpu, 0, 0x598);
+    expect(sdt_write(png, edited, sizeof(edited)), "change one byte without changing size");
+    expect(install_finish(&cpu, 1) && !MEM_R32(p + 0x55c) && install_bytes(GDI_SLOT "/DATA.BIN", 20, 32785) &&
+           sdt_read(png, got, sizeof(got)) && !memcmp(got, edited, sizeof(edited)),
+           "a player edit survives a reinstall");
+    expect(sdt_write(png, original, sizeof(edited)), "restore the icon for the next case");
+    expect(!remove(sfo), "remove the local metadata");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 0) && !nk_platform_file_exists(sfo),
+           "matching disc files need no SFO and create none");
+    expect(!remove(png), "drop one required file");
+    install_start(&cpu, 0, 0x598);
+    expect(install_finish(&cpu, 1) && !nk_platform_file_exists(png), "no expansion into an existing slot");
+
+    s_install_count = -1;
+    s_umd_io_synthetic_enabled = 0;
+    sr_hle_test_osk_slot_reset();
+    sdt_root_end(GDI_CARD, old);
+    nk_platform_remove_tree(GDI_ROOT, NULL);
+}
+
 static void test_gamedata_install_notice_in_window(void) {
-    static const char notice[] = "This game asked to install data to the Memory Stick. Installing "
-                                 "game data is not supported yet. The game was told the install was "
-                                 "cancelled.";
+    static const char notice[] = "This install request is not supported.";
     CpuState cpu;
     const MsgDialogOverlay *view = sr_msgdialog_overlay_view();
     sr_hle_init();
@@ -115435,7 +116682,7 @@ static void test_gamedata_install_notice_in_window(void) {
     uint32_t first = 0u;
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x598u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u,
            "a gamedata install dialog starts and reaches RUNNING");
     expect(gamedata_ui_frame(&cpu, 0u) == 2u && sr_msgdialog_overlay_active(),
@@ -115448,7 +116695,7 @@ static void test_gamedata_install_notice_in_window(void) {
     for (int frame = 0; frame < 120; frame++)
         if (gamedata_ui_frame(&cpu, frame == 10 ? NK_PSP_BTN_CIRCLE_BIT : 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_msgdialog_overlay_active() &&
-               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == 0u,
+               MEM_R32(UTILITY_OTHER_PARAM_ADDR + 0x1cu) == gamedata_block_word(0x1cu),
            "the notice waits for the person (Circle does not close an OK notice); no result yet");
     expect(gamedata_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u && !sr_msgdialog_overlay_active(),
            "Cross confirms the notice");
@@ -115458,7 +116705,7 @@ static void test_gamedata_install_notice_in_window(void) {
            "confirming the notice writes no other word of the block: no button answer at +0x240, "
            "no progress or file count");
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_SHUTDOWN, 0u) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 4u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 0u,
            "it shuts down to NONE as every dialog does");
 
@@ -115466,7 +116713,7 @@ static void test_gamedata_install_notice_in_window(void) {
     s_test_dialog_host = 0;
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
     expect(utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-               utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+               utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u &&
                gamedata_ui_frame(&cpu, 0u) == 2u && !sr_msgdialog_overlay_active() &&
                gamedata_ui_frame(&cpu, 0u) == 3u &&
@@ -115489,7 +116736,7 @@ static void test_gamedata_install_notice_in_window(void) {
     gamedata_block_fill(UTILITY_OTHER_PARAM_ADDR, 0x590u);
     const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
     const int started = utility_call(&cpu, NID_GAMEDATA_DIALOG_INIT, UTILITY_OTHER_PARAM_ADDR) == 0u &&
-                        utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
+                        utility_transition(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 1u &&
                         utility_status(&cpu, NID_GAMEDATA_DIALOG_STATUS) == 2u;
     const uint32_t declined = gamedata_ui_frame(&cpu, 0u);
     const uint32_t finished = gamedata_ui_frame(&cpu, 0u);
@@ -115839,6 +117086,9 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--utility-usb") == 0) {
         test_utility_usb_module_state();
+        test_usb_without_accessory();
+        test_idle_system_calls();
+        test_offline_imports();
         fprintf(stderr, "utility-usb: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -116138,6 +117388,8 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--vtimer") == 0) {
         test_vtimer_lifecycle();
         test_vtimer_measured_limits_and_base();
+        test_vtimer_full_due_list();
+        test_vtimer_live_count();
         test_vtimer_time_wide_and_setters();
         test_vtimer_set_time_while_scheduled();
         test_vtimer_handler_registration_and_errors();
@@ -116176,6 +117428,9 @@ static int hle_selftest_main(int argc, char **argv) {
 #endif
     test_utility_av_module_state();
     test_utility_usb_module_state();
+    test_usb_without_accessory();
+    test_idle_system_calls();
+    test_offline_imports();
     test_utility_module_table();
     test_player_library_unload_closes_its_players();
     test_watchdog_wait_object_names();
@@ -116318,6 +117573,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msg_dialog_in_window();
     test_long_message_stick();
     test_gamedata_install_notice_in_window();
+    test_gamedata_install();
     test_msg_dialog_abort_sequence();
     test_msg_dialog_abort_without_update();
     test_msg_dialog_abort_rows();
@@ -116389,6 +117645,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_guest_reset_frees_a_waiting_channel();
     test_audio_regular_output_refuses_bad_channels();
     test_audio_oneshot_output();
+    test_audio_calls_6289();
     test_audio_regular_output_refuses_bad_volumes();
     test_audio_channel_volume_and_plain_output();
     test_audio_output_panned_blocking_unreserved_channel();
@@ -116644,6 +117901,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_loadexec_pipe_and_timer();
     test_vtimer_lifecycle();
     test_vtimer_measured_limits_and_base();
+    test_vtimer_full_due_list();
+    test_vtimer_live_count();
     test_vtimer_time_wide_and_setters();
     test_vtimer_set_time_while_scheduled();
     test_vtimer_handler_registration_and_errors();
@@ -116729,6 +117988,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_at3_seek_and_loop_sound_5634();
     test_at3_data_runs_out_5432();
     test_at3_loop_count_change_5634();
+    test_at3_loop_requests_6158();
     test_at3_loop_and_seek_model_5634();
     test_at3_loop_fed_late_5634();
     test_atrac_loop_after_end_6158();
@@ -116746,6 +118006,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_every_loop_sample_5634();
     test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
+    test_at3plus_unknown_fact_6158();
     test_atrac_fact_fit_3703();
     test_atrac_set_entry_points_1379();
     test_atrac_mout_unreadable_track_5930();

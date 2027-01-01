@@ -302,6 +302,7 @@ static SrExecSpan *s_exec_spans;
 static uint32_t *s_exec_span_reach;
 static size_t s_exec_span_count;
 static size_t s_exec_span_capacity;
+SrInterpDataGuard sr_interp_data_guard;
 
 /* Two distinct qualifications keep guest control flow lawful:
  *
@@ -320,6 +321,7 @@ static size_t s_exec_span_capacity;
  * Mapped RAM alone grants neither tier, and native registration alone grants
  * neither tier. */
 void sr_exec_span_reset(void) {
+    sr_interp_data_guard = NULL;
     free(s_exec_spans);
     free(s_exec_span_reach);
     s_exec_spans = NULL;
@@ -489,6 +491,9 @@ static int module_name_equal(const char *a, const char *b) {
     return *a == *b;
 }
 
+static int bind_resident_overlay(const SrModuleCode *code);
+static int overlay_resident(const SrModuleCode *code);
+
 void sr_module_code_register(const SrModuleCode *code) {
     if (!code || !code->name || !code->name[0] || !code->base) {
         fprintf(stderr, "sr_module_code_register: malformed generated module descriptor\n");
@@ -520,6 +525,12 @@ void sr_module_code_register(const SrModuleCode *code) {
         s_module_code_capacity = next;
     }
     s_module_codes[s_module_code_count++] = code;
+    /* The loader has installed the program. Its data may already hold this code. Words outside
+     * what it installed are the arena's zeros, not the program's. */
+    if (!code->capture_words || !g_mem) return;
+    for (uint32_t i = 0; i < code->noverlay_check_spans; i++)
+        if (!sr_loaded_span(code->overlay_check_spans[i].start, code->overlay_check_spans[i].end)) return;
+    bind_resident_overlay(code);
 }
 
 const SrModuleCode *sr_module_code_find(const char *name) {
@@ -759,6 +770,7 @@ RecompFn sr_module_code_lookup(uint32_t pc, int *in_bound_image) {
     const SrModuleCode *code = binding->code;
     uint32_t link_pc = pc - binding->base;
     if (!module_span_owns(code, link_pc)) return NULL;
+    if (code->capture_words && !overlay_resident(code)) return NULL;
     uint32_t lo = 0, hi = code->nfuncs;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -788,10 +800,18 @@ static int overlay_spans_resident(const SrModuleCode *code) {
             span->start < code->link_low || span->end > code->link_high ||
             !sr_guest_span_readable_current(span->start, span->end - span->start))
             return 0;
-        h = overlay_hash_words(h, span->start, (span->end - span->start) / 4u);
+        if (code->capture_words) {
+            if (total + (span->end - span->start) > code->overlay_check_len) return 0;
+            const uint32_t *expected = code->capture_words + total / 4u;
+            for (uint32_t at = span->start; at < span->end; at += 4u)
+                if (sr_r32(at) != *expected++) return 0;
+        } else {
+            h = overlay_hash_words(h, span->start, (span->end - span->start) / 4u);
+        }
         total += span->end - span->start;
     }
-    return total != 0u && total == code->overlay_check_len && h == code->overlay_check_fnv1a64;
+    return total != 0u && total == code->overlay_check_len &&
+           (code->capture_words || h == code->overlay_check_fnv1a64);
 }
 
 /* Whether guest memory holds a code overlay's identifying bytes at its link address. The
@@ -804,6 +824,21 @@ static int overlay_resident(const SrModuleCode *code) {
         return 0;
     return overlay_hash_words(MODULE_FNV1A64_BASIS, code->link_low,
                               code->overlay_check_len / 4u) == code->overlay_check_fnv1a64;
+}
+
+static int bind_resident_overlay(const SrModuleCode *code) {
+    if (module_binding_slot(code) >= 0 || !overlay_resident(code)) return 0;
+    SrModuleBindDetail detail;
+    SrModuleBindResult result = sr_module_code_bind(code, 0u, &detail);
+    if (result != SR_MODULE_BIND_OK) {
+        fprintf(stderr, "CODE_OVERLAY_BIND_FAILED: %s: %s at 0x%08" PRIx32 "\n", code->name,
+                sr_module_bind_result_name(result), detail.address);
+        return 0;
+    }
+    fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
+            code->name, code->link_low, code->link_high);
+    NK_PORT_EVENT(NK_PORT_CODE_BOUND, code->link_low, code->link_high - code->link_low, code->name);
+    return 1;
 }
 
 uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
@@ -823,21 +858,21 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
     for (size_t i = 0; i < s_module_code_count; i++) {
         const SrModuleCode *code = s_module_codes[i];
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
-        if (module_binding_slot(code) >= 0 || !overlay_resident(code)) continue;
-        SrModuleBindDetail detail;
-        SrModuleBindResult result = sr_module_code_bind(code, 0u, &detail);
-        if (result == SR_MODULE_BIND_OK) {
-            fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
-                    code->name, code->link_low, code->link_high);
-            NK_PORT_EVENT(NK_PORT_CODE_BOUND, code->link_low, code->link_high - code->link_low, code->name);
-            changed++;
-        } else {
-            /* Left unbound: a call into its range misses and stops by name. */
-            fprintf(stderr, "CODE_OVERLAY_BIND_FAILED: %s: %s at 0x%08" PRIx32 "\n", code->name,
-                    sr_module_bind_result_name(result), detail.address);
-        }
+        changed += bind_resident_overlay(code);
     }
     return changed;
+}
+
+/* Report the words at the stop, even if the game has made no cache call. */
+const char *sr_module_code_capture_check(uint32_t pc) {
+    const char *result = "unchecked";
+    for (size_t i = 0; i < s_module_code_count; i++) {
+        const SrModuleCode *code = s_module_codes[i];
+        if (!code->capture_words || !module_span_owns(code, pc)) continue;
+        if (overlay_resident(code)) return "matched";
+        result = "different";
+    }
+    return result;
 }
 
 int sr_module_code_capture_covers(uint32_t pc) {
@@ -850,6 +885,7 @@ int sr_module_code_fetch_authority(uint32_t pc) {
     const SrModuleBinding *binding = module_binding_for(pc);
     if (!binding) return -1;
     if ((pc & 3u) != 0u) return 0;
+    if (binding->code->capture_words && !overlay_resident(binding->code)) return 0;
     return module_span_owns(binding->code, pc - binding->base);
 }
 
@@ -1591,6 +1627,9 @@ static SrGuestInterpResult execute_noncontrol(
                     return map_flow_result(s, rc, fault, pc, opcode);
                 }
             }
+            /* As in translated code, an unlinked sc makes no data access. */
+            if (sr_interp_data_guard && (primary != 0x38u || s->llbit))
+                sr_interp_data_guard(address, __func__);
             if (!aligned_for(address, width)) {
                 set_fault(fault, pc, opcode, address, 1);
                 return SR_GUEST_INTERP_MISALIGNED_DATA;
@@ -1667,6 +1706,7 @@ static SrGuestInterpResult execute_noncontrol(
     if (primary == 0x22u || primary == 0x26u ||
         primary == 0x2Au || primary == 0x2Eu) {
         const uint32_t address = read_gpr(s, rs) + sign_extend_16(opcode);
+        if (sr_interp_data_guard) sr_interp_data_guard(address, __func__);
         const uint32_t word_address = address & ~3u;
         const int is_store = primary == 0x2Au || primary == 0x2Eu;
         if (is_store) {
@@ -1732,14 +1772,14 @@ static SrGuestInterpResult execute_noncontrol(
         default: break;
         }
         if (is_vfpu_mem) {
+            const uint32_t vfpu_address = read_gpr(s, rs) + sign_extend_16(opcode & 0xFFFCu);
             if (!sr_cpu_lle_enabled()) {
+                if (sr_interp_data_guard) sr_interp_data_guard(vfpu_address, __func__);
                 set_fault(fault, pc, opcode, pc, 1);
                 return SR_GUEST_INTERP_UNSUPPORTED;
             }
             (void)sr_vfpu_note_unverified(opcode, pc); /* log only; before any fault */
             if (vfpu_width != 0u) {
-                const uint32_t vfpu_address =
-                    read_gpr(s, rs) + sign_extend_16(opcode & 0xFFFCu);
                 const unsigned vfpu_fault =
                     sr_cpu_data_access_fault(s, vfpu_address, vfpu_width, vfpu_is_store);
                 if (vfpu_fault != 0u) {
@@ -1754,6 +1794,7 @@ static SrGuestInterpResult execute_noncontrol(
                     return map_flow_result(s, rc, fault, pc, opcode);
                 }
             }
+            if (sr_interp_data_guard) sr_interp_data_guard(vfpu_address, __func__);
             {
                 uint32_t saved_pc = s->pc;
                 int vfpu_rc;
@@ -1772,8 +1813,7 @@ static SrGuestInterpResult execute_noncontrol(
                 }
                 if (vfpu_rc == SR_VFPU_ACCESS_REFUSED) {
                     /* Out-of-range span, as for a scalar store: nothing was accessed. */
-                    set_fault(fault, pc, opcode,
-                              read_gpr(s, rs) + sign_extend_16(opcode & 0xFFFCu), 1);
+                    set_fault(fault, pc, opcode, vfpu_address, 1);
                     return SR_GUEST_INTERP_MEMORY_FAULT;
                 }
                 if (primary == 0x3au) {

@@ -103,6 +103,8 @@ EBOOT.BIN.dec*
 /logs_*.txt
 /fs/
 /memstick/
+# Game data while it is copied from a disc, beside /memstick/.
+/.nakagawa-install/
 *.log
 *.ppm
 # SR_TEXDUMP alpha-channel texture dumps. These are decoded retail game art;

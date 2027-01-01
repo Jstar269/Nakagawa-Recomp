@@ -895,32 +895,20 @@ static uint32_t h_RtcConvertLocalToUtc(CpuState *s) {
     return rtc_write_u64(A1, out) ? 0u : RTC_ILLEGAL_ADDR;
 }
 
-/* #5334, hle-rtc-callback, boot 456. The menu already held the slot. Keeping the
- * registration on the callback releases it on deletion, owner exit and LoadExec. */
-static CallbackEntry *rtc_callback(void) {
-    for (size_t i = 0; i < s_callbacks_len; i++)
-        if (s_callbacks[i].rtc_registered) return &s_callbacks[i];
-    return NULL;
-}
+/* PSP-HLE-RTC-CALLBACK-001, boot 478. The UID survives deletion and owner exit.
+ * An empty slot compares equal to -1 on removal. */
+uint32_t s_rtc_cb_uid = UINT32_MAX;
 
 static uint32_t h_RtcRegisterCallback(CpuState *s) {
-    const int index = sr_callback_find_in_table(A0);
-    if (index < 0) return 0x80000100u;
-    if (rtc_callback()) return 0x80000020u;
-    static int noted;
-    if (!noted) {
-        noted = 1;
-        fprintf(stderr, "HLE: sceRtcRegisterCallback and sceRtcUnregisterCallback infer one free slot "
-                        "in a game, released on removal or callback deletion (#5334)\n");
-    }
-    s_callbacks[index].rtc_registered = 1;
-    return 0u;
+    if (!sr_callback_is_valid(A0)) return 0x80000100u;
+    if (s_rtc_cb_uid != UINT32_MAX) return 0x80000020u;
+    s_rtc_cb_uid = A0;
+    return sr_callback_notify(A0, 0u);
 }
 
 static uint32_t h_RtcUnregisterCallback(CpuState *s) {
-    CallbackEntry *cb = rtc_callback();
-    if (!cb || cb->uid != A0) return 0x80000025u;
-    cb->rtc_registered = 0;
+    if (s_rtc_cb_uid != A0) return 0x80000025u;
+    s_rtc_cb_uid = UINT32_MAX;
     return 0u;
 }
 

@@ -343,6 +343,43 @@ static void test_timeline(const char *root) {
           "logic.srt carries the game's frame rate for the recorded stretch");
 }
 
+/* A one-shot replaces what its own channel still had to play, and nothing of another channel. */
+static void test_replaced_sound(const char *root) {
+    char dir[600], p[700];
+    static uint32_t px[W * H];
+    static int16_t old[2048 * 2], other[2048 * 2], fresh[128 * 2];
+    for (int i = 0; i < 2048 * 2; i++) { old[i] = 111; other[i] = 5; }
+    for (int i = 0; i < 128 * 2; i++) fresh[i] = 222;
+    snprintf(dir, sizeof dir, "%s/replace", root);
+    CHECK(sr_videorec_test_start(dir, "raw"), "the replacement recording starts");
+    fill(px, 1u);
+    sr_videorec_frame(px, W, H, W * 4u, SR_CAP_ORDER_BGRX);
+    sr_videorec_vblank(100, vtime(100));
+    sr_videorec_audio_replace(7, vtime(100));
+    sr_videorec_audio(7, old, 2048, 0x8000, 0x8000, vtime(100));
+    sr_videorec_audio(3, other, 2048, 0x8000, 0x8000, vtime(100));
+    sr_videorec_vblank(101, vtime(101));
+    sr_videorec_audio_replace(7, vtime(101));
+    sr_videorec_audio(7, fresh, 128, 0x8000, 0x8000, vtime(101));
+    for (uint32_t v = 102; v < 106; v++) sr_videorec_vblank(v, vtime(v));
+    CHECK(sr_videorec_finish() == 1, "a recording with a replaced sound reports PASS");
+    path_in(p, sizeof p, dir, "audio.wav");
+    uint32_t n = 0;
+    int16_t *a = read_wav(p, &n);
+    const uint32_t at = (uint32_t)sr_videorec_frame_sample(1);
+    CHECK(a != NULL && n > 2048u + 128u, "the recording is longer than both sounds");
+    if (a && n > 2048u + 128u) {
+        int good = 1;
+        for (uint32_t i = 0; i < n * 2u; i++) {
+            const uint32_t f = i / 2u;
+            const int want = (f < at ? 111 : f < at + 128u ? 222 : 0) + (f < 2048u ? 5 : 0);
+            good &= a[i] == want;
+        }
+        CHECK(good, "the old sound ends where the new one starts, beside the other channel's");
+    }
+    free(a);
+}
+
 /* The pictures of a raw recording's frames, by their first pixel. */
 static int read_firsts(const char *dir, uint32_t *out, int max) {
     char p[700];
@@ -1689,6 +1726,7 @@ int main(int argc, char **argv) {
     const char *root = argc > 1 ? argv[1] : SR_SELFTEST_BUILD_ROOT "/videorec_selftest";
     make_dir(root);
     test_timeline(root);
+    test_replaced_sound(root);
     test_order_and_pass(root);
     test_start(root);
     test_stride(root);

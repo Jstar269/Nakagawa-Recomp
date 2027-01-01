@@ -361,6 +361,41 @@ void sr_loaded_end_set(uint32_t end) {
     g_loaded_end = end;
 }
 
+/* The ranges an ELF loaded, zero-filled data included. An ELF can leave gaps, and a flat image no longer says
+ * where they were, so only the ELF loader notes them (#6295). Merged in any load order. */
+static SrModuleSpan *g_loaded;
+static size_t g_loaded_count, g_loaded_capacity;
+
+void sr_loaded_span_note(uint32_t start, uint32_t end) {
+    for (size_t i = 0; i < g_loaded_count; ) {
+        SrModuleSpan span = g_loaded[i];
+        if (span.end < start || span.start > end) {
+            i++;
+            continue;
+        }
+        if (span.start < start) start = span.start;
+        if (span.end > end) end = span.end;
+        g_loaded[i] = g_loaded[--g_loaded_count];
+    }
+    if (g_loaded_count == g_loaded_capacity) {
+        size_t cap = g_loaded_capacity ? 2 * g_loaded_capacity : 4;
+        SrModuleSpan *spans = realloc(g_loaded, cap * sizeof(*spans));
+        if (!spans) {
+            fprintf(stderr, "sr_loaded_span_note: out of memory recording loaded ranges\n");
+            exit(EXIT_FAILURE);
+        }
+        g_loaded = spans;
+        g_loaded_capacity = cap;
+    }
+    g_loaded[g_loaded_count++] = (SrModuleSpan){start, end};
+}
+
+int sr_loaded_span(uint32_t start, uint32_t end) {
+    for (size_t i = 0; i < g_loaded_count; i++)
+        if (g_loaded[i].start <= start && start < end && end <= g_loaded[i].end) return 1;
+    return 0;
+}
+
 static void sr_heap_reset(void);
 
 void sr_mem_reset(void) {
@@ -376,6 +411,7 @@ void sr_mem_reset(void) {
     sr_heap_reset();
     g_loaded_end = 0u;
     g_loaded_base = UINT32_MAX;
+    g_loaded_count = 0;
     sr_exec_span_reset();
 }
 
@@ -413,7 +449,8 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {
     }
 #endif
     fprintf(stderr, "sr_load_segment: vaddr=0x%08" PRIx32 " len=0x%08" PRIx32 " SR_HOST=0x%p\n", vaddr, len, SR_HOST(vaddr));
-    memcpy(SR_HOST(vaddr), data, len);
+    if (data) memcpy(SR_HOST(vaddr), data, len);
+    else memset(SR_HOST(vaddr), 0, len);
     if (vaddr + len > g_loaded_end) g_loaded_end = vaddr + len;
     if (vaddr < g_loaded_base) g_loaded_base = vaddr;
 }
@@ -1800,6 +1837,8 @@ RecompFn sr_lookup(uint32_t addr) {
         if (fn && !sr_exec_span_owns_static_fetch(addr)) fn = NULL;
     }
     uint_least32_t held = atomic_load_explicit(&entry->seq, memory_order_relaxed);
+    /* A capture must check memory again on the next lookup. */
+    if (fn && in_bound_module && sr_module_code_capture_covers(addr)) return fn;
     if (fn && (held & 1u) == 0u &&
         atomic_compare_exchange_strong_explicit(&entry->seq, &held, held + 1u,
                                                 memory_order_relaxed, memory_order_relaxed)) {
@@ -2492,9 +2531,10 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
     }
     free(file);
     if (exists || written)
-        fprintf(stderr, "  CODE_CAPTURE: %s %s [0x%08" PRIx32 ",0x%08" PRIx32 ") target=0x%08" PRIx32
+        fprintf(stderr, "  CODE_CAPTURE: %s %s check=%s [0x%08" PRIx32 ",0x%08" PRIx32 ") target=0x%08" PRIx32
                 "; translate it with tools/code_capture.py\n",
-                exists ? "already holds" : "wrote", s_code_capture_last, lo, hi, target);
+                exists ? "already holds" : "wrote", s_code_capture_last,
+                sr_module_code_capture_check(target), lo, hi, target);
     else
         fprintf(stderr, "  CODE_CAPTURE: failed; cannot write %s to the SR_CODE_CAPTURE folder\n",
                 s_code_capture_last);

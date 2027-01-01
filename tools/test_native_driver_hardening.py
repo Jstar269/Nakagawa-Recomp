@@ -258,6 +258,7 @@ static int g_gui_shutdown_calls = 0;
 /* Both scheduler threads must end before the presenter shuts down. */
 static int g_timer_stop_calls = 0;
 static int g_worker_stop_calls = 0;
+static int g_install_cancel_calls = 0;
 static int g_threads_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;
 
@@ -397,7 +398,8 @@ int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
 void gui_shutdown(void) {{
     g_gui_shutdown_calls++;
-    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1;
+    g_threads_stopped_at_gui_shutdown = g_timer_stop_calls == 1 && g_worker_stop_calls == 1 &&
+                                      g_install_cancel_calls == 1;
 }}
 int ge_capture_exit_due(void) {{ return 0; }}
 int g_ge_thread_busy;
@@ -454,6 +456,7 @@ void sched_host_thread_end(void) {{
 }}
 void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
 void sched_host_work_stop(void) {{ g_worker_stop_calls++; }}
+void sr_savedata_install_cancel(void) {{ g_install_cancel_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
@@ -480,6 +483,7 @@ void sr_mem_reset(void) {{}}
 static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
+void sr_loaded_span_note(uint32_t start, uint32_t end) {{ (void)start; (void)end; }}
 static void synthetic_module_start(uint32_t args, uint32_t argp) {{
     g_module_calls++;
     g_module_start_arglen = args;
@@ -561,7 +565,9 @@ void sr_load_segment(uint32_t vaddr, const void *data, uint32_t len) {{
     g_segment_loads++;
     uint32_t phys = (uint32_t)(vaddr & 0x1fffffff);
     if (phys < 0x0c000000u && len <= 0x0c000000u - phys) {{
-        memcpy(g_mock_ram + phys, data, len);
+        if (data) memcpy(g_mock_ram + phys, data, len);
+        else memset(g_mock_ram + phys, 0, len);
+        if (phys + len > mock_loaded_end) mock_loaded_end = phys + len;
     }}
 }}
 

@@ -325,6 +325,8 @@ static const uint32_t k_held_imports[] = {
     0xc41c2853u, /* sceRtcGetTickResolution */
     0x6ff40accu, /* sceRtcGetTick */
     0x7ed29e40u, /* sceRtcSetTick */
+    0xfb3b18cdu, /* sceRtcRegisterCallback */
+    0x6a676d2du, /* sceRtcUnregisterCallback */
     0xcf561893u, /* sceRtcGetWin32FileTime */
     0xe1c93e47u, /* sceRtcGetTime64_t */
     0x4cfa57b0u, /* sceRtcGetCurrentClock */
@@ -463,6 +465,7 @@ static const uint32_t k_held_imports[] = {
     0x4aecd179u, /* sceUtilityGamedataInstallUpdate */
     0xb57e95d9u, /* sceUtilityGamedataInstallGetStatus */
     0x32e32dcbu, /* sceUtilityGamedataInstallShutdownStart */
+    0x180f7b62u, /* sceUtilityGamedataInstallAbort */
     0xbda7d894u, /* sceUtilityHtmlViewerGetStatus */
     0xd81957b7u, /* sceUtilityScreenshotGetStatus */
     0xc492f751u, /* sceUtilityGameSharingInitStart */
@@ -920,20 +923,20 @@ static const NkStateExporter k_exporters[] = {
     {"KERN", "kernel object ids and the user partition", 1u, walk_save, walk_load, &s_kernel_walk},
     {"MODL", "loaded modules", 2u, walk_save, walk_load, &s_module_walk},
     {"SYNC", "semaphores, event flags, message pipes, mutexes and mailboxes", 1u, walk_save, walk_load, &s_sync_walk},
-    {"POOL", "memory pools", 1u, walk_save, walk_load, &s_pool_walk},
-    {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
+    {"POOL", "memory pools", 2u, walk_save, walk_load, &s_pool_walk},
+    {"CALB", "callbacks", 2u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 2u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
     {"FONT", "fonts", 1u, walk_save, walk_load, &s_font_walk},
     {"DLOG", "dialogs", 2u, walk_save, walk_load, &s_dialog_walk},
     {"SREG", "system registry", 1u, walk_save, walk_load, &s_registry_walk},
     {"UTIL", "system modules", 1u, walk_save, walk_load, &s_utility_walk},
-    {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
+    {"VTIM", "VTimers", 2u, walk_save, walk_load, &s_vtimer_walk},
     {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},
     {"RTC ", "calendar", 1u, walk_save, walk_load, &s_rtc_walk},
     {"POWR", "power and clocks", 1u, walk_save, walk_load, &s_power_walk},
-    {"ATRC", "ATRAC tracks and decoders", 1u, walk_save, walk_load, &s_atrac_walk},
-    {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
+    {"ATRC", "ATRAC tracks and decoders", 2u, walk_save, walk_load, &s_atrac_walk},
+    {"SOND", "sound channels and the mixer", 2u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
     {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},

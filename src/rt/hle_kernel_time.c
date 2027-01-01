@@ -73,7 +73,8 @@ static uint32_t h_GetSystemTimeWide(CpuState *s) {
     return (uint32_t)t;
 }
 #define VTIMER_BAD_ID 0x800201beu     /* deleted UID: measured, but GetVTimerBase's only by PSPAutotests (getbase.expected) */
-#define VTIMER_NO_SLOT 0x80020190u    /* UNMEASURED: no free slot, past the measured 64 */
+#define VTIMER_ZERO_ID 0x800201bfu
+#define VTIMER_NO_SLOT 0x80020190u    /* UNMEASURED: no free slot past 1024 */
 
 /* Guest time now. The refresh before the read is the one the timed waits make, so a running
  * timer keeps pace with the guest clock even when the scheduler is paced to the host clock. */
@@ -94,6 +95,7 @@ static uint32_t h_CreateVTimer(CpuState *s) {
      * PSP creates the same timer for a NULL struct and for declared sizes -1, 0, 1, 4, 7, 8, 12,
      * 4096 and 0x7FFFFFFF (pspautotests tests/threads/vtimers/create.expected, recorded on a
      * PSP, at 2ed7c9c5). Only a readable struct is measured, so an unreadable one stops. */
+    if (!A0) return SCE_KERNEL_ERROR_ERROR;
     if (A1 && !sr_guest_span_readable(A1, 4u))
         return hle_unmodelled_stop("sceKernelCreateVTimer",
                                    "option struct at 0x%08x is unreadable, which is not measured", A1);
@@ -101,16 +103,21 @@ static uint32_t h_CreateVTimer(CpuState *s) {
     for (int i = 0; i < VTIMER_MAX; i++) {
         if (!s_vtimers[i].used) { t = &s_vtimers[i]; break; }
     }
-    if (!t) return VTIMER_NO_SLOT;
+    if (!t) {
+        nk_guest_log("sceKernelCreateVTimer: no free slot after %d timers (unmeasured)\n", VTIMER_MAX);
+        return VTIMER_NO_SLOT;
+    }
     memset(t, 0, sizeof *t);
     t->used = 1;
+    s_vtimer_live++;
     t->uid = sr_alloc_uid();
-    if (A0) (void)guest_cstr(A0, t->name, sizeof(t->name));
+    (void)guest_cstr(A0, t->name, sizeof(t->name));
     return t->uid;
 }
 
 static uint32_t h_StartVTimer(CpuState *s) {
     /* a0=uid. Returns 1 while the timer already runs (documented), 0 when it starts. */
+    if (!A0) return VTIMER_ZERO_ID;
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     if (t->running) return 1u;
@@ -121,6 +128,7 @@ static uint32_t h_StartVTimer(CpuState *s) {
 
 static uint32_t h_StopVTimer(CpuState *s) {
     /* a0=uid. Returns 1 if the timer was running, 0 if it was not started. */
+    if (!A0) return VTIMER_ZERO_ID;
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     if (!t->running) return 0;
@@ -138,6 +146,7 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     memset(t, 0, sizeof *t);
+    s_vtimer_live--;
     return 0;
 }
 
@@ -159,8 +168,6 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
  * The handler runs as a timer interrupt (sched_set_vtimer_hooks), on a nested guest frame like
  * the GE callbacks. Not measured, so the run stops by name: a NULL time pointer (the test
  * notes it crashes) and a SetVTimerHandler from inside the timer's own handler. */
-#define VTIMER_ZERO_ID 0x800201bfu
-
 static uint32_t vtimer_set_handler(uint32_t uid, uint64_t time, uint32_t handler, uint32_t common,
                                    const char *api) {
     if (uid == 0u) return VTIMER_ZERO_ID;

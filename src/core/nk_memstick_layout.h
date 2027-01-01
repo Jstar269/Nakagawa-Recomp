@@ -16,6 +16,7 @@
  *     .nakagawa-stick.lock        held while a game runs or the move runs (one at a time)
  *     .nakagawa-stick.owner       the title of the game that holds the lock, for STICK_IN_USE
  *     .nakagawa-claims/           which stick paths each game used
+ *     .nakagawa-install/          game data while it is copied from a disc (src/rt/savedata.c)
  *     <DISC_ID>/, <title ID>/, X???#####/, unidentified/
  *                                 the per-game sticks of v0.0.1 to v0.0.4, left in place
  *
@@ -154,6 +155,7 @@ extern "C" {
 #define NK_MEMSTICK_LOCK_NAME ".nakagawa-stick.lock"
 #define NK_MEMSTICK_OWNER_NAME ".nakagawa-stick.owner"
 #define NK_MEMSTICK_CLAIMS_NAME ".nakagawa-claims"
+#define NK_MEMSTICK_INSTALL_NAME ".nakagawa-install"
 
 /* The bounds a record is held to, far above any library's: a larger file, or one with more
    sources, is damaged. */

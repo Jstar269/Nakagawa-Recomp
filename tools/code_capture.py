@@ -11,7 +11,7 @@ writes the bytes around the target to that folder before it stops (src/rt/recomp
 ``code_capture_note``). This tool reads those files and makes each one an ELF type 0xFFA8
 fixed-address overlay, which ``tools/codegen.py --code-capture=PATH`` translates like the overlays
 of #1938: the analysis is seeded only from the addresses the runs called, the translation's
-identity is the words it translated, and the runtime binds it at instruction-cache maintenance
+identity is the words it translated, and the runtime binds it at startup or instruction-cache maintenance
 only while guest memory holds exactly those words. Different bytes are never bound; a call into
 them misses again and writes a capture of its own.
 

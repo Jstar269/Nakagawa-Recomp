@@ -355,6 +355,12 @@ class DirectStateImportListTest(unittest.TestCase):
         table = self.SOURCE.split("k_held_imports[] = {", 1)[1].split("};", 1)[0]
         return dict(re.findall(r"(0x[0-9a-f]{8})u, /\* (\w+) \*/", table))
 
+    def test_legacy_sections(self) -> None:
+        # The native restore test uses version 1. Pin the real exporters independently.
+        for tag in ("POOL", "CALB", "VTIM", "ATRC", "SOND"):
+            with self.subTest(tag=tag):
+                self.assertRegex(self.SOURCE, rf'\{{"{tag}", "[^"]+", 2u, walk_save, walk_load,')
+
     def test_every_listed_nid_is_the_import_it_names(self) -> None:
         held = self.held()
         self.assertGreater(len(held), 20)
@@ -435,7 +441,8 @@ class WalkedVariableTests(unittest.TestCase):
     #: doubtful ones in their source, not each one. A new variable belongs in a walk, or here, or in
     #: DIRECT_HOST_ONLY.
     NOT_HELD: dict[str, str] = {
-        "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
+        "rebuilt from loaded descriptors, the VRAM dirtiness flags and the loaded VTimers": (
+            "s_io_async_pending g_sr_vram_read_pending s_vtimer_live"),
         "the scheduler resumes outside a thread": "s_cur",
         "lengths of the configured route and the executable's fixed variable tables": (
             "s_route_nsteps s_route_legacy_nseg s_var_fixed_table_count"),
@@ -453,8 +460,9 @@ class WalkedVariableTests(unittest.TestCase):
             "s_stalled_signal_op s_vblank_batch_remaining s_vtimer_in_handler s_xfer_deadline s_xfer_obj "
             "s_xfer_owner_uid s_xfer_queue s_xfer_queued s_xfer_reserved"),
         "what refuses a state by name: the Vulkan renderer, Ace Mode, widescreen, a motion listener, a movie, "
-        "MP3, the keyboard, the web browser, online play, a folder or a program change, another sample rate": (
-            "g_ge_ram_hi g_ge_ram_lo g_ge_whole_depth sr_sched_pause_keep_alive s_host_work_id s_host_work_thread "
+        "MP3, the keyboard, the web browser, a game data install, online play, a folder or a program change, "
+        "another sample rate": (
+            "s_gdi g_ge_ram_hi g_ge_ram_lo g_ge_whole_depth sr_sched_pause_keep_alive s_host_work_id s_host_work_thread "
             "s_wide_run s_video_spans s_scanout_cpu_watch s_html_viewer s_ctrl_live_remapped "
             "s_ctrl_newest_remapped s_pad_update_epoch "
             "s_audio_src_resampler s_dirfds s_enh_boundary_seen s_enh_hud_last s_enh_hud_total "
