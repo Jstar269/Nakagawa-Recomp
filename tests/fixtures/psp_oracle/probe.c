@@ -18028,9 +18028,9 @@ static void run_sas_generators(int emulated) {
 #define AT2_BUFFER (AT2_INFO + 0x38u)
 #define AT2_SECOND_BUFFER (AT2_INFO + 0x3cu)
 
-/* PSPSDK's libpspatrac3.a has no stub for _sceAtracGetContextAddress. */
+/* PSPSDK's libpspatrac3.a has no stub for _sceAtracGetContextAddress. The macros are those of the block above, and the
+ * assembler takes their definition only once. */
 __asm__(
-    ".include \"pspimport.s\"\n"
     "IMPORT_START \"sceAtrac3plus\", 0x00090000\n"
     "IMPORT_FUNC \"sceAtrac3plus\", 0x0E2A73AB, sceAtracSetData\n"
     "IMPORT_FUNC \"sceAtrac3plus\", 0x231FC6B7, _sceAtracGetContextAddress\n"
