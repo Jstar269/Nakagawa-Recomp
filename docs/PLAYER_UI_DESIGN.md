@@ -1682,7 +1682,7 @@ and the control in focus whole at every step.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
   control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Render scale is a segmented control
-  (1X to 4X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
+  (1X to 4X, or 8X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
   it for the game where it does, or what to do after a refused change
   ([contract 10.25](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)). Frame pacing is a segmented control
   with the library's two choices (PSP TIMING, NO EXTRA CAP), shown only when one of them is in force, so a
