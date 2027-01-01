@@ -710,11 +710,44 @@ static int gst_cell_budget(void) {
     ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_budget == refused + 1 && s_cnt_gl_bound == bound;
     nk_tex_scale_budget_give(bytes - 1);
     ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_budget == refused + 1 && s_cnt_gl_bound == bound;
+    /* The second tile first asks one byte short and must return in this same present. */
+    ok = ok && gst_cell(16, 60.0f, 20.0f) && s_cnt_gl_budget == refused + 2 && s_cnt_gl_bound == bound;
     nk_tex_scale_budget_give(room - (bytes - 1));
-    if (!ok) return gst_fail("budget", "expected one refusal until the page fits");
-    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != bound + 1 || s_cnt_gl_built != built + 1)
+    if (!ok) return gst_fail("budget", "expected one refusal per tile until the page fits");
+    if (!gst_cell(16, 60.0f, 20.0f) || s_cnt_gl_bound != bound + 1 || s_cnt_gl_built != built + 1)
+        return gst_fail("budget", "the second tile did not return in the same present");
+    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != bound + 2 || s_cnt_gl_built != built + 2)
         return gst_fail("budget", "the unchanged tile did not return when space was available");
-    printf("gpu glyph selftest: PASS budget: one refusal until the page fits at %dx\n", s_scale);
+    printf("gpu glyph selftest: PASS budget: one refusal per tile until the page fits at %dx\n", s_scale);
+
+    /* Contract 10.13, #6386: a failed image allocation must leave work for another page.
+     * First draw a blank cell to cache the large source texture before injecting failures. */
+    gst_reset();
+    const uint32_t small = GST_PAGE + sizeof(page);
+    gst_put(small, glyphs);
+    gst_state(GST_PAGE, 512, 512);
+    if (!gst_cell(32, 20.0f, 20.0f)) return gst_fail("allocation", "cannot draw the source page");
+    const uint64_t capped = s_cnt_gl_capped, start = s_cnt_gl_bound;
+    int attempts = 0;
+    for (int frame = 0; frame < 3; frame++) {
+        s_cnt_present_cpu++;
+        gst_state(GST_PAGE, 512, 512);
+        s_selftest_alloc_fail = NK_GLYPH_PER_PRESENT;
+        for (int i = 0; i < NK_GLYPH_PER_PRESENT; i++)
+            ok = ok && gst_cell(0, 20.0f, 20.0f);
+        attempts += NK_GLYPH_PER_PRESENT - s_selftest_alloc_fail;
+        s_selftest_alloc_fail = 0;
+        gst_state(small, GST_W, GST_H);
+        ok = ok && gst_cell(0, 60.0f, 20.0f);
+    }
+    if (!ok || attempts != 2 || s_cnt_gl_bound != start + 3 || s_cnt_gl_capped != capped)
+        return gst_fail("allocation", "%dx: %d attempts, %llu bound, %llu capped (want 2, 3, 0)", s_scale,
+                        attempts, (unsigned long long)(s_cnt_gl_bound - start), (unsigned long long)(s_cnt_gl_capped - capped));
+    s_cnt_present_cpu++;
+    gst_state(GST_PAGE, 512, 512);
+    if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != start + 4)
+        return gst_fail("allocation", "the large page did not recover");
+    printf("gpu glyph selftest: PASS allocation: the smaller page drew in all three presents at %dx\n", s_scale);
     return 1;
 }
 

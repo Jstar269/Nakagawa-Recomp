@@ -16797,6 +16797,19 @@ static int coherence_run_ssaa_limit(void) {
                     "reason:\n%s\n", name, s_ssaa_expect, req, g_ace_on ? json : "(Ace off)");
             ok = 0;
         }
+        /* Contract 10.25: even a launch lowered to 2x keeps "4x anyway" at high scales. */
+        if (req == 4 && s_ssaa4_kept != (s_scale >= 3)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %dx launch at %dx kept 4x anyway=%d\n",
+                    name, s_scale, s_ssaa, s_ssaa4_kept);
+            ok = 0;
+        }
+        if (req == 4 && s_scale == 8 && s_ssaa == 2 && ssaa_fit(4, 4, why, sizeof why) == 4) {
+            if (!gegpu_set_render_scale(4, why, sizeof why) || s_ssaa != 4 || ace_effective()->ssaa != 4) {
+                fprintf(stderr, "gpu coherence selftest [%s]: FAIL 8x to 4x left supersampling at %dx (%s)\n",
+                        name, s_ssaa, why);
+                ok = 0;
+            }
+        }
     }
     if (ok)
         printf("gpu coherence selftest: PASS %s: every forced limit lowers the factor with its reason%s\n", name,

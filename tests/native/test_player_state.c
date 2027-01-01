@@ -45096,8 +45096,10 @@ static void test_ssaa_guard(void) {
     NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
     assert(app && back && config && info);
 
-    /* The rule, at every render scale. */
-    for (int scale = 1; scale <= 4; scale++) {
+    /* Enhancement contract 10.21, at every render scale the player offers. */
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        const int scale = k_scales[i];
         assert(player_ssaa_factor(0, scale) == 0);
         assert(player_ssaa_factor(2, scale) == 2);
         assert(player_ssaa_factor(4, scale) == (scale >= 3 ? 2 : 4));
@@ -45896,6 +45898,8 @@ static void test_play_mode_render_scale(void) {
         {"BOOT_EVENT phase=init public_safe=1", 0}, {"BOOT_EVENT phase=render_scale scale=4", 4},
         {"BOOT_EVENT phase=render_scale scale=9", 4}, {"BOOT_EVENT phase=render_scale scale=1 t_ns=7", 1},
         {"BOOT_EVENT phase=render_scale scale=2", 0}, {"BOOT_EVENT phase=render_scale scale=3", 3},
+        {"BOOT_EVENT phase=render_scale scale=8 t_ns=8", 8}, {"BOOT_EVENT phase=render_scale scale=6 t_ns=9", 8},
+        {"BOOT_EVENT phase=render_scale scale=2 t_ns=10", 0},
     };
     for (size_t i = 0; i < sizeof(k_picks) / sizeof(k_picks[0]); i++) {
         FILE *f = nk_fopen_utf8(app->boot_event_file_path, i ? "ab" : "wb");

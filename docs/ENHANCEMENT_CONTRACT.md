@@ -2787,7 +2787,8 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   drawn, so the old tile is never drawn for new content. The rebuild runs on the renderer thread, not on a worker, so
   the same draws rebuild the same tiles whatever the host's speed. At most 48 draws per present can start a check
   or rebuild. One check can compare every tile on a changed page. Later requests wait for another draw, as do
-  tiles refused for lack of budget until the image fits. No time budget exists.
+  tiles refused for lack of budget until the image fits. After an allocation or upload failure the page waits
+  one present before starting new work. Repeated failures double the wait up to 64 presents.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
@@ -3573,10 +3574,10 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
 
 ### 10.25. Changing the Render Scale While a Game Runs
 
-The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
-run can change it from the pause menu, **Settings > Render scale** (1x to 4x, or 8x; #3391, #6385), without a relaunch. A run in
-which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
-run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
+The Vulkan renderer sets the initial render scale at launch (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x, or 8x; #3391, #6385), without a relaunch.
+If nobody uses the row, the renderer allocates no images, copies no bytes and prints no messages for a live change.
+An Authentic run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
 
 - **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
   the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
@@ -3632,7 +3633,7 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
-  on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
+  on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and under the
   Vulkan validation layer. At 8x the test checks device limits separately and expects a refusal if 2x cannot fit.
   `live-scale-fill` checks the cropped picture and a refused change with a 4096-pixel limit. `live-scale-submit`
   loses the device on each submission in turn, including the one that seeds the twin.
@@ -3641,7 +3642,7 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   only an image holds at that moment must still reach the game as `ge.c` leaves them. `live-scale-lost` loses the device at a picked scale, twice in a row and inside a change, and compares the frames after each restart with that scale's. `gpu-glyph-selftest` checks the
   glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
   took writes and a refused one does not, with the sentence for each refusal, and the player's
-  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
+  `test_play_mode_render_scale` what is kept.
 
 ### 10.26. Low Latency
 

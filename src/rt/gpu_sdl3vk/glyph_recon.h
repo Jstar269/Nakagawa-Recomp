@@ -26,9 +26,9 @@
  * environment.
  *
  * The feature is guest-visible (docs/ENHANCEMENT_CONTRACT.md, the section 11.3 entry "Sharp Game
- * Text"): each present commits the frame, rebuilt glyphs included, to guest VRAM. It is not admitted
- * under section 11.2: it has a launch-line key but no library or per-title switch yet, so a run that
- * turns it on says so at start.
+ * Text"): each present commits the frame, rebuilt glyphs included, to guest VRAM. The library
+ * and each title have a switch. A run that turns it on says so at start (not yet admitted under
+ * section 11.2).
  */
 #ifndef NK_GLYPH_RECON_H
 #define NK_GLYPH_RECON_H
@@ -73,9 +73,8 @@ extern "C" {
 #define NK_GLYPH_PARTIAL_LOW 16
 #define NK_GLYPH_PARTIAL_HIGH 240
 #define NK_GLYPH_SOFT_RATIO 1.2f
-/* Rectangles checked or rebuilt per present, a fixed count, never a time budget: a run is the same
- * whatever the host's speed. A glyph past the count is drawn as the game made it for that frame and is
- * offered again by the next draw. */
+/* Draws that can start a check or rebuild per present. One check can compare every tile on a
+ * changed page. A draw past the limit uses the game's own picture. */
 #define NK_GLYPH_PER_PRESENT 48
 /* The downsample check: each texel of the 1x rectangle must equal the mean of its f x f block of
  * the rebuilt tile within this many 8-bit steps. Quantizing the tile costs at most half a step. */

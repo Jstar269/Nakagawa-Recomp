@@ -137,11 +137,19 @@ static void gl_image_free(GlSet *g) {
  * command that could reference them (eviction, shutdown). */
 static void tex_gl_free(TexEnt *e) {
     GlSet *g = e->gl;
+    e->gl_retry_present = e->gl_retry_delay = 0;
     if (s_gl_page_e == e) s_gl_page_e = NULL;
     if (!g) return;
     gl_image_free(g);
     free(g);
     e->gl = NULL;
+}
+
+/* A resource failure holds new work on this page until the next present. Repeated
+ * failures double the wait up to 64 presents. Already built tiles remain usable. */
+static void gl_defer(TexEnt *e) {
+    if (e->gl_retry_delay < 64) e->gl_retry_delay = e->gl_retry_delay ? 2 * e->gl_retry_delay : 1;
+    e->gl_retry_present = xs_now() + e->gl_retry_delay;
 }
 
 /* The entry's table of tiles, made the first time a 1:1 sprite over an eligible page asks. */
@@ -182,17 +190,12 @@ static int gl_image_for(TexEnt *e, GlSet *g) {
         !make_view_levels(g->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, 1u, &g->view) ||
         vkCreateSampler(s_dev, &sci, NULL, &g->smp) != VK_SUCCESS ||
         !(g->set = make_descriptor(g->view, g->smp, s_dpool_tex))) {
-        /* Nothing recorded references the half-made image yet. */
-        gl_image_free(g);
-        return 0;
+        goto fail;
     }
     /* A fresh command buffer of its own (a boundary, as the render-target transition is): nothing is
      * recording here, and the clear must be in the queue before any tile is copied into the image. */
     if (s_nbatch) submit_pending();
-    if (!cmd_begin()) {
-        gl_image_free(g);
-        return 0;
-    }
+    if (!cmd_begin()) goto fail;
     g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     to_layout(s_cmd, g->img, VK_IMAGE_ASPECT_COLOR_BIT, &g->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue zero;
@@ -200,12 +203,14 @@ static int gl_image_for(TexEnt *e, GlSet *g) {
     VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(s_cmd, g->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &rng);
     to_layout(s_cmd, g->img, VK_IMAGE_ASPECT_COLOR_BIT, &g->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (!cmd_submit_wait(SR_PERF_GE_TEXTURE_UPLOAD)) {
-        gl_image_free(g);
-        return 0;
-    }
+    if (!cmd_submit_wait(SR_PERF_GE_TEXTURE_UPLOAD)) goto fail;
     s_cnt_gl_images++;
     return 1;
+
+fail:
+    gl_image_free(g);
+    gl_defer(e);
+    return 0;
 }
 
 /* Upload a built tile into its place in the entry's glyph image. */
@@ -324,7 +329,7 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     }
     GlSet *g = e->gl;
     GlTile *t = g ? gl_find(g, x0, y0, w, h) : NULL;
-    /* A memory refusal lasts only while the page cannot fit. Another tile may have made it. */
+    /* Only a budget refusal can retry as soon as the page fits. Other failures also wait below. */
     const int retry = t && t->verdict == NK_GLYPH_REFUSE_MEMORY &&
                       (g->img || nk_tex_scale_budget_used() + gl_page_bytes(e, f) <= nk_tex_scale_config()->budget_bytes);
 #ifdef NK_GLYPH_GPU_MUTANT_NO_HASH_CHECK
@@ -334,9 +339,10 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
     if (retry || !(t && fresh && t->entry_gen == GL_KEY(e))) {
 #endif
         /* New, stale, or the page changed since the tiles were compared: the page is decoded once per content. */
-        if (!gl_take_op()) return 0;
+        if (xs_now() < e->gl_retry_present || !gl_take_op()) return 0;
         gl_decode(e);
         if (!g && !(g = gl_tiles_for(e, f))) {
+            gl_defer(e);
             s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
             return 0;
         }
@@ -358,6 +364,7 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
             t->verdict = (uint8_t)v;
             if (v != NK_GLYPH_OK) {
                 t->state = GL_TILE_REFUSED;
+                if (v == NK_GLYPH_REFUSE_MEMORY) gl_defer(e);
                 s_cnt_gl_refused[v]++;
             } else if (!gl_image_for(e, g)) {
                 t->state = GL_TILE_REFUSED;
@@ -366,10 +373,12 @@ static int glyph_apply(Batch *b, TexEnt *e, float ul, float ur, float vt, float 
             } else {
                 if (e->pending) submit_pending();   /* recorded batches may sample the image */
                 if (!gl_store(g, t, tile)) {
+                    gl_defer(e);
                     t->state = GL_TILE_REFUSED;
                     t->verdict = (uint8_t)NK_GLYPH_REFUSE_MEMORY;
                     s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY]++;
                 } else {
+                    e->gl_retry_delay = 0;
                     t->state = GL_TILE_VALID;
                     s_cnt_gl_built++;
                 }

@@ -192,7 +192,7 @@ static int s_tscale = 1;
  * chain keeps s_scale, so guest VRAM, every readback and every GE decision are those of a run
  * without it. 1 is off. */
 static int s_ssaa = 1;
-static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3x or above (gegpu_set_render_scale) */
+static int s_ssaa4_kept = 0;   /* the launch requested 4x at a render scale of 3x or above */
 #define TSCL_W ((uint32_t)(FB_W * s_tscale))
 #define TSCL_H ((uint32_t)(FB_H * s_tscale))
 #define MAX_VERTS  131072
@@ -429,6 +429,8 @@ typedef struct {
     /* Sharp game text (glyph_recon.h, glyph_gpu.inc): the rebuilt glyph rectangles of this page, in
      * a host-only image beside the guest-resolution one. NULL until a draw's rectangle is rebuilt. */
     struct GlSet *gl;
+    uint64_t gl_retry_present;   /* also covers failure to allocate the tile table itself */
+    unsigned gl_retry_delay;
     /* The texture dump (gegpu_texdump_start): the dump stretch and the content this entry was last
      * looked at in, so each content is written at most once a stretch; dump_retry when it was
      * skipped for a reason that ends (a movie at its address, its address changing every frame), so
@@ -16949,7 +16951,7 @@ static int gegpu_init_parts(void) {
         }
     }
     s_tscale = s_scale * s_ssaa;
-    s_ssaa4_kept = s_ssaa == 4 && s_scale >= 3;
+    s_ssaa4_kept = ace_requested()->ssaa == 4 && s_scale >= 3;
     if (twin_req) {
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
         VkFormatProperties cf, df;
