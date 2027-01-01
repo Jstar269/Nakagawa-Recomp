@@ -2776,10 +2776,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/intr/delays/delays.expected (59f23c04)",
             "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
             "tests/native/hle_thread_selftest.c:test_sas_core_context",
+            "tests/native/hle_thread_selftest.c:test_sas_mix_keeps_its_thread_waiting",
             "tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells",
             "tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells",
         ],
-        "limitation": "One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.",
+        "limitation": "One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. The caller waits for the time of the mix: that it waits is measured, how long is PPSSPP-derived. Ordering against bad addresses is unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.",
     },
     "h_SasGetEndFlag": {
         "status": "partial",

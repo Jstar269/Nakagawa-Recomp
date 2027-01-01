@@ -3379,11 +3379,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-004: sas-at3-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_atrac3_322
 - **`h_SasCore`** (`sceSas`): `__sceSasCore` (0xa3589d81)
-  - Limitation: One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.
+  - Limitation: One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. The caller waits for the time of the mix: that it waits is measured, how long is PPSSPP-derived. Ordering against bad addresses is unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005 and PSP-SAS-006)
   - Evidence: PSPAutotests tests/intr/delays/delays.expected (59f23c04)
   - Evidence: PSPAutotests tests/audio/sascore/vag.expected (59f23c04)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_core_context
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_keeps_its_thread_waiting
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells
 - **`h_SasCoreWithMix`** (`sceSas`): `__sceSasCoreWithMix` (0x50a14dfc)

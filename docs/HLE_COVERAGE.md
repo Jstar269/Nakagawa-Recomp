@@ -25,9 +25,9 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | Class | HLE NIDs | VFPU forms |
 | --- | ---: | ---: |
 | `hardware-measured` | 64 | 169 |
-| `ppsspp-derived` | 264 | 87 |
+| `ppsspp-derived` | 265 | 87 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 538 | 176 |
+| `synthetic` | 537 | 176 |
 | `unverified` | 28 | 12 |
 | total | 894 | 444 |
 
@@ -680,7 +680,7 @@ a title that translates none has generated code unchanged.
 | `0xa291f107` | `sceKernelMaxFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa2bba8be` | `sceAtracGetSoundSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa2f0564e` | `sceVideocodecStop` | videocodec | `synthetic` | HLE selftest dispatch |
-| `0xa3589d81` | `__sceSasCore` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
+| `0xa3589d81` | `__sceSasCore` | audio | `ppsspp-derived` | registry notes name PPSSPP; unlinked hardware note |
 | `0xa3d81169` | `scePsmfPlayerChangePlayMode` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0xa423a21b` | `sceNetAdhocDiscoverRequestSuspend` | network | `synthetic` | HLE selftest dispatch |
 | `0xa4fc06a4` | `sceGeSetCallback` | ge | `synthetic` | HLE selftest dispatch; unlinked hardware note |

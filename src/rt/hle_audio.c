@@ -1563,6 +1563,7 @@ static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
 static int s_sas_negative_size_noted;
+static int s_sas_mix_time_noted;   /* likewise: a PPSSPP-derived time */
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* Ace Mode's sas=sinc for the run (sr_hle_sas_set_band_limited); 0 is authentic. */
 static int s_sas_band_limited;
@@ -3001,6 +3002,37 @@ static uint32_t h_SasRevVON(CpuState *s) {
     return 0;
 }
 
+/* The Media Engine mixes the grain, and the calling thread sleeps until it is done: with dispatch
+ * disabled the call is refused as one that cannot wait (pspautotests delays.expected, recorded on a
+ * PSP). Weaker threads run meanwhile. PaRappa the Rapper (UCUS98702) and Carnage Heart Portable
+ * (ULJM05138) need that: their sound thread, stronger than the main thread, starts before the main
+ * thread reserves its channel, so its outputs are refused at once and the mix is all it waits for.
+ *
+ * How long: PPSSPP-derived, not PSP-measured by this project. hrydgard/ppsspp
+ * caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/SasAudio.cpp, SasInstance::EstimateMixUs, whose
+ * own comment says the times were measured on a PSP with pspautotests audio/timing/sastiming. At the
+ * 222 MHz clock: 110 us, and for each sample of the grain 0.49 us, 0.64 us for a reverb that is
+ * heard, and for each playing voice 0.445 us (0.405 us PCM, 0.41 us noise) with 0.0675 us more per
+ * unit of pitch (not for noise). A faster PLL takes less. Here in picoseconds. */
+static uint32_t sas_mix_us(void) {
+    const uint64_t grain = (uint64_t)s_sas_core.grain;
+    uint64_t per_sample = 490000u;
+    for (int i = 0; i < s_sas_max_voices; i++) {
+        const SasVoice *v = &s_sasv[i];
+        if (!v->on || v->paused) continue;
+        per_sample += v->type == SAS_VOICE_NOISE ? 410000u :
+                      (v->type == SAS_VOICE_PCM ? 405000u : 445000u) + 67500u * (uint64_t)v->pitch / 4096u;
+    }
+    if (s_sas_core.effect_type >= 0 && s_sas_core.effect_wet) per_sample += 640000u;
+    if (!s_sas_mix_time_noted) {
+        s_sas_mix_time_noted = 1;
+        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: __sceSasCore keeps its thread waiting for as long as "
+                        "the grain's mix takes\n");
+    }
+    return (uint32_t)((110000000u + per_sample * grain) * SR_POWER_BOOT_PLL_MHZ /
+                      ((uint64_t)sr_power_pll_clock_mhz() * 1000000u));
+}
+
 static uint32_t h_SasCore(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
@@ -3009,7 +3041,10 @@ static uint32_t h_SasCore(CpuState *s) {
     /* pspautotests intr/delays/delays.expected distinguishes a handler from a masked thread. */
     if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    sas_mix_stateful(A1, 0, SAS_VOLUME_MAX, SAS_VOLUME_MAX); return 0;
+    const uint32_t mix_us = sas_mix_us();
+    sas_mix_stateful(A1, 0, SAS_VOLUME_MAX, SAS_VOLUME_MAX);
+    sched_delay_parked(mix_us, SR_PARK_ANSWER, 0u, 0u);
+    return 0;
 }
 
 /* __sceSasCoreWithMix(core, inout, leftVol, rightVol): leftVol/rightVol scale the PCM the caller
@@ -3068,7 +3103,10 @@ static uint32_t h_SasCoreWithMix(CpuState *s) {
         return SAS_ERROR_WITHMIX_RAW_MODE;
     }
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    sas_mix_stateful(A1, 1, left_gain, right_gain); return 0;
+    const uint32_t mix_us = sas_mix_us();
+    sas_mix_stateful(A1, 1, left_gain, right_gain);
+    sched_delay_parked(mix_us, SR_PARK_ANSWER, 0u, 0u);
+    return 0;
 }
 
 /* PSP-SAS-004: a context can be bound more than once, a voice cannot. */

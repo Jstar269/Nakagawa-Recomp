@@ -80419,6 +80419,87 @@ static void test_sas_core_context(void) {
     expect(sas_mix_core(&cpu) == 0u && MEM_R32(SAS_MIX_OUT) == 0u, "sas-context: core on a thread");
 }
 
+/* The mix keeps its caller waiting, so a weaker thread runs during it. This is how PaRappa the Rapper and Carnage
+ * Heart Portable start: the sound thread, at priority 16, begins before the main thread, at 32, has reserved its
+ * channel. Every output is refused at once, and only the mix lets the main thread get on. The sound thread here gives
+ * up after a thousand grains, where the games never did. The times are PPSSPP-derived, not PSP-measured.
+ *
+ * MUTANT: drop sched_delay_parked from h_SasCore -- the sound thread mixes its thousand grains before the main
+ *   thread goes on, and a grain takes no time. MUTANT: the same in h_SasCoreWithMix -- its grain takes no time.
+ * MUTANT: sas_mix_us leaves out the PLL -- the grain at 333 MHz takes as long as at 222. */
+enum { SASW_MAIN = 0x08a7b000u, SASW_SOUND = 0x08a7b040u, SASW_NAME = 0x08a7b080u, SASW_SET_CLOCK = 0x737486f2u };
+static int s_sasw_stop;
+static uint32_t s_sasw_grains, s_sasw_grains_at_main, s_sasw_refused, s_sasw_us[4];
+
+static void sasw_sound_fn(CpuState *cpu) {
+    while (!s_sasw_stop && s_sasw_grains < 1000u) {
+        (void)gsw_call(NID_SAS_CORE, SAS_MIX_CORE, SAS_MIX_OUT, 0u, 0u);
+        s_sasw_refused += gsw_call(0x13f592bcu, 0u, 0x8000u, 0x8000u, SAS_MIX_OUT) == 0x80260001u;
+        s_sasw_grains++;
+    }
+    cpu->r[2] = 0u;
+}
+
+static void sasw_main_fn(CpuState *cpu) {
+    CpuState sas;
+    memset(&sas, 0, sizeof(sas));
+    (void)sas_mix_init(&sas, 0u);
+    uint32_t at = urw_now();
+    (void)gsw_call(NID_SAS_CORE, SAS_MIX_CORE, SAS_MIX_OUT, 0u, 0u);
+    s_sasw_us[0] = urw_now() - at;
+    at = urw_now();
+    (void)gsw_call(NID_SAS_CORE_WITH_MIX, SAS_MIX_CORE, SAS_MIX_OUT, 0x1000u, 0x1000u);
+    s_sasw_us[1] = urw_now() - at;
+    (void)gsw_call(SASW_SET_CLOCK, 333u, 333u, 166u, 0u);
+    at = urw_now();
+    (void)gsw_call(NID_SAS_CORE, SAS_MIX_CORE, SAS_MIX_OUT, 0u, 0u);
+    s_sasw_us[2] = urw_now() - at;
+    (void)gsw_call(SASW_SET_CLOCK, 222u, 222u, 111u, 0u);
+    (void)sas_mix_set_voice_pcm(&sas);
+    (void)gsw_call(NID_SAS_SET_KEY_ON, SAS_MIX_CORE, 0u, 0u, 0u);
+    at = urw_now();
+    (void)gsw_call(NID_SAS_CORE, SAS_MIX_CORE, SAS_MIX_OUT, 0u, 0u);
+    s_sasw_us[3] = urw_now() - at;
+    const uint32_t sound = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, SASW_NAME, SASW_SOUND, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, sound, 0u, 0u, 0u);
+    s_sasw_grains_at_main = s_sasw_grains;
+    s_sasw_stop = 1;
+    (void)gsw_call(NID_SCE_KERNEL_DELAY_THREAD, 50000u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+
+static void test_sas_mix_keeps_its_thread_waiting(void) {
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(SASW_MAIN, sasw_main_fn);
+    sr_test_register_guest_fn(SASW_SOUND, sasw_sound_fn);
+    title_hle_write_cstr(SASW_NAME, "sas-sound");
+    s_det_clock = 1;
+    s_sasw_stop = 0;
+    s_sasw_grains = s_sasw_refused = 0u;
+    s_sasw_grains_at_main = 0xdeadbeefu;
+    memset(s_sasw_us, 0xff, sizeof(s_sasw_us));
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(SASW_MAIN, 0u, 0u);
+    s_det_clock = 0;
+    printf("  SAS mix: %u, %u, %u and %u us; %u grains before the main thread went on\n", (unsigned)s_sasw_us[0],
+           (unsigned)s_sasw_us[1], (unsigned)s_sasw_us[2], (unsigned)s_sasw_us[3], (unsigned)s_sasw_grains_at_main);
+    expect(s_sasw_us[0] >= 235u && s_sasw_us[0] < 245u, "sas-wait: 256 samples without a voice take 235 us at 222 MHz");
+    expect(s_sasw_us[1] >= 235u && s_sasw_us[1] < 245u, "sas-wait: __sceSasCoreWithMix takes as long");
+    expect(s_sasw_us[2] >= 156u && s_sasw_us[2] < 166u, "sas-wait: and 156 us at 333 MHz");
+    expect(s_sasw_us[3] >= 356u && s_sasw_us[3] < 366u, "sas-wait: a playing PCM voice at pitch 0x1000 adds 121 us");
+    expect(s_sasw_grains_at_main < 10u, "sas-wait: the main thread goes on while the sound thread's first grains mix");
+    expect(s_sasw_grains >= 1u && s_sasw_refused == s_sasw_grains, "sas-wait: and every output before the reservation was refused");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    sr_test_guest_fn_reset();
+    reset_fixture();
+}
+
 /* What the voice setters answer at their limits, on a core initialised for 16 voices: the argument cells of the
  * sas-mix capture of PSP-SAS-003 (sas-mix-a-volume, -voice and -pcm), PSP-measured. A sound of a negative size is
  * empty here and reads nothing. */
@@ -116813,6 +116894,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_voice_psp_sas_012_cells();
     test_sas_pause_in_the_key_on_delay();
     test_sas_core_context();
+    test_sas_mix_keeps_its_thread_waiting();
     test_sas_voice_setter_limits();
     test_sas_reverb_cells();
     test_sas_reverb_over_an_init();
