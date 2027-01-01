@@ -41,7 +41,7 @@
  * SR_GE_TIMING=1; with mips=on, the pixels of minified textured 3D draws; with load=fast, the
  * guest timing of a title's declared loading waits; with depth=32, which surface wins where two
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
- * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
+ * stay the PSP's; with glyphs=on at a render scale of 2 to 8, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
  * those frames; with lines=smooth at a render scale above 1x, the pixels of sloped lines in them; with
  * files=patch, the bytes a package puts in the disc files the guest reads), and

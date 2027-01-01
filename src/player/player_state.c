@@ -2126,7 +2126,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
     /* Host presentation only (contract 10.21): the picture the window shows, never guest memory.
        Off by default and in every preset: it multiplies the GPU's work by 4 or 16. At a render
-       scale of 3x or 4x the row warns and plain 4x runs at 2x (player_ssaa_sentence). */
+       scale of 3x and above the row warns and plain 4x runs at 2x (player_ssaa_sentence). */
     {"ssaa", "Supersampling",
      "Smooths jagged edges. 2x takes 4 times the GPU work, 4x 16 times.",
      4, k_part_ssaa_values, k_part_ssaa_labels, k_part_ssaa_words, 0, false},
@@ -2204,7 +2204,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 10.13 and 11.3.5): every present commits the frame, rebuilt glyphs
        included, to guest VRAM. Off by default and in no preset until its "nothing worse" runs exist
        (11.2 item 4), with its own off switch in the library and each title (item 2). The sentence says
-       what it needs (a render scale of 2x to 4x) and the soft art the rebuild can get wrong. */
+       what it needs (a render scale of 2x to 8x) and the soft art the rebuild can get wrong. */
     {"glyphs", "Sharp game text",
      "Sharper text when the render scale is above 1x. Some soft shapes may get double edges.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
@@ -2388,11 +2388,8 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->font_note_hidden_count = 0;
 }
 
-static bool resolution_scale_valid(int scale) {
-    /* The GPU rasterizer supports at most 4x (ge_gpu MAX_SCALE); 8x was never
-       honoured by any consumer, so a persisted 8 falls back to the default
-       instead of pretending. */
-    return scale == 1 || scale == 2 || scale == 3 || scale == 4;
+static bool resolution_scale_valid(int64_t scale) {
+    return scale >= 1 && scale <= NK_RENDER_SCALE_MAX && nk_render_scale_choice((int)scale) >= 0;
 }
 
 static bool fps_cap_valid(int cap) {
@@ -2575,7 +2572,7 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             /* A value that is no render scale follows the library. */
             int64_t scale = 0;
             if (nk_json_get_int64(nk_json_obj_get(member->val, "render_scale"), &scale) &&
-                scale >= 1 && scale <= NK_RENDER_SCALE_MAX) {
+                resolution_scale_valid(scale)) {
                 entry.render_scale = (int)scale;
             }
         }
@@ -2669,7 +2666,7 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
 static int player_settings_library_render_scale(const PlayerSettings *settings);
 
 /* v0.1.0 drew Authentic at the Resolution row's scale; now Authentic is always 1x (#6091). Whoever
-   played it at 2x or more goes to Enhanced with that scale and every part off, so the picture stays
+   played it at 2x to 4x goes to Enhanced with that scale and every part off, so the picture stays
    as it was: the library, and each game that chose Authentic itself. A game in Enhanced or Ace
    keeps what it had from the library, now as its own values: the choices, also those that Performance
    mode holds. True when something moved. */
@@ -2677,7 +2674,8 @@ static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
     const int scale = settings->resolution_scale;
     const bool library = settings->enhanced.library != PLAYER_PLAY_ENHANCED;
     bool moved = library;
-    if (scale <= 1) return false;
+    /* Earlier players never drew Authentic at 8x. Keep that preference for Enhanced. */
+    if (scale <= 1 || scale > 4) return false;
     for (int i = 0; i < settings->title_play_count; i++) {
         PlayerTitlePlay *t = &settings->title_play[i];
         if (t->mode == PLAYER_PLAY_AUTHENTIC) {
@@ -3208,7 +3206,7 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
 
     NkJsonNode *scale_node = nk_json_obj_get(root, "resolution_scale");
     int64_t scale_val = 0;
-    if (scale_node && nk_json_get_int64(scale_node, &scale_val) && resolution_scale_valid((int)scale_val)) {
+    if (scale_node && nk_json_get_int64(scale_node, &scale_val) && resolution_scale_valid(scale_val)) {
         app->settings.resolution_scale = (int)scale_val;
     }
 
@@ -4069,25 +4067,15 @@ void player_app_set_resolution_scale(PlayerApp *app, int scale) {
 
 void player_app_cycle_resolution_scale(PlayerApp *app, int direction) {
     if (!app) return;
-    /* UI offers 1/2/4: the GPU rasterizer caps at 4x (ge_gpu MAX_SCALE), so
-     * scale 8 is not selectable. Scale 3 stays accepted for forward compatibility
-     * (resolution_label knows it) but is skipped by the stepper. */
-    static const int kOrder[] = { 1, 2, 4 };
-    int current = app->settings.resolution_scale;
-    int at = 0;
-    for (int i = 0; i < 3; i++) {
-        if (kOrder[i] == current) {
-            at = i;
-            break;
-        }
-        if (kOrder[i] < current) at = i;
-    }
-    if (direction < 0) {
-        at = (at + 2) % 3;
-    } else {
-        at = (at + 1) % 3;
-    }
-    app->settings.resolution_scale = kOrder[at];
+    /* The row steps through the scales the player can pick, but for 3x: a settings file or a game's
+     * own choice may hold it (resolution_label knows it), and the row's steps leave it out. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT, current = nk_render_scale_choice(app->settings.resolution_scale);
+    int at = current < 0 ? 0 : current;
+    do {
+        at = (at + (direction < 0 ? count - 1 : 1)) % count;
+    } while (choices[at] == 3);
+    app->settings.resolution_scale = choices[at];
     graphics_preset_row_edited(app);
     maybe_persist_settings(app);
 }
@@ -4110,8 +4098,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
 
 /* The graphics presets (#2150), one row each. The values are the project's choice, and
    only FSR 1's cost is measured (an RTX 3080, docs/SETUP.md). Low draws at the PSP's own
-   480x272, Medium and Handheld at 2x, High and Ultra at 4x (the GPU renderer's largest
-   scale). Handheld keeps a battery-friendly 2x and starts games fullscreen.
+   480x272, Medium and Handheld at 2x, High and Ultra at 4x (the highest preset scale).
+   Handheld keeps a battery-friendly 2x and starts games fullscreen.
 
    A row also sets the Enhanced parts that suit it, and only presentation parts, which never
    reach the guest (docs/ENHANCEMENT_CONTRACT.md 2.2): Crisp system text is on in every
@@ -5774,7 +5762,7 @@ int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
 
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
     const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
-    const bool has = title && title->render_scale >= 1 && title->render_scale <= NK_RENDER_SCALE_MAX;
+    const bool has = title && nk_render_scale_choice(title->render_scale) >= 0;
     if (own) *own = has;
     return has ? title->render_scale : player_settings_library_render_scale(settings);
 }
@@ -6789,9 +6777,12 @@ void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step) {
     const int title = player_app_enhanced_page_title(app);
     PlayerTitlePlay entry;
     if (title < 0 || !step || !title_play_entry(app, title, &entry)) return;
-    /* Library default, then 1x to 4x, then the library's again; the other way round for Left. */
-    const int count = NK_RENDER_SCALE_MAX + 1;
-    (void)title_render_scale_store(app, &entry, (entry.render_scale + (step > 0 ? 1 : count - 1)) % count);
+    /* Library default, then each scale the player can pick, then the library's again; the other way
+       round for Left. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT + 1;
+    const int next = (nk_render_scale_choice(entry.render_scale) + 1 + (step > 0 ? 1 : count - 1)) % count;
+    (void)title_render_scale_store(app, &entry, next ? choices[next - 1] : 0);
 }
 
 /* A scale the player picked in the running game's pause menu: the game keeps it. The library's own
