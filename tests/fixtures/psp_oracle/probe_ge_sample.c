@@ -152,6 +152,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TALL 311
 #define GE_CASE_MIP_CHAINS 342
 #define GE_CASE_RAM_TARGET 343
+#define GE_CASE_LINE_TEXELS 344
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -164,7 +165,7 @@ PSP_HEAP_SIZE_KB(64);
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
                 PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
-                PSP_ORACLE_CASE == GE_CASE_RAM_TARGET)
+                PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -272,6 +273,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-ram-target"
 #define HLE_TEST_ID "PSP-GE-RAMTARGET-001"
 #define HLE_LOG "host0:/ge_ram_target_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
+#define HLE_CAMPAIGN_ID "ge-line-texels"
+#define HLE_TEST_ID "PSP-GE-LINE-001"
+#define HLE_LOG "host0:/ge_line_texels_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -390,7 +395,7 @@ int module_stop(SceSize args, void *argp)
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
-    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || \
+    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8548,6 +8553,9 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 65536u         /* two textures of eight levels, 64x64 texels each */
+#elif PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
+#define GQ_STRIDE 256u
+#define GQ_TEX_WORDS 13312u         /* three 64x64 textures and a 32x32 one */
 #elif GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 4096u
@@ -9783,6 +9791,8 @@ static int gp_run_mirror(void)
     return 1;
 }
 
+#endif
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
 /* The lines of #6057, each in a window of 16x16 pixels, coordinates in quarter pixels, blended so that a pixel drawn
  * twice shows: 32 lines, each also from its other end (windows 2i and 2i + 1), then eight strips, each also
  * backwards. A record holds two windows, a nibble per pixel: how often it was drawn. */
@@ -9794,6 +9804,8 @@ static const uint8_t gp_lines[32][4] = {
     {27, 52, 27, 17}, {16, 16, 51, 25}, {16, 36, 51, 25}, {36, 52, 27, 17}, {18, 16, 50, 32}, {18, 16, 50, 20},
     {18, 18, 50, 50}, {16, 16, 48, 48},
 };
+#endif
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS
 static const uint8_t gp_strips[8][10] = {        /* pairs of x and y; 0, 0 ends a strip */
     {48, 26, 32, 26, 16, 26}, {60, 27, 49, 27, 16, 27}, {16, 25, 51, 25, 60, 25}, {18, 16, 34, 32, 50, 48},
     {18, 16, 34, 32, 50, 16}, {16, 18, 32, 34, 48, 18}, {34, 12, 54, 32, 34, 52, 14, 32, 34, 12}, {50, 48, 34, 32, 18, 48},
@@ -11585,6 +11597,464 @@ static int rt_run(void)
 }
 #endif /* GE_CASE_RAM_TARGET */
 
+#if PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
+/* ---- What a line shows along its way (PSP-GE-LINE-001, #3284) ----
+ * PSP-GE-AALINE-001 and PSP-GE-EXACT-008 have the pixels a line draws. These cells ask what each of them shows: the texel,
+ * the colour, the fog and the depth; and whether a strip draws the pixel at a corner between a 45-degree and a flatter
+ * or steeper line.
+ *
+ * The lines: 12 directions, 0 to 11, of 0, 15, 30 ... 165 degrees (rows count down), with the longer axis x for 0 to 3 and 9 to
+ * 11, else y. On it a line is 5, 16, 33 or 200 pixels long, on the other the whole number of pixels nearest to that angle.
+ * Both ends lie on pixel centres (c), or a sixteenth further on the longer axis and a sixteenth back on the other (s). Drawn from its first
+ * end (f) or from the other (b); each end keeps its texel, colour, depth and w.
+ *
+ * <cell> is <what>-<how>. How: thru, through mode; w1 and w2, transformed with that w at both ends; w14, with w 1 at the first
+ * end and 4 at the other. What:
+ *   z    one colour, and a depth from 1000 to 60000 (thru), 33768 to 51768 (w1), 32768 to 51518 (w14) or 45268 at both ends (w2): the
+ *        plain line with the same ends
+ *   tn   nearest texel; 45/64 of a texel to a pixel in u, 19/64 in v, from (3.25, 5.5)
+ *   to   nearest texel; one to a pixel, u up from 0, v down to 0, so at every centre both lie between two texels
+ *   su   smooth filter, tn's texels; blue has the weight of the odd column
+ *   sv   the same; blue has the weight of the odd row
+ *   lv   two levels, nearest in each and mixed, automatic; 80/64 and 48/64 of a texel to a pixel; blue has the weight of level 1
+ *   co   smooth colour: red 0 to 255, green 255 to 0, blue 20 to 40
+ *   fo   fog: red and green are the fog value, from 0.05 to 0.95 (w1) or 0.0375 to 0.9375 (w14); blue is 255
+ *   an   antialiased, tn's texture, nearest
+ *   as   antialiased, su's texture, smooth
+ *   ac   antialiased, no texture: red, green and blue are the line's alpha
+ * In the 64x64 texture, which repeats, column x and row y are red 4 x + 1 and green 4 y + 2; level 1 (32x32): 8 x + 1, 8 y + 2.
+ *
+ * `<cell>-<direction>-<f|b><c|s>`, 64 words: the lines of 5, 16 and 33 pixels, a head word and 6, 17 and 34 pixels each, then
+ * 0xffffffff. `<cell>-<direction>-<fc|bs>-l<0..3>`, 51 words each: the line of 200, a head word, 201 pixels and two times 0xffffffff.
+ *   head   bits 0 to 7 the place on the longer axis of the first pixel word; 8 to 15 how many pixels were drawn; 16 to 19
+ *          how many shared their place on the longer axis with another (15: or more); 20 to 23 how many lay outside all
+ *          lines of this list (15: or more; below row 63 they count with the next line of 200); 24 to 27 the
+ *          direction; 28 whether the longer axis is y
+ *   pixel  one for each place on the longer axis, upwards: bits 24 to 31 its place on the other axis, 0 to 23 its blue, green and red
+ *          as drawn; z: bit 16 that there was colour, 0 to 15 the depth. 0xffffffff: no pixel (no pixel can have this value)
+ * `<cell>-sum`: its lists; lists that did not end well; pixels; shared places; pixels outside; a checksum of its pixel records
+ * (xor each word into 2166136261, times 16777619). `again-<cell>`: that cell drawn a second time at the end: its six
+ * words then, and how many of them differ.
+ *
+ * `ln-thru-a-<n>`: the control, windows 0 to 47 of ge-exact-prims, in its own format, to be compared with its record.
+ * `cn-<thru|w1>-<n>`: corners, in the same format: two windows of 16x16 pixels, a nibble a pixel, how often it was drawn (each adds 0x40).
+ * Window 6 s + 3 k + o has strip k, a 45-degree and a flatter line: (48, 6.5), (44, 10.5), (36, 13) moved by (-35, -4), and (3.5, 17.5), (14.5, 12),
+ * (18, 15.5) moved by (-3, -10); mirrored as s says: bit 0 x to 16 - x, bit 1 y to 16 - y, bit 2 x and y swapped; o: 0 the strip,
+ * 1 the strip from its other end, 2 two lines of their own.
+ * `cs-<a><b>-<o>`: 64 corners, at 8 + i/8, 8 + j/8 of a window of its own, word 8 j + i: the 4x4 pixels from (6, 6) on, two bits a pixel, upper
+ * left lowest: how often it was drawn. The line to the corner comes from (+-5, +-5) beside it, a's bit 0: x minus, bit 1: y minus; the next
+ * one goes to (+-5, +-2.5), or with b's bit 2 (+-2.5, +-5).
+ *
+ * `must-fail`: sceGeListSync of the list -1 and sceGeDrawSync in mode 2, which must be refused, or the program doesn't reach the PSP's own
+ * functions; then the SDK version the program declares (it calls nothing to declare one). `none`: pixels changed by a list with
+ * no primitive, by a line of length 0, and by a line of 16 pixels.
+ *
+ * No word may differ between two boots: no time, no address and no list number is recorded.
+ *
+ * VRAM 0x100000 to 0x13ffff (colour) and 0x180000 to 0x19ffff (depth) is saved, used and put back; `vram-restore`: words that are not
+ * back. After a list that doesn't end nothing more is drawn, `skipped` says 0xfffffff5, and the program refuses to unload. */
+#define LT_FB_WORDS 65536u
+#define LT_SHORT_WORDS 16384u           /* the 64 rows with the short lines */
+#define LT_ZB 0x00180000u
+#define LT_ZB_WORDS 32768u
+#define LT_Z_VIEW 0x00600000u           /* depth beside an 8888 picture, row by row (PSP-GE-DEPTHMAP-001) */
+#define LT_NONE 0xffffffffu
+#define LT_LONG 200u
+
+enum { LT_Z, LT_TN, LT_TO, LT_SU, LT_SV, LT_LV, LT_CO, LT_FO, LT_AN, LT_AS, LT_AC };
+enum { LT_THRU, LT_W1, LT_W2, LT_W14 };
+
+static const char lt_what[11][3] = {"z", "tn", "to", "su", "sv", "lv", "co", "fo", "an", "as", "ac"};
+static const char lt_how[4][5] = {"thru", "w1", "w2", "w14"};
+/* what, how; the ones the renderers need most come first */
+static const uint8_t lt_cells[31][2] = {
+    {LT_Z, LT_THRU}, {LT_TN, LT_THRU}, {LT_TN, LT_W1}, {LT_TN, LT_W14}, {LT_TN, LT_W2}, {LT_AN, LT_THRU}, {LT_AC, LT_THRU},
+    {LT_TO, LT_THRU}, {LT_TO, LT_W1}, {LT_TO, LT_W14}, {LT_SU, LT_THRU}, {LT_SV, LT_THRU}, {LT_SU, LT_W1}, {LT_SV, LT_W1},
+    {LT_SU, LT_W14}, {LT_SV, LT_W14}, {LT_Z, LT_W1}, {LT_Z, LT_W14}, {LT_Z, LT_W2}, {LT_LV, LT_THRU}, {LT_LV, LT_W1},
+    {LT_LV, LT_W14}, {LT_CO, LT_THRU}, {LT_CO, LT_W1}, {LT_CO, LT_W14}, {LT_FO, LT_W1}, {LT_FO, LT_W14}, {LT_AN, LT_W1},
+    {LT_AN, LT_W14}, {LT_AS, LT_THRU}, {LT_AC, LT_W14},
+};
+/* The other axis for each pixel of the longer one, in 1/512. */
+static const int16_t lt_slope[12] = {0, 137, 296, 512, 296, 137, 0, -137, -296, -512, -296, -137};
+
+struct lt_line { float x[2], y[2]; uint32_t length, low; };     /* low: the longer axis's first pixel */
+
+static uint32_t s_lt_save[LT_FB_WORDS + LT_ZB_WORDS];
+static uint32_t s_lt_px[3][LT_LONG + 1u];
+static uint32_t s_lt_sum[6];
+static int s_lt_hang, s_lt_quiet;
+static char s_lt_name[40];
+
+#define LT_NAME(...) snprintf(s_lt_name, sizeof(s_lt_name), __VA_ARGS__)
+
+static int lt_tall(uint32_t d)
+{
+    return d >= 4u && d <= 8u;
+}
+
+static struct lt_line lt_line_of(uint32_t d, uint32_t length, uint32_t at, uint32_t left, int beside)
+{
+    const int size = lt_slope[d] < 0 ? -lt_slope[d] : lt_slope[d], rise = ((int)length * size + 256) >> 9;
+    const float near = (float)at + 0.5f + (beside ? 0.0625f : 0.0f), far = near + (float)length;
+    const float from = (float)at + 0.5f - (beside ? 0.0625f : 0.0f) + (lt_slope[d] < 0 ? (float)rise : 0.0f);
+    const float to = from + (float)(lt_slope[d] < 0 ? -rise : rise), x = (float)left;
+    struct lt_line l = {.length = length, .low = at + (lt_tall(d) ? 0u : left)};
+    l.x[0] = x + (lt_tall(d) ? from : near); l.x[1] = x + (lt_tall(d) ? to : far);
+    l.y[0] = lt_tall(d) ? near : from; l.y[1] = lt_tall(d) ? far : to;
+    return l;
+}
+
+static void lt_state(uint32_t what, uint32_t how)
+{
+    const uint32_t tex = GQ_PHYS(&s_gq.tex[what == LT_SV ? 4096u : what == LT_LV ? 8192u : 0u]), low = GQ_PHYS(&s_gq.tex[12288u]);
+    gq_begin(3u, 3u, 64u, 6u, what == LT_SU || what == LT_SV || what == LT_AS ? 0x101u : what == LT_LV ? 0x006u : 0u, 11u, 0u);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | 64u); gq_w(0xb8u, 0x0606u); gq_w(0xc7u, 0u);
+    if (what == LT_LV) {
+        gq_w(0xa1u, low); gq_w(0xa9u, (low >> 8 & 0x000f0000u) | 32u); gq_w(0xb9u, 0x0505u); gq_w(0xc2u, 1u << 16);
+    }
+    gq_w(0xcbu, 0u);
+    if (how != LT_THRU) gq_transform(how >= LT_W2);
+    if (what == LT_Z || what == LT_CO || what == LT_FO || what == LT_AC) gq_w(0x1eu, 0u);
+    if (what == LT_CO) gq_w(0x50u, 1u);
+    if (what == LT_Z || what == LT_AC) { gq_w(0x23u, 1u); gq_w(0xdeu, 1u); gq_w(0xe7u, 0u); }
+    if (what == LT_Z && how != LT_THRU) {       /* depth 32768 + 20000 z / w: z runs as the vertex has it, or as 1.25 w - 1.25 */
+        gq_w(0x3eu, 0u);
+        for (uint32_t i = 0; i < 16u; i++) {
+            const int wz = how >= LT_W2;
+            gq_wf(0x3fu, i == 0u || i == 5u || i == (wz ? 11u : 15u) ? 1.0f : i == 10u ? (wz ? 1.25f : 1.0f) : i == 14u && wz ? -1.25f : 0.0f);
+        }
+        gq_wf(0x44u, 20000.0f);
+    }
+    if (what == LT_FO) {
+        gq_w(0x1fu, 1u); gq_w(0xcfu, 0x00ff0000u);
+        gq_wf(0xcdu, how == LT_W14 ? -0.875f : 0.0f); gq_wf(0xceu, how == LT_W14 ? 0.3f : 1.0f);
+    }
+    if (what == LT_AN || what == LT_AS || what == LT_AC) gq_w(0x25u, 1u);
+    if (what == LT_AC) { gq_w(0x21u, 1u); gq_w(0xdfu, 0xa2u); gq_w(0xe1u, 0u); }    /* source times its alpha, nothing of what is there */
+}
+
+static void lt_put(const struct lt_line *l, uint32_t what, uint32_t how, int back)
+{
+    const float n = (float)l->length, first[2] = {what == LT_TO ? 0.0f : 3.25f, what == LT_TO ? n : 5.5f};
+    const float step[2] = {what == LT_TO ? 1.0f : what == LT_LV ? 1.25f : 0.703125f, what == LT_TO ? -1.0f : what == LT_LV ? 0.75f : 0.296875f};
+    const uint32_t from = s_gq_v;
+    for (uint32_t i = 0; i < 2u; i++) {
+        const uint32_t e = i ^ (uint32_t)back;
+        const float w = how == LT_W14 && e ? 4.0f : how == LT_W2 ? 2.0f : 1.0f;
+        const float u = first[0] + (e ? n * step[0] : 0.0f), v = first[1] + (e ? n * step[1] : 0.0f);
+        const uint32_t colour = what != LT_CO ? 0xffffffffu : e ? 0xff2800ffu : 0xff14ff00u;
+        if (how == LT_THRU) {
+            gq_vert(u, v, colour, l->x[e], l->y[e], what == LT_Z ? (e ? 60000.0f : 1000.0f) : 1.0f);
+        } else {
+            const float z = how != LT_W1 ? w : e ? 0.95f : 0.05f;
+            gq_vert(u / 64.0f, v / 64.0f, colour, (l->x[e] / 128.0f - 1.0f) * w, (l->y[e] / 128.0f - 1.0f) * w, z);
+        }
+    }
+    gq_prim(1u, from);
+}
+
+static int lt_ready(void)
+{
+    return !gq_late() && !s_hle_stop_requested && !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+/* Runs the list. 0: nothing more may be drawn. */
+static int lt_submit(void)
+{
+    __asm__ volatile("sync" ::: "memory");
+    const int ok = gq_submit(NULL) && !s_gq_pending && s_gq_out[4] <= GQ_WAIT_FREED;
+    if (s_gq_out[4] == GQ_WAIT_DEADLINE || s_gq_pending) s_lt_hang = 1;
+    s_lt_sum[0]++;
+    s_lt_sum[1] += !ok;
+    return ok;
+}
+
+/* Takes the picture into s_lt_px and heads[], and makes it empty again. */
+static void lt_take(uint32_t d, uint32_t what, const struct lt_line *l, uint32_t lines, uint32_t *heads)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    volatile uint16_t *const z = (volatile uint16_t *)(uintptr_t)GQ_VRAM(LT_Z_VIEW + LT_ZB);
+    const int depth = what == LT_Z || what == LT_AC;
+    uint32_t drawn[3] = {0, 0, 0}, shared[3] = {0, 0, 0}, outside = 0;
+    memset(s_lt_px, 0xff, sizeof(s_lt_px));
+    for (uint32_t i = 0; i < (lines == 3u ? LT_SHORT_WORDS : LT_FB_WORDS); i++) {
+        const uint32_t colour = fb[i], far = depth ? z[i] : 0u, x = i & 255u, y = i >> 8;
+        if ((colour | far) == 0u) continue;
+        fb[i] = 0u;
+        if (depth) z[i] = 0u;
+        const uint32_t n = lines == 1u ? 0u : x >> 6, along = lt_tall(d) ? y : x;
+        if (n >= lines || along < l[n].low || along - l[n].low > l[n].length) { outside++; continue; }
+        uint32_t *const px = &s_lt_px[n][along - l[n].low];
+        drawn[n]++;
+        if (*px != LT_NONE) { shared[n]++; continue; }
+        *px = (lt_tall(d) ? x : y) << 24 | (what == LT_Z ? (uint32_t)(colour != 0u) << 16 | far : colour & 0x00ffffffu);
+    }
+    for (uint32_t n = 0; n < lines; n++) {
+        heads[n] = l[n].low | (drawn[n] < 255u ? drawn[n] : 255u) << 8 | (shared[n] < 15u ? shared[n] : 15u) << 16
+                 | (outside < 15u ? outside : 15u) << 20 | d << 24 | (uint32_t)lt_tall(d) << 28;
+        s_lt_sum[2] += drawn[n]; s_lt_sum[3] += shared[n];
+    }
+    s_lt_sum[4] += outside;
+}
+
+static void lt_write(const char *name, const uint32_t *words, uint32_t count)
+{
+    for (uint32_t i = 0; i < count; i++) s_lt_sum[5] = (s_lt_sum[5] ^ words[i]) * 16777619u;
+    if (!s_lt_quiet) hle_record(name, gq_status(), 0, words, count);
+}
+
+/* One direction of a cell: the short lines four times, the long one twice. */
+static int lt_direction(uint32_t what, uint32_t how, uint32_t d)
+{
+    static const uint32_t length[3] = {5u, 16u, 33u};
+    static uint32_t words[204];
+    struct lt_line l[3];
+    uint32_t heads[3];
+    char name[24];
+    for (uint32_t k = 0; k < 6u; k++) {
+        const uint32_t lines = k < 4u ? 3u : 1u, back = k < 4u ? k >> 1 : k & 1u, beside = k & 1u;
+        if (!lt_ready()) return 0;
+        lt_state(what, how);
+        for (uint32_t n = 0; n < lines; n++) {
+            l[n] = lines == 3u ? lt_line_of(d, length[n], 8u, 64u * n, (int)beside) : lt_line_of(d, LT_LONG, 20u, 0u, (int)beside);
+            lt_put(&l[n], what, how, (int)back);
+        }
+        if (!lt_submit()) return 0;
+        lt_take(d, what, l, lines, heads);
+        memset(words, 0xff, sizeof(words));
+        for (uint32_t n = 0, at = 0; n < lines; n++) {
+            words[at++] = heads[n];
+            memcpy(&words[at], s_lt_px[n], (l[n].length + 1u) * sizeof(uint32_t));
+            at += l[n].length + 1u;
+        }
+        snprintf(name, sizeof(name), "%s-%s-%u-%c%c", lt_what[what], lt_how[how], (unsigned int)d, back ? 'b' : 'f', beside ? 's' : 'c');
+        if (lines == 3u) {
+            lt_write(name, words, 64u);
+            continue;
+        }
+        for (uint32_t part = 0; part < 4u; part++) {
+            LT_NAME("%s-l%u", name, (unsigned int)part);
+            lt_write(s_lt_name, &words[51u * part], 51u);
+        }
+    }
+    return 1;
+}
+
+static int lt_cell(uint32_t what, uint32_t how)
+{
+    int ok = 1;
+    LT_NAME("%s-%s", lt_what[what], lt_how[how]);
+    hle_step(s_lt_name);
+    memset(s_lt_sum, 0, sizeof(s_lt_sum));
+    s_lt_sum[5] = 2166136261u;
+    for (uint32_t d = 0; d < 12u && ok; d++) ok = lt_direction(what, how, d);
+    LT_NAME("%s-%s-sum", lt_what[what], lt_how[how]);
+    if (!s_lt_quiet) hle_record(s_lt_name, ok ? "PASS" : "FAIL", 0, s_lt_sum, 6);
+    return ok;
+}
+
+/* The pictures of corners: each drawing adds 0x40. */
+static void lt_add_state(int transformed)
+{
+    gq_begin(3u, 3u, 64u, 6u, 0u, 11u, 0u);
+    gq_w(0x1eu, 0u);
+    if (transformed) gq_transform(0);
+    gq_w(0x21u, 1u); gq_w(0xdfu, 0xaau); gq_w(0xe0u, 0xffffffu); gq_w(0xe1u, 0xffffffu);
+}
+
+static void lt_add_vert(int transformed, float x, float y)
+{
+    gq_vert(0.0f, 0.0f, 0xff404040u, transformed ? x / 128.0f - 1.0f : x, transformed ? y / 128.0f - 1.0f : y, 0.0f);
+}
+
+/* Three points: the strip, the strip from its other end, or two lines. */
+static void lt_add_corner(int transformed, uint32_t order, const float *p)
+{
+    static const uint8_t pick[3][4] = {{0, 1, 2, 0}, {2, 1, 0, 0}, {0, 1, 1, 2}};
+    const uint32_t first = s_gq_v;
+    for (uint32_t i = 0; i < (order == 2u ? 4u : 3u); i++) lt_add_vert(transformed, p[2u * pick[order][i]], p[2u * pick[order][i] + 1u]);
+    gq_prim(order == 2u ? 1u : 2u, first);
+}
+
+static uint32_t lt_times(uint32_t x, uint32_t y)
+{
+    return ((((volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB))[y * 256u + x] & 255u) + 16u) / 64u;
+}
+
+static void lt_empty(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    for (uint32_t i = 0; i < LT_FB_WORDS; i++) fb[i] = 0u;
+}
+
+/* 48 windows of 16x16 pixels, two to a record, as gp_run_lines writes them. */
+static void lt_windows(const char *name)
+{
+    for (uint32_t w = 0; w < 48u; w++) {
+        if (!(w & 1u)) memset(s_gq_row, 0, sizeof(s_gq_row));
+        for (uint32_t i = 0; i < 256u; i++) {
+            s_gq_row[(w & 1u) * 32u + i / 8u] |= (lt_times(w % 16u * 16u + i % 16u, w / 16u * 16u + i / 16u) & 15u) << (4u * (i % 8u));
+        }
+        if (!(w & 1u)) continue;
+        LT_NAME("%s-%u", name, (unsigned int)(w / 2u));
+        hle_record(s_lt_name, gq_status(), 0, s_gq_row, 64);
+    }
+    lt_empty();
+}
+
+static int lt_control(void)
+{
+    hle_step("ln-thru-a");
+    if (!lt_ready()) return 0;
+    lt_add_state(0);
+    for (uint32_t w = 0; w < 48u; w++) {
+        const uint8_t *const p = gp_lines[w / 2u];
+        const uint32_t first = s_gq_v;
+        for (uint32_t i = 0; i < 2u; i++) {
+            const uint32_t k = i ^ (w & 1u);
+            lt_add_vert(0, (float)(w % 16u * 16u) + (float)p[2u * k] / 4.0f, (float)(w / 16u * 16u) + (float)p[2u * k + 1u] / 4.0f);
+        }
+        gq_prim(1u, first);
+    }
+    if (!lt_submit()) return 0;
+    lt_windows("ln-thru-a");
+    return 1;
+}
+
+static int lt_corners(int transformed)
+{
+    static const float strip[2][6] = {{13.0f, 2.5f, 9.0f, 6.5f, 1.0f, 9.0f}, {0.5f, 7.5f, 11.5f, 2.0f, 15.0f, 5.5f}};
+    const char *const name = transformed ? "cn-w1" : "cn-thru";
+    hle_step(name);
+    if (!lt_ready()) return 0;
+    lt_add_state(transformed);
+    for (uint32_t w = 0; w < 48u; w++) {
+        const uint32_t mirror = w / 6u;
+        float p[6];
+        for (uint32_t i = 0; i < 3u; i++) {
+            const float *const from = &strip[w / 3u & 1u][2u * i];
+            const float x = mirror & 1u ? 16.0f - from[0] : from[0], y = mirror & 2u ? 16.0f - from[1] : from[1];
+            p[2u * i] = (float)(w % 16u * 16u) + (mirror & 4u ? y : x);
+            p[2u * i + 1u] = (float)(w / 16u * 16u) + (mirror & 4u ? x : y);
+        }
+        lt_add_corner(transformed, w % 3u, p);
+    }
+    if (!lt_submit()) return 0;
+    lt_windows(name);
+    return 1;
+}
+
+static int lt_sweep(void)
+{
+    hle_step("cs");
+    for (uint32_t c = 0; c < 32u; c++) {
+        const uint32_t a = c >> 3, b = c & 7u;
+        const float dx = b & 4u ? 2.5f : 5.0f, dy = b & 4u ? 5.0f : 2.5f;
+        if (!lt_ready()) return 0;
+        lt_add_state(0);
+        for (uint32_t w = 0; w < 192u; w++) {
+            const float x = (float)(w % 16u * 16u + 8u) + (float)(w & 7u) / 8.0f, y = (float)(w / 16u * 16u + 8u) + (float)(w >> 3 & 7u) / 8.0f;
+            const float p[6] = {x + (a & 1u ? -5.0f : 5.0f), y + (a & 2u ? -5.0f : 5.0f), x, y, x + (b & 1u ? -dx : dx), y + (b & 2u ? -dy : dy)};
+            lt_add_corner(0, w >> 6, p);
+        }
+        if (!lt_submit()) return 0;
+        for (uint32_t o = 0; o < 3u; o++) {
+            for (uint32_t i = 0; i < 64u; i++) {
+                const uint32_t w = 64u * o + i;
+                s_gq_row[i] = 0;
+                for (uint32_t k = 0; k < 16u; k++) {
+                    s_gq_row[i] |= (lt_times(w % 16u * 16u + 6u + k % 4u, w / 16u * 16u + 6u + k / 4u) & 3u) << (2u * k);
+                }
+            }
+            LT_NAME("cs-%u%u-%u", (unsigned int)a, (unsigned int)b, (unsigned int)o);
+            hle_record(s_lt_name, gq_status(), 0, s_gq_row, 64);
+        }
+        lt_empty();
+    }
+    return 1;
+}
+
+static int lt_refused(void)
+{
+    uint32_t out[3];
+    hle_step("must-fail");
+    out[0] = (uint32_t)sceGeListSync(-1, 1);
+    out[1] = (uint32_t)sceGeDrawSync(2);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    hle_record("must-fail", (out[0] & out[1]) >> 31 ? "PASS" : "FAIL", 0, out, 3);
+    for (uint32_t k = 0; k < 3u; k++) {
+        volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+        if (!lt_ready()) return 0;
+        lt_add_state(0);
+        if (k != 0u) {
+            lt_add_vert(0, 8.5f, 8.5f); lt_add_vert(0, k == 1u ? 8.5f : 24.5f, 8.5f);
+            gq_prim(1u, 0u);
+        }
+        if (!lt_submit()) return 0;
+        out[k] = 0;
+        for (uint32_t i = 0; i < LT_FB_WORDS; i++) out[k] += fb[i] != 0u;
+        lt_empty();
+    }
+    hle_record("none", "PASS", 0, out, 3);
+    return 1;
+}
+
+static int lt_draw_all(void)
+{
+    uint32_t first[2][6], out[7];
+    if (!lt_refused() || !lt_control() || !lt_corners(0) || !lt_corners(1) || !lt_sweep()) return 0;
+    for (uint32_t i = 0; i < 31u; i++) {
+        if (!lt_cell(lt_cells[i][0], lt_cells[i][1])) return 0;
+        if (i == 1u || i == 3u) memcpy(first[i >> 1], s_lt_sum, sizeof(s_lt_sum));
+    }
+    for (uint32_t k = 0; k < 2u; k++) {         /* tn-thru and tn-w14 */
+        const uint8_t *const c = lt_cells[2u * k + 1u];
+        s_lt_quiet = 1;
+        const int ok = lt_cell(c[0], c[1]);
+        s_lt_quiet = 0;
+        out[6] = 0;
+        for (uint32_t i = 0; i < 6u; i++) { out[i] = s_lt_sum[i]; out[6] += s_lt_sum[i] != first[k][i]; }
+        LT_NAME("again-%s-%s", lt_what[c[0]], lt_how[c[1]]);
+        hle_record(s_lt_name, ok ? "PASS" : "FAIL", 0, out, 7);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int lt_run(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    volatile uint32_t *const zb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(LT_ZB);
+    hle_step("vram-save");
+    if (sceGeDrawSync(1) != PSP_GE_LIST_DONE) return 0;
+    for (uint32_t i = 0; i < LT_FB_WORDS; i++) { s_lt_save[i] = fb[i]; fb[i] = 0u; }
+    for (uint32_t i = 0; i < LT_ZB_WORDS; i++) { s_lt_save[LT_FB_WORDS + i] = zb[i]; zb[i] = 0u; }
+    for (uint32_t i = 0; i < 4096u; i++) {
+        const uint32_t x = i & 63u, y = i >> 6, texel = gq_rgba(4u * x + 1u, 4u * y + 2u, 0u, 255u);
+        s_gq.tex[i] = texel | (x & 1u ? 0x00ff0000u : 0u);
+        s_gq.tex[4096u + i] = texel | (y & 1u ? 0x00ff0000u : 0u);
+        s_gq.tex[8192u + i] = texel;
+        if (i < 1024u) s_gq.tex[12288u + i] = gq_rgba(8u * (i & 31u) + 1u, 8u * (i >> 5) + 2u, 255u, 255u);
+    }
+    const int go_on = lt_draw_all();
+    uint32_t back = UINT32_MAX;
+    const int idle = !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+    if (s_lt_hang) s_gq_stop = 0xfffffff5u;
+    if (!idle || s_lt_hang) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    if (idle) {                         /* or the GE may still draw: nothing is touched */
+        hle_step("vram-restore");
+        back = 0;
+        for (uint32_t i = 0; i < LT_FB_WORDS; i++) fb[i] = s_lt_save[i];
+        for (uint32_t i = 0; i < LT_ZB_WORDS; i++) zb[i] = s_lt_save[LT_FB_WORDS + i];
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < LT_FB_WORDS; i++) back += fb[i] != s_lt_save[i];
+        for (uint32_t i = 0; i < LT_ZB_WORDS; i++) back += zb[i] != s_lt_save[LT_FB_WORDS + i];
+    }
+    hle_record("vram-restore", back == 0u ? "PASS" : "FAIL", 0, &back, 1);
+    return go_on;
+}
+#endif /* GE_CASE_LINE_TEXELS */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -11622,6 +12092,8 @@ static int gq_run(void)
     return mc_run();
 #elif PSP_ORACLE_CASE == GE_CASE_RAM_TARGET
     return rt_run();
+#elif PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
+    return lt_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND

@@ -5297,6 +5297,29 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-LINE-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 344 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_line_texels.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak",
+          "sceKernelDcacheWritebackAll", "sceKernelDelayThread", "sceKernelGetSystemTimeLow",
+          "sceKernelGetCompiledSdkVersion", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-line-texels"],
+        "case_ids": [
+          "must-fail", "none", "ln-thru-a-*", "cn-*", "cs-*", "z-*", "tn-*", "to-*", "su-*", "sv-*", "lv-*", "co-*", "fo-*", "an-*",
+          "as-*", "ac-*", "again-*", "vram-restore", "ge-line-texels-done"
+        ],
+        "invariant": "#3284. Record the place and the colour of every pixel of lines in 12 directions, drawn from both ends, 5 to 200 pixels long: the texel (nearest, smooth, two levels, antialiased), smooth colour, fog, depth and the alpha of an antialiased line, in through mode and transformed with w 1, 2 and 1 to 4; and how often a strip draws each pixel at a corner between a 45-degree and a flatter or steeper line. The plain line with the same ends, 24 lines of ge-exact-prims and two cells drawn again are the control.",
+        "issues": [3284],
+        "risk": "Game context only. No scanout, bounded lists, 384 KiB of VRAM saved and restored. Textures are in main memory. After a list that does not end nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

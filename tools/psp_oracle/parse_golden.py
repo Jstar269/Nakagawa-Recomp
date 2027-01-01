@@ -5556,6 +5556,26 @@ _register_campaign_probe(
      ("vram-restore", 2)))
 
 
+# ge-line-texels (344, the same file, PSP-GE-LINE-001, #3284): every pixel of lines, in the order the program draws them (lt_cells).
+GE_LINE_CELLS = (
+    "z-thru", "tn-thru", "tn-w1", "tn-w14", "tn-w2", "an-thru", "ac-thru", "to-thru", "to-w1", "to-w14", "su-thru", "sv-thru",
+    "su-w1", "sv-w1", "su-w14", "sv-w14", "z-w1", "z-w14", "z-w2", "lv-thru", "lv-w1", "lv-w14", "co-thru", "co-w1", "co-w14",
+    "fo-w1", "fo-w14", "an-w1", "an-w14", "as-thru", "ac-w14",
+)
+
+_register_campaign_probe(
+    "ge-line-texels", "PSP-GE-LINE-001",
+    (("must-fail", 3), ("none", 3),
+     *((f"{name}-{i}", 64) for name in ("ln-thru-a", "cn-thru", "cn-w1") for i in range(24)),
+     *((f"cs-{a}{b}-{order}", 64) for a in range(4) for b in range(8) for order in range(3)),
+     *(row for cell in GE_LINE_CELLS for row in (
+         *(part for d in range(12) for part in (
+             *((f"{cell}-{d}-{how}", 64) for how in ("fc", "fs", "bc", "bs")),
+             *((f"{cell}-{d}-{how}-l{i}", 51) for how in ("fc", "bs") for i in range(4)))),
+         (f"{cell}-sum", 6))),
+     ("again-tn-thru", 7), ("again-tn-w14", 7), ("vram-restore", 1)))
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
