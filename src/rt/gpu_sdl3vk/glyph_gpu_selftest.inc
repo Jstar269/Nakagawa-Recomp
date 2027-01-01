@@ -707,11 +707,11 @@ static void gst_blob_put(const uint32_t *page) {
     gst_state(GST_PAGE, GST_BLOB_W, 16);
 }
 
-/* Contract 10.13, #6386: letters without memory take turns, in whatever order they are drawn, and take no place of new
- * text. The blob page is at GST_PAGE, a page of two glyphs at `small`. */
-static int gst_cell_turns(uint32_t small) {
+/* Contract 10.13, #6386: what got no memory waits for itself, whatever is drawn with it and in whatever order, and
+ * takes no place of new text. The blob page is at GST_PAGE, a page of two glyphs at `small`. */
+static int gst_cell_waits(uint32_t small) {
     static uint32_t page[GST_BLOB_W * 16], glyphs[GST_W * GST_H];
-    enum { BUSY = NK_GLYPH_PER_PRESENT - 1 };
+    enum { BUSY = NK_GLYPH_PER_PRESENT - 1, FULL = NK_GLYPH_PER_PRESENT };
     gst_page(glyphs, 0, 1, 0x00FFFFFFu);
     /* Cell 0 never gets memory and is always drawn first. Cell 16 lacked it once: for itself, then for the image. */
     for (int image = 0; image < 2; image++) {
@@ -727,18 +727,18 @@ static int gst_cell_turns(uint32_t small) {
         s_selftest_tile_fail = 1;
         const uint64_t before = s_cnt_gl_bound;
         for (int visit = 0; ok && visit < 4; visit++) {
-            s_cnt_present_cpu += 64;
+            s_cnt_present_cpu += GL_REST_MOST;
             ok = gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f);
         }
         s_selftest_tile_fail = 0;
-        if (!ok || s_cnt_gl_bound < before + 3u)
-            return gst_fail("turns", "%dx: behind a letter that never gets memory, one that lacked %s was sharp in %llu of 4 "
-                            "visits (want 3 or 4)", s_scale, image ? "the page's image" : "its own",
-                            (unsigned long long)(s_cnt_gl_bound - before));
+        if (!ok || s_cnt_gl_bound != before + 4u)
+            return gst_fail("waits", "%dx: behind a letter that never gets memory, one that lacked %s was sharp in %llu of 4 "
+                            "visits", s_scale, image ? "the page's image" : "its own", (unsigned long long)(s_cnt_gl_bound - before));
     }
+
     /* Two letters waited for an image. When it comes, both are sharp, and so is new text in the last place. */
     gst_reset();
-    gst_blob_page(page, BUSY + 1);
+    gst_blob_page(page, FULL + 1);
     gst_put(small, glyphs);
     gst_state(small, GST_W, GST_H);
     int ok = gst_sprite(20.0f, 20.0f, 2.0f, 2.0f, 0.0f, 0.0f, 2.0f, 2.0f);   /* no letter: the page's own picture is made */
@@ -746,8 +746,8 @@ static int gst_cell_turns(uint32_t small) {
     s_selftest_alloc_fail = 1;
     ok = ok && gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f) && !s_selftest_alloc_fail && s_cnt_gl_bound == before;
     s_selftest_alloc_fail = 0;
-    if (!ok) return gst_fail("turns", "two letters were to wait for an image that got no memory");
-    s_cnt_present_cpu += GL_REST;   /* the pause after the last try above */
+    if (!ok) return gst_fail("waits", "two letters were to wait for an image that got no memory");
+    s_cnt_present_cpu += GL_REST_FIRST;
     gst_blob_put(page);
     for (int c = 0; ok && c < BUSY; c++) ok = gst_blob_draw(c);
     gst_state(small, GST_W, GST_H);
@@ -756,79 +756,55 @@ static int gst_cell_turns(uint32_t small) {
     gst_state(GST_PAGE, GST_BLOB_W, 16);
     ok = ok && gst_blob_draw(BUSY);
     if (!ok || back != BUSY + 2u || s_cnt_gl_bound != before + BUSY + 3u)
-        return gst_fail("turns", "%dx: with the image back, %llu of %d letters were sharp, and %llu new ones after them (want 1)",
+        return gst_fail("waits", "%dx: with the image back, %llu of %d letters were sharp, and %llu new ones after them (want 1)",
                         s_scale, (unsigned long long)back, BUSY + 2, (unsigned long long)(s_cnt_gl_bound - before - back));
 
-    /* Four letters that never get memory, each with a turn it has not used yet, are drawn together before a fifth,
-     * which has memory again and a turn. */
-    enum { FAILING = 4, ROUNDS = 3 };
-    gst_reset();
-    gst_blob_page(page, FAILING + 1);
-    gst_blob_put(page);
-    uint64_t sharp = s_cnt_gl_bound;
-    for (int round = 0; ok && round <= ROUNDS; round++) {
-        for (int c = 0; ok && c < FAILING; c++) {
-            s_cnt_present_cpu += GL_REST;
-            s_selftest_tile_fail = c * 5 + 1;
-            ok = gst_blob_draw(c);
-        }
-        s_cnt_present_cpu += GL_REST;
-        for (int c = 0; ok && c <= FAILING; c++) {
-            s_selftest_tile_fail = c < FAILING || !round ? c * 5 + 1 : 0;
-            ok = gst_blob_draw(c);
-        }
-    }
-    s_selftest_tile_fail = 0;
-    if (!ok || s_cnt_gl_bound < sharp + ROUNDS - 1u)
-        return gst_fail("turns", "%dx: behind %d letters with a turn, one that had memory was sharp in %llu of %d rounds "
-                        "(want %d or more)", s_scale, FAILING, (unsigned long long)(s_cnt_gl_bound - sharp), ROUNDS, ROUNDS - 1);
-
-    /* A try that fails is followed by GL_REST presents without a turn, also when another letter is sharp after it. */
+    /* A present full of letters that never get memory, all to be tried again and drawn before one that has it again:
+     * they take every place once, and that letter is sharp in the next present, when they rest. */
     gst_reset();
     gst_blob_put(page);
-    s_cnt_present_cpu += GL_REST;
-    for (int c = 0; ok && c < 2; c++) {
+    for (int c = 0; ok && c <= FULL; c++) {
+        if (c == FULL) s_cnt_present_cpu++;   /* no place is left for it among the new text of the first */
         s_selftest_tile_fail = c * 5 + 1;
         ok = gst_blob_draw(c);
     }
-    s_selftest_tile_fail = 1;
-    s_cnt_present_cpu++;
-    ok = ok && gst_blob_draw(1);   /* cell 0 has the first turn and is not drawn; cell 1 gets the next one */
-    s_cnt_present_cpu++;
-    sharp = s_cnt_gl_bound;
-    const uint64_t tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
-    ok = ok && gst_blob_draw(0) && gst_blob_draw(1) && s_cnt_gl_bound == sharp + 1 &&
-         s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1;
-    for (int i = 1; ok && i < GL_REST; i++) {
+    s_cnt_present_cpu += GL_REST_FIRST;
+    uint64_t sharp[2] = { 0 }, tried[2] = { 0 };
+    for (int p = 0; ok && p < 2; p++) {
+        const uint64_t bound = s_cnt_gl_bound, tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
+        for (int c = 0; ok && c <= FULL; c++) {
+            s_selftest_tile_fail = c < FULL ? c * 5 + 1 : 0;
+            ok = gst_blob_draw(c);
+        }
+        sharp[p] = s_cnt_gl_bound - bound;
+        tried[p] = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] - tries;
         s_cnt_present_cpu++;
-        ok = gst_blob_draw(0) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1;
     }
-    s_cnt_present_cpu++;
-    ok = ok && gst_blob_draw(0) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 2;
     s_selftest_tile_fail = 0;
-    if (!ok) return gst_fail("turns", "%dx: a try that failed was not followed by %d presents without one", s_scale, GL_REST);
+    if (!ok || sharp[0] || tried[0] != FULL || sharp[1] != 1u || tried[1])
+        return gst_fail("waits", "%dx: behind %d letters without memory, tried %llu and %llu times, one that has it was sharp in "
+                        "%llu and %llu draws (want %d, 0, 0 and 1)", s_scale, FULL, (unsigned long long)tried[0],
+                        (unsigned long long)tried[1], (unsigned long long)sharp[0], (unsigned long long)sharp[1], FULL);
 
-    /* Two pages wait for their images. The one that has waited longer comes first, not the one that was drawn first. */
+    /* Another letter changes and fails in every present: one that failed once still waits only its own time. */
     gst_reset();
-    s_cnt_present_cpu += GL_REST;
-    gst_put(small, glyphs);
-    gst_state(small, GST_W, GST_H);
-    ok = gst_sprite(20.0f, 20.0f, 4.0f, 14.0f, 12.0f, 0.0f, 16.0f, 14.0f);   /* the blank between its glyphs: no letter */
-    for (int i = 0; ok && i < 2; i++) {
-        if (i) gst_state(small, GST_W, GST_H);
-        else gst_blob_put(page);
-        ok = i || gst_sprite(100.0f, 100.0f, 2.0f, 2.0f, 0.0f, 0.0f, 2.0f, 2.0f);   /* the page's own picture is made */
-        s_selftest_alloc_fail = 1;
-        ok = ok && (i ? gst_cell(0, 20.0f, 20.0f) : gst_blob_draw(0)) && !s_selftest_alloc_fail;
-        s_selftest_alloc_fail = 0;
+    gst_blob_put(page);
+    s_selftest_tile_fail = 5 + 1;
+    ok = gst_blob_draw(1);
+    const uint64_t once = s_cnt_gl_bound;
+    for (int i = 1; ok && i <= GL_REST_FIRST; i++) {
+        s_cnt_present_cpu++;
+        gst_blob_change(page, 0, i & 1 ? 1 : -1);
+        gst_blob_put(page);
+        const uint64_t tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
+        s_selftest_tile_fail = 1;
+        ok = gst_blob_draw(0) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1 && gst_blob_draw(1) &&
+             s_cnt_gl_bound == once + (i == GL_REST_FIRST);
     }
-    s_cnt_present_cpu++;
-    sharp = s_cnt_gl_bound;
-    ok = ok && gst_cell(0, 20.0f, 20.0f) && s_cnt_gl_bound == sharp;
-    gst_state(GST_PAGE, GST_BLOB_W, 16);
-    if (!ok || !gst_blob_draw(0) || s_cnt_gl_bound != sharp + 1)
-        return gst_fail("turns", "%dx: of two pages without an image, the one that waited longer was not first", s_scale);
-    printf("gpu glyph selftest: PASS turns: no letter waits behind another for ever, or in new text's place, at %dx\n", s_scale);
+    s_selftest_tile_fail = 0;
+    if (!ok) return gst_fail("waits", "%dx: beside a letter that fails in every present, another was not tried %d presents after "
+                             "its own failure", s_scale, GL_REST_FIRST);
+    printf("gpu glyph selftest: PASS waits: what got no memory waits for itself, not in new text's place, at %dx\n", s_scale);
     return 1;
 }
 
@@ -843,8 +819,8 @@ static int gst_cell_repeat(void) {
     int ok = 1;
     uint64_t last = 0;
     for (int v = 0; ok && v < VISITS; v++) {
-        /* The pause is over at each visit, and all but one of the ordinary places go to changed text. */
-        s_cnt_present_cpu += 64;
+        /* Its wait is over at each visit, and all but one of the ordinary places go to changed text. */
+        s_cnt_present_cpu += GL_REST_MOST;
         for (int c = 0; c < BUSY; c++) gst_blob_change(page, c, v & 1 ? -1 : 1);
         gst_blob_put(page);
         for (int c = 0; ok && c <= FAILS; c++) ok = gst_blob_draw(c);
@@ -857,18 +833,18 @@ static int gst_cell_repeat(void) {
         return gst_fail("repeat", "%dx: the letter after a failing one was sharp in %llu of %d visits (want %d)", s_scale,
                         (unsigned long long)last, VISITS, VISITS - 1);
     }
-    /* New text in its place is tried at once. It fails once more, and is sharp after the pause. */
+    /* New text in its place is tried at once. It fails once more, and waits as after a first failure. */
     gst_blob_change(page, FAILS, 9);
     gst_blob_put(page);
     const uint64_t tries = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY];
     ok = gst_blob_draw(FAILS) && s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] == tries + 1;
     s_selftest_tile_fail = 0;
     uint64_t bound = s_cnt_gl_bound;
-    s_cnt_present_cpu += GL_REST;
+    s_cnt_present_cpu += GL_REST_FIRST;
     if (!ok || !gst_blob_draw(FAILS) || s_cnt_gl_bound != bound + 1)
-        return gst_fail("repeat", "new text was not tried at once, or not again after the pause");
+        return gst_fail("repeat", "new text was not tried at once, or not again %d presents later", GL_REST_FIRST);
 
-    /* The present count wraps at 32 bits on Windows: a pause that began before ends after it. */
+    /* The present count wraps at 32 bits on Windows: a wait that began before ends after it. */
     const unsigned long presents = s_cnt_present_gpu, drawn = s_cnt_present_cpu;
     s_cnt_present_gpu = 0xFFFFFFFEul;
     s_cnt_present_cpu = 0;
@@ -876,18 +852,16 @@ static int gst_cell_repeat(void) {
     gst_blob_change(page, FAILS, 9);
     gst_blob_put(page);
     ok = gst_blob_draw(FAILS);
-    s_cnt_present_gpu++;
-    ok = ok && gst_blob_draw(FAILS);   /* its turn, which fails: the pause begins */
     s_selftest_tile_fail = 0;
     bound = s_cnt_gl_bound;
-    s_cnt_present_gpu += GL_REST - 1;
+    s_cnt_present_gpu += GL_REST_FIRST - 1;
     ok = ok && gst_blob_draw(FAILS) && s_cnt_gl_bound == bound;
     s_cnt_present_gpu++;
     ok = ok && gst_blob_draw(FAILS) && s_cnt_gl_bound == bound + 1;
     s_cnt_present_gpu = presents;
     s_cnt_present_cpu = drawn;
     gst_reset();
-    if (!ok) return gst_fail("repeat", "a pause across the wrap of the present count did not end in time");
+    if (!ok) return gst_fail("repeat", "a wait across the wrap of the present count did not end in time");
     printf("gpu glyph selftest: PASS repeat: a letter without memory holds up neither new text nor its successor at %dx\n", s_scale);
     return 1;
 }
@@ -940,10 +914,10 @@ static int gst_cell_budget(void) {
         gst_state(small, GST_W, GST_H);
         ok = ok && gst_cell(0, 60.0f, 20.0f);
     }
-    if (!ok || attempts != 2 || s_cnt_gl_bound != start + 3 || s_cnt_gl_capped != capped)
-        return gst_fail("allocation", "%dx: %d attempts, %llu bound, %llu capped (want 2, 3, 0)", s_scale,
+    if (!ok || attempts != 1 || s_cnt_gl_bound != start + 3 || s_cnt_gl_capped != capped)
+        return gst_fail("allocation", "%dx: %d attempts, %llu bound, %llu capped (want 1, 3, 0)", s_scale,
                         attempts, (unsigned long long)(s_cnt_gl_bound - start), (unsigned long long)(s_cnt_gl_capped - capped));
-    s_cnt_present_cpu += GL_REST;
+    s_cnt_present_cpu += GL_REST_FIRST;
     gst_state(GST_PAGE, 512, 512);
     if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != start + 4)
         return gst_fail("allocation", "the large page did not recover");
@@ -968,17 +942,17 @@ static int gst_cell_budget(void) {
         }
         s_selftest_tile_fail = 0;
         const uint64_t tried = s_cnt_gl_refused[NK_GLYPH_REFUSE_MEMORY] - tries;
-        if (!ok || failing || sound != 64u || tried != 9u)   /* as new text, one present later, then every GL_REST presents */
+        if (!ok || failing || sound != 64u || tried != 4u)   /* as new text, then 8, 16 and 32 presents after the last try */
             return gst_fail("neighbour", "%dx, %s: %llu sharp draws beside the failing rectangle, which drew %llu and was "
-                            "tried %llu times (want 64, 0, 9)", s_scale, fail > 0 ? "rebuild" : "upload", (unsigned long long)sound,
+                            "tried %llu times (want 64, 0, 4)", s_scale, fail > 0 ? "rebuild" : "upload", (unsigned long long)sound,
                             (unsigned long long)failing, (unsigned long long)tried);
-        s_cnt_present_cpu += 64;
+        s_cnt_present_cpu += GL_REST_MOST;
         const uint64_t before = s_cnt_gl_bound;
         if (!gst_cell(0, 20.0f, 20.0f) || s_cnt_gl_bound != before + 1)
             return gst_fail("neighbour", "the failing rectangle did not come back once it had memory");
     }
     printf("gpu glyph selftest: PASS neighbour: 64 sharp draws beside a rectangle without memory at %dx\n", s_scale);
-    return gst_cell_turns(small) && gst_cell_repeat();
+    return gst_cell_waits(small) && gst_cell_repeat();
 }
 
 static int gst_cell_cap(void) {
@@ -1133,13 +1107,12 @@ int gegpu_glyph_selftest(void) {
         memcpy(clut, s_ge->clutram, sizeof(clut));
         const size_t vram = 0x00200000u, fb0 = XST_BASE & 0x001FFFFFu, fb1 = fb0 + XST_STRIDE * FB_H * 4u;
         uint8_t *before = (uint8_t *)malloc(vram);
-        if (!before) return 0;
-        memcpy(before, SR_HOST(0x04000000u), vram);
-        ok = gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f);
+        if (before) memcpy(before, SR_HOST(0x04000000u), vram);
+        ok = before ? gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f) : gst_fail("guest-bytes", "no memory for a copy of VRAM");
         (void)hook_vram_read(XST_TEX, 4096u);
         const uint8_t *now = (const uint8_t *)SR_HOST(0x04000000u);
         size_t bad = vram;
-        for (size_t b = 0; b < vram; b++)
+        for (size_t b = 0; ok && b < vram; b++)
             if ((b < fb0 || b >= fb1) && now[b] != before[b]) { bad = b; break; }
         free(before);
         if (ok && (bad != vram || memcmp(page, SR_HOST(GST_PAGE), sizeof(page)) != 0 ||

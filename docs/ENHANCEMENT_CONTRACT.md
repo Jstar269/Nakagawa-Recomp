@@ -2788,16 +2788,12 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   the same draws rebuild the same tiles whatever the host's speed. At most 48 draws of new or changed text per
   present can start a check or rebuild. One check can compare every tile on a changed page. Later ones wait for
   another draw. No time budget exists.
-- **Text without memory.** When an image, a rebuild or an upload gets no memory, the game's own letters are drawn and
-  the text is tried again beside the 48 draws of new or changed text, not as one of them. Each present gives one
-  turn, to the letter or page drawn since the last turn that has waited longest. It is tried at its next draw, then
-  goes to the back of the line, so no letter waits for ever behind another, whatever the order of the draws. After a
-  try that fails, the next turn comes 8 presents later. Letters that waited only for their page's image need no turn
-  once it is there, at most 48 a present. While a page's image does not fit the budget, the letters already tried on
-  it cost nothing. So a present has at most 48 tries of new or changed text, 48 of such letters, and the turns not
-  used yet: one as a rule, more when letters that got theirs in earlier presents are drawn together, and never more
-  than one for each present so far. When the game rewrites the page, its next draw counts as changed text, also when
-  the letter drawn is one that waits.
+- **Text without memory.** When an image, a rebuild or an upload gets no memory, the game's own letters are drawn, and
+  a later draw tries again. Each rectangle and each page's image waits for itself: 8 presents after a try that
+  failed, then 16, 32 and 64, and 64 from there on. New text in a rectangle starts again at 8. A page's image that
+  does not fit the budget is not tried until it fits. Letters that waited only for their page's image wait no longer
+  once it is there. Such tries are beside the 48 draws of new or changed text, not among them, and there are at most
+  48 of them in a present too. What finds no place waits for a later draw.
 - **Stamps.** `ACE_MODE: glyphs on (...)` after the `ACE_MODE: on` line, `GLYPHS: on (per_present=48,
   tolerance=2)` when the renderer starts, followed by the line section 11.3.5 describes, the report's `glyphs`
   (`true`, or `false` with its reason under `unavailable`) and the feature words' `sharp game text`, and
