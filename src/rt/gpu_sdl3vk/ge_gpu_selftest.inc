@@ -1643,48 +1643,51 @@ static int coherence_stride_hooks(void) {
     ok &= hook_point(&a, 0) == 1;
     ok &= hook_line(&a, &b, 0) == 1;
     b.x = 256.25f;   /* no pixel centre past the stride */
-    s_spill_rows = 0;
+    s_spill_steps = 0;
     ok &= hook_tri(&a, &b, &c, 0) == 1;
-    if (s_spill_rows) {
-        fprintf(stderr, "wide-raster: visited %u rows short of the first centre\n", s_spill_rows);
+    if (s_spill_steps) {
+        fprintf(stderr, "wide-raster: took %u steps short of the first centre\n", s_spill_steps);
         ok = 0;
     }
     const unsigned checks = s_spill_checks;
     b.x = 256.5f;   /* reaches the column only at its tip */
-    s_spill_rows = 0;
+    s_spill_steps = 0;
     ok &= hook_tri(&a, &b, &c, 0) == 1;
     if (s_spill_checks != checks) {
         fprintf(stderr, "wide-raster: checked the same strides twice\n");
         ok = 0;
     }
-    if (s_spill_rows > 10) {
-        fprintf(stderr, "wide-raster: visited %u rows for a ten-row triangle\n", s_spill_rows);
+    if (s_spill_steps > 2) {
+        fprintf(stderr, "wide-raster: took %u steps for a ten-row triangle\n", s_spill_steps);
         ok = 0;
     }
     b.x = 260;
     a.y = b.y = FB_H;
     c.y = FB_H + 10;
-    s_spill_rows = 0;
-    if (tri_spills(&a, &b, &c, 256) || s_spill_rows) {
-        fprintf(stderr, "wide-raster: visited %u rows below the scissor\n", s_spill_rows);
+    s_spill_steps = 0;
+    if (tri_spills(&a, &b, &c, 256) || s_spill_steps) {
+        fprintf(stderr, "wide-raster: took %u steps below the scissor\n", s_spill_steps);
         ok = 0;
     }
     /* As tall as the picture, and no covered centre past the stride: an edge on the first centre, a tip just
-     * past it, a triangle right of the scissor, a sliver between two columns, and one that draws inside the
-     * stride and goes on between the centres past it. None may walk the rows. */
-    static const float clear[5][6] = {
+     * past it, a triangle right of the scissor, a sliver between two columns, one that draws inside the stride
+     * and goes on between the centres past it, and three more such whose tallest edge has a slope just off 2, of
+     * 1.5 and of 2. None may take a look at each row: a few steps an edge are enough. */
+    static const float clear[8][6] = {
         { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H },
-        { 256.5625f, 0, 257.4375f, 0, 257, FB_H }, { 0, 0, 1, 0, 512, 256 } };
-    for (int i = 0; i < 5; i++) {
+        { 256.5625f, 0, 257.4375f, 0, 257, FB_H }, { 0, 0, 1, 0, 512, 256 },
+        { 0.4375f, 0, 350.25f, 174.375f, 512.5625f, 256 }, { 0, 0, 0.5f, 0, 408, 272 },
+        { 0, 0, 400.5f, 200, 544, 272 } };
+    for (int i = 0; i < 8; i++) {
         GeVtx v[3] = { a, a, a };
         for (int k = 0; k < 3; k++) {
             v[k].x = clear[i][2 * k];
             v[k].y = clear[i][2 * k + 1];
         }
-        s_spill_rows = 0;
-        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_rows > 1) {
-            fprintf(stderr, "wide-raster: visited %u rows for triangle %d, which covers nothing past the stride\n",
-                    s_spill_rows, i);
+        s_spill_steps = 0;
+        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_steps > 12) {
+            fprintf(stderr, "wide-raster: took %u steps for triangle %d, which covers nothing past the stride\n",
+                    s_spill_steps, i);
             ok = 0;
         }
     }

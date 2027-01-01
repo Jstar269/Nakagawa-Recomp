@@ -2442,19 +2442,26 @@ static uint32_t vram_pages_build(uint32_t *page) {
 }
 
 /* A slot of s_tgts or s_deps was keyed, keyed anew or cleared. */
+static void vram_pages_update(void) { s_slots_used = vram_pages_build(s_vram_page); }
+
 static uint32_t s_depth_shared;   /* slots whose bytes another depth surface may own */
-static void vram_pages_update(void) {
-    s_slots_used = vram_pages_build(s_vram_page);
-    s_depth_shared = 0;
+static uint32_t depth_shared_build(void) {
+    uint32_t shared = 0;
     for (int i = 0; i < MAX_DEP; i++) {
         const DepthEnt *d = &s_deps[i];
         if (!d->used) continue;
         for (int j = 0; j < i; j++) {
             const DepthEnt *other = &s_deps[j];
-            if (other->used && d->first < other->end && other->first < d->end)
-                s_depth_shared |= (1u << i) | (1u << j);
+            if (other->used && d->first < other->end && other->first < d->end) shared |= (1u << i) | (1u << j);
         }
     }
+    return shared;
+}
+
+/* A slot of s_deps was keyed or cleared. A colour target's change never comes here: it shares no depth. */
+static void depth_slots_update(void) {
+    vram_pages_update();
+    s_depth_shared = depth_shared_build();
 }
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -2464,6 +2471,12 @@ static void vram_pages_check(const char *where) {
     const uint32_t used = vram_pages_build(want);
     uint32_t p = 0;
     while (p < VRAM_PAGES && want[p] == s_vram_page[p]) p++;
+    const uint32_t shared = depth_shared_build();
+    if (shared != s_depth_shared) {
+        fprintf(stderr, "gpu coherence selftest: FAIL %s: a depth slot changed without depth_slots_update "
+                "(shared slots %x, kept %x)\n", where, shared, s_depth_shared);
+        exit(EXIT_FAILURE);
+    }
     if (p == VRAM_PAGES && used == s_slots_used) return;
     fprintf(stderr, "gpu coherence selftest: FAIL %s: a slot changed its key without vram_pages_update "
             "(used slots %05x, the table has %05x", where, used, s_slots_used);
@@ -7366,7 +7379,7 @@ static int depth_slot_free(DepthEnt *d) {
             h->dep = NULL;
         }
     memset(d, 0, sizeof(*d));
-    vram_pages_update();
+    depth_slots_update();
     return 1;
 }
 
@@ -7383,7 +7396,7 @@ static void depth_slots_release(void) {
         twin_depth_free(d);
         memset(d, 0, sizeof(*d));
     }
-    vram_pages_update();
+    depth_slots_update();
 }
 
 /* Whether the next primitive tests or writes depth. */
@@ -7458,7 +7471,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
     d->zba = zba; d->first = first; d->end = end; d->used = 1;
-    vram_pages_update();
+    depth_slots_update();
     return d;
 fail:
     (void)depth_slot_free(d);   /* else its images stay, freed before the slot is next made */
@@ -13112,7 +13125,7 @@ static int hook_finite(const GeVtx *const *v, int n) {
  * The images cannot alias those pixels. Only check coverage when the scissor
  * reaches such a column in a buffer the draw uses, including read-only depth. */
 #ifdef SR_GPU_COHERENCE_SELFTEST
-static unsigned s_spill_checks, s_spill_rows;
+static unsigned s_spill_checks, s_spill_steps;
 #endif
 static inline int spill_column(void) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -13133,37 +13146,53 @@ static int spill_pixel(int x, int y, int first) {
            y >= 0 && y < FB_H && y >= s_ge->scis_y1 && y <= s_ge->scis_y2;
 }
 
-/* Whether a triangle runs between the pixel centres of all these rows, in one look: a sliver can be as tall as the
- * picture. Its columns are written as p + slope * row, with the whole slope nearest its tallest edge. Each edge
- * then bounds p, and no whole p left means no centre. The other way round nothing is known. The corners are in
- * sixteenths, and the edges are those of tri_spills's rows. */
-static int tri_between_centres(const int64_t x[3], const int64_t y[3], int positive, int first, int right,
-                               int64_t start, int64_t end) {
-    int64_t tall = 0, slope = 0;
-    for (int i = 0; i < 3; i++) {
-        const int j = (i + 1) % 3;
-        const int64_t dx = y[j] < y[i] ? x[i] - x[j] : x[j] - x[i], dy = y[j] < y[i] ? y[i] - y[j] : y[j] - y[i];
-        if (dy <= tall) continue;
-        tall = dy;
-        slope = ge_line_floordiv(2 * dx + dy, 2 * dy);
+/* How many pixel centres from column `first` to `right` lie left of an edge that runs down from (x0, y0) to (x1, y1),
+ * in its rows from `start` to `end`. The corners are in sixteenths. A centre on the edge is not left of it, and the
+ * edge has the row of a centre level with its upper end, not with its lower one: raster_tri's top-left rule. The sum
+ * over the rows is exact and takes Euclid's few steps, not a look at each row. */
+static int64_t edge_centres(int64_t x0, int64_t y0, int64_t x1, int64_t y1, int first, int right, int start, int end) {
+    int64_t row = ge_line_floordiv(y0 + 7, 16), past = ge_line_floordiv(y1 + 7, 16);
+    if (row < start) row = start;
+    if (past > end + 1) past = end + 1;
+    if (row >= past) return 0;
+    /* The i-th of these rows has (a * i + b) / m of the centres, rounded down, kept within 0 and `all`. */
+    int64_t rows = past - row, m = 16 * (y1 - y0), a = 16 * (x1 - x0), sum = 0;
+    int64_t b = (x0 - 8) * (y1 - y0) + (x1 - x0) * (16 * row + 8 - y0) + m - 1 - first * m;
+    const int64_t all = right + 1 - first;
+    if (a < 0) {   /* from the last row up: the sum is the same */
+        b += a * (rows - 1);
+        a = -a;
     }
-    int64_t lo = first - (slope > 0 ? slope * end : slope * start);
-    int64_t hi = right - (slope > 0 ? slope * start : slope * end);
-    for (int i = 0; i < 3; i++) {
-        const int j = (i + (positive ? 1 : 2)) % 3;
-        const int64_t dx = x[j] - x[i], dy = y[j] - y[i], step = 16 * (dx - dy * slope);
-        /* The edge's inside test at row r and column p + slope * r: e + step * r - 16 * dy * p >= 0. */
-        const int64_t e = dx * (8 - y[i]) - dy * (8 - x[i]) - (dy > 0 || (dy == 0 && dx < 0)) +
-                          (step > 0 ? step * end : step * start);
-        if (dy > 0 && e < 16 * dy * hi) hi = ge_line_floordiv(e, 16 * dy);
-        if (dy < 0 && e < 16 * dy * lo) lo = -ge_line_floordiv(e, -16 * dy);
-        if (lo > hi || (!dy && e < 0)) return 1;
+    if (b + a * (rows - 1) < m) return 0;
+    if (b >= all * m) return all * rows;
+    if (b < m) {
+        const int64_t none = (m - b + a - 1) / a;
+        b += a * none;
+        rows -= none;
     }
-    return 0;
+    if (b + a * (rows - 1) >= all * m) {
+        const int64_t some = b >= all * m ? 0 : (all * m - b + a - 1) / a;
+        sum = all * (rows - some);
+        rows = some;
+    }
+    while (rows > 0) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        s_spill_steps++;
+#endif
+        sum += rows * (rows - 1) / 2 * (a / m) + rows * (b / m);
+        a %= m;
+        const int64_t rest = a * rows + b % m;
+        rows = rest / m;
+        b = rest % m;
+        const int64_t swap = a;
+        a = m;
+        m = swap;
+    }
+    return sum;
 }
 
-/* A corner outside the stride is not enough. Intersect each scissored row
- * with raster_tri's three top-left edges, in sixteenths of a pixel. */
+/* A corner outside the stride is not enough: count the covered centres there. In every row they lie left of the
+ * triangle's right edge and not left of its left one, and of those two one runs down and the other one up. */
 static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first) {
     if (a->x <= first && b->x <= first && c->x <= first) return 0;
     const GeVtx *v[3] = { a, b, c };
@@ -13191,47 +13220,13 @@ static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first)
     if (given == 0.0f || (given < 0.0f && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL"))) return 0;
     const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     if (!area) return 0;
-    /* Only the rows in which the triangle reaches those columns at all: its corners between the two centres,
-     * and where its edges cross them (rounded outwards). */
-    int64_t low = INT64_MAX, high = INT64_MIN;
+    int64_t covered = 0;
     for (int i = 0; i < 3; i++) {
         const int j = (i + 1) % 3;
-        if (x[i] >= side[0] && x[i] <= side[1]) {
-            if (y[i] < low) low = y[i];
-            if (y[i] > high) high = y[i];
-        }
-        for (int k = 0; k < 2; k++) {
-            if ((x[i] < side[k]) == (x[j] < side[k])) continue;
-            const int64_t d = x[j] - x[i], n = (side[k] - x[i]) * (y[j] - y[i]);
-            const int64_t at = y[i] + ge_line_floordiv(d < 0 ? -n : n, d < 0 ? -d : d);
-            if (at < low) low = at;
-            if (at + 1 > high) high = at + 1;
-        }
+        if (y[i] < y[j]) covered += edge_centres(x[i], y[i], x[j], y[j], first, right, start, end);
+        if (y[i] > y[j]) covered -= edge_centres(x[j], y[j], x[i], y[i], first, right, start, end);
     }
-    if (low > top) top = low;
-    if (high + 1 < bottom) bottom = high + 1;   /* `bottom` itself is outside */
-    if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
-    if (top > start * 16 + 8) start = (int)((top + 7) / 16);
-    if (bottom <= end * 16 + 8) end = (int)((bottom - 9) / 16);
-    if (end - start > 3 && tri_between_centres(x, y, area > 0, first, right, start, end)) return 0;
-    for (int row = start; row <= end; row++) {
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        s_spill_rows++;
-#endif
-        int64_t lo = first, hi = right;
-        for (int i = 0; i < 3 && lo <= hi; i++) {
-            const int j = (i + (area > 0 ? 1 : 2)) % 3;
-            const int64_t dx = x[j] - x[i], dy = y[j] - y[i];
-            const int64_t e = dx * (row * 16 + 8 - y[i]) - dy * (8 - x[i]) -
-                              (dy > 0 || (dy == 0 && dx < 0));
-            /* At column k the inside test is e - 16 * dy * k >= 0. */
-            if (dy > 0 && e < 16 * dy * hi) hi = ge_line_floordiv(e, 16 * dy);
-            if (dy < 0 && e < 16 * dy * lo) lo = -ge_line_floordiv(e, -16 * dy);
-            if (!dy && e < 0) break;
-            if (i == 2 && lo <= hi) return 1;
-        }
-    }
-    return 0;
+    return covered != 0;
 }
 
 /* The triangles of one PRIM share its state: the fallback verdict, the batch state and the
