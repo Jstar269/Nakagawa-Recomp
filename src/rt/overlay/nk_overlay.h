@@ -248,6 +248,7 @@ typedef struct {
     bool hud_on;                 /* the performance HUD is shown in game */
     bool saving;                 /* a save is in progress: quitting is refused */
     bool pad_connected;          /* a controller is connected now */
+    char controller_name[64];   /* display label of the pad in use, empty for none */
     const NkOverlayControlRow *controls;
     size_t control_count;
     size_t cheat_count;

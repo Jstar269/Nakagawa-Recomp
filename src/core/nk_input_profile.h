@@ -14,6 +14,29 @@
 extern "C" {
 #endif
 
+/* Returns the supplied name or a static label. Zero means an unavailable ID.
+   An empty result lets the UI choose its localized fallback. */
+const char *nk_pad_model_name(const char *name, uint16_t vendor, uint16_t product);
+
+/* XInput's 045e:02ff names a family. Only one SDL pad and one Microsoft entry in
+   the complete Windows list let us use the listed product for its label (#4312). */
+bool nk_pad_needs_model(const char *name, uint16_t vendor, uint16_t product);
+uint16_t nk_pad_listed_product(uint16_t vendor, uint16_t product,
+                               const uint16_t *vendors, const uint16_t *products,
+                               size_t listed, size_t pads);
+
+/* Display only. The SDL instance ID orders peers with the same resolved name. A lone pad with no
+   name gives an empty label, and the page shows its own words; two of them are numbered with the
+   fallback. */
+typedef struct NkPadIdentity {
+    uint32_t id;
+    const char *name;
+    uint16_t vendor, product;
+} NkPadIdentity;
+
+void nk_pad_display_name(NkPadIdentity pad, const NkPadIdentity *peers, size_t count,
+                         const char *fallback, char *out, size_t size);
+
 /* SDL may present a keyboard or TV remote as a gamepad. The selected pad is the one in use: it
  * names the controller in Settings and leads the prompts. Keep the first usable device until a
  * controller can replace a remote, without displacing a peer. */

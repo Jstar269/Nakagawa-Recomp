@@ -112,11 +112,6 @@ void player_host_set_app_identity(void);
 /* Notify LauncherActivity on SDL's thread. */
 void player_host_startup(const char *stage);
 
-/* Windows.Gaming.Input's complete list of hardware IDs, or zero if unavailable,
- * incomplete or too large. Read and close it on the event loop's thread (#4312). */
-size_t player_host_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap);
-void player_host_close_controllers(void);
-
 /* Write the renderer's current target to a BMP file at path: the --screenshot
  * capture and the UI regression harness's last frame. False when the pixels
  * could not be read or the file not written; SDL_GetError() says why. */

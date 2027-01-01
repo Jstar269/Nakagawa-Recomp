@@ -1806,15 +1806,25 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
 
     def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
         main = _c_code("src/player/main.c")
-        named = _c_function_body(main, "player_pad_name")
+        edge = _c_code("src/ui/nk_ui_sdl_input.c")
+        overlay = _c_code("src/rt/overlay/overlay_host.c")
+        for caller in ("player_pad_consider", "player_pad_refresh_name", "player_pad_event"):
+            self.assertIn("nk_ui_sdl_pad_name(", _c_function_body(main, caller))
+        self.assertIn("host_controller_name(", _c_function_body(overlay, "host_frame"))
+        self.assertIn("nk_ui_sdl_pad_name(", _c_function_body(overlay, "host_controller_name"))
+        self.assertIn("nk_platform_close_controllers();", _c_function_body(overlay, "nk_overlay_host_destroy"))
+        identity = _c_function_body(edge, "pad_identity")
         for call in ("SDL_GetGamepadName(gamepad)", "SDL_GetGamepadVendor(gamepad)",
-                     "SDL_GetGamepadProduct(gamepad)", "player_host_controller_ids(",
-                     "input_settings_listed_product(", "input_settings_controller_name("):
+                     "SDL_GetGamepadProduct(gamepad)"):
+            self.assertIn(call, identity)
+        named = _c_function_body(edge, "nk_ui_sdl_pad_name")
+        for call in ("pad_identity(gamepad)", "nk_platform_controller_ids(",
+                     "nk_pad_listed_product(", "nk_pad_display_name("):
             self.assertIn(call, named)
         self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_pad_publish"))
         self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_frame_events"))
-        self.assertIn("player_host_close_controllers();", _c_function_body(main, "player_shutdown"))
-        host = _c_code("src/player/player_host.c")
+        self.assertIn("nk_platform_close_controllers();", _c_function_body(main, "player_shutdown"))
+        host = _c_code("src/core/nk_platform_win32.c")
         for call in ("get_RawGameControllers(", "get_HardwareVendorId(", "get_HardwareProductId("):
             self.assertIn(call, host)
 
@@ -14693,6 +14703,32 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("Xbox_Elite_Series_2", "1"))
         self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
                          ("-", "none", "0"))
+
+    def test_next_ui_matching_controllers_are_numbered_while_both_are_connected(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            path = Path(tmp) / "input_profile.json"
+            kept = {"NK_INPUT_PROFILE": str(path)}
+            self.next_ui_run(
+                "controller", ("WAIT_MS=100",) + self.vpad_press(1, "dpdown") +
+                self.vpad_press(1, "a") + self.vpad_press(1, "x") + ("WAIT_MS=100",),
+                env_extra={**kept, **self.vpads("elite")},
+            )
+            saved = path.read_bytes()
+            run = self.next_ui_run(
+                "controller",
+                ("WAIT_MS=100",) + self.vpad_press(2, "dpdown") +
+                ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50"),
+                env_extra={**kept, **self.vpads("elite,elite")},
+            )
+            self.assertEqual(path.read_bytes(), saved)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["start_binding"] for f in frames}, {"2"}, "Start stays on West")
+        names = ["#1 Xbox Elite Series 2", "#2 Xbox Elite Series 2", "Xbox Elite Series 2"]
+        self.assertEqual([p["controller"] for p in self.pad_lines(run)],
+                         [name.replace(" ", "_") for name in names])
+        self.assertEqual([line for line in self.pad_log(run) if "in use" in line],
+                         ["[PLAYER] Gamepad in use: " + name for name in names])
 
     def test_next_ui_xinput_name_follows_the_list_and_hot_plug(self) -> None:
         """#4312: the owner's USB IDs. The fake Windows list is empty twice. A second

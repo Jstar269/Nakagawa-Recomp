@@ -12509,36 +12509,6 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
-/* Only the selected pad asks Windows for a model. A connection log can be for
-   another pad, and a disconnected pad no longer belongs to the list. */
-static const char *player_pad_name(SDL_Gamepad *gamepad, bool *retry) {
-    const char *name = SDL_GetGamepadName(gamepad);
-    uint16_t vendor = SDL_GetGamepadVendor(gamepad);
-    uint16_t product = SDL_GetGamepadProduct(gamepad);
-    if (retry && input_settings_needs_pad_model(name, vendor, product) &&
-        (PLAYER_UI_TEST_BUILD || nk_platform_host_kind() == NK_HOST_WINDOWS)) {
-        int count = 0;
-        SDL_JoystickID *ids = SDL_GetGamepads(&count);
-        size_t pads = 0;
-        SDL_JoystickID only = 0;
-        for (int i = 0; ids && i < count; ++i) {
-            if (!player_ui_test_pad_allowed(ids[i])) continue;
-            ++pads;
-            only = ids[i];
-        }
-        *retry = !ids;
-        SDL_free(ids);
-        if (pads == 1 && only == SDL_GetGamepadID(gamepad)) {
-            uint16_t vendors[8], products[8];
-            size_t listed = player_host_controller_ids(vendors, products,
-                                                        sizeof(vendors) / sizeof(*vendors));
-            product = input_settings_listed_product(vendor, product, vendors, products, listed, pads);
-            *retry = input_settings_needs_pad_model(name, vendor, product);
-        }
-    }
-    return input_settings_controller_name(name, vendor, product);
-}
-
 /* A failed open must leave both the working device and its Settings label intact.
  * Only publish the final selection after a scan, so prompts never show a transient pad.
  * Every controller that connects is opened and works (#4982), and the log names it, at
@@ -12553,7 +12523,9 @@ static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
         SDL_CloseGamepad(next);
         return;
     }
-    printf("[PLAYER] Gamepad connected: %s\n", player_pad_name(next, NULL));
+    char name[sizeof(run->app.settings.controller_name)];
+    nk_ui_sdl_pad_name(next, player_ui_test_pad_allowed, NULL, name, sizeof(name));
+    printf("[PLAYER] Gamepad connected: %s\n", name);
     if (nk_pad_should_select(current, candidate)) {
         if (run->gamepad) SDL_CloseGamepad(run->gamepad);   /* only a remote is ever replaced */
         run->gamepad = next;
@@ -12570,7 +12542,8 @@ static void player_pad_refresh_name(PlayerRun *run, bool restart) {
     if (!run->gamepad) return;
     if (restart) run->gamepad_name_deadline = now + 5000;
     if (now > run->gamepad_name_deadline) return;
-    const char *name = player_pad_name(run->gamepad, &retry);
+    char name[sizeof(settings->controller_name)];
+    nk_ui_sdl_pad_name(run->gamepad, player_ui_test_pad_allowed, &retry, name, sizeof(name));
     if (retry) run->gamepad_name_retry = now + 1000;
     if (run->gamepad_logged != SDL_GetGamepadID(run->gamepad) ||
         strcmp(settings->controller_name, name) != 0) {
@@ -12645,7 +12618,9 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
         SDL_Gamepad *gone = SDL_GetGamepadFromID(id);
         player_ui_nk_note_gamepad(run->next_ui, id, false);
         if (gone && gone != run->gamepad) {
-            printf("[PLAYER] Gamepad disconnected: %s\n", player_pad_name(gone, NULL));
+            char name[sizeof(run->app.settings.controller_name)];
+            nk_ui_sdl_pad_name(gone, player_ui_test_pad_allowed, NULL, name, sizeof(name));
+            printf("[PLAYER] Gamepad disconnected: %s\n", name);
             SDL_CloseGamepad(gone);
         } else if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
             s_pad_select_held = false;
@@ -14169,7 +14144,7 @@ static int player_shutdown(PlayerRun *run) {
     player_ui_test_package_gate_destroy();
 
     player_pad_close_all(run);
-    player_host_close_controllers();
+    nk_platform_close_controllers();
     player_pad_setup_close(run);
     player_ui_test_destroy_target(&run->ui_test, run->renderer);
     player_ui_nk_destroy(run->next_ui);

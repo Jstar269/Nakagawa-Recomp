@@ -440,17 +440,6 @@ NkResult input_settings_write_profile_without_second_stick(
  */
 void input_settings_reset_to_defaults(InputSettingsState *state);
 
-/* Returns the supplied name or a static label. Zero means an unavailable ID.
-   An empty result lets the UI choose its localized fallback. */
-const char *input_settings_controller_name(const char *name, uint16_t vendor, uint16_t product);
-
-/* XInput's 045e:02ff names a family. Only one SDL pad and one Microsoft entry in
-   the complete Windows list let us use the listed product for its label (#4312). */
-bool input_settings_needs_pad_model(const char *name, uint16_t vendor, uint16_t product);
-uint16_t input_settings_listed_product(uint16_t vendor, uint16_t product,
-                                       const uint16_t *vendors, const uint16_t *products,
-                                       size_t listed, size_t pads);
-
 /**
  * @brief Get human-readable display name for a control index (InputControlIndex).
  */

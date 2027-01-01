@@ -30,6 +30,7 @@ int main(void) {
 #else
 
 #include "backend/nk_ui_sdlr.h"
+#include "nk_input_profile.h"
 #include "nk_platform.h"
 #include "nk_ui_theme.h"
 
@@ -642,6 +643,49 @@ static void test_prompts_follow_the_pad_in_use(void) {
     if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
     if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
     if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+/* #4312: the Controls page names the pad in use by its model, and numbers two of the same model
+   while both are connected. Only SDL's family name and its IDs are known here. */
+static void test_controls_names_and_numbers_the_pads(void) {
+    SDL_JoystickID ids[2] = {0, 0};
+    SDL_Gamepad *pads[2] = {NULL, NULL};
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the pad names: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        ids[i] = attach_pad("Wireless Controller", 0x054c, 0x0df2);
+        pads[i] = ids[i] ? SDL_OpenGamepad(ids[i]) : NULL;
+    }
+    CHECK(pads[0] != NULL && pads[1] != NULL, "pad names: two virtual pads");
+    /* SDL's built-in mapping can name the model itself; then that name is the one shown. */
+    const char *reported = pads[0] ? SDL_GetGamepadName(pads[0]) : NULL;
+    const char *model = nk_pad_model_name(reported, 0x054c, 0x0df2);
+    char first[64], second[64];
+    snprintf(first, sizeof first, "#1 %s", model);
+    snprintf(second, sizeof second, "#2 %s", model);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)ids[0]);
+    CHECK(settle() && g_model.controller_name[0] == '\0', "pad names: only the Controls page asks");
+    CHECK(key(SDLK_DOWN), "pad names: down");
+    CHECK(settle(), "pad names: draws the next entry");
+    CHECK(key(SDLK_DOWN), "pad names: down again");
+    CHECK(settle(), "pad names: draws the Controls entry");
+    CHECK(key(SDLK_RETURN), "pad names: enter");
+    CHECK(settle() && nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS,
+          "pad names: Controls opens");
+    pad_press(ids[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (uint32_t)ids[1]);
+    CHECK(settle() && strcmp(g_model.controller_name, second) == 0, "pad names: the second pad has number 2");
+    pad_press(ids[0], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (uint32_t)ids[0]);
+    CHECK(settle() && strcmp(g_model.controller_name, first) == 0, "pad names: the first pad has number 1");
+    if (pads[1] != NULL) SDL_CloseGamepad(pads[1]);
+    if (ids[1] != 0) SDL_DetachVirtualJoystick(ids[1]);
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, ids[1], (uint32_t)ids[0]);
+    CHECK(settle() && strcmp(g_model.controller_name, model) == 0, "pad names: one pad alone has no number");
+    nk_overlay_host_close(g_host);
+    if (pads[0] != NULL) SDL_CloseGamepad(pads[0]);
+    if (ids[0] != 0) SDL_DetachVirtualJoystick(ids[0]);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -1848,6 +1892,7 @@ int main(int argc, char **argv) {
     test_a_built_frame_takes_input_without_a_renderer();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
+    test_controls_names_and_numbers_the_pads();
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
     test_next_wake();

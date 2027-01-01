@@ -323,8 +323,13 @@ NkOverlayAction nk_overlay_page_controls(NkUi *ui, NkOverlayState *state,
     inner = nk_overlay_page_begin_footed(ui, model, split ? 880.0f : 640.0f);
     if (inner <= 0.0f) return result;
     nk_ui_eyebrow(ui, CONTROLS_ID_EYEBROW, NK_OVERLAY_STR(model, OVERLAY_CONTROLS_EYEBROW));
-    /* The line above names the page too: a tight card gives the title's room to the list. */
-    if (!tight) {
+    /* The line above names the page too, so the pad's name takes the title's place (#4312), and
+       without a pad a tight card gives the title's room to the list. */
+    if (model->controller_name[0]) {
+        NkUiTextStyle label = nk_ui_type(NK_UI_TYPE_BODY, theme->paper);
+        nk_ui_text(ui, CONTROLS_ID_TITLE,
+                   nk_ui_text_clamp(ui, model->controller_name, &label, inner, 1), &label);
+    } else if (!tight) {
         nk_ui_text_role(ui, CONTROLS_ID_TITLE, NK_UI_STR(OVERLAY_CONTROLS_TITLE), NK_UI_TYPE_TITLE,
                         theme->paper);
     }

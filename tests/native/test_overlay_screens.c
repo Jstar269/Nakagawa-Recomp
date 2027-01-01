@@ -696,6 +696,9 @@ static void test_controls(void) {
           "the controls page lists the bindings it is given");
     CHECK(frame_has_text(ui, &state, &model, "\"\xE2\x80\x94\""),
           "an unbound control shows a dash");
+    strcpy(model.controller_name, "#2 Xbox Elite Series 2");
+    CHECK(frame_has_text(ui, &state, &model, model.controller_name),
+          "Controls shows the name and number of the pad in use");
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_CONTROLS_BACK, "BACK is the controls page's focus");
     action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
@@ -1540,6 +1543,7 @@ static void check_page_reachable(float scale, NkOverlayScreen screen, bool runni
     model.developer = true;
     model.running = running;
     model.pad_connected = pad;
+    if (pad) snprintf(model.controller_name, sizeof(model.controller_name), "#2 Nintendo Switch Pro Controller");
     model.controls = controls;
     model.vram = &vram;
     model.profile = &profile;
@@ -2731,6 +2735,9 @@ static int capture_overlay(const char *directory) {
             model.ace_readout = model.texdump = 1;
             model.ace_caption = every ? every_part : NULL;
             model.pad_connected = screen != NK_OVERLAY_SCREEN_PAD_LOST;
+            if (model.pad_connected) {
+                snprintf(model.controller_name, sizeof(model.controller_name), "#2 Xbox Elite Series 2");
+            }
             /* The developer pages with what a run gives them. */
             model.vram = &vram;
             model.profile = &profile;

@@ -17,6 +17,69 @@
 #include <SDL3/SDL.h>
 #endif
 
+#if defined(NK_UI_WITH_SDL3) && defined(NK_UI_WITH_SDL)
+#include "nk_input_profile.h"
+#include "nk_platform.h"
+#include "nk_ui_text.h"
+
+static NkPadIdentity pad_identity(SDL_Gamepad *gamepad) {
+    return (NkPadIdentity){SDL_GetGamepadID(gamepad), SDL_GetGamepadName(gamepad),
+                           SDL_GetGamepadVendor(gamepad), SDL_GetGamepadProduct(gamepad)};
+}
+
+void nk_ui_sdl_pad_name(SDL_Gamepad *gamepad, NkUiPadAllowed allowed,
+                        bool *retry, char *out, size_t size) {
+    NkPadIdentity pad = pad_identity(gamepad);
+    int count = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    NkPadIdentity *peers = ids && count > 0 ? SDL_calloc((size_t)count, sizeof(*peers)) : NULL;
+    size_t used = 0, pads = 0;
+    bool present = false;
+    for (int i = 0; ids && i < count; ++i) {
+        if (allowed && !allowed(ids[i])) continue;
+        ++pads;
+        if (ids[i] == pad.id) {
+            present = true;
+            continue;
+        }
+        SDL_Gamepad *peer = SDL_GetGamepadFromID(ids[i]);
+        if (!peers) continue;
+        if (peer) {
+            peers[used++] = pad_identity(peer);
+        } else if (!retry) {
+            /* A connection can be logged before its peer opens at startup. */
+            peers[used++] = (NkPadIdentity){ids[i], SDL_GetGamepadNameForID(ids[i]),
+                                            SDL_GetGamepadVendorForID(ids[i]),
+                                            SDL_GetGamepadProductForID(ids[i])};
+        }
+    }
+#ifndef NK_PLAYER_UI_REGRESSION_TEST
+    if (nk_platform_host_kind() != NK_HOST_WINDOWS) retry = NULL;
+#endif
+    if (retry && nk_pad_needs_model(pad.name, pad.vendor, pad.product)) {
+        *retry = !ids;
+        if (present && pads == 1) {
+            uint16_t vendors[8], products[8];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            /* The virtual XInput pad in player_ui_test.c takes two polls to appear. */
+            static unsigned polls;
+            size_t listed = ++polls > 2;
+            vendors[0] = 0x045e;
+            products[0] = 0x0b00;
+#else
+            size_t listed = nk_platform_controller_ids(vendors, products,
+                                                       sizeof(vendors) / sizeof(*vendors));
+#endif
+            pad.product = nk_pad_listed_product(pad.vendor, pad.product, vendors, products, listed, pads);
+            *retry = nk_pad_needs_model(pad.name, pad.vendor, pad.product);
+        }
+    }
+    nk_pad_display_name(pad, peers, used, NK_UI_STR(ADAPTER_CONTROLLER_FALLBACK), out, size);
+    SDL_free(peers);
+    SDL_free(ids);
+}
+#endif
+
 bool nk_ui_sdl_input_available(void) {
 #ifdef NK_UI_WITH_SDL3
     return true;

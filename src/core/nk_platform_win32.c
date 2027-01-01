@@ -21,6 +21,9 @@
 #include <shlobj.h>
 #include <tlhelp32.h>   /* the process list: what a stopped program started outside its job */
 #include <objbase.h>
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.gaming.input.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <io.h>
@@ -30,6 +33,79 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+/* The first list can be empty. Keep the factory alive between reads, but get a
+   fresh view every time. Only the thread running the event loop uses it. */
+static HMODULE s_combase;
+static void (WINAPI *s_ro_uninitialize)(void);
+static __x_ABI_CWindows_CGaming_CInput_CIRawGameControllerStatics *s_controllers;
+
+void nk_platform_close_controllers(void) {
+    if (s_controllers) s_controllers->lpVtbl->Release(s_controllers);
+    if (s_ro_uninitialize) s_ro_uninitialize();
+    if (s_combase) FreeLibrary(s_combase);
+    s_controllers = NULL;
+    s_ro_uninitialize = NULL;
+    s_combase = NULL;
+}
+
+/* Load WinRT only when needed so a host without it can still start. */
+static bool nk_platform_combase_export(const char *name, void *out, size_t size) {
+    FARPROC proc = GetProcAddress(s_combase, name);
+    if (!proc || size != sizeof(proc)) return false;
+    memcpy(out, &proc, size);
+    return true;
+}
+
+static bool nk_platform_open_controllers(void) {
+    /* IID_IRawGameControllerStatics from windows.gaming.input.h. */
+    static const IID iid = {0xeb8d0792, 0xe95a, 0x4b19,
+                            {0xaf, 0xc7, 0x0a, 0x59, 0xf8, 0xbf, 0x75, 0x9e}};
+    static const WCHAR class_name[] = L"Windows.Gaming.Input.RawGameController";
+    HRESULT (WINAPI *init)(RO_INIT_TYPE);
+    void (WINAPI *uninit)(void);
+    HRESULT (WINAPI *factory)(HSTRING, REFIID, void **);
+    HRESULT (WINAPI *reference)(PCWSTR, UINT32, HSTRING_HEADER *, HSTRING *);
+    HSTRING_HEADER header;
+    HSTRING name = NULL;
+    if (s_combase) return s_controllers != NULL;
+    s_combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!s_combase ||
+        !nk_platform_combase_export("RoInitialize", &init, sizeof(init)) ||
+        !nk_platform_combase_export("RoUninitialize", &uninit, sizeof(uninit)) ||
+        !nk_platform_combase_export("RoGetActivationFactory", &factory, sizeof(factory)) ||
+        !nk_platform_combase_export("WindowsCreateStringReference", &reference, sizeof(reference)))
+        return false;
+    /* Keep SDL's apartment and balance only our own initialization. */
+    HRESULT result = init(RO_INIT_SINGLETHREADED);
+    if (result == RPC_E_CHANGED_MODE) result = init(RO_INIT_MULTITHREADED);
+    if (FAILED(result)) return false;
+    s_ro_uninitialize = uninit;
+    return SUCCEEDED(reference(class_name, ARRAYSIZE(class_name) - 1, &header, &name)) &&
+           SUCCEEDED(factory(name, &iid, (void **)&s_controllers)) && s_controllers;
+}
+
+size_t nk_platform_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    __FIVectorView_1_Windows__CGaming__CInput__CRawGameController *list = NULL;
+    unsigned count = 0;
+    if (!vendors || !products || !cap || !nk_platform_open_controllers()) return 0;
+    if (FAILED(s_controllers->lpVtbl->get_RawGameControllers(s_controllers, &list)) || !list)
+        return 0;
+    /* A missing entry could be a second Microsoft pad. Never use a partial list. */
+    if (FAILED(list->lpVtbl->get_Size(list, &count)) || count > cap) count = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        __x_ABI_CWindows_CGaming_CInput_CIRawGameController *pad = NULL;
+        if (FAILED(list->lpVtbl->GetAt(list, i, &pad)) || !pad) {
+            count = 0;
+            break;
+        }
+        if (FAILED(pad->lpVtbl->get_HardwareVendorId(pad, &vendors[i])) ||
+            FAILED(pad->lpVtbl->get_HardwareProductId(pad, &products[i]))) count = 0;
+        pad->lpVtbl->Release(pad);
+    }
+    list->lpVtbl->Release(list);
+    return count;
+}
 
 int nk_fseek64(FILE *f, int64_t offset, int whence) {
     return _fseeki64(f, offset, whence);

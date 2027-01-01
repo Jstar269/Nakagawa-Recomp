@@ -2101,8 +2101,9 @@ the log, and a file over 4 MB is not read.
 first. With **Keyboard** shown, **Mouse aim** lets the mouse move the PSP stick or press those same buttons. The game
 then keeps the pointer until you pause it with Esc or F1. A game built before this must be rebuilt to use the buttons.
 Short presses are latched until one PSP controller sample consumes them, so normal taps work
-even while a frame is slow. On Windows, Settings shows an Xbox Elite Series 2 on a USB cable as
-"Xbox One Controller", because Windows gives Nakagawa the same ID for it as for other Xbox One controllers.
+even while a frame is slow. Settings and the pause menu's **Controls** page name the controller in use, with a number
+in front when two of the same model are connected. On Windows, an Xbox controller is "Xbox One Controller" there
+while another controller is connected too, because Windows gives Nakagawa the same ID for several models.
 
 The full `make verify` command needs external trace data that is not in the repository. Missing `CODEGEN_ORACLE`, `MICROTEST_MODULE`, or `MICROTEST_ORACLE` inputs report `NOT_RUN` with a non-zero result. The hardware differential gate is optional: with neither `PSP_HARDWARE_TRACE` nor `LOCAL_COSIM_TRACE` it reports `NOT_RUN` without changing the result, supplying only one fails, and a matching pair reports `STRICT_V2_AGREEMENT` from the traces' own tier metadata, which is not device attestation. Legacy v1 and `PPSSPP_CORROBORATIVE` traces are corroborative only for hardware evidence.
 
