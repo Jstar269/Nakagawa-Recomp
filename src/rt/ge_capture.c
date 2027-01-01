@@ -28,7 +28,8 @@ typedef struct GeCaptureHeader {
     uint32_t vram_base;
     uint32_t vram_bytes;
     uint32_t page_count;
-    uint32_t reserved[5];
+    uint32_t ram_mib;  /* Zero in older captures with a 64 MiB arena. */
+    uint32_t reserved[4];
 } GeCaptureHeader;
 
 /* A saved page starts as the bytes at first touch. A byte the GE has not yet consumed or
@@ -310,6 +311,7 @@ int ge_capture_end(const GeState *final_state) {
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, k_magic, sizeof(h.magic));
     h.version = GE_CAPTURE_VERSION;
+    h.ram_mib = SR_GAME_RAM_MIB;
     h.header_size = (uint32_t)sizeof(h);
     h.ge_state_size = (uint32_t)sizeof(GeState);
     h.page_size = GE_CAPTURE_PAGE_SIZE;
@@ -393,6 +395,13 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     ok = ok && h.page_size == GE_CAPTURE_PAGE_SIZE;
     ok = ok && h.zbuf_bytes == GE_CAPTURE_ZBUF_WORDS * sizeof(uint16_t);
     ok = ok && h.vram_base == GE_CAPTURE_VRAM_BASE && h.vram_bytes == GE_CAPTURE_VRAM_SIZE;
+    if (ok && (h.ram_mib == 76 ? SR_GAME_RAM_MIB != 76 :
+               SR_GAME_RAM_MIB == 76 || (h.ram_mib && h.ram_mib != 32 && h.ram_mib != 64))) {
+        fprintf(stderr, "GE_CAPTURE_MEMORY_MISMATCH: capture=%u MiB runtime=%u MiB\n",
+                h.ram_mib ? h.ram_mib : 64u, SR_GAME_RAM_MIB);
+        fclose(file);
+        return 0;
+    }
     ok = ok && h.page_count <= GE_CAPTURE_MAX_PAGES;
     ok = ok && h.list_count > 0 && h.list_count <= (1u << 20);
     if (!ok) { fclose(file); return 0; }
@@ -438,7 +447,10 @@ int ge_capture_load(const char *path, GeCaptureFixture *out) {
     free(seen);
     if (ok) ok = fgetc(file) == EOF;
     fclose(file);
-    if (!ok) ge_capture_free(out);
+    if (!ok) {
+        fprintf(stderr, "GE_CAPTURE_INVALID: invalid state, address or payload\n");
+        ge_capture_free(out);
+    }
     return ok;
 }
 

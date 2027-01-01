@@ -341,8 +341,8 @@ static void test_png_validation_and_fetch(void) {
                                    cache_file, sizeof(cache_file)));
     assert(strstr(cache_file, "0123456789abcdef0123456789abcdef01234567.png") != NULL);
     assert(file_exists(cache_file));
-    /* The picture, and beside it the SHA-256 that says the player downloaded it. */
-    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(valid_png) + 64u);
+    /* PNG, download digest and the one-byte preferred record. */
+    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(valid_png) + 64u + 1u);
 
     /* Missing (404), non-PNG, oversize PNG/content-length, and cancellation never write a cache file. */
     char bad_file[NK_MAX_PATH];
@@ -683,6 +683,8 @@ static void test_a_fetch_never_loses_a_picture(void) {
     /* A picture a person put over the downloaded one, and one put where there was none. */
     write_picture(dest, first, sizeof(first));
     ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
+    ANSWER(first, sizeof(first));
     assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
     assert(nk_remove_utf8(record) == 0);
     ANSWER(second, sizeof(second));
@@ -1225,6 +1227,9 @@ static void test_cover_retries(void) {
     lb_start(&srv, NULL, 0);
     assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 4);
     lb_finish(&srv);
+    options.now -= 3600;
+    assert(ASK(false) && !cached);
+    options.now += 3600;
     options.now += day - 1;
     assert(!ASK(false) && !cached);
     options.now++;
@@ -1242,6 +1247,13 @@ static void test_cover_retries(void) {
     lb_finish(&srv);
     assert(read_whole_file(path, got, sizeof(got), &size));
     assert_cover_draws(got, size);
+    char record[NK_MAX_PATH + 8];
+    snprintf(record, sizeof record, "%s.retry", path);
+    assert(nk_remove_utf8(record) == 0);
+    assert(ASK(false) && cached && options.preferred_only);
+    lb_start(&srv, NULL, 0);
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 1);
+    lb_finish(&srv);
     options.now += 7 * day - 1;
     assert(!ASK(false) && cached);
     options.now++;
@@ -1285,6 +1297,15 @@ static void test_cover_retries(void) {
     lb_finish(&srv);
     options.now += 7 * day;
     assert(!ASK(false) && cached);
+    for (size_t n = 12; ; n = 0) {
+        FILE *damaged = nk_fopen_utf8(path, "wb");
+        assert(damaged && fwrite(png, 1, n, damaged) == n && fclose(damaged) == 0);
+        assert(ASK(false) && !cached);
+        lb_start(&srv, replies + 3, 1);
+        assert(FETCH() == NK_COVER_ART_OK);
+        lb_finish(&srv);
+        if (!n) break;
+    }
     remove_picture(path);
     nk_disc_dat_free(&dat);
 #undef ASK

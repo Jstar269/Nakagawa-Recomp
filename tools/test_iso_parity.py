@@ -4731,6 +4731,47 @@ int main(int argc, char **argv) {
         self.assertNotIn("load_address", executable)
         self.assertNotIn("load_address_evidence", executable)
 
+    def test_hd_tables_and_marker_search(self):
+        # PPSSPP Core/HDRemaster.cpp and PSPLoaders.cpp at 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc.
+        core = (ROOT / "src/core/nk_iso.c").read_text(encoding="utf-8")
+        table = core.split("nk_iso_hd_candidate(", 1)[1].split("};", 1)[0]
+        rows = re.findall(r'\{"(\w+)", (?:NULL|"([^"]+)")\}', table)
+        self.assertEqual(len(rows), 6)
+        fixture = (ROOT / "tests/native/hle_thread_selftest.c").read_text(encoding="utf-8")
+        self.assertEqual({disc: marker.encode() for disc, marker in rows},
+                         {disc: pair[0] for disc, pair in iso_inspect._HD_UMD.items()})
+        discs = fixture.split("void test_hd_disc(void)", 1)[1].split("};", 1)[0]
+        self.assertCountEqual(rows, re.findall(r'\{"(\w+)", (?:NULL|"([^"]+)"), [01]\}', discs))
+        hd76 = {disc for disc, (_, mib) in iso_inspect._HD_UMD.items() if mib == 76}
+        for file, start in (("src/core/nk_title_manifest.c", "mp->ram_mib == 76"),
+                            ("tools/title_manifest.py", "if mib == 76")):
+            rule = (ROOT / file).read_text(encoding="utf-8").split(start, 1)[1].split(":", 1)[0]
+            self.assertEqual(set(re.findall(r'"([A-Z]{4}\d{5})"', rule)), hd76, file)
+        cases = fixture.split("marker_cases[] = {", 1)[1].split("};", 1)[0]
+        inputs = re.findall(r"\{(\d+), (\d+), ([01])\}", cases)
+        self.assertTrue(inputs)
+        iso = self.temp_dir / "edition.iso"
+        for disc, marker in rows:
+            for size, offset, hd in inputs:
+                data = (b" " * int(offset) + marker.encode()).ljust(int(size))[:int(size)]
+                create_test_iso_with_executables(iso, build_plain_mips_elf(), disc_id=disc, umd=data)
+                expected = 76 if disc in ("ULJM05277", "ULJM05353") else 64
+                with self.subTest(disc=disc, size=size, offset=offset):
+                    self.assertEqual(iso_inspect.disc_ram_mib(iso), expected if not marker or int(hd) else 32)
+
+    def test_memsize_record(self):
+        with self.assertRaisesRegex(IsoInspectionError, "MEMSIZE"):
+            iso_inspect.parse_param_sfo(build_custom_param_sfo([
+                ("MEMSIZE", 0x0404, bytes(4)), ("MEMSIZE", 0x0404, struct.pack("<I", 1)),
+            ]))
+        # PSPSDK build.mak uses an integer. Match the compact loader's typed record.
+        for fmt, value, offset in ((0x0204, b"1\0", 0), (0x0404, b"\1" + bytes(4), 0),
+                                   (0x0404, bytes(4), 1), (0x0504, bytes(4), 0)):
+            sfo = bytearray(build_custom_param_sfo([("MEMSIZE", fmt, value)]))
+            struct.pack_into("<I", sfo, 32, offset)
+            with self.subTest(fmt=fmt, offset=offset), self.assertRaisesRegex(IsoInspectionError, "MEMSIZE"):
+                iso_inspect.parse_param_sfo(bytes(sfo))
+
     def test_extended_ram_profiles(self) -> None:
         # PSPSDK build.mak (MEMSIZE), #6278's PT_LOAD end and PPSSPP's
         # Core/HDRemaster.cpp (disc signatures, not a PSP measurement).

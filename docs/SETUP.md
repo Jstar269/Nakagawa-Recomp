@@ -100,7 +100,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texture pack rows are the last rows of Picture. Android has no folder picker for a pack, so of the two only Remove is
   there, once a pack is set.
 - **Experimental graphics options.** Under **Settings > Performance mode**, three switches work independently of
-  Performance mode in all play modes. All start off. Turn one off to undo it at the next game start.
+  Performance mode in all play modes. All start off unless inherited from the environment.
+  Changing a switch overrides its inherited value, even when you turn it off.
   **Discard-free draws** skips the discard step when no pixel can be dropped. **Prepare pipelines** saves a game's
   pipeline keys and builds those pipelines during the next start. It needs the pipeline cache. **Check graphics**
   compares six pictures at each start. If one differs, Nakagawa shows a notice and draws in software for that run.
@@ -2934,7 +2935,9 @@ stops the search and counts as no answer.
 
 If the site has no cover, Nakagawa waits 24 hours before trying again at startup. If it finds a cover under
 another name, it keeps that picture and checks the disc's own name again after seven days. The `.png.retry`
-file records the last check. **Refresh cover art** skips both waits.
+file records the last check or marks the preferred picture. If the clock goes back past that
+check, Nakagawa tries again. A downloaded picture without a retry record gets one new check.
+**Refresh cover art** skips both waits.
 
 Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
 downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh

@@ -4090,12 +4090,9 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         self.assertIn("_Static_assert(PLAYER_ACHIEVEMENT_TITLE_MAX >= NK_ACH_DISPLAY_TITLE_MAX,", ra)
         self.assertIn("_Static_assert(PLAYER_ACHIEVEMENT_DESCRIPTION_MAX >= "
                       "NK_ACH_DISPLAY_DESCRIPTION_MAX,", ra)
-        # The arena's size is one constant, the runtime's SR_GUEST_ARENA_SIZE, asserted equal.
-        platform = (REPO_ROOT / "src" / "core" / "nk_platform.h").read_text(encoding="utf-8")
-        recomp = (REPO_ROOT / "src" / "rt" / "recomp.h").read_text(encoding="utf-8")
+        # tools.test_guestmem_c runs both memory bounds for all three profiles.
         gui = (REPO_ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
-        self.assertIn("NK_GUEST_MEMORY_ARENA_SIZE(mib) ((mib) == 76 ? 0x0cc00000u : 0x0c000000u)", platform)
-        self.assertIn("#define SR_GUEST_ARENA_SIZE SR_GUEST_RAM_END", recomp)
+        # The GUI build also checks the player and runtime agree.
         self.assertIn("_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE(SR_GAME_RAM_MIB),", gui)
         self.assertIn("player_launch_guest_arena_size(work))) {", main)
         self.assertIn("guest_memory_channel.arena_size - NK_ACH_PSP_MAP_GUEST_START", main)

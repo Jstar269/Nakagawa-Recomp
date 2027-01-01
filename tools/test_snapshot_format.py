@@ -224,6 +224,23 @@ class FormatTests(unittest.TestCase):
 class CLoaderParityTests(unittest.TestCase):
     """The C loader names the same reasons and models the same regions."""
 
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_extended_profile_refuses_legacy_format(self):
+        # NKSNAP01 has no memory profile. Even an empty block list is incompatible.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "snapshot.exe"
+            rt = ROOT / "src/rt"
+            subprocess.run(["gcc", "-DSR_GAME_RAM_MIB=76", f"-I{rt}", rt / "nksnap.c",
+                            "-o", exe, "-xc", "-"], input=r"""
+#include "nksnap.h"
+#include <stdio.h>
+int main(void) {
+    NkSnapshot snap;
+    puts(nksnap_status_name(nksnap_parse(NULL, 0, &snap, NULL, 0)));
+}
+""", text=True, check=True)
+            self.assertEqual(subprocess.check_output([exe], text=True).strip(), "memory-profile")
+
     def test_reason_names(self):
         names = re.findall(r'case NKSNAP_\w+: return "([a-z-]+)";', NKSNAP_C)
         refusals = [n for n in names if n != "ok" and n not in nksnap.RUNNER_REFUSALS]

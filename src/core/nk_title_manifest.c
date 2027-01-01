@@ -7512,17 +7512,18 @@ static bool package_recorded_variant(const char *path, char out[NK_MAX_ENHANCEME
     const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
     const JsonNode *recorded = obj_get(options, "enhancement_package_id");
     const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
-    bool known = options && (!recorded || package_string(recorded, &id)) &&
+    bool known = options && options->type == JSON_OBJECT && (!recorded || package_string(recorded, &id)) &&
                  (!recorded_hook || package_string(recorded_hook, &hook));
     if (known) {
         int n = snprintf(out, NK_MAX_ENHANCEMENT_PACKAGE_ID, "%s%s%s", id, recorded_hook ? "+" : "", hook);
-        known = n >= 0 && n < (int)NK_MAX_ENHANCEMENT_PACKAGE_ID;
+        known = n >= 0 && n < (int)NK_MAX_ENHANCEMENT_PACKAGE_ID &&
+                (!n || nk_title_manifest_enhancement_variant_valid(out));
     }
     json_free(package);
     return known;
 }
 
-bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_id, const char *variant) {
+NkInboxVariant nk_title_manifest_inbox_variant(const char *inbox, const char *disc_id, const char *variant) {
     static _Thread_local struct {
         char path[NK_MAX_PATH * 2], variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
         uint64_t changed, volume, file_id;
@@ -7531,13 +7532,13 @@ bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_i
     } last;
     char disc[10], relative[32], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
     uint64_t changed = 0, volume = 0, file_id = 0;
-    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc)) return false;
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc)) return NK_VARIANT_UNREADABLE;
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     if (!package_join_path(package, sizeof(package), inbox, relative) ||
-        !package_direct_file(package, "package.json", path, sizeof(path))) return false;
+        !package_direct_file(package, "package.json", path, sizeof(path))) return NK_VARIANT_UNREADABLE;
     nk_platform_file_change_identity(path, &changed, &volume, &file_id);
     const int64_t size = nk_platform_get_file_size(path);
-    if (!changed || strcmp(last.path, path) != 0 || last.changed != changed || last.volume != volume ||
+    if (!last.known || !changed || strcmp(last.path, path) != 0 || last.changed != changed || last.volume != volume ||
         last.file_id != file_id || last.size != size) {
         last.known = package_recorded_variant(path, last.variant);
         memcpy(last.path, path, sizeof(path));
@@ -7546,7 +7547,8 @@ bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_i
         last.file_id = file_id;
         last.size = size;
     }
-    return last.known && strcmp(last.variant, variant ? variant : "") != 0;
+    if (!last.known) return NK_VARIANT_UNREADABLE;
+    return strcmp(last.variant, variant ? variant : "") ? NK_VARIANT_OTHER : NK_VARIANT_MATCH;
 }
 
 bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {

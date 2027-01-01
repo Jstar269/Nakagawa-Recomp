@@ -219,8 +219,8 @@ in `EXDATA/<disc ID>` on the Memory Stick the game uses. Put `EXDATA` beside
 `PSP`. A folder set up for PPSSPP works here too.
 
 On Android or a PC, stop the game and choose **Saves > Add a save**. Pick the
-folder named after the disc ID inside `EXDATA`. The picker copies up to 4 GiB
-and 65,536 files and folders. It leaves an existing copy alone. A folder with
+folder named after the disc ID inside `EXDATA`. The picker copies up to 4 GiB in total
+and 65,536 files and folders. Each file must be smaller than 4 GiB. It leaves an existing copy alone. A folder with
 `PARAM.SFO` at the top goes through the usual save checks instead.
 
 The game can read this folder only on an HD disc. The disc IDs are `NPJB40001`,

@@ -114,10 +114,10 @@ typedef struct {
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
-    /* Vulkan experiments (#2578), off by default in every play mode. */
-    bool gpu_kill_variants;
-    bool gpu_prewarm;
-    bool gpu_startup_check;
+    /* Vulkan experiments (#2578) inherit the environment until explicitly set. */
+    bool gpu_kill_variants, gpu_kill_variants_set;
+    bool gpu_prewarm, gpu_prewarm_set;
+    bool gpu_startup_check, gpu_startup_check_set;
     bool pause_in_background; /* SR_PAUSE_IN_BACKGROUND: the pause menu opens when the player
                                  goes to another window (#5865) */
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */

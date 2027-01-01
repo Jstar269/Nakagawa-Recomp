@@ -297,7 +297,7 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
     run.flags = GE_CAPTURE_RUN_ENDED;
     run.end_addr = first + 2u;                                  /* not a command word */
     assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
-    run.end_addr = 0x0c000000u;                                 /* past the arena */
+    run.end_addr = SR_GUEST_RAM_END;                                 /* past the arena */
     assert(!loads_with_run(path, bytes, size, runs_at, 0u, &run));
     run.end_addr = first;
     run.flags = 0u;                                             /* an end with no end recorded */
@@ -370,7 +370,7 @@ static void check_run_records(const char *path, const GeState *initial, const Ge
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
+    uint8_t *arena = (uint8_t *)calloc(SR_GUEST_RAM_END, 1);
     assert(arena);
     g_mem = arena + 0x08000000u;
     GeState initial, final;
@@ -420,6 +420,23 @@ int main(int argc, char **argv) {
     assert(SR_HOST(0x00123000u)[9] == 0xa1);
     assert(SR_HOST(0x08145000u)[11] == 0xb2);
     assert(zbuf[12345] == (uint16_t)(12345u ^ 0x5a5au));
+    ge_capture_free(&fixture);
+    remove(argv[1]);
+    /* #6282, the last byte of the selected arena must survive a sparse replay.
+     * A zero profile in the old header describes only the original 64 MiB arena. */
+    uint32_t last = SR_GAME_RAM_MIB == 76 ? 0x0cbfffffu : 0x0bffffffu;
+    arena[last] = 0x59;
+    assert(ge_capture_begin(argv[1], 78, 0x08800000u, &initial, zbuf));
+    ge_capture_note_memory(last, 1);
+    assert(ge_capture_end(&final));
+    arena[last] = 0;
+    assert(ge_capture_load(argv[1], &fixture));
+    assert(ge_capture_apply(&fixture, &restored, zbuf) && arena[last] == 0x59);
+    ge_capture_free(&fixture);
+    FILE *old = fopen(argv[1], "rb+");
+    uint32_t profile = 0;
+    assert(old && !fseek(old, 48, SEEK_SET) && fwrite(&profile, 4, 1, old) == 1 && !fclose(old));
+    assert(ge_capture_load(argv[1], &fixture) == (SR_GAME_RAM_MIB != 76));
     ge_capture_free(&fixture);
     remove(argv[1]);
     check_page_fixes(argv[1], &initial, &final);

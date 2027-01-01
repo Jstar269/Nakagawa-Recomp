@@ -2317,9 +2317,9 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->fullscreen = false;
     settings->launcher_fullscreen = false;
     settings->vsync = true;
-    settings->gpu_kill_variants = false;
-    settings->gpu_prewarm = false;
-    settings->gpu_startup_check = false;
+    settings->gpu_kill_variants = settings->gpu_kill_variants_set = false;
+    settings->gpu_prewarm = settings->gpu_prewarm_set = false;
+    settings->gpu_startup_check = settings->gpu_startup_check_set = false;
     settings->pause_in_background = false;
     settings->graphics_preset = PLAYER_PRESET_CUSTOM;
     settings->performance_mode = false;
@@ -3249,9 +3249,12 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         app->settings.vsync = vsync_val;
     }
 
-    nk_json_get_bool(nk_json_obj_get(root, "gpu_kill_variants"), &app->settings.gpu_kill_variants);
-    nk_json_get_bool(nk_json_obj_get(root, "gpu_prewarm"), &app->settings.gpu_prewarm);
-    nk_json_get_bool(nk_json_obj_get(root, "gpu_startup_check"), &app->settings.gpu_startup_check);
+    app->settings.gpu_kill_variants_set =
+        nk_json_get_bool(nk_json_obj_get(root, "gpu_kill_variants"), &app->settings.gpu_kill_variants);
+    app->settings.gpu_prewarm_set =
+        nk_json_get_bool(nk_json_obj_get(root, "gpu_prewarm"), &app->settings.gpu_prewarm);
+    app->settings.gpu_startup_check_set =
+        nk_json_get_bool(nk_json_obj_get(root, "gpu_startup_check"), &app->settings.gpu_startup_check);
 
     bool background_val = false;
     if (nk_json_get_bool(nk_json_obj_get(root, "pause_in_background"), &background_val)) {
@@ -3904,9 +3907,12 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "  \"performance_mode\": %s,\n", app->settings.performance_mode ? "true" : "false");
     fprintf(f, "  \"fps_cap\": %d,\n", app->settings.fps_cap);
     fprintf(f, "  \"vsync\": %s,\n", app->settings.vsync ? "true" : "false");
-    fprintf(f, "  \"gpu_kill_variants\": %s,\n", app->settings.gpu_kill_variants ? "true" : "false");
-    fprintf(f, "  \"gpu_prewarm\": %s,\n", app->settings.gpu_prewarm ? "true" : "false");
-    fprintf(f, "  \"gpu_startup_check\": %s,\n", app->settings.gpu_startup_check ? "true" : "false");
+    if (app->settings.gpu_kill_variants_set)
+        fprintf(f, "  \"gpu_kill_variants\": %s,\n", app->settings.gpu_kill_variants ? "true" : "false");
+    if (app->settings.gpu_prewarm_set)
+        fprintf(f, "  \"gpu_prewarm\": %s,\n", app->settings.gpu_prewarm ? "true" : "false");
+    if (app->settings.gpu_startup_check_set)
+        fprintf(f, "  \"gpu_startup_check\": %s,\n", app->settings.gpu_startup_check ? "true" : "false");
     fprintf(f, "  \"pause_in_background\": %s,\n",
             app->settings.pause_in_background ? "true" : "false");
     fprintf(f, "  \"fullscreen\": %s,\n", app->settings.fullscreen ? "true" : "false");
@@ -4910,18 +4916,21 @@ void player_app_toggle_vsync(PlayerApp *app) {
 
 void player_app_toggle_gpu_kill_variants(PlayerApp *app) {
     if (!app) return;
+    app->settings.gpu_kill_variants_set = true;
     app->settings.gpu_kill_variants = !app->settings.gpu_kill_variants;
     maybe_persist_settings(app);
 }
 
 void player_app_toggle_gpu_prewarm(PlayerApp *app) {
     if (!app) return;
+    app->settings.gpu_prewarm_set = true;
     app->settings.gpu_prewarm = !app->settings.gpu_prewarm;
     maybe_persist_settings(app);
 }
 
 void player_app_toggle_gpu_startup_check(PlayerApp *app) {
     if (!app) return;
+    app->settings.gpu_startup_check_set = true;
     app->settings.gpu_startup_check = !app->settings.gpu_startup_check;
     maybe_persist_settings(app);
 }
@@ -7224,12 +7233,8 @@ uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_m
     return last_ms >= 300000u ? 600000u : last_ms * 2u;
 }
 
-uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work) {
-    const GameRecord *game = &work->game;
+uint32_t player_game_arena_size(const GameRecord *game, const char *root) {
     NkTitleEntrySnapshot title = {0};
-    char folder[NK_MAX_PATH];
-    const char *root = work->has_package_root ? work->package_root :
-        (nk_platform_get_app_data_dir(folder, sizeof folder) ? folder : NULL);
     bool found = game->is_experimental
         ? nk_title_manifest_read_package_title_for_display(root, game->disc_id,
               game->enhancement_package_id, game->title_id, SR_CPUSTATE_ABI_VERSION, &title, NULL, 0)
@@ -7237,6 +7242,13 @@ uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work) {
     uint32_t size = NK_GUEST_MEMORY_ARENA_SIZE(title.entry.ram_mib);
     if (found) nk_title_catalog_snapshot_release(&title);
     return size;
+}
+
+uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work) {
+    char folder[NK_MAX_PATH];
+    const char *root = work->has_package_root ? work->package_root :
+        (nk_platform_get_app_data_dir(folder, sizeof folder) ? folder : NULL);
+    return player_game_arena_size(&work->game, root);
 }
 
 const char *player_launch_achievements_block(const PlayerLaunchWork *work) {
@@ -12900,7 +12912,7 @@ static const char *player_android_package_inbox(const char *root, const GameReco
     if (!inbox || !player_disc_id_key(game->disc_id, disc) ||
         !nk_title_manifest_no_variant(root, disc, game->enhancement_package_id)) return NULL;
     return nk_title_manifest_inbox_ready(inbox, disc) &&
-           !nk_title_manifest_inbox_other_variant(inbox, disc, game->enhancement_package_id) ? inbox : NULL;
+           nk_title_manifest_inbox_variant(inbox, disc, game->enhancement_package_id) == NK_VARIANT_MATCH ? inbox : NULL;
 }
 
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game) {
@@ -13120,8 +13132,15 @@ NkInboxCopy player_android_inbox_check(
     const char *inbox, const char *root, const char *library, const GameRecord *game,
     bool (*cancel)(void *user), void (*rechecking)(void *user), void *cancel_user,
     const NkAndroidInboxReport *previous, NkAndroidInboxReport *out) {
-    if (nk_title_manifest_inspect_inbox(inbox, game->disc_id) == NK_INBOX_READY &&
-        nk_title_manifest_inbox_other_variant(inbox, game->disc_id, game->enhancement_package_id)) {
+    NkInboxVariant mode = NK_VARIANT_MATCH;
+    if (nk_title_manifest_inspect_inbox(inbox, game->disc_id) == NK_INBOX_READY)
+        mode = nk_title_manifest_inbox_variant(inbox, game->disc_id, game->enhancement_package_id);
+    if (mode == NK_VARIANT_UNREADABLE) {
+        *out = (NkAndroidInboxReport){.result = NK_ANDROID_INBOX_UNKNOWN,
+                                     .doubt = NK_ANDROID_INBOX_DOUBT_READ};
+        return NK_INBOX_MISSING_MANIFEST;
+    }
+    if (mode == NK_VARIANT_OTHER) {
         if (rechecking && !(previous && previous->other_mode)) rechecking(cancel_user);
         *out = (NkAndroidInboxReport){.result = NK_ANDROID_INBOX_NONE, .other_mode = true};
         return NK_INBOX_OTHER_MODE;
@@ -14723,8 +14742,11 @@ void player_app_apply_settings_to_session(const PlayerSettings *settings,
     config->present_scaling = settings->present_scaling;
     config->fps_cap = settings->fps_cap;
     config->vsync = settings->vsync;
+    config->gpu_kill_variants_set = settings->gpu_kill_variants_set;
     config->gpu_kill_variants = settings->gpu_kill_variants;
+    config->gpu_prewarm_set = settings->gpu_prewarm_set;
     config->gpu_prewarm = settings->gpu_prewarm;
+    config->gpu_startup_check_set = settings->gpu_startup_check_set;
     config->gpu_startup_check = settings->gpu_startup_check;
     config->pause_in_background = settings->pause_in_background;
     config->fullscreen = settings->fullscreen;
@@ -21241,10 +21263,12 @@ static bool player_saves_copy_goes_on(PlayerSavesCopy *copy, uint64_t bytes) {
 
 static bool player_saves_copy_file(const char *from, const char *to, PlayerSavesCopy *copy) {
     unsigned char buffer[16384];
-    FILE *in = nk_fopen_utf8(from, "rb");
+    FILE *in = copy->exdata ? nk_platform_open_regular_file(from) : nk_fopen_utf8(from, "rb");
     FILE *out;
     bool ok = true;
-    if (!in) {
+    uint64_t file_bytes = 0;
+    if (!in || (copy->exdata && !nk_platform_exdata_file(in))) {
+        if (in) fclose(in);
         snprintf(copy->problem, sizeof(copy->problem), "%s could not be read.", from);
         copy->step = PLAYER_SAVES_STEP_READ;
         return false;
@@ -21260,7 +21284,9 @@ static bool player_saves_copy_file(const char *from, const char *to, PlayerSaves
         size_t got = fread(buffer, 1, sizeof(buffer), in);
         if (got == 0) break;
         copy->bytes += got;
-        if (copy->bytes > (copy->exdata ? 4ull << 30 : NK_ZIP_MAX_TOTAL_BYTES)) {
+        file_bytes += got;
+        if (copy->exdata ? file_bytes > UINT32_MAX || copy->bytes > (4ull << 30)
+                         : copy->bytes > NK_ZIP_MAX_TOTAL_BYTES) {
             snprintf(copy->problem, sizeof(copy->problem),
                      copy->exdata ? NK_UI_STR(ADAPTER_EXDATA_SIZE) :
                      "The save is larger than 512 MiB, more than a save can be.");
@@ -29336,6 +29362,15 @@ static bool player_decrypted_source_path(const char *copy, char *out, size_t out
     return written > 0 && (size_t)written < out_size;
 }
 
+typedef struct PlayerPendingCopy {
+    struct PlayerPendingCopy *next;
+    char path[NK_MAX_PATH * 2 + 320];
+    char staged[NK_MAX_PATH * 2 + 340];
+    char note[NK_MAX_PATH * 2 + 340];
+    char fresh[NK_MAX_PATH * 2 + 352];
+    bool replace, module;
+} PlayerPendingCopy;
+
 /* The decrypted copies are shared by every dump that has the disc ID, and a build reads them
    while it holds the title's build lock: <data>/locks/build-package-<ID>.lock, which nk_cli.py
    build-package keeps from its own disc check until it ends (the lock
@@ -29349,6 +29384,7 @@ typedef struct {
     NkFileLock lock;
     bool tried;
     bool held;
+    PlayerPendingCopy *first, *last;
 } PlayerCopiesLock;
 
 static void player_copies_lock_init(PlayerCopiesLock *copies, const char *runtime_root,
@@ -29398,7 +29434,7 @@ static const char *player_copies_lock_refusal(const PlayerCopiesLock *copies) {
 /* What became of a decrypted copy when a build asked for this disc's own. */
 typedef enum {
     PLAYER_COPY_KEPT = 0,      /* no copy, the user's own, this disc's, or removed to be made again */
-    PLAYER_COPY_STALE,         /* another disc's (never returned to a caller) */
+    PLAYER_COPY_STALE,         /* queued for replacement */
     PLAYER_COPY_NOT_REPLACED,  /* another disc's, and it could not be removed */
     PLAYER_COPY_NOT_CHECKED,   /* it has a note, and whose it is could not be found out */
     PLAYER_COPY_IN_A_BUILD     /* another disc's, and the title's build lock is not this check's */
@@ -29441,13 +29477,28 @@ static PlayerCopyRenewal player_check_decrypted_copy(NkIsoReader **reader, const
     return strcmp(now, as_written) != 0 ? PLAYER_COPY_KEPT : PLAYER_COPY_STALE;
 }
 
-/* The removal itself, under the title's build lock. The copy is looked at once more after the
-   lock is taken: a build that held it may have put its own there since. */
-static PlayerCopyRenewal player_drop_stale_decrypted_copy(PlayerCopiesLock *copies,
-                                                          NkIsoReader **reader,
-                                                          const char *iso_path,
-                                                          const char *member_path,
-                                                          const char *copy) {
+static PlayerPendingCopy *player_pending_copy(PlayerCopiesLock *copies, const char *path,
+                                               bool replace, bool module) {
+    PlayerPendingCopy *item = calloc(1, sizeof(*item));
+    if (!item || strlen(path) >= sizeof(item->path)) {
+        free(item);
+        return NULL;
+    }
+    memcpy(item->path, path, strlen(path) + 1);
+    item->replace = replace;
+    item->module = module;
+    if (copies->last) copies->last->next = item;
+    else copies->first = item;
+    copies->last = item;
+    return item;
+}
+
+/* Recheck under the build lock. Keep the old copy until every member has passed. */
+static PlayerCopyRenewal player_plan_copy_renewal(PlayerCopiesLock *copies,
+                                                   NkIsoReader **reader,
+                                                   const char *iso_path,
+                                                   const char *member_path,
+                                                   const char *copy) {
     PlayerCopyRenewal state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
     if (state != PLAYER_COPY_STALE) return state;
     if (!copies->held) {
@@ -29455,7 +29506,7 @@ static PlayerCopyRenewal player_drop_stale_decrypted_copy(PlayerCopiesLock *copi
         state = player_check_decrypted_copy(reader, iso_path, member_path, copy);
         if (state != PLAYER_COPY_STALE) return state;
     }
-    return nk_remove_utf8(copy) == 0 ? PLAYER_COPY_KEPT : PLAYER_COPY_NOT_REPLACED;
+    return player_pending_copy(copies, copy, true, true) ? PLAYER_COPY_STALE : PLAYER_COPY_NOT_REPLACED;
 }
 
 /* What the check says of a copy that was not renewed. */
@@ -29493,7 +29544,6 @@ static bool player_record_decrypted_source(const char *iso_path, const char *mem
     ok = fprintf(record, "sha256:%s sha256:%s\n", from, as_written) > 0 &&
          nk_platform_sync_file(record);
     if (fclose(record) != 0) ok = false;
-    if (ok) ok = nk_rename_utf8(fresh, record_path) == 0;
     if (!ok) (void)nk_remove_utf8(fresh);
     return ok;
 }
@@ -29583,20 +29633,23 @@ static const char *player_decrypt_disc_file(PlayerCopiesLock *copies,
         }
         return "VALIDATION_FAILURE";
     }
-    if (!nk_platform_path_missing(destination)) {
-        (void)nk_remove_utf8(staged);
-        return "OUTPUT_EXISTS";
+    PlayerPendingCopy *item = copies->last;
+    if (!item || strcmp(item->path, destination)) {
+        if (!nk_platform_path_missing(destination)) {
+            (void)nk_remove_utf8(staged);
+            return "OUTPUT_EXISTS";
+        }
+        item = player_pending_copy(copies, destination, false, module);
     }
-    if (!player_record_decrypted_source(iso_path, member_path, staged, destination)) {
+    if (!item || !player_record_decrypted_source(iso_path, member_path, staged, destination)) {
         (void)nk_remove_utf8(staged);
-        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be written");
         return "IO_FAILURE";
     }
-    if (nk_rename_utf8(staged, destination) != 0) {
-        (void)nk_remove_utf8(staged);
-        if (detail && detail_size) snprintf(detail, detail_size, "the decrypted file could not be moved into place");
-        return "IO_FAILURE";
-    }
+    item->module = module;
+    memcpy(item->staged, staged, strlen(staged) + 1);
+    player_decrypted_source_path(destination, item->note, sizeof item->note);
+    snprintf(item->fresh, sizeof item->fresh, "%s.writing", item->note);
+    if (nk_title_manifest_thread_cancelled()) return "CANCELLED";
     return "VALIDATED_DECRYPTED";
 }
 
@@ -31277,10 +31330,10 @@ static bool player_check_guest_modules(const GameRecord *game,
             continue;
         }
         PlayerCopyRenewal renewal = renew_copies
-            ? player_drop_stale_decrypted_copy(copies, &reader, game->iso_path, module->rel_path,
-                                               module_path)
+            ? player_plan_copy_renewal(copies, &reader, game->iso_path, module->rel_path,
+                                       module_path)
             : PLAYER_COPY_KEPT;
-        if (renewal != PLAYER_COPY_KEPT) {
+        if (renewal != PLAYER_COPY_KEPT && renewal != PLAYER_COPY_STALE) {
             if (module->encrypted) input->encrypted_total++;
             player_input_note_file(input, module->name, module->rel_path,
                                    PLAYER_INPUT_FILE_UNUSABLE);
@@ -31293,7 +31346,7 @@ static bool player_check_guest_modules(const GameRecord *game,
             continue;
         }
         /* A user-supplied plain module always wins and is never overwritten. */
-        existing = nk_fopen_utf8(module_path, "rb");
+        existing = renewal == PLAYER_COPY_STALE ? NULL : nk_fopen_utf8(module_path, "rb");
         if (module->encrypted) input->encrypted_total++;
         if (existing != NULL) {
             fclose(existing);
@@ -32242,7 +32295,7 @@ static void player_build_compatibility_preflight_for_game(
                                          sizeof(decrypted_dir), decrypted_elf,
                                          sizeof(decrypted_elf))) {
             NkIsoReader *reader = NULL;
-            renewal = player_drop_stale_decrypted_copy(
+            renewal = player_plan_copy_renewal(
                 &copies, &reader, game->iso_path, "PSP_GAME/SYSDIR/EBOOT.BIN", decrypted_elf);
             if (reader) nk_iso_reader_close(reader);
         }
@@ -32251,7 +32304,8 @@ static void player_build_compatibility_preflight_for_game(
             sizeof(decrypted_dir), decrypted_elf, sizeof(decrypted_elf));
         const char *decrypt_status = "";
         char decrypt_detail[320] = "";
-        if (renewal != PLAYER_COPY_KEPT) {
+        if (renewal == PLAYER_COPY_STALE) decrypted_state = PLAYER_DECRYPTED_EBOOT_MISSING;
+        if (renewal != PLAYER_COPY_KEPT && renewal != PLAYER_COPY_STALE) {
             decrypted_state = PLAYER_DECRYPTED_EBOOT_MISSING;
             decrypt_status = "IO_FAILURE";
             (void)nk_shared_text_copy(decrypt_detail, sizeof(decrypt_detail),
@@ -32403,6 +32457,35 @@ static void player_build_compatibility_preflight_for_game(
         !player_check_guest_modules(game, preflight, runtime_root, renew_copies, &copies)) {
         input_unsupported = true;
     }
+    /* Commit the checked program files under the build lock, without more disc reads. */
+    bool publish = !input_unsupported && !input->files_needed &&
+                   input->encrypted_ready == input->encrypted_total;
+    /* A new title gets its profile after its program has been checked. */
+    if (nk_title_manifest_thread_cancelled()) publish = false;
+    while (copies.first) {
+        PlayerPendingCopy *item = copies.first;
+        copies.first = item->next;
+        if (publish) {
+            bool ok = !item->replace || nk_remove_utf8(item->path) == 0;
+            if (ok && item->staged[0]) {
+                ok = nk_rename_utf8(item->fresh, item->note) == 0 &&
+                     nk_rename_noreplace_utf8(item->staged, item->path) == 0;
+            }
+            if (!ok) {
+                player_preflight_add(preflight, item->module ? "GUEST_MODULES" : "EXECUTABLE",
+                                     PREFLIGHT_UNSUPPORTED,
+                                     player_copy_renewal_text(PLAYER_COPY_NOT_REPLACED, &copies,
+                                                              item->module), NULL, 0);
+                input_unsupported = true;
+                publish = false;
+            }
+        }
+        if (item->staged[0]) {
+            (void)nk_remove_utf8(item->staged);
+            (void)nk_remove_utf8(item->fresh);
+        }
+        free(item);
+    }
     player_copies_lock_release(&copies);
     player_classify_input(game, runtime_root, input, input_unsupported);
     if ((build_root && !inspection) || nk_title_manifest_thread_cancelled()) return;
@@ -32529,7 +32612,7 @@ static void player_program_begin(PlayerApp *app, const GameRecord *game, const c
     app->program_taken = false;
     app->input_files.note[0] = '\0';
     if (kind != PLAYER_PROGRAM_PAGE) {
-        app->program_return = app->active_view;
+        if (app->active_view != VIEW_INSPECTING) app->program_return = app->active_view;
         player_app_set_view(app, VIEW_INSPECTING);
     }
 }

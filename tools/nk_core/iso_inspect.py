@@ -66,6 +66,9 @@ PSP_CONVENTIONAL_USER_MEMORY_TOP = 0x0A000000
 # PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc,
 # Core/HDRemaster.cpp g_HDRemasters. The PSP editions share these three IDs.
 _HD_UMD = {
+    "NPJB40001": (b"", 64),
+    "NPJB40002": (b"", 64),
+    "NPJB40003": (b"", 64),
     "ULJM05170": (b"ULJM-05170|55C069C631B22685|0001|G", 64),
     "ULJM05277": (b"ULJM-05277|0E8D71AFAA4F62D8|0001|G", 76),
     "ULJM05353": (b"ULJM-05353|0061DA67EBD6B9C6|0001|G", 76),
@@ -510,11 +513,13 @@ def disc_ram_mib(path: Path) -> int:
         disc = disc_id_library_key(sfo["DISC_ID"]) if sfo.get("DISC_ID") else None
         if disc and disc in _HD_UMD:
             signature, mib = _HD_UMD[disc]
+            if not signature:
+                return mib
             umd = _lookup_iso_file(stream, size, ("UMD_DATA.BIN",))
-            if umd and umd[1] >= len(signature):
-                if _read_iso_extent(stream, size, *umd, 0, len(signature)) == signature:
+            if umd and len(signature) <= umd[1] <= 4096:
+                if signature in _read_iso_extent(stream, size, *umd, 0, umd[1]):
                     return mib
-        if disc in ("NPJB40001", "NPJB40002", "NPJB40003") or sfo.get("MEMSIZE") == "1":
+        if sfo.get("MEMSIZE", "0") != "0":
             return 64
         return 32
 
@@ -823,6 +828,11 @@ def parse_param_sfo(data: bytes, *, warnings: list[str] | None = None) -> Dict[s
             bounds_problem = "PARAM.SFO data length exceeds the buffer"
         else:
             bounds_problem = None
+        # PSPSDK build.mak writes a uint32. Validate before converting SFO values to text.
+        if key_name == "MEMSIZE" and (
+            bounds_problem or param_fmt != SFO_FMT_UINT32 or data_len != 4 or max_len < 4
+        ):
+            raise IsoInspectionError("Invalid PARAM.SFO MEMSIZE record")
         if bounds_problem is not None:
             if key_name in _IDENTITY_KEYS:
                 raise IsoInspectionError(bounds_problem)

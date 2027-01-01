@@ -783,7 +783,7 @@ endif()
 # The test resolves the CLI relative to the working directory, so it must run
 # from the repository root (where tools/nk_cli.py lives), not from the build dir.
 add_test(NAME package_builder_test COMMAND test_package_builder)
-set_tests_properties(package_builder_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+set_tests_properties(package_builder_test PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} SKIP_RETURN_CODE 77)
 
 # Update signatures: nk_minisign_verify (src/core/nk_sig.c) on the vendored
 # Monocypher Ed25519 and BLAKE2b code (third_party/monocypher/, imported unchanged),
@@ -1051,15 +1051,18 @@ add_test(NAME portable_mode_test COMMAND test_portable_mode)
 set_tests_properties(portable_mode_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # Android has one data layout, the app's own folder, so there is nothing to migrate there.
-if(NOT ANDROID)
+if(ANDROID)
+    add_executable(test_data_migrate tests/native/test_data_migrate.c)
+else()
     add_executable(test_data_migrate
         tests/native/test_data_migrate.c
         tests/native/native_test_isolation.c
     )
     target_include_directories(test_data_migrate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
     target_link_libraries(test_data_migrate PRIVATE nakagawa_core)
-    add_test(NAME data_migrate_test COMMAND test_data_migrate)
 endif()
+add_test(NAME data_migrate_test COMMAND test_data_migrate)
+set_tests_properties(data_migrate_test PROPERTIES SKIP_RETURN_CODE 77)
 
 if(WIN32)
     add_executable(argv_echo_helper tests/native/argv_echo_helper.c)

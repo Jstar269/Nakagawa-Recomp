@@ -1045,10 +1045,14 @@ static void io_identify_hd_disc(void) {
     const char *id = nk_iso_hd_candidate(meta.disc_id, &marker);
     if (!id) return;
     if (marker) {
-        char text[64];
-        uint32_t n = (uint32_t)strlen(marker);
-        if (n > sizeof text || iso_lookup("disc0:/UMD_DATA.BIN", &lba, &size) || size < n ||
-            iso_read(lba, 0, text, n) != (int)n || memcmp(text, marker, n)) return;
+        /* PPSSPP PSPLoaders.cpp at 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc. */
+        char text[4096];
+        size_t n = strlen(marker);
+        if (iso_lookup("disc0:/UMD_DATA.BIN", &lba, &size) || size < n || size > sizeof text ||
+            iso_read(lba, 0, text, size) != (int)size) return;
+        size_t i = 0;
+        while (i <= size - n && memcmp(text + i, marker, n)) ++i;
+        if (i > size - n) return;
     }
     s_hd_disc = id;
     ge_hd_double_uv = marker || !strcmp(id, "NPJB40002");

@@ -325,10 +325,9 @@ typedef enum {
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
-/* Whether the build of `disc_id` in `inbox` names another variant than `variant` (NULL or "" for the
- * original game) in its package.json. False for a file that can't be read: Import's own check says what
- * is wrong there. It reads the file again only once it changed, so the launch gate may ask each frame. */
-bool nk_title_manifest_inbox_other_variant(const char *inbox, const char *disc_id, const char *variant);
+/* Compare the selected mode with package.json. Only a match offers Import. */
+typedef enum { NK_VARIANT_MATCH, NK_VARIANT_OTHER, NK_VARIANT_UNREADABLE } NkInboxVariant;
+NkInboxVariant nk_title_manifest_inbox_variant(const char *inbox, const char *disc_id, const char *variant);
 /* Names the build of `disc_id` that is in `inbox` now, by its records and the metadata of the files
  * they list: another build, or a file that was changed, has another stamp. False while a listed
  * file is missing or unreadable. */

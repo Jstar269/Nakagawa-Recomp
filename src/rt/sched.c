@@ -550,6 +550,7 @@ static SrSchedWaitExpiredHook s_wait_expired_hook;
 /* Read by tools/mem_debug.py: a live debugger refuses CpuState access unless the
  * attached image reports the ABI it was compiled against. */
 const uint32_t sr_cpustate_abi_version __attribute__((used)) = SR_CPUSTATE_ABI_VERSION;
+const uint32_t sr_guest_ram_end __attribute__((used)) = SR_GUEST_RAM_END;
 static uint64_t s_tick = 0;
 static uint32_t s_gp = 0x002d0000;        /* module global pointer, inherited by created threads */
 static uint32_t s_stack_top = SR_STACK_ARENA_CEIL;  /* sibling thread stacks grow down from here */
@@ -842,7 +843,10 @@ static void stack_ranges_update_top(void) {
     s_stack_top = top;
 }
 
+static uint32_t s_root_args, s_root_args_size;
+
 static void stack_ranges_reset(void) {
+    s_root_args = s_root_args_size = 0;
     s_stack_free_count = 1;
     s_stack_free[0].base = SR_STACK_ARENA_FLOOR;
     s_stack_free[0].size = SR_STACK_ARENA_CEIL - SR_STACK_ARENA_FLOOR;
@@ -1062,6 +1066,20 @@ int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t c
         return 1;
     }
     return 0;
+}
+
+/* Reserve the source until StartThread has copied it. Keep the ordinary boot
+ * address when it is free. Extended games can use the entire partition. */
+uint32_t sched_stage_root_arguments(uint32_t size, uint32_t preferred_top) {
+    uint32_t top = SR_GAME_RAM_MIB == 32 ? preferred_top : SR_USER_RAM_END;
+    if (!size || size > SR_USER_RAM_END - SR_STACK_ARENA_FLOOR) return 0;
+    if (SR_GAME_RAM_MIB > 32) size = (size + 255u) & ~255u;
+    if (s_root_args) sched_partition_release_high(s_root_args, s_root_args_size);
+    s_root_args = 0;
+    if (!sched_partition_alloc_high(size, top, &s_root_args) &&
+        !sched_partition_alloc_high(size, SR_USER_RAM_END, &s_root_args)) return 0;
+    s_root_args_size = size;
+    return s_root_args;
 }
 
 /* Return a High block to the arena it came from. */
@@ -8584,6 +8602,14 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         if (!t0->saved.r[28] && s_module_start_gp) t0->saved.r[28] = t0->gp_init = s_module_start_gp;
         arglen = s_cpu->r[4]; argp = s_cpu->r[5];
         sched_start_thread(uid, arglen, argp);
+        if (s_root_args) {
+            sched_partition_release_high(s_root_args, s_root_args_size);
+            s_root_args = 0;
+            if (!t0->argp) {
+                fprintf(stderr, "SCHED_ROOT_ARGUMENTS_TOO_LARGE: %u bytes\n", arglen);
+                return SCHED_RUN_NO_ENTRY_THREAD;
+            }
+        }
     }
 
     static const char *stn[] = {"DORMANT", "READY", "RUNNING", "WAIT_DELAY", "WAIT_OBJ"};

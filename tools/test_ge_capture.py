@@ -48,6 +48,12 @@ class TestGeCaptureC(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    def test_extended_round_trip(self):
+        exe = self.tmp / "extended.exe"
+        subprocess.run([CC, "-std=c11", "-DSR_GAME_RAM_MIB=76", f"-I{RT}", "-o", exe,
+                        ROOT / "tests/native/ge_capture_selftest.c", RT / "ge_capture.c"], check=True)
+        subprocess.run([exe, self.tmp / "extended.ngef"], check=True)
+
     def test_sparse_round_trip(self):
         fixture = self.tmp / "synthetic.ngef"
         result = subprocess.run(

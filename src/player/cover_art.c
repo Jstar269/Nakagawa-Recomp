@@ -313,6 +313,20 @@ static bool record_matches(const char *record_path, const char *digest) {
     return got == 64u && strcmp(recorded, digest) == 0;
 }
 
+/* A changed picture belongs to the player. Only repair a broken PNG when
+   the download left a digest beside it. Keep unknown formats and read errors. */
+static bool damaged_download(const char *path, const char *record) {
+    unsigned char *bytes = NULL;
+    size_t size = 0;
+    if (nk_platform_get_file_size(record) != 64 ||
+        nk_read_file_bounded(path, NK_COVER_ART_MAX_BYTES, &bytes, &size) != NK_READ_FILE_OK)
+        return false;
+    bool damaged = size && !memcmp(bytes, "\x89PNG\r\n\032\n", size < 8 ? size : 8) &&
+                   !nk_cover_art_validate_png(bytes, size, 0);
+    free(bytes);
+    return damaged;
+}
+
 /* Puts a checked picture at dest_path, in place of nothing or of one the player downloaded.
    The record is taken away before the swap and written after it, so a player that ends in
    between leaves a picture with no record, which the next refresh compares again. */
@@ -336,11 +350,13 @@ static NkCoverArtStatus install_picture(const char *dest_path, const uint8_t *by
         }
         const bool recorded = record_matches(record_path, old_digest);
         if (strcmp(old_digest, digest) == 0) {
+            /* A different recorded digest means the player replaced this picture. */
+            if (!recorded && !nk_platform_path_missing(record_path)) return NK_COVER_ART_OWN_PICTURE;
             /* Downloaded by a version that kept no record: it has one from now on. */
             if (!recorded) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
             return NK_COVER_ART_UNCHANGED;
         }
-        if (!recorded) return NK_COVER_ART_OWN_PICTURE;
+        if (!recorded && !damaged_download(dest_path, record_path)) return NK_COVER_ART_OWN_PICTURE;
     }
     (void)nk_remove_utf8(record_path);
     if (!write_file_atomic(dest_path, bytes, size)) {
@@ -467,8 +483,7 @@ cleanup:
     return status;
 }
 
-/* A .retry file holds M (no picture) or F (a fallback) and the last check in Unix seconds.
-   Neither record applies if the picture has since appeared or disappeared. */
+/* M and F date misses and fallbacks. P marks a confirmed preferred download. */
 static int64_t last_check(const char *record, bool cached) {
     char text[24];
     FILE *f = nk_fopen_utf8(record, "rb");
@@ -476,6 +491,7 @@ static int64_t last_check(const char *record, bool cached) {
     size_t n = fread(text, 1, sizeof(text), f);
     bool complete = feof(f) && !ferror(f);
     fclose(f);
+    if (cached && complete && n == 1 && text[0] == 'P') return -1;
     if (!complete || n < 2 || n >= sizeof(text) || text[0] != (cached ? 'F' : 'M')) return 0;
     text[n] = '\0';
     char *end;
@@ -488,12 +504,17 @@ bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refres
     char path[NK_MAX_PATH], record[NK_MAX_PATH + 8];
     *cached = false;
     if (!nk_cover_art_cache_path(root, sha1, path, sizeof(path))) return false;
-    *cached = nk_platform_file_exists(path);
+    char sidecar[NK_MAX_PATH + 8], digest[65];
+    snprintf(sidecar, sizeof sidecar, "%s" NK_COVER_ART_RECORD_SUFFIX, path);
+    *cached = nk_platform_get_file_size(path) > 0;
+    bool downloaded = *cached && file_digest(path, digest) && record_matches(sidecar, digest);
+    if (*cached && !downloaded && damaged_download(path, sidecar)) *cached = false;
     if (options) options->preferred_only = *cached && !refresh;
     if (refresh) return true;
     snprintf(record, sizeof(record), "%s.retry", path);
     int64_t checked = last_check(record, *cached);
-    if (!checked) return !*cached;
+    if (*cached && (!downloaded || checked < 0)) return false;
+    if (!checked) return true;
     const int64_t now = options && options->now ? options->now : time(NULL);
     return now < checked || now - checked >= (*cached ? 7 : 1) * 86400;
 }
@@ -508,12 +529,11 @@ static NkCoverArtStatus remember_result(const char *path, NkCoverArtStatus statu
     if (locked) lock->lock(lock->context);
     if (cancel && cancel(context)) {
         if (status == NK_COVER_ART_NOT_FOUND) status = NK_COVER_ART_CANCELLED;
-    } else if (status != NK_COVER_ART_NOT_FOUND && !fallback) {
-        (void)nk_remove_utf8(record);
-    } else {
-        bool cached = nk_platform_file_exists(path);
-        /* A failed refresh must not turn a personal or preferred picture into a fallback. */
-        if (fallback || !cached || last_check(record, true)) {
+    } else if (!fallback && (status == NK_COVER_ART_OK || status == NK_COVER_ART_UNCHANGED)) {
+        (void)write_file_atomic(record, (const uint8_t *)"P", 1);
+    } else if (fallback || status == NK_COVER_ART_NOT_FOUND) {
+        bool cached = nk_platform_get_file_size(path) > 0;
+        if (fallback || !cached || last_check(record, true) >= 0) {
             if (!now) now = time(NULL);
             int n = snprintf(text, sizeof(text), "%c%lld", cached ? 'F' : 'M', (long long)now);
             if (now > 0 && n > 0 && (size_t)n < sizeof(text))

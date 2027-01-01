@@ -1708,6 +1708,13 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
         self.native_core = _reachable(self.prerequisites, {"native-core-tests"})
         self.hosted = _reachable(self.prerequisites, named) | self.native_core
 
+    def test_extended_memory_profiles(self) -> None:
+        self.assertIn("hle-title-selftest", self.hosted)
+        recipe = self.makefile_text.split("\nhle-title-selftest:", 1)[1].split("\n\n", 1)[0]
+        for mib, end in ((64, "0bf80000"), (76, "0cb80000")):
+            self.assertIn(f"GAME_RAM_MIB={mib}", recipe)
+            self.assertIn(f"/ram{mib}/hle_thread_selftest.exe) --memory-profile {mib} {end}", recipe)
+
     def _host_neutral_selftests(self) -> list[str]:
         """Each `*-selftest` rule whose own comment block calls it host-neutral."""
         lines = self.makefile_text.splitlines()

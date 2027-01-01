@@ -4457,8 +4457,7 @@ static void test_report_this_game(void) {
                             assert(strstr(report, "Details: Machine <host> here\n") != NULL);
                         }
                     } else {
-                        printf("[PLAYER_STATE_TEST] machine-name check NOT_RUN: no usable "
-                               "name from gethostname\n");
+                        note_case_not_run("machine-name check needs a name from gethostname");
                     }
                     native_test_set_env("USER", had_user == 1 ? saved_user : NULL);
                     native_test_set_env("HOSTNAME", had_host == 1 ? saved_host : NULL);
@@ -5312,8 +5311,8 @@ static void test_settings_that_could_not_be_saved_say_so(void) {
 static void test_settings_save_that_did_not_reach_the_disk_keeps_the_file(void) {
     printf("[PLAYER_STATE_TEST] Subtest: a settings save that did not reach the disk keeps the file\n");
 #if defined(_WIN32) || defined(_WIN64)
-    printf("[PLAYER_STATE_TEST] a settings save that did not reach the disk keeps the file "
-           "SKIP (no Windows file fails only its sync)\n");
+    note_case_not_run("a settings save that did not reach the disk keeps the file (no Windows file fails "
+                      "only its sync)");
 #else
     char path[1024];
     char tmp_path[1100];
@@ -9201,8 +9200,10 @@ static void test_android_exported_file_name_lengths(void) {
         n = snprintf(path, sizeof(path), "%s/.unpack/0123456789abcdef/%s", inbox, name);
         assert(n > 0 && (size_t)n < sizeof(path));
         if (nk_platform_path_exceeds_limit(path, false)) {
-            printf("[PLAYER_STATE_TEST] Android exported file name of %zu characters NOT_RUN: the "
-                   "staged path has %d, which is past this host's limit\n", strlen(name), n);
+            char reason[160];
+            snprintf(reason, sizeof(reason), "Android exported file name of %zu characters: "
+                     "the staged path of %d exceeds the host limit", strlen(name), n);
+            note_case_not_run(reason);
             continue;
         }
         size_t size;
@@ -10886,7 +10887,7 @@ static void android_inbox_repair_needs_readable_files(const char *inbox, const c
     (void)signal(SIGIO, io_before);
 #endif
     if (!denial.denied) {
-        puts("[PLAYER_STATE_TEST] Android inbox repair with an unreadable file NOT_RUN: this host can't deny the read");
+        note_case_not_run("Android inbox repair needs a file this host cannot read");
         return;
     }
     assert(!report.installed_plays && result == NK_ANDROID_INBOX_UNKNOWN &&
@@ -11049,7 +11050,7 @@ static void test_android_inbox_results_hold_only_while_read(void) {
                                               NULL, NULL, NULL, &report) == NK_ANDROID_INBOX_ARRIVING);
         test_path_mode(identities, 0700);
     } else {
-        puts("[PLAYER_STATE_TEST] SKIP: an inbox folder without permissions, because root may read every folder");
+        note_case_not_run("an inbox folder without permissions, because root may read every folder");
     }
 #else
     (void)denied;
@@ -12307,10 +12308,23 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
         android_staged_fixture(pc, scratch, iso, seed, media, hash, &entry);
         g_fixture_primary_declaration = g_fixture_hook_declaration = NULL;
         android_exported_file_put(pc, disc, file, inbox);
+        char declaration[NK_MAX_PATH * 2];
+        snprintf(declaration, sizeof declaration, "%s/packages/%s/package.json", inbox, disc);
+        assert(nk_platform_file_exists(declaration));
+        write_binary_file(declaration, (const uint8_t *)"{", 1);
+        NkAndroidInboxReport unreadable;
+        assert(player_android_inbox_check(inbox, destination, NULL, &entry, NULL, NULL, NULL,
+                                          NULL, &unreadable) == NK_INBOX_MISSING_MANIFEST);
+        assert(unreadable.result == NK_ANDROID_INBOX_UNKNOWN &&
+               unreadable.doubt == NK_ANDROID_INBOX_DOUBT_READ);
+        g_player_state_test_android_inbox = inbox;
+        assert(!player_app_add_build_ask_first(app, 0));
+        assert(nk_platform_remove_tree(inbox, NULL));
+        android_exported_file_put(pc, disc, file, inbox);
         /* Import is offered for the parts the build has, and for no others (#6364). */
-        assert(!nk_title_manifest_inbox_other_variant(inbox, disc, entry.enhancement_package_id));
-        assert(nk_title_manifest_inbox_other_variant(inbox, disc, NULL) &&
-               nk_title_manifest_inbox_other_variant(inbox, disc, "timing"));
+        assert(nk_title_manifest_inbox_variant(inbox, disc, entry.enhancement_package_id) == NK_VARIANT_MATCH);
+        assert(nk_title_manifest_inbox_variant(inbox, disc, NULL) == NK_VARIANT_OTHER &&
+               nk_title_manifest_inbox_variant(inbox, disc, "timing") == NK_VARIANT_OTHER);
         g_player_state_test_android_inbox = inbox;
         assert(player_app_add_build_ask_first(app, 0));
         player_app_add_build_answer(app, false);
@@ -16201,9 +16215,11 @@ static void blocked_disc_read(void) {
         s_blocked_disc.meanwhile(s_blocked_disc.app);
 }
 
+static bool cancel_second_read;
+
 static bool blocked_disc_cancelled(void *user) {
     (void)user;
-    return s_blocked_disc.cancel;
+    return s_blocked_disc.cancel || (cancel_second_read && s_blocked_disc.reads == 2);
 }
 
 /* The worker's part for the check that waits, blocked in its first read while `meanwhile` runs. */
@@ -16432,8 +16448,8 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
            strcmp(app->last_error.error_code, "PACKAGE_BUILD_REFUSED") == 0);
     player_app_error_back(app);
 
-    /* The worker drops a stale copy (#5583, docs/SETUP.md). This made-up disc cannot
-       replace it. Restoring it after the read must not change the refusal. */
+    /* #5583 and #6234. A failed renewal keeps the old copy. It must still
+       refuse the build even when the source note is removed after the read. */
     write_player_package_preflight_iso(iso, disc, "Rebuild fixture", true);
     char elf[NATIVE_TEST_PATH_MAX + 128], note[sizeof(elf) + 8], hash[65], record[160];
     char sep = nk_platform_path_separator();
@@ -16446,8 +16462,9 @@ static void test_disc_check_before_a_rebuild(PlayerApp *app, const char *user_ro
     assert((player_app_start_package_build)(app, 0) && app->build_session.checking_disc);
     assert(nk_platform_file_exists(elf));
     answer = read_blocked_disc(app, NULL);
-    assert(nk_platform_path_missing(elf));
-    write_synthetic_mips_elf(elf);
+    char retained_hash[65];
+    fixture_sha_file(elf, retained_hash);
+    assert(!strcmp(retained_hash, hash) && nk_platform_file_exists(note));
     assert(nk_remove_utf8(note) == 0);
     assert(player_app_build_disc_check_finish(app, &answer));
     assert(!app->build_session.is_building && app->active_view == VIEW_ERROR &&
@@ -22907,7 +22924,7 @@ static void test_factory_reset_delete_unread(void) {
     }
     delete_test_unlock(held);
     if (!refused)
-        printf("SKIP: this host lists a mode-0 folder (superuser), so no folder is unreadable\n");
+        note_case_not_run("this host lists a mode-0 folder (superuser), so no folder is unreadable");
 
     /* With the box ticked no image has to be kept: the reset goes on. */
     player_app_note_library_load(f->app, NK_ERROR_IO);
@@ -24843,7 +24860,7 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
             assert(saves_test_has_text(data_bin, "working save"));
             assert(nk_remove_utf8(param) == 0);
         } else {
-            printf("NOT_RUN: Add a save with a linked PARAM.SFO: this host makes no links\n");
+            note_case_not_run("Add a save with a linked PARAM.SFO: this host makes no links");
         }
         assert(nk_remove_utf8(target) == 0);
     }
@@ -24913,7 +24930,7 @@ static void test_saves_backup_refuses_what_it_cannot_hold(void) {
         assert(app->game_count == 2);
         assert(remove(link) == 0);
     } else {
-        printf("SKIP: this host does not let a test make a symlink; the seam test covers it\n");
+        note_case_not_run("this host refuses symlinks");
     }
 #if !defined(_WIN32) && !defined(_WIN64)
     if (geteuid() != 0) {
@@ -25465,8 +25482,7 @@ static void test_backup_waits_for_a_held_archive(void) {
    save goes back. Held for good, nothing is removed, and the card names the save as before. */
 static void test_saves_removal_waits_for_an_open_save(void) {
     if (!held_file_stops_its_folder()) {
-        puts("[PLAYER_STATE_TEST] NOT_RUN: a removal and an open save: this system moves a folder "
-             "with an open file in it");
+        note_case_not_run("a removal and an open save: this system moves a folder with an open file in it");
         return;
     }
     RemovalFixture f;
@@ -26353,6 +26369,8 @@ static void test_saves_refuse_a_stick_in_part(void) {
 }
 
 /* #6286. PPSSPP's EXDATA layout, with a synthetic folder from the Android picker. */
+static bool write_sparse_event_file(const char *path, uint64_t at, const char *event);
+
 static void test_add_exdata(void) {
     StickFixture s;
     char pick[NK_MAX_PATH * 2], target[NK_MAX_PATH * 2], error[512];
@@ -26365,6 +26383,23 @@ static void test_add_exdata(void) {
                                sizeof(error)) == PLAYER_SAVES_FAILED);
     stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick/ULJM05170");
     stick_test_file(pick, "maps/a", "map");
+    char outside[NK_MAX_PATH * 2];
+    stick_test_path(outside, sizeof outside, native_test_get_root(), "pick/ULJM05277/maps/a");
+    stick_test_path(target, sizeof target, pick, "linked");
+    removal_test_link(outside, target);
+    assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
+                               sizeof error) == PLAYER_SAVES_FAILED);
+    assert(nk_remove_utf8(target) == 0 && saves_test_has_text(outside, "other"));
+    /* The guest stream length is uint32_t. Check the opened file at both limits. */
+    if (write_sparse_event_file(target, (uint64_t)UINT32_MAX - 1u, "x")) {
+        FILE *large = nk_fopen_utf8(target, "ab");
+        assert(large && nk_platform_exdata_file(large));
+        assert(fputc(0, large) == 0 && !fflush(large) && !nk_platform_exdata_file(large));
+        assert(!fclose(large));
+        assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
+                                   sizeof error) == PLAYER_SAVES_FAILED);
+        assert(nk_remove_utf8(target) == 0);
+    } else note_case_not_run("EXDATA stream limit needs a sparse file");
     assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-110000", NULL, 0, error,
                                sizeof(error)) == PLAYER_SAVES_DONE);
     stick_test_path(target, sizeof(target), s.paths.stick, "EXDATA/ULJM05170/maps/a");
@@ -26857,6 +26892,28 @@ static void stick_test_big_file(const char *root, const char *relative) {
 /* #5625: a data install of more than 512 MB in PSP/GAME stopped every backup of the game, its
    small saves included, and with it Restore, a replacing Add a save and Remove with saves. Now the
    saves are backed up, and what doesn't fit is left out, named and never deleted. */
+static void expected_save_notice(PlayerSavesText which, const char *unit, char *out, size_t size) {
+    const bool device = nk_platform_host_kind() == NK_HOST_ANDROID;
+    const char *format;
+    if (which == PLAYER_SAVES_TEXT_STAYED)
+        format = device ? NK_UI_EN_REMOVE_SAVES_STICK_TOO_BIG_DEVICE_FORMAT
+                        : NK_UI_EN_REMOVE_SAVES_STICK_TOO_BIG_FORMAT;
+    else if (which == PLAYER_SAVES_TEXT_LEFT_OUT)
+        format = device ? NK_UI_EN_ADAPTER_SAVES_LEFT_OUT_DEVICE_FORMAT
+                        : NK_UI_EN_ADAPTER_SAVES_LEFT_OUT_FORMAT;
+    else {
+        assert(which == PLAYER_SAVES_TEXT_TOO_BIG);
+        if (!unit) {
+            snprintf(out, size, "%s", device ? NK_UI_EN_ADAPTER_SAVES_TOO_BIG_DEVICE
+                                              : NK_UI_EN_ADAPTER_SAVES_TOO_BIG);
+            return;
+        }
+        format = device ? NK_UI_EN_ADAPTER_SAVES_TOO_BIG_LARGEST_DEVICE_FORMAT
+                        : NK_UI_EN_ADAPTER_SAVES_TOO_BIG_LARGEST_FORMAT;
+    }
+    snprintf(out, size, format, unit);
+}
+
 static void test_saves_beside_a_big_install(void) {
     StickFixture s;
     PlayerApp *app;
@@ -26879,7 +26936,7 @@ static void test_saves_beside_a_big_install(void) {
     assert(stick_test_zip_comment_is(small, ""));
 
     stick_test_big_file(s.paths.stick, installed);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT,
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT,
                            "PSP/GAME/SVG05625INST", expected, sizeof(expected));
     PlayerSavesResult result = player_app_back_up_saves(
         app, 0, "20261223-110100", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
@@ -26924,7 +26981,7 @@ static void test_saves_beside_a_big_install(void) {
     stick_test_big_file(s.paths.stick, big_save);
     assert(player_app_back_up_saves(app, 0, "20261223-110400", PLAYER_SAVE_BACKUP_MANUAL, backup,
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
+    expected_save_notice(PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
                            sizeof(expected));
     assert(strcmp(error, expected) == 0 && backup[0] == '\0');
     assert(!player_app_remove_game_and_data(app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
@@ -26943,8 +27000,7 @@ static void test_saves_beside_a_big_install(void) {
     assert(stick_test_missing(s.paths.stick, s.own) && stick_test_missing(s.paths.stick, s.own_new));
     assert(stick_test_missing(s.paths.stick, "PSP/GAME/SVG05625ADD"));
     assert(!stick_test_missing(s.paths.stick, installed));
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_STAYED,
-                           "PSP/GAME/SVG05625INST", expected, sizeof(expected));
+    expected_save_notice(PLAYER_SAVES_TEXT_STAYED, "PSP/GAME/SVG05625INST", expected, sizeof(expected));
     assert(strstr(app->removed_notice, expected) != NULL && strstr(error, expected) != NULL);
     assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
     stick_fixture_free(&s);
@@ -26981,7 +27037,7 @@ static void test_saves_beside_an_install_from_the_disc(void) {
     stick_fixture_make(&s, "SVD05625");
     snprintf(save, sizeof(save), "%s/DATA.BIN", s.own);
 
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, unit, expected,
+    expected_save_notice(PLAYER_SAVES_TEXT_TOO_BIG, unit, expected,
                            sizeof(expected));
     for (size_t i = 0u; i < sizeof(k_saves) / sizeof(k_saves[0]); ++i) {
         write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
@@ -27022,7 +27078,7 @@ static void test_saves_beside_an_install_from_the_disc(void) {
         s.app, 0, "20261228-100100", PLAYER_SAVE_BACKUP_MANUAL, backup, sizeof(backup), error,
         sizeof(error));
     if (result != PLAYER_SAVES_DONE) fprintf(stderr, "install beside the saves: %s\n", error);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, unit, expected,
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT, unit, expected,
                            sizeof(expected));
     assert(result == PLAYER_SAVES_DONE && strcmp(error, expected) == 0);
     assert(stick_test_zip_text(backup, save, "own old") && stick_test_zip_count(backup, unit) == 0u);
@@ -27061,7 +27117,7 @@ static void test_saves_beside_an_install_from_the_disc(void) {
     if (!removed) fprintf(stderr, "remove beside an install: %s\n", error);
     assert(removed);
     assert(stick_test_missing(s.paths.stick, s.own) && !stick_test_missing(s.paths.stick, file));
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_STAYED, unit, expected, sizeof(expected));
+    expected_save_notice(PLAYER_SAVES_TEXT_STAYED, unit, expected, sizeof(expected));
     assert(strstr(s.app->removed_notice, expected) != NULL && strstr(error, expected) != NULL);
     assert(nk_remove_utf8(iso) == 0 && nk_platform_remove_empty_dir(path));
     stick_fixture_free(&s);
@@ -27100,8 +27156,7 @@ static void test_saves_only_a_big_install(void) {
                                                    sizeof(error));
     if (!removed) fprintf(stderr, "only a big install: %s\n", error);
     assert(removed && app->game_count == 1 && !stick_test_missing(s.paths.stick, installed));
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_STAYED,
-                           "PSP/GAME/SVO05625INST", expected, sizeof(expected));
+    expected_save_notice(PLAYER_SAVES_TEXT_STAYED, "PSP/GAME/SVO05625INST", expected, sizeof(expected));
     assert(strstr(error, expected) != NULL);
     stick_fixture_free(&s);
     printf("PASS: saves: a game with only a big install on the stick is restored and removed\n");
@@ -27130,8 +27185,7 @@ static void test_saves_without_a_backup_keep_a_big_install(void) {
                stick_test_missing(s.paths.stick, s.own_new) &&
                stick_test_missing(s.paths.stick, "PSP/GAME/SVW05625ADD"));
         assert(!stick_test_missing(s.paths.stick, installed));
-        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_STAYED,
-                               "PSP/GAME/SVW05625INST", expected, sizeof(expected));
+        expected_save_notice(PLAYER_SAVES_TEXT_STAYED, "PSP/GAME/SVW05625INST", expected, sizeof(expected));
         assert(strstr(error, expected) != NULL && strcmp(error, s.app->removed_notice) == 0);
         assert(!nk_platform_dir_exists(s.backups) || saves_test_entries_containing(s.backups, ".zip") == 0u);
         assert(saves_test_entries_containing(s.f.saves_root, "-remove-") == 0u);
@@ -27209,7 +27263,7 @@ static void test_saves_past_the_file_limit(void) {
     stick_test_claim(&s.paths, "SVF05625", "PSP/GAME/SVF05625INST");
     assert(player_app_back_up_saves(s.app, 0, "20261223-120000", PLAYER_SAVE_BACKUP_MANUAL, backup,
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT,
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT,
                            "PSP/GAME/SVF05625INST", expected, sizeof(expected));
     assert(strcmp(error, expected) == 0);
     assert(stick_test_zip_count(backup, "PSP/GAME/SVF05625INST") == 0u);
@@ -27217,7 +27271,7 @@ static void test_saves_past_the_file_limit(void) {
     stick_test_many_files(s.paths.stick, s.own, 0u, NK_ZIP_MAX_ENTRIES / 2u);
     assert(player_app_back_up_saves(s.app, 0, "20261223-120100", PLAYER_SAVE_BACKUP_MANUAL, backup,
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
+    expected_save_notice(PLAYER_SAVES_TEXT_TOO_BIG, s.own_new, expected,
                            sizeof(expected));
     assert(strcmp(error, expected) == 0);
     assert(strstr(error, "This game's saves are too big for one backup") == error);
@@ -27230,7 +27284,7 @@ static void test_saves_past_the_file_limit(void) {
     stick_test_many_files(f.saves, "PSP/SAVEDATA/SVO05625B", 0u, NK_ZIP_MAX_ENTRIES / 2u);
     assert(player_app_back_up_saves(app, 0, "20261223-120200", PLAYER_SAVE_BACKUP_MANUAL, backup,
                                     sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_FAILED);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, NULL, expected,
+    expected_save_notice(PLAYER_SAVES_TEXT_TOO_BIG, NULL, expected,
                            sizeof(expected));
     assert(strstr(error, expected) != NULL && strstr(error, "SVO05625") == NULL);
     /* An install that fills one alone is left out there too. */
@@ -27241,7 +27295,7 @@ static void test_saves_past_the_file_limit(void) {
         stick_test_many_files(f.saves, "PSP/GAME/SVO05625INST", 0u, NK_ZIP_MAX_ENTRIES);
         assert(player_app_back_up_saves(app, 0, "20261223-120300", PLAYER_SAVE_BACKUP_MANUAL, backup,
                                         sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
-        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT,
+        expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT,
                                "PSP/GAME/SVO05625INST", expected, sizeof(expected));
         assert(strcmp(error, expected) == 0);
         assert(stick_test_zip_count(backup, "PSP/GAME") == 0u &&
@@ -27316,7 +27370,7 @@ static void test_saves_own_folder_beside_a_big_install(void) {
            stick_test_zip_comment_is(whole, ""));
 
     stick_test_big_file(f.saves, installed);
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
                            expected, sizeof(expected));
     PlayerSavesResult result = player_app_back_up_saves(
         app, 0, "20261228-120100", PLAYER_SAVE_BACKUP_MANUAL, part, sizeof(part), error, sizeof(error));
@@ -27439,7 +27493,7 @@ static void test_saves_own_folder_beside_a_big_install(void) {
         stick_test_file(pick, "DATA.BIN", "a save of that name");
         assert(player_app_add_save(app, 0, pick, true, false, "20261228-122330", added, sizeof(added),
                                    error, sizeof(error)) == PLAYER_SAVES_FAILED);
-        player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
+        expected_save_notice(PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
                                sizeof(expected));
         assert(strstr(error, "was not replaced.") != NULL && strstr(error, expected) != NULL);
         assert(!stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BDL") &&
@@ -27453,7 +27507,7 @@ static void test_saves_own_folder_beside_a_big_install(void) {
     assert(nk_platform_remove_tree(path, NULL));
     stick_test_path(path, sizeof(path), f.saves, "PSP/COMMON");
     assert(nk_platform_remove_tree(path, NULL));
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT, "PSP/GAME/SVA05625INST",
                            expected, sizeof(expected));
     assert(player_app_back_up_saves(app, 0, "20261228-122400", PLAYER_SAVE_BACKUP_MANUAL, path,
                                     sizeof(path), error, sizeof(error)) == PLAYER_SAVES_FAILED);
@@ -28732,7 +28786,7 @@ static void test_saves_work_beside_a_big_install(void) {
     stick_test_big_file(s.paths.stick, installed);
     stick_test_file(s.paths.stick, inner, "one");
     stick_test_claim(&s.paths, "SVK05625", "PSP/GAME/SVK05625INST");
-    player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT,
+    expected_save_notice(PLAYER_SAVES_TEXT_LEFT_OUT,
                            "PSP/GAME/SVK05625INST", expected, sizeof(expected));
 
     while (saves_work_now(s.app, PLAYER_SAVES_JOB_BACK_UP, NULL, false,
@@ -31736,7 +31790,7 @@ static void test_saves_swaps_on_a_drive_without_hard_links(void) {
     const int drives = 2;
 #else
     const int drives = 1;
-    puts("[PLAYER_STATE_TEST] SKIP the drive without hard links: a test plays one on Linux only");
+    note_case_not_run("the drive without hard links: a test plays one on Linux only");
 #endif
     for (int mode = 0; mode < CASES * 4 * drives; ++mode) {
         const int kind = mode % CASES;
@@ -33505,12 +33559,12 @@ static void test_removal_keeps_a_record_something_needs(void) {
  * Failing before: package.json stayed whenever another file stopped the deletion first. */
 static void test_a_stopped_removal_leaves_no_build(void) {
 #if defined(_WIN32) || defined(_WIN64)
-    printf("SKIP: a removal that stops part way (needs POSIX folder permissions)\n");
+    note_case_not_run("a removal that stops part way (needs POSIX folder permissions)");
 #else
     RemovalFixture f;
     char error[NK_MAX_PATH + 256], locked[NK_MAX_PATH * 2];
     if (geteuid() == 0) {
-        printf("SKIP: a removal that stops part way (root may delete from every folder)\n");
+        note_case_not_run("a removal that stops part way (root may delete from every folder)");
         return;
     }
     removal_fixture_make(&f, "RMVE05924");
@@ -33791,7 +33845,7 @@ static void test_removal_without_a_library_file_deletes_nothing(void) {
     static const char variable[] = "XDG_DATA_HOME";
     static const char start[] = "/";
 #else
-    printf("SKIP: removal without a library file path (no data-folder variable here)\n");
+    note_case_not_run("removal without a library file path (no data-folder variable here)");
     return;
 #endif
 #if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
@@ -33907,7 +33961,7 @@ static void test_sparse_run_log(void) {
     printf("Sparse log: %llu bytes read\n", read);
     fflush(stdout);
     if (holes) assert(read < NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u);
-    else puts("SKIP sparse log byte limit: SEEK_DATA did not report both holes");
+    else note_case_not_run("sparse log byte limit: SEEK_DATA did not report both holes");
     /* The event reader waits for a newline. Only the stop reader takes the final fragment. */
     assert(app->boot_event_read_offset == at + sizeof(tail) - 1);
     assert(!strcmp(app->child_renderer, "vulkan") && !app->startup_stop[0]);
@@ -36171,8 +36225,10 @@ static void test_blocked_python_is_not_a_missing_one(const char *self_executable
         package_builder_check_python_in_root(install_root, user_root, found, sizeof(found), &check);
     if (unblocked == PACKAGE_PYTHON_BLOCKED) {
         assert(check.spawn_error != 0 && strcmp(check.path, user_python) == 0);
-        printf("[PLAYER_STATE_TEST] SKIP a blocked Python is not a missing one: this system refuses "
-               "to start a copy of the test program (error %d)\n", check.spawn_error);
+        char reason[160];
+        snprintf(reason, sizeof(reason), "blocked Python: cannot start a copy of the test program "
+                 "(error %d)", check.spawn_error);
+        note_case_not_run(reason);
         restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
         free(saved_override);
         free(app);
@@ -36599,7 +36655,7 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     printf("[PLAYER_STATE_TEST] a release install's BUILD PACKAGE starts no outside Python PASS\n");
 #else
     (void)self_executable;
-    printf("[PLAYER_STATE_TEST] SKIP release-install Python: a release install is Windows only\n");
+    note_case_not_run("release-install Python: a release install is Windows only");
 #endif
 }
 
@@ -36793,7 +36849,7 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
 #else
     (void)self_executable;
-    printf("[PLAYER_STATE_TEST] SKIP #4205 semicolon data folder: the download is Windows only\n");
+    note_case_not_run("#4205 semicolon data folder: the download is Windows only");
 #endif
 }
 
@@ -41669,11 +41725,12 @@ static void test_psn_package_imports_as_its_iso(void) {
         PlayerPsnPackage gone = package;
         gone.pbp_path[strlen(gone.pbp_path) - 1u] = 'X'; /* no such file */
         assert(nk_platform_path_missing(gone.pbp_path));
-        if (host == NK_HOST_ANDROID) nk_platform_test_set_host_kind(NK_HOST_LINUX);
-        assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
-                                           sizeof(message)));
-        assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
-        assert(strstr(message, "Check that the drive it is on is connected") != NULL);
+        if (host != NK_HOST_ANDROID) {
+            assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
+                                               sizeof(message)));
+            assert(strcmp(code, "DISC_IMAGE_READ_FAILED") == 0);
+            assert(strstr(message, "Check that the drive it is on is connected") != NULL);
+        }
         nk_platform_test_set_host_kind(NK_HOST_ANDROID);
         assert(!player_psn_package_convert(&gone, NULL, code, sizeof(code), message,
                                            sizeof(message)));
@@ -42219,6 +42276,12 @@ static void test_each_dump_builds_from_its_own_copies(void) {
     player_app_set_view(app, VIEW_LIBRARY);
     assert(!player_app_build_package_preflight(app, 0, true));
     assert(!player_app_build_disc_check_finish(app, &late));
+    cancel_second_read = true;
+    late = read_blocked_disc(app, NULL);
+    cancel_second_read = false;
+    assert(late.result == PLAYER_BUILD_DISC_CANCELLED && s_blocked_disc.reads == 2);
+    assert(nk_platform_path_missing(elf) && nk_platform_path_missing(prx));
+    assert(!player_app_build_package_preflight(app, 0, true));
     PlayerBuildDiscAnswer checked = read_blocked_disc(app, NULL);
     assert(checked.preflight.input.encrypted_ready == 2 && s_blocked_disc.reads == 2);
     assert(player_app_build_disc_check_finish(app, &checked));
@@ -42230,6 +42293,26 @@ static void test_each_dump_builds_from_its_own_copies(void) {
     assert(!player_app_build_disc_check_finish(app, &checked));
     checked = read_blocked_disc(app, NULL);
     assert(s_blocked_disc.reads == 2 && checked.preflight.passed);
+    SELECT_DUMP(1);
+    assert(!player_app_build_package_preflight(app, 0, true));
+    late = checked;
+    cancel_second_read = true;
+    checked = read_blocked_disc(app, NULL);
+    cancel_second_read = false;
+    assert(checked.result == PLAYER_BUILD_DISC_CANCELLED);
+    expect_file_bytes(elf, program[0], sizeof(program[0]));
+    expect_file_bytes(prx, module[0], sizeof(module[0]));
+    assert(!player_app_build_package_preflight(app, 0, true));
+    checked = read_blocked_disc(app, NULL);
+    assert(!player_app_build_disc_check_finish(app, &late));
+    ++checked.session_generation;
+    assert(!player_app_build_disc_check_finish(app, &checked));
+    --checked.session_generation;
+    assert(player_app_build_disc_check_finish(app, &checked));
+    assert(app->active_view == VIEW_LIBRARY);
+    SELECT_DUMP(0);
+    assert(!player_app_build_package_preflight(app, 0, true));
+    checked = read_blocked_disc(app, NULL);
     assert(player_app_build_disc_check_finish(app, &checked));
     app->defer_program_checks = false;
 #endif
@@ -47282,8 +47365,8 @@ static void test_save_recovery_refused_notice(void) {
         g_player_state_test_save_refused_index_cap_max = SIZE_MAX;
     }
 #else
-    printf("[PLAYER_STATE_TEST] refused saves with no memory for their names NOT_RUN: built "
-           "without NK_PLAYER_STATE_TEST_SEAMS\n");
+    note_case_not_run("refused saves with no memory for their names need "
+                      "NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     free(events);
     free(app);
@@ -50377,8 +50460,7 @@ static void test_texture_pack_portable(void) {
 }
 #else
 static void test_texture_pack_portable(void) {
-    printf("[PLAYER_STATE_TEST] a pack inside a portable copy NOT_RUN: built without "
-           "NK_PLAYER_STATE_TEST_SEAMS\n");
+    note_case_not_run("a pack inside a portable copy needs NK_PLAYER_STATE_TEST_SEAMS");
 }
 #endif
 
@@ -51772,8 +51854,10 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
 };
 
 /* What the environment may bring, '*' for any text; the first row that fits counts. The player never
- * sets these. */
+ * sets these unless a player has chosen the corresponding graphics switch. */
 static const struct { const char *name, *why; } k_authentic_switches[] = {
+    {"SR_GPU_KILL_VARIANTS", "discard-free draws"}, {"SR_GPU_PREWARM", "pipeline preparation"},
+    {"SR_GPU_STARTUP_CHECK", "graphics checks"},
     /* They write down what the game does. */
     {"*LOG", "a log"}, {"SR_TEX_DUMP_*", "limits of the texture dump, which is off"},
     {"SR_*DUMP*", "files of what the game drew or played"},
@@ -52090,11 +52174,22 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
 
     /* The settings: the library's Authentic and the game's own, with online play and local play, then
        the game's own once more in Performance mode. */
+    const char *names[] = {"SR_GPU_KILL_VARIANTS", "SR_GPU_PREWARM", "SR_GPU_STARTUP_CHECK"};
+    const char *values[] = {"1", "1", "fail"};
+    bool gpu_inherited[3];
+    char *saved[3];
+    for (int i = 0; i < 3; i++) {
+        saved[i] = capture_environment_value(names[i], &gpu_inherited[i]);
+        set_environment_value(names[i], values[i]);
+    }
+    char *inherited_run = authentic_start(&w);
+    for (int i = 0; i < 3; i++) authentic_expect(inherited_run, names[i], values[i]);
+    authentic_stop(&w);
+    free(inherited_run);
+    for (int i = 0; i < 3; i++) restore_environment_value(names[i], NULL, false);
     char *fresh = authentic_start(&w);
     authentic_expect(fresh, "SR_GAME_LANGUAGE", "1");
-    authentic_expect(fresh, "SR_GPU_KILL_VARIANTS", "0");
-    authentic_expect(fresh, "SR_GPU_PREWARM", "0");
-    authentic_expect(fresh, "SR_GPU_STARTUP_CHECK", "0");
+    for (int i = 0; i < 3; i++) authentic_expect(fresh, names[i], NULL);
     authentic_stop(&w);
     /* #2578, launcher policy only. The renderer cases are in ge_gpu_selftest.inc.
        Save each switch alone and undo it against an inherited request to turn it on. */
@@ -52113,12 +52208,16 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
             assert(player_app_load_settings(w.app, w.settings) == NK_OK);
             char *env = authentic_start(&w);
             for (size_t j = 0; j < sizeof(gpu) / sizeof(gpu[0]); j++)
-                authentic_expect(env, gpu[j].name, on && i == j ? "1" : "0");
+                authentic_expect(env, gpu[j].name, j > i ? NULL : on && i == j ? "1" : "0");
             authentic_stop(&w);
             free(env);
         }
         restore_environment_value(gpu[i].name, old, present);
         free(old);
+    }
+    for (int i = 0; i < 3; i++) {
+        restore_environment_value(names[i], saved[i], gpu_inherited[i]);
+        free(saved[i]);
     }
     for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
@@ -52400,10 +52499,10 @@ static void test_package_cache_android_sdl3_library(void) {
  * the check runs only where names are case-sensitive. */
 static void test_package_case_sibling_is_outside(void) {
 #if defined(_WIN32) || defined(_WIN64)
-    printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: NTFS names fold case\n");
+    note_case_not_run("package case-sibling containment: NTFS names fold case");
 #else
     if (nk_platform_paths_fold_case()) {
-        printf("[PLAYER_STATE_TEST] SKIP package case-sibling containment: host names fold case\n");
+        note_case_not_run("package case-sibling containment: host names fold case");
         return;
     }
     char sep = nk_platform_path_separator();
@@ -58089,8 +58188,7 @@ static void test_memstick_stock_entry(const char *self) {
     memstick_stop_card_outlived(app, root, true);
     memstick_stop_card_outlived(app, root, false);
 #else
-    puts("[PLAYER_STATE_TEST] a stop its program outlives: NOT_RUN (the case is written for the "
-         "POSIX desktop: kill() says whether the program lives, and the program holds the stick)");
+    note_case_not_run("a stop its program outlives needs the POSIX desktop");
 #endif
 #endif
 
@@ -59994,8 +60092,7 @@ static void test_memstick_stock_restart(const char *self) {
         memstick_restart_end(&session, &paths);
     }
 #else
-    printf("SKIP a folder readable again at the second look: this build has no "
-           "NK_SAVES_TEST_SEAMS\n");
+    note_case_not_run("a folder readable again at the second look: this build has no NK_SAVES_TEST_SEAMS");
 #endif
 
     /* No loop: a second change within the same start, after its restart, is refused by name,
@@ -60051,7 +60148,7 @@ static void test_memstick_stock_restart(const char *self) {
                nk_platform_path_missing(deep_paths.migration));
         nk_platform_file_lock_release(&lock);
     } else {
-        puts("SKIP deep journal path exceeds the host directory limit");
+        note_case_not_run("deep journal path exceeds the host directory limit");
     }
 
     /* 4. A damaged journal stays a named refusal: no restart, nothing set aside. */
@@ -61071,7 +61168,7 @@ static void test_memstick_refusal_cards(const char *self) {
                                          NK_UI_STR(ERROR_SAVES_NOT_WRITABLE_TITLE), message);
                 assert(nk_platform_path_missing(probe));
             } else {
-                puts("[PLAYER_STATE_TEST] SKIP a read-only shared stick: running as root");
+                note_case_not_run("a read-only shared stick: running as root");
             }
 #endif
         }
@@ -61449,8 +61546,8 @@ static void test_memstick_refusal_cards(const char *self) {
 #if defined(__ANDROID__)
     note_case_not_run("a too-long saves folder: Android does not read XDG_DATA_HOME");
 #elif !defined(__linux__)
-    puts("[PLAYER_STATE_TEST] a too-long saves folder is refused before any record SKIP "
-         "(the case sets the saves folder through XDG_DATA_HOME)");
+    note_case_not_run("a too-long saves folder is refused before any record (the case sets the saves "
+                      "folder through XDG_DATA_HOME)");
 #else
     {
         char was[NK_MAX_PATH], base[NK_MAX_PATH];
@@ -61515,6 +61612,10 @@ static void test_memstick_refusal_cards(const char *self) {
     puts("[PLAYER_STATE_TEST] SHARED STICK REFUSAL CARDS PASSED");
 }
 
+static int expected_child_status(const char *detail) {
+    return detail && (strstr(detail, CASE_NOT_RUN_MARK) || strstr(detail, CASE_LEFT_OUT_MARK)) ? 77 : 0;
+}
+
 static void run_memstick_child(const char *self, const char *flag, const char *pass) {
     const char sep = nk_platform_path_separator();
     char cache_dir[NK_MAX_PATH], log[NK_MAX_PATH + 64];
@@ -61525,24 +61626,22 @@ static void run_memstick_child(const char *self, const char *flag, const char *p
     NkProcessHandle child;
 #if defined(__ANDROID__)
     assert(nk_platform_spawn_tool(self, args, NULL, NULL, log, &child));
-    const int expected = 77;
 #else
-    const int expected = 0;
     assert(nk_platform_spawn_process(self, args, NULL, NULL, log, &child));
 #endif
     int code = nk_platform_wait_process(&child, 300000);
     nk_platform_close_process(&child);
     char *detail = read_text_file(log);
+    const int expected = expected_child_status(detail);
     if (code != expected || !detail || !strstr(detail, pass)) {
         fprintf(stderr, "%s exit %d\n%s", flag, code, detail ? detail : "");
     }
     assert(code == expected && detail && strstr(detail, pass));
     note_child_cases(detail, CASE_LEFT_OUT_MARK, &s_cases_left_out);
 #if defined(__ANDROID__)
-    int before = s_cases_not_run;
-    note_child_cases(detail, CASE_NOT_RUN_MARK, &s_cases_not_run);
-    assert(s_cases_not_run > before);
+    assert(strstr(detail, CASE_NOT_RUN_MARK));
 #endif
+    note_child_cases(detail, CASE_NOT_RUN_MARK, &s_cases_not_run);
     free(detail);
     (void)remove(log);
 }
@@ -61560,11 +61659,13 @@ static void run_memstick_stock_entry(const char *self) {
     int code = nk_platform_wait_process(&child, 300000);
     nk_platform_close_process(&child);
     char *detail = read_text_file(log);
-    if (code != 0 || !detail || !strstr(detail, "STOCK SHARED STICK ENTRY PASSED")) {
+    const int expected = expected_child_status(detail);
+    if (code != expected || !detail || !strstr(detail, "STOCK SHARED STICK ENTRY PASSED")) {
         fprintf(stderr, "memstick stock entry exit %d\n%s", code, detail ? detail : "");
     }
-    assert(code == 0 && detail && strstr(detail, "STOCK SHARED STICK ENTRY PASSED"));
+    assert(code == expected && detail && strstr(detail, "STOCK SHARED STICK ENTRY PASSED"));
     note_child_cases(detail, CASE_LEFT_OUT_MARK, &s_cases_left_out);
+    note_child_cases(detail, CASE_NOT_RUN_MARK, &s_cases_not_run);
     free(detail);
     (void)remove(log);
     printf("[PLAYER_STATE_TEST] the shared stick in a package launch: switch, lock, first move "
@@ -63350,6 +63451,32 @@ static int run_player_state_test(int argc, char **argv) {
         test_a_pick_outlasts_the_end_of_a_builds_check();
         return s_cases_not_run > 0 ? 77 : focused_run_status();
     }
+#if !defined(__ANDROID__)
+    if (argc == 2 && strcmp(argv[1], "--gpu-settings") == 0) {
+        native_test_create_root("gpu-settings");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_absolute_path(argv[0], self, sizeof(self)));
+        test_authentic_run_takes_only_what_is_listed(self);
+        return focused_run_status();
+    }
+#endif
+    if (argc == 2 && strcmp(argv[1], "--save-limits") == 0) {
+        native_test_create_root("save-limits");
+        native_test_isolate_user_data_roots();
+        test_saves_beside_a_big_install();
+        test_saves_beside_an_install_from_the_disc();
+        test_saves_only_a_big_install();
+        test_saves_without_a_backup_keep_a_big_install();
+        test_saves_room_text_by_host();
+        return focused_run_status();
+    }
+    if (argc == 2 && strcmp(argv[1], "--exdata") == 0) {
+        native_test_create_root("exdata");
+        native_test_isolate_user_data_roots();
+        test_add_exdata();
+        return focused_run_status();
+    }
     if (argc == 2 && strcmp(argv[1], "--build-cancel") == 0) {
         native_test_create_root("bc");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
@@ -63739,6 +63866,8 @@ static int run_player_state_test(int argc, char **argv) {
 #endif
 #if defined(_WIN32) || defined(_WIN64)
     test_windows_path_limits();
+#elif defined(__ANDROID__)
+    note_case_not_run("test_windows_path_limits needs Windows");
 #endif
     test_remove_from_library_deletes_what_nakagawa_built();
     test_removal_takes_every_enhanced_build();
@@ -63778,6 +63907,8 @@ static int run_player_state_test(int argc, char **argv) {
     test_add_to_steam_artwork_per_title();
 #if defined(_WIN32) || defined(_WIN64)
     test_library_disc_readers_refuse_device_paths();
+#elif defined(__ANDROID__)
+    note_case_not_run("test_library_disc_readers_refuse_device_paths needs Windows");
 #endif
     test_saves_backup_refuses_what_it_cannot_hold();
 #if defined(NK_SAVES_TEST_SEAMS)
@@ -63788,6 +63919,10 @@ static int run_player_state_test(int argc, char **argv) {
     test_replace_waits_for_a_held_file();
     test_backup_waits_for_a_held_archive();
     test_saves_removal_waits_for_an_open_save();
+#elif defined(__ANDROID__)
+    note_case_not_run("test_replace_waits_for_a_held_file needs Windows");
+    note_case_not_run("test_backup_waits_for_a_held_archive needs Windows");
+    note_case_not_run("test_saves_removal_waits_for_an_open_save needs Windows");
 #endif
     test_saves_removal_keeps_saves_left_aside();
     test_saves_removal_that_stops_puts_the_saves_back();
@@ -63864,6 +63999,8 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_restore_claims_only_what_it_restored();
 #if defined(_WIN32) || defined(_WIN64)
     test_backup_open_save_names_in_use();
+#elif defined(__ANDROID__)
+    note_case_not_run("test_backup_open_save_names_in_use needs Windows");
 #endif
     test_stick_totals_count_a_linked_file_once();
     test_saves_refuse_while_the_stick_is_moving();
@@ -63992,7 +64129,7 @@ static int run_player_state_test(int argc, char **argv) {
     note_case_not_run("desktop keep-awake request: no desktop on Android");
 #endif
 #else
-    puts("[PLAYER_STATE_TEST] NOT_RUN: the keep-awake count needs NK_PLAYER_STATE_TEST_SEAMS");
+    note_case_not_run("the keep-awake count needs NK_PLAYER_STATE_TEST_SEAMS");
 #endif
     test_android_export_outcome();
     test_display_path_hides_profile_folder();
@@ -65792,8 +65929,19 @@ static int run_player_state_test(int argc, char **argv) {
                     write_guest_module_disc(module_iso_path, "ULUS99996", "libfont.prx",
                                             library, library_len);
                     remove(module_copy);
+                    /* This module-only disc has no EBOOT. A successful module check
+                       must wait for the program before publishing anything. */
+                    char program_copy[NK_MAX_PATH + 32];
+                    stick_test_path(program_copy, sizeof program_copy, module_dir, "EBOOT.elf");
+                    player_app_build_compatibility_preflight(wiz, true, true, &executable_report);
+                    check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+                    assert(check && check->status != PREFLIGHT_OK);
+                    assert(nk_platform_path_missing(module_copy));
+                    write_synthetic_mips_elf(program_copy);
                     player_app_build_compatibility_preflight(wiz, true, true,
                                                              &executable_report);
+                    check = find_preflight_check(&wiz->wizard.preflight, "EXECUTABLE");
+                    assert(check && check->status == PREFLIGHT_OK);
                     module_check = find_preflight_check(&wiz->wizard.preflight, "GUEST_MODULES");
                     assert(module_check && module_check->status == PREFLIGHT_OK);
                     assert(strstr(module_check->message,
@@ -65806,6 +65954,7 @@ static int run_player_state_test(int argc, char **argv) {
                     assert(fclose(produced) == 0);
                     assert(memcmp(read_back, prx_bytes, sizeof(prx_bytes)) == 0);
                     assert(remove(module_copy) == 0);
+                    assert(remove(program_copy) == 0);
                 }
 
                 /* No PARAM.SFO: the image is not read as a game disc. */
@@ -73740,8 +73889,7 @@ static int run_player_state_test(int argc, char **argv) {
                     (void)nk_remove_utf8(big_path);
                 } else {
                     past_2_gib_skipped = true;
-                    printf("[PLAYER_STATE_TEST] SKIP session events past 2 GiB: this folder "
-                           "holds no sparse file\n");
+                    note_case_not_run("session events past 2 GiB need a sparse file");
                 }
             }
             no_early_notice = !rep->stalled_game_notice_visible;
@@ -75745,10 +75893,10 @@ static int run_player_state_test(int argc, char **argv) {
 int main(int argc, char **argv) {
     (void)signal(SIGABRT, name_kept_folders_on_abort);
     int result = run_player_state_test(argc, argv);
-#if defined(__ANDROID__)
-    /* A focused mode may also have run only its part before a title starts. */
-    if (!result && s_cases_not_run) result = 77;
-#endif
+    if (!result && (s_cases_not_run || s_cases_left_out)) result = 77;
+    if (result == 77 && argc > 1)
+        printf("SKIP test_player_state %s: %d case(s) did not run\n", argv[1],
+               s_cases_not_run + s_cases_left_out);
     s_run_passed = result == 0 || result == 77;
     return result;
 }

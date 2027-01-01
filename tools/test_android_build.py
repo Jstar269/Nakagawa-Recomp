@@ -736,7 +736,7 @@ _SAVE_TREE_PROBE = r"""
                 visitor.visit(new SaveTree.Entry("opaque:123/456", "file.bin", false, size, 0));
             }
         }
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             // The copy's folder goes before the file is made, so it cannot be created.
             if (mode.equals("storage")) for (File work : inbox.listFiles()) SaveTree.remove(work);
             if (id.equals("a")) return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(new byte[]{1, 2}), 2);
@@ -818,6 +818,18 @@ _SAVE_TREE_PROBE = r"""
         SaveTree hd = new SaveTree(2, 1, 1);
         hd.prepare(new Provider("hd", hd), inbox);
         assert new File(hd.poll(), "nested/file.bin").length() == 3;
+        assert hd.remainingBytes == (1L << 32) - 3;
+        for (long length : new long[]{0xffffffffL, 0x100000000L}) {
+            hd.remainingBytes = 1L << 32;
+            try {
+                hd.copyFile(new Provider("hd", hd), new SaveTree.Entry("b", "empty", false, length, 0),
+                            new File(hd.poll(), "boundary-" + length));
+                throw new AssertionError("empty stream with declared length");
+            } catch (SaveTree.Refused e) {
+                assert e.check.equals(length == 0xffffffffL ? "changed" : "too-large");
+            }
+        }
+        assert hd.remainingEntries == 65536 - 3;
         SaveTree.remove(hd.cancel());
         for (String mode : new String[]{"root", "missing", "listing", "duplicate", "invalid", "cycle",
                                        "short", "long", "denied", "close", "depth", "count", "bytes",
@@ -1012,7 +1024,7 @@ _SAVE_COPY_PROBE = r"""
                 }
             };
         }
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             if (mode.equals("removed")) throw new java.io.FileNotFoundException("card out");
             return new SaveTree.OpenFile(new java.io.ByteArrayInputStream(bytes.get(id)), -1);
         }
@@ -5413,6 +5425,47 @@ class FakeEmulator:
 
 class AndroidDeviceTestRunnerTests(unittest.TestCase):
     """tools/android_test_runner.py, the CTest emulator that runs the native tests on a device."""
+
+    def test_device_omissions_reach_ctest(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        for name in ("package_builder_test", "data_migrate_test"):
+            with self.subTest(name=name):
+                self.assertRegex(cmake, rf"set_tests_properties\({name} PROPERTIES [^)]*SKIP_RETURN_CODE 77")
+        builder = (ROOT / "tests/native/test_package_builder.c").read_text(encoding="utf-8")
+        cc = shutil.which("gcc") or shutil.which("clang")
+        if not cc:
+            self.skipTest("needs a C compiler")
+        # Run the Android branches of main with the platform-specific tests left out.
+        helper = builder[builder.index("static int s_not_run_checks;"):builder.index("static char *copy_env_value")]
+        calls = builder[builder.index("    test_progress_line_parsing();"):]
+        calls = re.sub(r"^    (?:test_\w+|native_test_assert_real_config_untouched)\(\);$", "", calls, flags=re.M)
+        exe = self.tmp / "omissions.exe"
+        subprocess.run([cc, "-D__ANDROID__", "-U_WIN32", "-U_WIN64", "-xc", "-", "-o", exe],
+                       input="#include <stdio.h>\n" + helper + "int main(void) {\n" + calls,
+                       check=True, text=True)
+        result = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 77, result.stdout)
+        self.assertIn("18 checks NOT_RUN", result.stdout)
+        self.assertEqual(len(set(result.stdout.splitlines())), 19)
+        self.assertNotIn("ALL PACKAGE BUILDER TESTS PASSED", result.stdout)
+
+        # Both Windows-only build checks are also absent under adb.
+        player = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
+        helper = player.split("static int s_cases_not_run = 0;", 1)[1].split("\n}", 1)[0]
+        calls = "\n".join(player.split("static void " + name + "(", 1)[1].split("\n}", 1)[0]
+                          .rsplit("#else", 1)[1].split("#endif", 1)[0] for name in (
+                              "test_release_install_build_starts_no_outside_python",
+                              "test_semicolon_data_folder_downloaded_tools_refused"))
+        summary = player[player.index("    if (s_cases_not_run > 0) {"):].split("\n}", 1)[0]
+        probe = ('#include <stdio.h>\n#define CASE_NOT_RUN_MARK "NOT_RUN: "\n'
+                 'static int s_cases_not_run, s_cases_left_out;\n' + helper + '\n}\n'
+                 'int main(void) { const char *self_executable = "player";\n' + calls + summary + '\n}\n')
+        subprocess.run([cc, "-xc", "-", "-o", exe], input=probe, check=True, text=True)
+        result = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 77, result.stdout)
+        self.assertIn("2 case(s) did not run", result.stdout)
+        self.assertIn("release-install Python", result.stdout)
+        self.assertIn("semicolon data folder", result.stdout)
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())

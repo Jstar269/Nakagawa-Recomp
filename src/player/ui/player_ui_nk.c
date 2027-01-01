@@ -4920,12 +4920,15 @@ static void player_ui_cheats_status(PlayerUiNk *player, PlayerUiNoteKind kind, c
    again once the panel closes, since the panel may have changed it. */
 static void player_ui_open_cheats(PlayerUiNk *player, const PlayerApp *app, int index) {
     char root[NK_MAX_PATH];
+    const GameRecord *game = &app->games[index];
+    const char *package = player_app_package_root(app, game);
     nk_cheat_panel_close(&player->cheats);
     player->cheats_first = 0u;
     player->cheats_label_stale = true;
     player_ui_cheats_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
-        !nk_cheat_panel_open(&player->cheats, root, app->games[index].disc_id)) {
+        !nk_cheat_panel_open_for_arena(&player->cheats, root, game->disc_id,
+                                       player_game_arena_size(game, package ? package : root))) {
         player_ui_cheats_status(player, PLAYER_UI_NOTE_WARNING, NK_UI_STR(ADAPTER_CHEATS_NO_FOLDER));
     }
     player->cheats_focus = PLAYER_UI_ID_CHEATS_SWITCH;
@@ -5062,11 +5065,13 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         strcmp(player->cheats_label_disc, game->disc_id) != 0) {
         NkCheatPanel list;
         char root[NK_MAX_PATH];
+        const char *package = player_app_package_root(app, game);
         uint32_t refused = 0u;
         memset(&list, 0, sizeof(list));
         player->cheats_label_on = 0u;
         if (nk_platform_get_app_data_dir(root, sizeof(root)) &&
-            nk_cheat_panel_open(&list, root, game->disc_id)) {
+            nk_cheat_panel_open_for_arena(&list, root, game->disc_id,
+                                         player_game_arena_size(game, package ? package : root))) {
             nk_cheat_panel_counts(&list, &player->cheats_label_on, &refused);
         }
         nk_cheat_panel_close(&list);

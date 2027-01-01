@@ -155,7 +155,7 @@ public class LauncherActivity extends SDLActivity {
         interface Source {
             Entry root() throws IOException;
             void children(String id, Visitor visitor) throws IOException;
-            OpenFile open(String id) throws IOException;
+            OpenFile open(String id, boolean hd) throws IOException;
         }
 
         static final class OpenFile extends FilterInputStream {
@@ -199,6 +199,7 @@ public class LauncherActivity extends SDLActivity {
 
         private final int maxDepth;
         private int remainingEntries;
+        private boolean hd;
         private long remainingBytes;
         private final byte[] buffer = new byte[65536];
         private final Set<String> seen = new HashSet<>();
@@ -255,7 +256,7 @@ public class LauncherActivity extends SDLActivity {
                     throw new Refused("folder-name", "Select one save folder");
                 }
                 // EXDATA folders use the disc ID. The player checks the selected game before copying.
-                boolean hd = root.name.matches("NPJB4000[123]|ULJM05170|ULJM05277|ULJM05353");
+                hd = root.name.matches("NPJB4000[123]|ULJM05170|ULJM05277|ULJM05353");
                 if (hd) {
                     remainingBytes = 4L << 30;
                     remainingEntries = 65536;
@@ -328,7 +329,7 @@ public class LauncherActivity extends SDLActivity {
         }
 
         private void copyFile(Source source, Entry entry, File file) throws IOException {
-            if (entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
+            if (entry.size > 0xffffffffL || entry.size > remainingBytes) throw new Refused("too-large", "Save too large");
             MessageDigest digest;
             try {
                 digest = MessageDigest.getInstance("SHA-256");
@@ -336,19 +337,19 @@ public class LauncherActivity extends SDLActivity {
                 throw new IOException(impossible);
             }
             long count = 0;
-            try (OpenFile in = source.open(entry.id);
+            try (OpenFile in = source.open(entry.id, hd);
                  OutputStream out = create(file)) {
                 if (in == null) throw new IOException("Cannot open document");
                 if (in.length >= 0 && entry.size >= 0 && in.length != entry.size) {
                     throw new Refused("changed", "Document length changed");
                 }
                 long expected = in.length >= 0 ? in.length : entry.size;
-                if (expected > remainingBytes) throw new Refused("too-large", "Save too large");
+                if (expected > 0xffffffffL || expected > remainingBytes) throw new Refused("too-large", "Save too large");
                 reading = in;
                 check();
                 for (int n; (n = in.read(buffer)) != -1;) {
                     check();
-                    if (n > remainingBytes) throw new Refused("too-large", "Save too large");
+                    if (count + n > 0xffffffffL || n > remainingBytes) throw new Refused("too-large", "Save too large");
                     if (n <= 0 || (expected >= 0 && n > expected - count)) {
                         throw new Refused("changed", "Unexpected save size");
                     }
@@ -549,7 +550,7 @@ public class LauncherActivity extends SDLActivity {
 
         private long read(Target target, String id, MessageDigest digest) throws IOException {
             long count = 0;
-            try (InputStream in = target.open(id)) {
+            try (InputStream in = target.open(id, false)) {
                 using = in;
                 for (int n; (n = in.read(buffer)) != -1; count += n) {
                     check();
@@ -650,12 +651,21 @@ public class LauncherActivity extends SDLActivity {
         }
 
         @Override
-        public SaveTree.OpenFile open(String id) throws IOException {
+        public SaveTree.OpenFile open(String id, boolean hd) throws IOException {
             AssetFileDescriptor file = resolver.openAssetFileDescriptor(document(id), "r", signal);
             if (file == null) throw new IOException("Cannot open document");
             try {
+                if (hd) {
+                    android.system.StructStat stat = Os.fstat(file.getFileDescriptor());
+                    if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_nlink != 1 || stat.st_size > 0xffffffffL) {
+                        throw new IOException("Cannot open document");
+                    }
+                }
                 long length = file.getLength();
                 return new SaveTree.OpenFile(file.createInputStream(), length); // owns the descriptor
+            } catch (ErrnoException e) {
+                file.close();
+                throw new IOException(e);
             } catch (IOException | RuntimeException e) {
                 file.close();
                 throw e;

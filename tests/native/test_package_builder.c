@@ -1078,6 +1078,11 @@ static const char *s_self_executable;
 /* Checks this host cannot run, named in the final summary so a skip never reads as a pass. */
 static int s_not_run_checks;
 
+static void omitted(const char *name) {
+    printf("SKIP %s\n", name);
+    ++s_not_run_checks;
+}
+
 static char *copy_env_value(const char *name) {
     const char *value = getenv(name);
     if (!value) return NULL;
@@ -3313,7 +3318,7 @@ static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
         assert_packed_nothing_left(&fx);
     }
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a disk that fills in the middle: needs Linux's /dev/full");
+    omitted("a disk that fills in the middle: needs Linux's /dev/full");
 #endif
     /* The next try works. */
     packed_unpacks(&fx);
@@ -3615,7 +3620,7 @@ static void test_packed_tools_two_windows_at_once(void) {
     }
     assert_packed_whole(&fx);
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP four processes at once: needs fork");
+    omitted("four processes at once: needs fork");
 #endif
     free(fx.list);
 }
@@ -4452,7 +4457,7 @@ static void test_prereq_lookup_refused_is_not_missing(void) {
 #endif
     if (!tools_test_lookup_refused(dll)) {
         /* Root on POSIX reads past mode 0; there is nothing to refuse it. */
-        puts("[PACKAGE_BUILDER_TEST] SKIP refused lookup: this account can read a folder "
+        omitted("refused lookup: this account can read a folder "
              "denied to it");
     } else {
         uint64_t size = 0;
@@ -7321,16 +7326,15 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_cancel_keeps_a_build_that_has_not_ended();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build that has not ended: the case asks "
+    omitted("a cancelled build that has not ended: the case asks "
          "kill() whether the child lives and is reaped, which only the POSIX desktop has");
 #endif
 #if defined(NK_TB_HAS_KILL_WRAP)
     test_cancel_keeps_a_build_whose_stop_was_refused();
     test_cancel_ends_a_build_whose_request_was_refused();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP a cancelled build whose stop was refused, and one whose "
-         "request to end was refused: the cases "
-         "wrap kill at link time (-Wl,--wrap=kill), which this build or host does not do");
+    omitted("test_cancel_keeps_a_build_whose_stop_was_refused needs --wrap=kill");
+    omitted("test_cancel_ends_a_build_whose_request_was_refused needs --wrap=kill");
 #endif
     test_failed_build_reason();
     test_reused_session_forgets_the_last_failure();
@@ -7347,6 +7351,8 @@ int main(int argc, char *argv[]) {
     test_build_tools_folder_failure_names_its_cause();
 #if defined(_WIN32) || defined(_WIN64)
     test_bootstrap_start_refuses_a_running_worker();
+#else
+    omitted("test_bootstrap_start_refuses_a_running_worker needs Windows");
 #endif
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
@@ -7362,7 +7368,7 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP versioned CPython names: the python3.15/python3.14 "
+    omitted("versioned CPython names: the python3.15/python3.14 "
          "names and bare-PYTHON PATH lookup are the Linux/POSIX search; Windows searches "
          "python3.exe/python.exe and Android only the app's libnk_python.so");
 #endif
@@ -7373,6 +7379,8 @@ int main(int argc, char *argv[]) {
     test_build_path_leads_with_ucrt64();
 #if defined(_WIN32) || defined(_WIN64)
     test_build_path_keeps_non_english_folders();
+#else
+    omitted("test_build_path_keeps_non_english_folders needs Windows");
 #endif
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
@@ -7386,8 +7394,8 @@ int main(int argc, char *argv[]) {
     test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP release-install Python search (#3749): Android runs only "
-         "the app's own libnk_python.so, which the Python probe cases above cover");
+    omitted("test_replacing_a_tree_never_leaves_none needs desktop release tools");
+    omitted("test_release_install_runs_only_its_own_python needs desktop Python");
 #endif
     test_prereq_package_record_required();
     test_prereq_lookup_refused_is_not_missing();
@@ -7407,13 +7415,22 @@ int main(int argc, char *argv[]) {
     test_winhttp_go_offline_ends_stalled_download();
     test_bootstrap_download_cancel_is_prompt();
 #else
-    puts("[PACKAGE_BUILDER_TEST] SKIP native WinHTTP/SHA-256 transport tests (non-Windows host)");
+    omitted("test_native_download_verification needs Windows");
+    omitted("test_native_transport_user_agent_limit needs Windows");
+    omitted("test_native_transport_names_its_failure needs Windows");
+    omitted("test_native_transport_call_keeps_its_error needs Windows");
+    omitted("test_native_transport_cancel needs Windows");
+    omitted("test_native_transport_cancel_ordering needs Windows");
+    omitted("test_winhttp_loopback_answers needs Windows");
+    omitted("test_winhttp_cancel_at_each_stage needs Windows");
+    omitted("test_winhttp_go_offline_ends_stalled_download needs Windows");
+    omitted("test_bootstrap_download_cancel_is_prompt needs Windows");
 #endif
 
     native_test_assert_real_config_untouched();
     if (s_not_run_checks > 0) {
-        printf("ALL PACKAGE BUILDER TESTS PASSED, %d check(s) NOT_RUN on this host (see SKIP)\n",
-               s_not_run_checks);
+        printf("SKIP package builder: %d checks NOT_RUN on this host\n", s_not_run_checks);
+        return 77;
     } else {
         printf("ALL PACKAGE BUILDER TESTS PASSED\n");
     }

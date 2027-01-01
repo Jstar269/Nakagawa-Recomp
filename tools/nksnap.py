@@ -81,6 +81,7 @@ REASONS = (
 RUNNER_REFUSALS = (
     "io-error",
     "out-of-memory",
+    "memory-profile",
 )
 
 

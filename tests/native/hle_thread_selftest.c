@@ -13359,6 +13359,20 @@ static void test_hd_disc(void) {
             expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "short Sora marker");
         }
     }
+    /* Shared with test_iso_parity. PPSSPP PSPLoaders.cpp, 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc. */
+    static const struct { unsigned bytes, offset; int hd; } marker_cases[] = {
+        {4096, 0, 1}, {4097, 0, 0}, {100, 1, 1}, {4096, 4062, 1}, {33, 0, 0},
+    };
+    s_hd_id = discs[4].id;
+    for (unsigned i = 0; i < sizeof marker_cases / sizeof marker_cases[0]; ++i) {
+        char data[4098];
+        memset(data, ' ', sizeof data);
+        memcpy(data + marker_cases[i].offset, discs[4].umd, strlen(discs[4].umd));
+        data[marker_cases[i].bytes] = 0;
+        s_hd_umd = data;
+        sr_hle_test_register_iofilemgr();
+        expect(ge_hd_double_uv == marker_cases[i].hd, "bounded HD marker search");
+    }
     s_hd_id = "NPJB40004";
     s_hd_umd = discs[3].umd;
     nk_platform_mkdir_p(HD_ROOT "/EXDATA/NPJB40004");
@@ -115865,6 +115879,22 @@ static void test_memory_profile(uint32_t mib, uint32_t image_end) {
         expect(!sched_create_thread(0x08804000u, 32, top - base + 4096), "image blocks a stack");
         expect(pp_alloc(1, top - base + 4096, 0) == 0x800200d9u, "image blocks High");
     }
+    /* PSP-NULLCODE-001: StartThread copies the argument below k0 on the new stack. */
+    uint32_t source = sched_stage_root_arguments(16, top - 0x100000u);
+    expect(source >= base && source <= top - 16, "boot arguments clear the image");
+    if (!source) return;
+    MEM_W8(source, 0x42);
+    uint32_t root = sched_create_thread(0x08804000u, 32, 0);
+    expect(root && sched_start_thread(root, 1, source) == 0, "boot with the default root stack");
+    TCB *entry = tcb_by_uid(root);
+    expect(entry && entry->stack_base >= base && MEM_R8(entry->argp) == 0x42,
+           "root stack and arguments fit above the image");
+    expect(MEM_R8(image_end - 1) == 0x55, "boot preserved the image");
+    reset_fixture();
+    s_fixture_loaded_end = image_end;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    MEM_W8(image_end - 1, 0x55);
     expect(pp_head(pp_alloc(0, 256, 0)) == base, "Low starts above the image");
     expect(pp_head(pp_alloc(1, 256, 0)) == top - 256, "High ends at the partition top");
     MEM_W8(top - 1, 0x77);

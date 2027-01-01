@@ -676,9 +676,9 @@ typedef struct {
     bool fullscreen;
     bool launcher_fullscreen;
     bool vsync;
-    bool gpu_kill_variants;
-    bool gpu_prewarm;
-    bool gpu_startup_check;
+    bool gpu_kill_variants, gpu_kill_variants_set;
+    bool gpu_prewarm, gpu_prewarm_set;
+    bool gpu_startup_check, gpu_startup_check_set;
     /* A game pauses when the player goes to another window (#5865): "pause_in_background" in
        settings.json, off by default. Not on Android, where leaving the app pauses already. */
     bool pause_in_background;
@@ -5993,6 +5993,7 @@ void player_app_close_achievements_sign_out(PlayerApp *app);
  * player_launch_achievements_block for the launch about to start. */
 const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
+uint32_t player_game_arena_size(const GameRecord *game, const char *root);
 uint32_t player_launch_guest_arena_size(const PlayerLaunchWork *work);
 /* The status line's two kinds (#5729): what the current start says (NULL: nothing any more), and
  * the line to show, which is the start's while it has one and the account's otherwise. */

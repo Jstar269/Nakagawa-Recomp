@@ -1625,11 +1625,11 @@ in the folder holding the app's native libraries (`nativeLibraryDir` in the app,
 folder under `adb shell`), because Android lets an app run programs it ships there and nothing it
 wrote itself. `posix_process_test` runs its child processes through that route. On Android the
 package builder's Python is only `libnk_python.so` in that folder, and the test folder has none.
-`package_builder_test` passes there. `player_state_test` asserts the Android toolchain card
-(it names `libnk_python.so` and gives no `PATH` or PPA advice), runs every other subtest, and skips
-only its package-rebuild steps, which need a runnable Python: it prints a `SKIP` line naming
-[#360](https://github.com/Jstar269/nakagawa-recomp/issues/360) and exits 77, which CTest reports as
-skipped.
+The package builder names the desktop cancellation, Python, release and Windows transport
+cases it leaves out. The player state test checks the Android toolchain card and names the
+cases that need desktop tools or a running title, including launch, backup and recording.
+The migration test has no second data layout to check on Android. Each program with a
+skipped case exits 77 when everything it ran passed. CTest reports that program as skipped.
 
 ## On-device toolchain
 

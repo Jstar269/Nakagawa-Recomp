@@ -216,7 +216,7 @@ class TestNativeDriverHardening(unittest.TestCase):
 #include "{DRIVER_C.as_posix()}"
 #include <wchar.h>
 
-static uint8_t g_mock_ram[0x0c000000];
+static uint8_t g_mock_ram[SR_GUEST_RAM_END];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
 SrVshModel sr_vsh_model;
 static int g_registrations, g_module_calls;
@@ -477,6 +477,10 @@ void sr_hle_loadexec_finish(void) {{}}
 int sched_reset_for_loadexec(void) {{ return g_loadexec_armed; }}
 void sched_set_guest_process_gp(uint32_t gp) {{ (void)gp; }}
 void sr_mem_reset(void) {{}}
+/* The allocator itself runs in hle_thread_selftest --memory-profile. */
+uint32_t sched_stage_root_arguments(uint32_t size, uint32_t preferred_top) {{
+    return (SR_GAME_RAM_MIB == 32 ? preferred_top : SR_USER_RAM_END) - size;
+}}
 static uint32_t mock_loaded_end;
 uint32_t sr_loaded_end(void) {{ return mock_loaded_end; }}
 void sr_loaded_end_set(uint32_t end) {{ mock_loaded_end = end; }}
@@ -733,6 +737,30 @@ int main(int argc, char **argv) {{
         load_elf(elf, sizeof(elf)); return 17;
     }}
 
+    if (strcmp(mode, "image_end") == 0) {{
+        /* ELF gABI PT_LOAD includes zero fill. #6278 and #6282 give the partition ends. */
+        uint8_t elf[100]; make_base_elf(elf, sizeof(elf));
+        wr32(elf, 24, 0x08800000u);
+        wr32(elf, 28, 52); wr16(elf, 42, 32); wr16(elf, 44, 1);
+        wr32(elf, 52, 1); wr32(elf, 56, 84); wr32(elf, 60, 0x08800000u); wr32(elf, 64, 0x08800000u);
+        wr32(elf, 68, 16); wr32(elf, 72, 8192);
+        load_elf(elf, sizeof(elf));
+        if (sr_loaded_end() != 0x08802000u) return 22;
+        CpuState state = {{0}};
+        state.r[29] = SR_USER_RAM_END - 0x100000u;
+        if (SR_GAME_RAM_MIB > 32) sr_loaded_end_set(SR_USER_RAM_END - 0x80000u);
+        if (!strcmp(argv[2], "boot")) {{
+            if (!sr_driver_seed_boot_arguments(&state)) return 23;
+            if (SR_GAME_RAM_MIB == 32 && state.r[5] != 0x09effff0u) return 24;
+        }} else {{
+            SrLoadExecRequest req = {{0}};
+            req.args = (uint8_t *)"test";
+            req.arglen = 5;
+            if (!sr_driver_seed_loadexec_arguments(&state, &req, 1, 2)) return 25;
+            if (SR_GAME_RAM_MIB == 32 && state.r[5] != 0x0bff0000u) return 26;
+        }}
+        return state.r[5] < sr_loaded_end() || state.r[4] != 5 || memcmp(SR_HOST(state.r[5]), "test", 5);
+    }}
     if (strcmp(mode, "elf_valid") == 0) {{
         /* p_paddr == p_vaddr: no module info, so the PSP starts at e_entry. */
         uint8_t elf[88]; make_base_elf(elf, sizeof(elf));
@@ -1254,6 +1282,15 @@ int main(int argc, char **argv) {{
                 self.assertEqual(compiled.returncode, 0, compiled.stderr)
 
             build_harness(exe, [])
+            for mib in (32, 64, 76):
+                image = exe if mib == 32 else tmpdir / f"driver{mib}.exe"
+                if mib != 32:
+                    build_harness(image, [f"-DSR_GAME_RAM_MIB={mib}"])
+                for route in ("boot", "loadexec"):
+                    with self.subTest(mib=mib, route=route):
+                        run = subprocess.run([image, "image_end", route], capture_output=True,
+                                             text=True, env=dict(os.environ, SR_BOOT_PATH="test"))
+                        self.assertEqual(run.returncode, 0, run.stderr)
             lite = tmpdir / "lite.exe"
             build_harness(lite, ["-DSR_LITE_COMPACT_MEMORY"])
             self.check_vsh_launch(exe, lite, tmpdir)
