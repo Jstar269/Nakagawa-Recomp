@@ -15937,7 +15937,7 @@ static int hle_run(void)
      0x801; 0x1000 bytes from its start: answer, bytes written, place after, 1 when it is the disc's sector 16; then sceIoOpen
      of the same with decimal numbers, with size 0x10 and its SEEK_END, in capitals, without a size and far past the disc's end.
    - register (11): sceUmdUnRegisterUMDCallBack of a number that is no callback, sceUmdRegisterUMDCallBack(0) and a wait for
-     state 0: all three must fail; the callback (a handle); its registration, and the time of that; the callbacks within
+     state 0: all three must fail; the callback (a handle); its registration, and the time of that (once only: a remark, no range); the callbacks within
      half a second: how many, and the first one's count, event and argument (0x4E4B0001); the state.
    - activate-ready (15): three sceUmdActivate of a drive that is ready, five words each: answer, time, callbacks within half
      a second, the first one's event and time.
@@ -16186,7 +16186,7 @@ static void ds_list(const char *folder, DsEntry *want, uint32_t count, uint32_t 
         if (fd < 0) {
             break;
         }
-        while (rc > 0 && place < DS_LIST_MAX) {
+        for (; rc > 0 && place < DS_LIST_MAX;) {
             memset(d, pass ? 0x33 : 0xCC, sizeof(d));
             d[DS_PRIVATE] = 0u;
             ds_go();
@@ -16221,14 +16221,23 @@ static uint32_t ds_word(const uint8_t *p)
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
+/* A read of the disc, with no line of the buffer in the data cache before or after it (probe_kernel_semantics.c, case io-umd-eof). */
+static int ds_read_uncached(int fd, void *out, uint32_t count)
+{
+    sceKernelDcacheWritebackInvalidateAll();
+    ds_go();
+    const int rc = sceIoRead(fd, out, count);
+    sceKernelDcacheWritebackInvalidateAll();
+    return rc;
+}
+
 static int ds_sector(int fd, uint32_t sector)
 {
     ds_go();
     if (sceIoLseek32(fd, (int)sector, PSP_SEEK_SET) != (int)sector) {
         return 0;
     }
-    ds_go();
-    return sceIoRead(fd, s_ds_buffer[0], 1) == 1;
+    return ds_read_uncached(fd, s_ds_buffer[0], 1u) == 1;
 }
 
 /* The five words of a directory record; its date and flags stay in `keep`. */
@@ -16540,8 +16549,7 @@ static void ds_read(int fd, int from, int refused, uint32_t bytes, uint32_t *w)
             ds_go();
             (void)sceIoLseek32(fd, refused, PSP_SEEK_SET);
         }
-        ds_go();
-        const int rc = sceIoRead(fd, s_ds_buffer[pass], bytes);
+        const int rc = ds_read_uncached(fd, s_ds_buffer[pass], bytes);
         if (pass == 0u) w[0] = (uint32_t)rc;
         ds_go();
         w[2] = (uint32_t)sceIoLseek32(fd, 0, PSP_SEEK_CUR);

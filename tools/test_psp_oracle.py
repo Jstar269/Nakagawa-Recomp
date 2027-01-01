@@ -9146,7 +9146,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # it changes no console state.
         self.assertEqual({name for name in names if forbidden.fullmatch(name)},
                          {"sceGeEdramSetAddrTranslation", "sceKernelSetAlarm",
-                          "sceKernelSetVTimerHandler", "sceIoRemove", "sceImposeSetLanguageMode"})
+                          "sceKernelSetVTimerHandler", "sceIoRemove", "sceImposeSetLanguageMode",
+                          # hle-disc-stat: the program's own callback, which ends with it.
+                          "sceUmdRegisterUMDCallBack", "sceUmdUnRegisterUMDCallBack"})
         # The language call is hle-impose-language's (233) alone: a case of its own, which runs only with
         # the console owner's yes and puts the first values back (HleArgProbeTests).
         self.assertNotIn("sceImposeSetLanguageMode", self.probe.replace(
@@ -9271,6 +9273,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         ion_start = probe.index("#define HLE_ION_DIR ")
         ion_lines = (probe.count("\n", 0, ion_start),
                      probe.count("\n", 0, probe.index("#endif", ion_start)))
+        # hle-disc-stat's rows make several calls each too; HleDiscStatProbeTests checks which step is before which row.
+        ds_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n")
+        ds_lines = (probe.count("\n", 0, ds_start),
+                    probe.count("\n", 0, probe.index("static int hle_run(void)", ds_start)))
         # hle-async-pools' alarm handler calls the pools from interrupt context, where nothing can be
         # written; the step is written right before the alarm is set.
         alarm_start = probe.index("static SceUInt hle_ap_alarm(")
@@ -9288,6 +9294,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # a whole-line prototype, not a call
             if ion_lines[0] <= index <= ion_lines[1]:
                 continue  # inside a row that has written its step (above)
+            if ds_lines[0] <= index <= ds_lines[1]:
+                continue  # the same, for hle-disc-stat
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
             if alarm_lines[0] <= index <= alarm_lines[1]:
@@ -9418,7 +9426,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           "PP_MOVIE_PATH",
                           # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
                           # the name the last rename left it.
-                          "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
+                          "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B",
+                          # hle-disc-stat: the file it made in its own ms0:/NKDSTAT.
+                          "DS_OWN"])
         # In the other probe file: io-times' own file on ms0:.
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertEqual(re.findall(r"\bsceIoRemove\s*\(([^)]*)\)", issues), ["IO_FILE"])
@@ -23275,6 +23285,7 @@ static int sceKernelStartThread(SceUID id, SceSize n, void *a) { if (!setjmp(s_w
 static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { return s_gone ? (int)0x800201a8 : 0; }
 static int sceKernelDeleteThread(SceUID id) { return 0; }
 static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked") ? 2 : 1; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
 static int s_sdk;
 int nkSdkVersion(void) { return s_sdk; }
 int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
@@ -23586,6 +23597,17 @@ int main(int argc, char **argv) {
         self.assertEqual(stuck["off-5"], ["SKIP"])
         self.assertEqual(stuck["drive-end"][5], "32")
         self.assertEqual(runs["stuck"][-1], self.CLEAN_END.replace("ok 1", "ok 0"))
+
+    def test_a_step_is_written_before_each_row(self) -> None:
+        lines = self._runs("good")["good"]
+        marks = [line.split()[1] if line.startswith("row ") else "" for line in lines if line.startswith(("row ", "step "))]
+        # These come from calls whose step is further up: the same open file, one listing, one look at the disc's records.
+        self.assertEqual(
+            {name for before, name in zip(marks, marks[1:], strict=False) if before and name},
+            {"stat-no-sdk", "dread-umd-data", "dread-sysdir", "dread-game", "dread-dot", "dread-dotdot", "dread-font",
+             "dread-own", "lists", "raw-umd-data", "raw-sysdir", "raw-game", "raw-root", "raw-game-dot", "dates",
+             "seek-sfo-1", "seek32-sfo", "seek-umd-data-1", "seek32-umd-data",
+             "off-times", "on-times-look", "on-times-cb", "on-times-timer"})
 
     def test_a_late_worker_keeps_the_program_loaded(self) -> None:
         for step in ("drive", "list-root", "path-form-8", "chdir-3", "lbn", "off-0", "on-8"):
