@@ -11238,11 +11238,29 @@ static void run_ge_signal(int emulated) {
  *
  * Nothing waits without a limit: main polls, and a call that can block runs in a helper that main waits 200 ms
  * for. If the helper or the GE is not done by then, no further cell starts, the GE may still read this module's
- * lists, and module_stop refuses. The 0x03 cells come last, as only they need sceGeContinue. */
+ * lists, and module_stop refuses.
+ *
+ * A list with a SIGNAL 0x03 goes on to its first FINISH and END, pauses there without a finish callback, and after
+ * sceGeContinue goes on behind that END (PSP-GE-SIGNAL-002). So every list has a second FINISH and END at word 10,
+ * inside its own 16 words and before its stall address; only the 0x03 cells should reach them, and their finish
+ * callback then gets the id 0x2002. Those cells come last, as only they need sceGeContinue.
+ *
+ * Every cell runs three times with its whole log, and then 100 times without one: an order counts as an answer only
+ * if it is the same in all of them. The program declares SDK 6.06, as a game of that time does. */
 #define GLH_CASE "ge-list-in-handler"
 #define GLH_TEST_ID "PSP-GE-SIGNAL-003"
 #define GLH_PASSES 3u
 #define GLH_LIST_WORDS 16u
+#define GLH_TAIL 10u                     /* word of every list's second FINISH; its END follows */
+#define GLH_SDK 0x06060010
+#define GLH_UNSET 0xC0DE0336u            /* in every result word before its call; negative as an id */
+#define GLH_BAD_LIST 0x0BADF00D          /* no list has this id: sceGeListSync must fail */
+#define GLH_REPEATS 100u
+#define GLH_ORDERS 4u                    /* different orders kept for a cell */
+#define GLH_ORDER_WORDS (GLH_EVENTS / 4u)
+#define GLH_TIMES 3u
+#define GLH_MISSING 0x7FFFFFFF           /* the repeat lacks one of the interval's two events */
+#define GLH_REP_WORDS (6u + GLH_ORDERS * (1u + GLH_ORDER_WORDS) + 3u * GLH_TIMES)
 #define GLH_EVENTS 24u                   /* kept; the count goes on */
 #define GLH_EVENT_WORDS 4u
 #define GLH_EVENTS_PER_RECORD 12u
@@ -11261,6 +11279,19 @@ static void run_ge_signal(int emulated) {
 #define GLH_LIST_PAUSED 4                /* sceGeListSync(qid, 1) after a SIGNAL 0x03 (PSP-GE-SIGNAL-002) */
 #define GLH_HELPER_PRIORITY 0x18         /* above main, so a wake-up shows at once */
 #define GLH_HELPER_STACK 0x1000
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
 
 /* Who starts the list. */
 enum { GLH_THREAD, GLH_VBLANK, GLH_ALARM, GLH_MASKED };
@@ -11290,6 +11321,7 @@ typedef struct {
 } GlhCell;
 
 #define GLH_CELLS 47u
+#define GLH_PAUSING 41u       /* the first 0x03 cell */
 static const GlhCell s_glh_cells[GLH_CELLS] = {
     /* the controls: the thread itself starts the list */
     {"t-b02", GLH_THREAD, 2u, 1u, 0u, 0, 0},
@@ -11336,7 +11368,7 @@ static const GlhCell s_glh_cells[GLH_CELLS] = {
     {"v-wait-draw", GLH_VBLANK, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_DRAW, 0, 0},
     {"t-wait-list-nest", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_LIST | GLH_F_NEST, 0, 0},
     {"t-wait-draw-nest", GLH_THREAD, 0u, 0u, GLH_F_STALLED | GLH_F_WAIT_DRAW | GLH_F_NEST, 0, 0},
-    /* 0x03 pauses the list until sceGeContinue */
+    /* 0x03 pauses the list at its first FINISH and END until sceGeContinue; it ends at the second pair */
     {"t-b03", GLH_THREAD, 3u, 1u, 0u, 0, 0},
     {"v-b03", GLH_VBLANK, 3u, 1u, 0u, 0, 0},
     {"a-b03", GLH_ALARM, 3u, 1u, 0u, 0, 0},
@@ -11486,8 +11518,6 @@ static int glh_helper(SceSize args, void *argp) {
 }
 
 static SceUID glh_helper_start(int what) {
-    s_glh_helper_returned = 0;
-    s_glh_helper_rc = 0;
     const SceUID th = sceKernelCreateThread("glh_helper", glh_helper, GLH_HELPER_PRIORITY, GLH_HELPER_STACK,
                                             PSP_THREAD_ATTR_USER, NULL);
     if (th < 0) return th;
@@ -11517,6 +11547,8 @@ static void glh_build(uint32_t which, uint32_t behaviour, uint32_t signals) {
     }
     w[n++] = 0x0F000000u | (0x2001u + 0x100u * which);
     w[n] = 0x0C000000u;
+    w[GLH_TAIL] = 0x0F000000u | (0x2002u + 0x100u * which);
+    w[GLH_TAIL + 1u] = 0x0C000000u;
 }
 
 /* The interrupts-off window: from 5.5 ms before a VBLANK to 3 ms after it. Returns the alarm's id. */
@@ -11556,12 +11588,18 @@ static void glh_emit(int emulated, const GlhCell *cell, uint32_t pass, const cha
     emit_record_extended(emulated, GLH_TEST_ID, case_id, status, result, out, count);
 }
 
-/* The three records of one pass.
- * -run: the list's id, the source's call, the second list's id, the alarm's id, events, signal and finish calls,
- *   the last states of both lists and of the GE, whether main had to release the list, whether sceGeContinue was
- *   called, the helper's start, wait and call results and whether the call returned, the us until the GE was idle,
- *   main's last time before the source began and its first after, whether the alarm ran, and the VBLANKs.
- * -ev0, -ev1: the first 24 events, four words each. */
+/* The three records of one pass. GLH_UNSET in a word: its call was not made.
+ * -run, by word:
+ *   0 the list's id, 1 the source's call (a list id when it queued the list), 2 the second list's id,
+ *   3 the alarm's id, 4 events, 5 signal calls, 6 finish calls, 7 and 8 the last states of the two lists,
+ *   9 the last state of the GE, 10 whether main had to release the list, 11 whether sceGeContinue was called,
+ *   12 the helper's thread id, 13 main's wait for it, 14 its call's result, 15 whether that call returned,
+ *   16 us until the GE was idle, 17 main's last time before the source began, 18 its first time after,
+ *   19 whether the alarm ran (bit 16) and the VBLANKs (bits 0-15).
+ *   Another run may differ in 0-3 and 12 (ids), and in 16-18 and the VBLANKs of 19 (times); `result` is word 1.
+ * -ev0, -ev1: the first 24 events, four words each: what, us, state of the list, state of the GE. The us differ
+ *   from run to run, and so do the low bits of a source's or a finish callback's "called" event when its call
+ *   gave a list id. `result` is the number of events. */
 static void glh_emit_pass(int emulated, const GlhCell *cell, uint32_t pass, const char *status, const uint32_t *run) {
     uint32_t out[GLH_EVENTS_PER_RECORD * GLH_EVENT_WORDS];
     glh_emit(emulated, cell, pass, "run", status, run[1], run, GLH_RUN_WORDS);
@@ -11581,28 +11619,24 @@ static void glh_clear(const GlhCell *cell) {
         for (uint32_t k = 0; k < GLH_EVENT_WORDS; k++) s_glh_event[i][k] = 0u;
     }
     s_glh_events = s_glh_signals = s_glh_finishes = s_glh_vblanks = 0u;
-    s_glh_qid[0] = s_glh_qid[1] = s_glh_source_rc = -1;
-    s_glh_entered = s_glh_nested = s_glh_alarm_ran = 0;
-    s_glh_helper_returned = s_glh_helper_rc = 0;
+    s_glh_qid[0] = s_glh_qid[1] = s_glh_source_rc = s_glh_helper_rc = (int)GLH_UNSET;
+    s_glh_entered = s_glh_nested = s_glh_alarm_ran = s_glh_helper_returned = 0;
 }
 
-static void glh_cell(int emulated, const GlhCell *cell, uint32_t pass, int vblank_sub) {
-    char step[40];
-    snprintf(step, sizeof(step), "%s-p%u", cell->name, (unsigned int)pass);
-    probe_step(emulated, GLH_CASE, step);
+/* One pass: fills run[] and the log. Writes nothing to the host, except a step before sceGeContinue if `steps`. */
+static void glh_once(int emulated, const GlhCell *cell, int vblank_sub, int steps, uint32_t *run) {
     glh_clear(cell);
     glh_build(0u, cell->behaviour, cell->signals);
     glh_build(1u, 2u, (cell->flags & GLH_F_NEST_SIGNAL) != 0u ? 1u : 0u);
     sceKernelDcacheWritebackAll();
     sceKernelDelayThread(GLH_SETTLE_US);
 
-    uint32_t run[GLH_RUN_WORDS];
-    memset(run, 0, sizeof(run));
+    memset(run, 0, GLH_RUN_WORDS * sizeof(*run));
     const int stalled = (cell->flags & GLH_F_STALLED) != 0u;
     const int waits = (cell->flags & (GLH_F_WAIT_LIST | GLH_F_WAIT_DRAW)) != 0u;
     const uint32_t want = (cell->flags & GLH_F_NEST) != 0u ? 2u : 1u;
-    SceUID helper = -1;
-    SceUID alarm = -1;
+    SceUID helper = (SceUID)GLH_UNSET;
+    SceUID alarm = (SceUID)GLH_UNSET;
     s_glh_t0 = glh_time();
     if (stalled) s_glh_qid[0] = glh_enqueue(0u, 1);
     if (waits && s_glh_qid[0] >= 0) {
@@ -11652,11 +11686,11 @@ static void glh_cell(int emulated, const GlhCell *cell, uint32_t pass, int vblan
     }
     const int qid = s_glh_qid[0];
     if (!waits && qid >= 0 && sceGeListSync(qid, 1) == GLH_LIST_PAUSED) {
-        probe_step(emulated, GLH_CASE, "continue");
+        if (steps) probe_step(emulated, GLH_CASE, "continue");
         run[11] = 1u;
         helper = glh_helper_start(GLH_HELP_CONTINUE);
     }
-    int join = 0;
+    int join = (int)GLH_UNSET;
     if (helper >= 0) join = glh_helper_join(helper);
     const GeIdleWait w = ge_wait_idle(qid, GLH_WAIT_US);
     if (!w.idle) s_glh_restart_needed = 1;
@@ -11679,7 +11713,111 @@ static void glh_cell(int emulated, const GlhCell *cell, uint32_t pass, int vblan
     run[17] = before - s_glh_t0;
     run[18] = after - s_glh_t0;
     run[19] = ((uint32_t)s_glh_alarm_ran << 16) | (s_glh_vblanks & 0xffffu);
+}
+
+static void glh_cell(int emulated, const GlhCell *cell, uint32_t pass, int vblank_sub) {
+    char step[40];
+    uint32_t run[GLH_RUN_WORDS];
+    snprintf(step, sizeof(step), "%s-p%u", cell->name, (unsigned int)pass);
+    probe_step(emulated, GLH_CASE, step);
+    glh_once(emulated, cell, vblank_sub, 1, run);
     glh_emit_pass(emulated, cell, pass, "PASS", run);
+}
+
+/* An event as one byte of an order: bits 0-4 what it is, bit 7 sceKernelIsCpuIntrEnable. In a callback, bit 5 is
+ * set for the second list, and bit 6 for a list's second SIGNAL or second FINISH. */
+static uint32_t glh_order_byte(uint32_t event) {
+    const uint32_t what = event >> 24;
+    uint32_t b = (what & 0x1fu) | ((event & 0x10000u) != 0u ? 0x80u : 0u);
+    if (what == GLH_EV_SIGNAL_IN || what == GLH_EV_SIGNAL_OUT || what == GLH_EV_FINISH_IN || what == GLH_EV_FINISH_OUT) {
+        b |= ((event & 0x100u) != 0u ? 0x20u : 0u) | ((event & 2u) != 0u ? 0x40u : 0u);
+    }
+    return b;
+}
+
+/* The place in the log of the first event that is a or b; GLH_EVENTS if there is none. */
+static uint32_t glh_first(uint32_t a, uint32_t b) {
+    for (uint32_t i = 0; i < GLH_EVENTS && i < s_glh_events; i++) {
+        const uint32_t what = s_glh_event[i][0] >> 24;
+        if (what == a || what == b) return i;
+    }
+    return GLH_EVENTS;
+}
+
+static int32_t glh_between(uint32_t from, uint32_t to) {
+    if (from >= GLH_EVENTS || to >= GLH_EVENTS) return GLH_MISSING;
+    return (int32_t)(s_glh_event[to][1] - s_glh_event[from][1]);
+}
+
+/* The same cell 100 times without a log line in between. -rep, by word:
+ *   0 repeats made, 1 repeats in which a call was refused, 2 repeats in which the handler never came and main
+ *   released the list, 3 the most events of a repeat, 4 different orders kept, 5 repeats with an order not kept;
+ *   6-33 four orders in the order in which they first came, seven words each: how many repeats had it, and its
+ *     events as bytes (glh_order_byte), the first in the lowest byte, 0 after the last;
+ *   34-42 the least, the middle and the most, in signed us, of three intervals: from the source's entry (or the
+ *     release in an interrupts-off cell) to the first callback's entry, from the source's exit (or the resume) to
+ *     that entry, and from the first finish callback's entry to the return of the helper's call. 0x7fffffff: a
+ *     repeat lacked one of the two events.
+ * Another run may differ in 34-42 only; if it differs in the orders or their counts, the PSP has no fixed order
+ * there. `result` is word 4. Returns the repeats that did not run. */
+static uint32_t glh_repeat(int emulated, const GlhCell *cell, int vblank_sub, int ready, uint32_t start) {
+    static int32_t us[GLH_TIMES][GLH_REPEATS];
+    uint32_t out[GLH_REP_WORDS];
+    uint32_t run[GLH_RUN_WORDS];
+    char step[40];
+    char case_id[56];
+    memset(out, 0, sizeof(out));
+    snprintf(step, sizeof(step), "%s-rep", cell->name);
+    probe_step(emulated, GLH_CASE, step);
+    const int masked = cell->source == GLH_MASKED;
+    uint32_t n;
+    for (n = 0u; ready && n < GLH_REPEATS; n++) {
+        if (s_glh_restart_needed || glh_time() - start >= GLH_LAST_START_US) break;
+        glh_once(emulated, cell, vblank_sub, 0, run);
+        uint32_t order[GLH_ORDER_WORDS] = {0u};
+        for (uint32_t i = 0; i < GLH_EVENTS && i < s_glh_events; i++) {
+            order[i / 4u] |= glh_order_byte(s_glh_event[i][0]) << (8u * (i % 4u));
+        }
+        const int timer = cell->source == GLH_ALARM || masked;
+        if ((int)run[0] < 0 || (int)run[1] < 0 || (timer && (int)run[3] < 0)) out[1]++;
+        out[2] += run[10];
+        if (run[4] > out[3]) out[3] = run[4];
+        uint32_t k;
+        for (k = 0u; k < out[4]; k++) {
+            if (memcmp(&out[7u + k * (1u + GLH_ORDER_WORDS)], order, sizeof(order)) == 0) break;
+        }
+        if (k == GLH_ORDERS) {
+            out[5]++;
+        } else {
+            uint32_t *const kept = &out[6u + k * (1u + GLH_ORDER_WORDS)];
+            if (k == out[4]) {
+                memcpy(&kept[1], order, sizeof(order));
+                out[4]++;
+            }
+            kept[0]++;
+        }
+        const uint32_t callback = glh_first(GLH_EV_SIGNAL_IN, GLH_EV_FINISH_IN);
+        const uint32_t in = masked ? GLH_EV_RELEASED : GLH_EV_SOURCE_IN;
+        const uint32_t end = masked ? GLH_EV_RESUMING : GLH_EV_SOURCE_OUT;
+        const int32_t now[GLH_TIMES] = {
+            glh_between(glh_first(in, in), callback), glh_between(glh_first(end, end), callback),
+            glh_between(glh_first(GLH_EV_FINISH_IN, GLH_EV_FINISH_IN), glh_first(GLH_EV_WAIT_OUT, GLH_EV_WAIT_OUT))};
+        for (uint32_t i = 0; i < GLH_TIMES; i++) {
+            uint32_t at;                                            /* kept sorted */
+            for (at = n; at > 0u && us[i][at - 1u] > now[i]; at--) us[i][at] = us[i][at - 1u];
+            us[i][at] = now[i];
+        }
+    }
+    out[0] = n;
+    for (uint32_t i = 0; i < GLH_TIMES && n != 0u; i++) {
+        uint32_t *const t = &out[GLH_REP_WORDS - 3u * (GLH_TIMES - i)];
+        t[0] = (uint32_t)us[i][0];
+        t[1] = (uint32_t)us[i][n / 2u];
+        t[2] = (uint32_t)us[i][n - 1u];
+    }
+    snprintf(case_id, sizeof(case_id), "glh-%s-rep", cell->name);
+    emit_record_extended(emulated, GLH_TEST_ID, case_id, n != 0u ? "PASS" : "SKIP", out[4], out, GLH_REP_WORDS);
+    return GLH_REPEATS - n;
 }
 
 /* Something of this module is still in use: no teardown, and module_stop refuses (s_glh_restart_needed). */
@@ -11690,11 +11828,45 @@ static void glh_park_for_restart(int emulated) {
     for (;;) sceKernelSleepThread();
 }
 
+/* The three passes and then the repeats of the cells from `from` up to `to`. Returns how much did not run: a pass
+ * counts as one, a missing repeat as one. */
+static uint32_t glh_cells(int emulated, uint32_t from, uint32_t to, int ready, int sub, uint32_t start) {
+    uint32_t skipped = 0u;
+    for (uint32_t i = from; i < to; i++) {
+        for (uint32_t pass = 0; pass < GLH_PASSES; pass++) {
+            if (ready && glh_time() - start < GLH_LAST_START_US) {
+                glh_cell(emulated, &s_glh_cells[i], pass, sub);
+                if (s_glh_restart_needed) glh_park_for_restart(emulated);
+            } else {
+                const uint32_t none[GLH_RUN_WORDS] = {0};
+                glh_clear(&s_glh_cells[i]);
+                glh_emit_pass(emulated, &s_glh_cells[i], pass, "SKIP", none);
+                skipped++;
+            }
+        }
+    }
+    for (uint32_t i = from; i < to; i++) {
+        skipped += glh_repeat(emulated, &s_glh_cells[i], sub, ready, start);
+        if (s_glh_restart_needed) glh_park_for_restart(emulated);
+    }
+    return skipped;
+}
+
 static void run_ge_list_in_handler(int emulated) {
-    uint32_t out[8];
+    uint32_t out[12];
     probe_step(emulated, GLH_CASE, "setup");
     const uint32_t start = glh_time();
     glh_clear(&s_glh_cells[0]);
+    /* -setup: 0 the callback id, 1 the VBLANK number, 2 its registration, 3 the GE's state, 4 the SDK version before
+     * and 9 after 8 declared it, 5 main's priority, 6 the CPU clock in MHz, 7 sceKernelIsCpuIntrEnable, 10 and 11
+     * two calls that must fail: a list id that does not exist, and a sync type that does not exist. Nothing here
+     * should differ in another run, except 0 and 1 if something else holds callbacks or VBLANK numbers. */
+    for (uint32_t k = 0; k < 12u; k++) out[k] = GLH_UNSET;
+    out[4] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[8] = (uint32_t)sceKernelSetCompiledSdkVersion606(GLH_SDK);
+    out[9] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[10] = (uint32_t)sceGeListSync(GLH_BAD_LIST, 1);
+    out[11] = (uint32_t)sceGeDrawSync(2);
     PspGeCallbackData cb;
     memset(&cb, 0, sizeof(cb));
     cb.signal_func = glh_signal_cb;
@@ -11715,26 +11887,13 @@ static void run_ge_list_in_handler(int emulated) {
     out[1] = (uint32_t)sub;
     out[2] = (uint32_t)sub_rc;
     out[3] = (uint32_t)first.draw_state;
-    out[4] = (uint32_t)sceKernelGetCompiledSdkVersion();
     out[5] = (uint32_t)sceKernelGetThreadCurrentPriority();
     out[6] = (uint32_t)scePowerGetCpuClockFrequencyInt();
     out[7] = (uint32_t)sceKernelIsCpuIntrEnable();
-    emit_record_extended(emulated, GLH_TEST_ID, "glh-setup", ready ? "PASS" : "SKIP", (uint32_t)callbacks, out, 8);
+    emit_record_extended(emulated, GLH_TEST_ID, "glh-setup", ready ? "PASS" : "SKIP", (uint32_t)callbacks, out, 12);
 
-    uint32_t skipped = 0u;
-    for (uint32_t i = 0; i < GLH_CELLS; i++) {
-        for (uint32_t pass = 0; pass < GLH_PASSES; pass++) {
-            if (ready && glh_time() - start < GLH_LAST_START_US) {
-                glh_cell(emulated, &s_glh_cells[i], pass, sub);
-                if (s_glh_restart_needed) glh_park_for_restart(emulated);
-            } else {
-                const uint32_t none[GLH_RUN_WORDS] = {0};
-                glh_clear(&s_glh_cells[i]);
-                glh_emit_pass(emulated, &s_glh_cells[i], pass, "SKIP", none);
-                skipped++;
-            }
-        }
-    }
+    uint32_t skipped = glh_cells(emulated, 0u, GLH_PAUSING, ready, sub, start);
+    skipped += glh_cells(emulated, GLH_PAUSING, GLH_CELLS, ready, sub, start);
 
     probe_step(emulated, GLH_CASE, "teardown");
     const GeIdleWait last = ge_wait_idle(-1, GLH_WAIT_US);
@@ -11742,6 +11901,8 @@ static void run_ge_list_in_handler(int emulated) {
         s_glh_restart_needed = 1;
         glh_park_for_restart(emulated);
     }
+    /* -teardown: 0 the handler's release, 1 the callbacks' release, 2 the GE's state, 3 passes and repeats that did
+     * not run, 4 us since the start (differs from run to run). */
     out[0] = (uint32_t)(sub >= 0 ? sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, sub) : sub);
     const int unset = sceGeUnsetCallback(callbacks);
     out[1] = (uint32_t)unset;
@@ -11750,7 +11911,7 @@ static void run_ge_list_in_handler(int emulated) {
     out[4] = glh_time() - start;
     emit_record_extended(emulated, GLH_TEST_ID, "glh-teardown", "PASS", (uint32_t)unset, out, 5);
 
-    uint32_t done = 2u + 3u * GLH_PASSES * GLH_CELLS;      /* the records above */
+    uint32_t done = 2u + (3u * GLH_PASSES + 1u) * GLH_CELLS;      /* the records above */
     emit_record_extended(emulated, GLH_TEST_ID, GLH_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_LIST_IN_HANDLER */

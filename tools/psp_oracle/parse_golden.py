@@ -1593,7 +1593,8 @@ _register_campaign_probe(
     + (("gsg-teardown", 12),),
 )
 # ge-list-in-handler (336, probe.c): #6341, the GE callbacks of a list that an interrupt handler starts. Three
-# records for each of a cell's three passes: -run, and -ev0 and -ev1 with 12 events of four words each.
+# records for each of a cell's three passes: -run, and -ev0 and -ev1 with 12 events of four words each. Then -rep for
+# each cell: the orders and times of 100 repeats. The 0x03 cells come after the repeats of all others.
 GE_LIST_IN_HANDLER_CELLS = (
     *(f"{source}-{kind}" for source in "tva"
       for kind in ("b02", "b01", "fin", "two-b02", "two-b01", "stall-b02", "stall-b01", "stall-fin")),
@@ -1604,9 +1605,11 @@ GE_LIST_IN_HANDLER_CELLS = (
 )
 _register_campaign_probe(
     "ge-list-in-handler", "PSP-GE-SIGNAL-003",
-    (("glh-setup", 8),)
-    + tuple((f"glh-{cell}-p{number}-{part}", count) for cell in GE_LIST_IN_HANDLER_CELLS for number in range(3)
-            for part, count in (("run", 20), ("ev0", 48), ("ev1", 48)))
+    (("glh-setup", 12),)
+    + tuple(record for cells in (GE_LIST_IN_HANDLER_CELLS[:-6], GE_LIST_IN_HANDLER_CELLS[-6:]) for record in (
+        *((f"glh-{cell}-p{number}-{part}", count) for cell in cells for number in range(3)
+          for part, count in (("run", 20), ("ev0", 48), ("ev1", 48))),
+        *((f"glh-{cell}-rep", 43) for cell in cells)))
     + (("glh-teardown", 5),),
 )
 # ge-ret-empty (337, probe.c): #6327, #6266, a RET without a CALL. Five records for each cell of a pass.

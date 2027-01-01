@@ -559,11 +559,12 @@
         "sceGeSetCallback", "sceGeUnsetCallback", "sceGeListEnQueue", "sceGeListUpdateStallAddr", "sceGeListSync",
         "sceGeDrawSync", "sceGeContinue", "sceKernelRegisterSubIntrHandler", "sceKernelEnableSubIntr",
         "sceKernelDisableSubIntr", "sceKernelReleaseSubIntrHandler", "sceKernelSetAlarm", "sceKernelCancelAlarm",
-        "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelIsCpuIntrEnable"
+        "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelIsCpuIntrEnable",
+        "sceKernelSetCompiledSdkVersion606"
       ],
       "diagnostic_case_ids": ["ge-list-in-handler"],
-      "case_ids": ["glh-setup", "glh-*-run", "glh-*-ev0", "glh-*-ev1", "glh-teardown", "ge-list-in-handler-done"],
-      "invariant": "One log of events for each pass, in the order in which the interrupt handler, the GE callbacks and the threads ran, each with its time, the interrupt-enable state and the states of the list and of the GE. The same lists started by the main thread are the control. No value is asserted as a PSP result.",
+      "case_ids": ["glh-setup", "glh-*-run", "glh-*-ev0", "glh-*-ev1", "glh-*-rep", "glh-teardown", "ge-list-in-handler-done"],
+      "invariant": "One log of events for each pass, in the order in which the interrupt handler, the GE callbacks and the threads ran, each with its time, the interrupt-enable state and the states of the list and of the GE. The same lists started by the main thread are the control. Then the orders and times of 100 repeats of each cell. No value is asserted as a PSP result.",
       "issues": [6341],
       "risk": "medium; lists of NOP, SIGNAL, FINISH and END in probe RAM, started from VBLANK and alarm handlers that hold for 300 us; interrupts are suspended for 8.5 ms at a time; a list or a helper thread that is not done after 200 ms ends the program, which then refuses the unload",
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"

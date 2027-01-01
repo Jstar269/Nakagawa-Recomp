@@ -15133,10 +15133,13 @@ class GeListInHandlerProbeTests(unittest.TestCase):
         self.assertIn(f"#define GLH_CELLS {len(names)}u\n", self.section)
         spec, counts = CAMPAIGN_PROBE_CASES["ge-list-in-handler"]
         self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-SIGNAL-003", "ge-list-in-handler-done"))
-        self.assertEqual(len(spec.semantic_cases), 2 + 3 * 3 * len(names))
-        self.assertIn("uint32_t done = 2u + 3u * GLH_PASSES * GLH_CELLS;", self.section)
+        self.assertEqual(len(spec.semantic_cases), 2 + (3 * 3 + 1) * len(names))
+        self.assertIn("uint32_t done = 2u + (3u * GLH_PASSES + 1u) * GLH_CELLS;", self.section)
         self.assertEqual([counts[f"glh-v-b02-p2-{part}"] for part in ("run", "ev0", "ev1")], [20, 48, 48])
         self.assertIn("#define GLH_RUN_WORDS 20u\n", self.section)
+        pausing = int(_matched(re.search(r"#define GLH_PAUSING (\d+)u", self.section)).group(1))
+        self.assertTrue(all(name.endswith("b03") for name in names[pausing:]))
+        self.assertFalse(any(name.endswith("b03") for name in names[:pausing]))
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-list-in-handler"),
                                                     "ge-list-in-handler").complete)
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-list-in-handler").name,
@@ -15163,9 +15166,12 @@ class GeListInHandlerProbeTests(unittest.TestCase):
             self.assertEqual((code.count(call), self.bodies["glh_helper"].count(call)), (1, 1), call)
         self.assertIn("if (rc < 0) s_glh_restart_needed = 1;", self.bodies["glh_helper_join"])
         self.assertNotIn("sceKernelTerminateDeleteThread", code)
-        self.assertIn("if (!w.idle) s_glh_restart_needed = 1;", self.bodies["glh_cell"])
+        self.assertIn("if (!w.idle) s_glh_restart_needed = 1;", self.bodies["glh_once"])
         run = self.bodies["run_ge_list_in_handler"]
-        self.assertIn("if (s_glh_restart_needed) glh_park_for_restart(emulated);", run)
+        # After each pass and after each cell's repeats.
+        self.assertEqual(self.bodies["glh_cells"].count("if (s_glh_restart_needed) glh_park_for_restart(emulated);"), 2)
+        self.assertIn("if (s_glh_restart_needed || glh_time() - start >= GLH_LAST_START_US) break;",
+                      self.bodies["glh_repeat"])
         self.assertLess(run.rindex("glh_park_for_restart(emulated);"), run.index("sceGeUnsetCallback("))
         stop = self.probe[self.probe.index("int module_stop("):]
         self.assertLess(stop.index("if (s_glh_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
@@ -15182,6 +15188,176 @@ class GeListInHandlerProbeTests(unittest.TestCase):
 
     def test_the_lists_draw_nothing(self) -> None:
         self.assertEqual(set(re.findall(r"0x([0-9A-F]{2})000000u", self.bodies["glh_build"])), {"0E", "0C", "0F"})
+
+    # A PSP whose GE follows the measured rules of PSP-GE-SIGNAL-002, and whose callbacks wait until no handler runs
+    # and the interrupts are on. A model for the program's own control flow, not a statement about a PSP.
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __asm__(...)
+#define PSP_THREAD_ATTR_USER 0
+#define PSP_VBLANK_INT 30
+typedef int SceUID;
+typedef unsigned int SceUInt;
+typedef unsigned int SceSize;
+typedef void (*Callback)(int, void *);
+typedef struct { Callback signal_func; void *signal_arg; Callback finish_func; void *finish_arg; } PspGeCallbackData;
+typedef struct { int list_state, draw_state, idle; uint32_t elapsed_us; } GeIdleWait;
+static volatile int s_glh_restart_needed;
+static uint32_t s_now, s_frame, s_alarm_at;
+static int s_alarm, s_enabled = 1, s_irq, s_vblank_on, s_sdk = 0x06060110, s_what, s_lists;
+static PspGeCallbackData s_cb;
+static int (*s_vblank)(int, void *);
+static SceUInt (*s_alarm_fn)(void *);
+static int (*s_thread)(SceSize, void *);
+static struct { int signal, id; } s_due[16];
+static unsigned s_first, s_last;
+/* The lists in the order they were queued; one runs at a time. */
+static struct { const uint32_t *base, *pc, *stall; int state; } s_list[8192];
+static int s_at = 1;
+static void post(int signal, int id) { s_due[s_last++ % 16u].signal = signal; s_due[(s_last - 1u) % 16u].id = id; }
+static void ge_run(void) {
+    for (; s_at <= s_lists && s_list[s_at].state != 4; s_at++) {
+        int pause = 0, id = 0;
+        for (;;) {
+            if (s_list[s_at].pc == s_list[s_at].stall) return;
+            if (s_list[s_at].pc >= s_list[s_at].base + 16) { puts("LEFT-ITS-LIST"); exit(3); }
+            const uint32_t w = *s_list[s_at].pc++, c = w >> 24;
+            if (c == 0x0E) {
+                s_list[s_at].pc++;
+                id = w & 0xffff;
+                if ((w >> 16 & 0xff) == 3) pause = 1;
+                else post(1, id);
+            } else if (c == 0x0F) {
+                s_list[s_at].pc++;
+                if (pause) { s_list[s_at].state = 4; post(1, id); return; }
+                s_list[s_at].state = 0;
+                post(0, w & 0xffff);
+                break;
+            } else if (w) { puts("BAD-WORD"); exit(3); }
+        }
+    }
+}
+static void deliver(void) {
+    if (s_irq || !s_enabled) return;
+    s_irq = 1;
+    if (s_now / 16683u != s_frame) { s_frame = s_now / 16683u; if (s_vblank_on) s_vblank(0, NULL); }
+    if (s_alarm && (int32_t)(s_now - s_alarm_at) >= 0) { s_alarm = 0; s_alarm_fn(NULL); }
+    for (; s_first != s_last;) {
+        const int signal = s_due[s_first % 16u].signal, id = s_due[s_first % 16u].id;
+        s_first++;
+        (signal ? s_cb.signal_func : s_cb.finish_func)(id, NULL);
+    }
+    s_irq = 0;
+}
+static uint32_t sceKernelGetSystemTimeLow(void) { s_now++; deliver(); return s_now; }
+static void sceKernelDelayThread(unsigned us) { s_now += us; deliver(); }
+static int sceGeListEnQueue(const void *list, void *stall, int cb, void *args) {
+    s_lists++;
+    s_list[s_lists].base = s_list[s_lists].pc = list; s_list[s_lists].stall = stall; s_list[s_lists].state = 2;
+    ge_run();
+    return s_lists;
+}
+static int sceGeListUpdateStallAddr(int id, void *stall) { s_list[id].stall = stall; ge_run(); return 0; }
+static int sceGeContinue(void) {
+    if (s_list[s_at].state != 4) return (int)0x80000020;
+    s_list[s_at].state = 2;
+    ge_run();
+    return 0;
+}
+static int sceGeListSync(int id, int how) { return id > s_lists ? (int)0x80000100 : s_list[id].state; }
+static int sceGeDrawSync(int how) { return how > 1 ? (int)0x80000107 : s_at <= s_lists ? 2 : 0; }
+static int sceGeSetCallback(PspGeCallbackData *d) { s_cb = *d; return 1; }
+static int sceGeUnsetCallback(int id) { return 0; }
+static int sceKernelRegisterSubIntrHandler(int i, int sub, void *f, void *arg) {
+    s_vblank = (int (*)(int, void *))f;
+    return sub ? 0 : -1;
+}
+static int sceKernelReleaseSubIntrHandler(int i, int sub) { return 0; }
+static int sceKernelEnableSubIntr(int i, int sub) { s_vblank_on = 1; return 0; }
+static int sceKernelDisableSubIntr(int i, int sub) { s_vblank_on = 0; return 0; }
+static int sceKernelSetAlarm(SceUInt us, SceUInt (*f)(void *), void *arg) {
+    s_alarm = 1; s_alarm_at = s_now + us; s_alarm_fn = f;
+    return 77;
+}
+static int sceKernelCancelAlarm(int id) { s_alarm = 0; return 0; }
+static unsigned sceKernelCpuSuspendIntr(void) { const unsigned was = s_enabled; s_enabled = 0; return was; }
+static void sceKernelCpuResumeIntr(unsigned was) { s_enabled = (int)was; deliver(); }
+static int sceKernelIsCpuIntrEnable(void) { return s_enabled && !s_irq; }
+static int sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int st, unsigned a, void *o) {
+    s_thread = f;
+    return 99;
+}
+static int sceKernelStartThread(int th, SceSize size, void *arg) { s_what = *(int *)arg; return 0; }
+static int sceKernelWaitThreadEnd(int th, SceUInt *timeout) { s_thread(sizeof(s_what), &s_what); return 0; }
+static int sceKernelDeleteThread(int th) { return 0; }
+static void sceKernelSleepThread(void) { puts("PARKED"); exit(0); }
+static void sceKernelDcacheWritebackAll(void) {}
+static int sceKernelGetCompiledSdkVersion(void) { return s_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { s_sdk = version; return 0; }
+static int sceKernelGetThreadCurrentPriority(void) { return 32; }
+static int scePowerGetCpuClockFrequencyInt(void) { return 222; }
+static void probe_track_subintr(int i, int sub, int (*f)(int, int)) {}
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { printf("%s", line); }
+static void emit_record_extended(int emulated, const char *test, const char *cell, const char *status, uint32_t result,
+                                 const uint32_t *out, size_t count) {
+    printf("NAKAGAWA_PSP_TEST %s %s %u", cell, status, (unsigned)count);
+    for (size_t k = 0; k < count; k++) printf(" %x", (unsigned)out[k]);
+    puts("");
+}
+static GeIdleWait ge_wait_idle(int id, uint32_t limit) {
+    GeIdleWait w = {id < 0 ? id : sceGeListSync(id, 1), sceGeDrawSync(1), 0, 1};
+    w.idle = w.draw_state == 0;
+    return w;
+}
+"""
+
+    def _model(self, folder: Path, section: str) -> list[str]:
+        program = folder / "glh.exe"
+        source = self.HOST + section[section.index("/* ge-list-in-handler"):] + (
+            "int main(void) { run_ge_list_in_handler(0); return 0; }\n")
+        subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                       input=source.encode(), check=True)
+        return subprocess.run([program], capture_output=True, text=True, timeout=120).stdout.splitlines()
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_every_list_ends_inside_its_own_words(self) -> None:
+        """The program itself on a model GE with the measured pause rule, with and without a stall address."""
+        names = parse_golden.GE_LIST_IN_HANDLER_CELLS
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = self._model(Path(tmp), self.section)
+            rows = [line.split()[1:] for line in lines]
+            spec, counts = CAMPAIGN_PROBE_CASES["ge-list-in-handler"]
+            self.assertEqual([row[0] for row in rows], [*spec.semantic_cases, spec.terminal_case])
+            self.assertEqual([row[0] for row in rows if row[1] != "PASS"], [])
+            self.assertEqual([int(row[2]) for row in rows[:-1]], [counts[row[0]] for row in rows[:-1]])
+            words = {row[0]: [int(word, 16) for word in row[3:]] for row in rows}
+            for name in names:
+                for number in range(3):
+                    run = words[f"glh-{name}-p{number}-run"]
+                    self.assertEqual((run[7], run[9], run[10]), (0, 0, 0), name)
+                    self.assertEqual(run[11], int(name.endswith("b03")), name)
+                    self.assertEqual(run[6], 2 if "nest" in name else 1, name)
+                rep = words[f"glh-{name}-rep"]
+                self.assertEqual((rep[0], rep[1], rep[2]), (100, 0, 0), name)
+                self.assertEqual(rep[5] + sum(rep[6:34:7]), 100, name)
+            # The finish after sceGeContinue is the list's own second one.
+            for name in names[-6:]:
+                finishes = {words[f"glh-{name}-p0-ev{part}"][at] & 0xffff for part in (0, 1) for at in range(0, 48, 4)
+                            if words[f"glh-{name}-p0-ev{part}"][at] >> 24 in (6, 8)}
+                self.assertEqual(finishes, {0x2002}, name)
+            self.assertEqual(words["glh-teardown"][3], 0)
+
+            tail = "    w[GLH_TAIL] = 0x0F000000u | (0x2002u + 0x100u * which);\n"
+            self.assertEqual(self.section.count(tail), 1)
+            without = self._model(Path(tmp), self.section.replace(tail, "").replace("    w[GLH_TAIL + 1u] = 0x0C000000u;\n", ""))
+            self.assertEqual(without[-1], "LEFT-ITS-LIST")
+            stalled = re.sub(r'    \{"[tva]-b03".*\n', lambda m: m[0].replace("0u, 0, 0}", "GLH_F_STALLED, 0, 0}"),
+                             self.section.replace(tail, "").replace("    w[GLH_TAIL + 1u] = 0x0C000000u;\n", ""))
+            self.assertEqual(self._model(Path(tmp), stalled)[-1], "PARKED")
 
 
 class GeRetEmptyProbeTests(unittest.TestCase):
