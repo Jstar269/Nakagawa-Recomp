@@ -7020,10 +7020,11 @@ call late, so its first call answers 0 without one (`PSP-MPEG-YCBCR-001`). Such 
 last call for planes has to give a picture, because the conversion and the copy read it.
 
 A case whose worker isn't done after 50 seconds, or whose `sceMpegFinish` doesn't give 0, has failed. Its log says
-`restart-needed`. From then on it prints no answer and takes nothing down, also if the worker comes back, and the
-program refuses to unload until the PSP starts again, also if the stop was already waiting. `sceMpegFinish` answers
-`0x80618009` with a handle left and after an earlier finish, so a refusal doesn't show that the library is done with
-the program's memory. 323 closes the library between its two handles, because both use the same memory.
+`restart-needed`. From then on it prints no answer and unloads no module, also if the worker comes back and goes on
+with its own steps. The program refuses to unload until the PSP starts again, also if the stop was already waiting.
+`sceMpegFinish` answers `0x80618009` with a handle left and after an earlier finish, so a refusal doesn't show that
+the library is done with the program's memory. 323 closes the library between its two handles, because both use the
+same memory.
 
 314 uses the same bridge as case 106 for valid text. PSPSDK lists printf in StdioForKernel.
 325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.
