@@ -23975,6 +23975,8 @@ static int coherence_run_prewarm_exit(void) {
  *   general-dear     (`--special 1`, `--dynamic-state 0` and `--pipeline-cache` with an empty folder) which kind of driver this is, with
  *                    injected times: two slow creations in a row say that a general pipeline is dear, unless the shader was new or a worker
  *                    was in the driver. general-dear-warm is the next start: it knows, and makes none to find out.
+ *   general-dear-prewarm  (`--special 1` with `--prewarm 1`, over the list that pipeline-prewarm-cold kept) the time of a general pipeline
+ *                    that the worker makes beside SR_GPU_PREWARM's list doesn't count: it may come out of the cache.
  *   special-cache    (`--special 2` with `--pipeline-cache`) a title's own cache file, for a title this case makes up: named after the title, written at
  *                    the end, taken at the next start, left alone when nothing is new or when another run wrote more, and refused when it is
  *                    damaged. Every pipeline is made with it. The pictures stay.
@@ -24416,6 +24418,35 @@ static int coherence_run_special_first(void) {
 }
 
 static int pcs_create(uint64_t ns);
+
+/* general-dear-prewarm: see above (#6376). It starts with one quick creation counted: a second one that counted would make it two when it
+ * was quick, and none when it was slow. */
+static int coherence_run_general_dear_prewarm(void) {
+    const char *name = "general-dear-prewarm";
+    if (!s_special_thread || !s_prewarm_n) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL worker %d, %d prewarm keys (run with --special 1 and "
+                "--prewarm 1 after pipeline-prewarm-cold)\n", name, s_special_thread != NULL, s_prewarm_n);
+        return 0;
+    }
+    const int control = s_cache_control;
+    s_cache_control = 1;
+    general_made(1u);
+    const PrewarmRec *r = &s_prewarm_jobs[0].rec;
+    const SpecialKey k = special_general_key(&r->key, r->rmw);
+    const SpecialPipe *e = special_entry(&k);
+    special_wake();
+    const int made = special_wait(0) && e && special_state(e) == SPECIAL_READY && e->pipe;
+    special_stop();   /* the worker counts a time only after it has handed the pipeline over */
+    s_cache_control = control;
+    const int quick = atomic_load(&s_general_quick);
+    if (!made || !s_special_ns || quick != 1) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL made %d in %llu ns beside %d prewarm keys, %d quick "
+                "creations (want 1)\n", name, made, (unsigned long long)s_special_ns, s_prewarm_n, quick);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s the worker's general pipeline left the quick count at one\n", name);
+    return 1;
+}
 
 /* general-dear: see above. */
 static int coherence_run_general_dear(int warm) {
@@ -24989,6 +25020,41 @@ static int corner_draw(TnlpList *L, uint32_t prim, uint32_t n, int route, unsign
     return 1;
 }
 
+/* Draws the cell `arg` with its moving edge `shift` pixels further on. With `rounded` this function puts that edge on the grid of
+ * sixteenths itself, by the rule PSP-GE-FAMILY-003 gives, so a renderer that rounds alike draws the same picture as without (#6375). */
+static int corner_cell(uint32_t arg, int route, float shift, int rounded, unsigned long long *taken) {
+    const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+    const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+    TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+    uint32_t n = 0;
+    corner_begin(&L);
+    if (!through)
+        corner_viewport(&L, down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                        (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+    for (uint32_t i = 0; i < 16u; i++) {
+        float q[4];
+        corner_rect(arg, i, q);
+        /* Only this edge lies off the grid. Through mode rounds it down. In transform mode the addition of the viewport's centre
+         * cuts it towards the centre first: at a sixteenth when the centre is 2048 or 3000, and at 1/64, where these edges lie
+         * already, when it is 1000. */
+        float *edge = &q[down + ((arg & 128u) ? 2 : 0)];
+        *edge += shift;
+        if (rounded) {
+            const int towards = !through && (down || !(arg & 32u));
+            const float centre = down ? 16.0f : 32.0f;
+            *edge = (towards && *edge < centre ? ceilf(*edge * 16.0f) : floorf(*edge * 16.0f)) / 16.0f;
+        }
+        for (uint32_t k = 0; k < 4u && !through; k++) {
+            q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+            if ((int)(k & 1u) == down) q[k] *= neg;
+        }
+        static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+        for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+            corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], through ? 0.0f : 1.0f);
+    }
+    return corner_draw(&L, sprite ? 6u : 3u, n, route, taken);
+}
+
 static int coherence_run_corner_grid(void) {
     static const char *const routes[3] = { "ge.c", "the GPU", "the GPU with its own T&L" };
     const uint32_t *fb = (const uint32_t *)SR_HOST(0x04000000u | TNLP_FBA);
@@ -25035,45 +25101,40 @@ static int coherence_run_corner_grid(void) {
     }
     for (uint32_t c = 0; c < 48u; c++) {
         const uint32_t arg = k_corner_cells[c].arg;
-        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
-        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
         for (int route = 0; route < 3; route++) {
-            TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
-            uint32_t n = 0, lit = 0, bad = 0;
+            static uint32_t raw[TNLP_STRIDE * FB_H];
             unsigned long long taken = 0;
-            corner_begin(&L);
-            if (!through)
-                corner_viewport(&L, down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
-                                (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
-            for (uint32_t i = 0; i < 16u; i++) {
-                float q[4];
-                corner_rect(arg, i, q);
-                for (uint32_t k = 0; k < 4u && !through; k++) {
-                    q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
-                    if ((int)(k & 1u) == down) q[k] *= neg;
+            /* Above 1x a readback takes the first device pixel of a PSP pixel, whose centre, 0.5 / scale, lies before all these
+             * edges (#6360), so the GPU's triangles light all 16 rectangles there. They are drawn again with the edges around the last
+             * sixteenth at or before that centre, where they light the pixels of the recording. That also finds corners that are all
+             * moved alike. A sprite covers whole PSP pixels at every scale. */
+            const int down = (arg & 4u) != 0u, end = (arg & 128u) != 0u;
+            const int scaled = route && !(arg & 2u) && s_scale > 1;
+            for (int sample = 0; sample <= scaled; sample++) {
+                const float shift = sample ? (float)(8 / s_scale) / 16.0f - 0.5f : 0.0f;
+                const unsigned count = scaled && !sample ? (down ? 64u * (end ? 3u : 5u) : 32u * 7u) : k_corner_cells[c].lit;
+                uint32_t lit = 0, bad = 0;
+                const int drawn = corner_cell(arg, route, shift, 0, &taken);
+                if (!sample && taken) tnl_cells++;
+                memcpy(raw, fb, sizeof raw);
+                const int rounded = corner_cell(arg, route, shift, 1, &taken);
+                if (!drawn || !rounded || memcmp(raw, fb, sizeof raw)) {
+                    fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s at %dx, shift %g: "
+                            "raw and rounded %s\n", c, arg, routes[route], s_scale, shift,
+                            drawn && rounded ? "differ" : "did not both draw (draw or T&L route failed)");
+                    ok = 0;
                 }
-                static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
-                for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
-                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], through ? 0.0f : 1.0f);
+                for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
+                    const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, on = (raw[i] & 0x00FFFFFFu) != 0u;
+                    const int want = x < 64u && y < 32u && corner_lit(arg, count, x, y);
+                    lit += on;
+                    bad += (int)on != want;
+                }
+                if (!bad && lit == count) continue;
+                fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s at %dx, shift %g: %u pixels lit, "
+                        "want %u; %u differ\n", c, arg, routes[route], s_scale, shift, lit, count, bad);
+                ok = 0;
             }
-            const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
-            /* Above 1x the first sample is at most 1/4 pixel in. It precedes all
-             * 16 triangle edges. Sprites still cover whole guest pixels. */
-            const int scaled = route && !sprite && s_scale > 1;
-            const int end = (arg & 128u) != 0u;
-            const unsigned count = scaled ? (down ? 64u * (end ? 3u : 5u) : 32u * 7u) : k_corner_cells[c].lit;
-            for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
-                const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, on = (fb[i] & 0x00FFFFFFu) != 0u;
-                const int want = x < 64u && y < 32u && corner_lit(arg, count, x, y);
-                lit += on;
-                bad += (int)on != want;
-            }
-            tnl_cells += taken > 0;
-            if (drawn && !bad && lit == count) continue;
-            fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, want "
-                    "%u; %u differ%s\n", c, arg, routes[route], lit, count, bad,
-                    drawn ? "" : " (draw or T&L route failed)");
-            ok = 0;
         }
     }
     /* The meshes add to count how often each pixel is drawn. The integer products of an exact blend would read the
@@ -25147,9 +25208,9 @@ static int coherence_run_corner_grid(void) {
     if (ok && !s_vs_tnl)
         printf("gpu coherence selftest: SKIP corner-grid with the GPU's own T&L, which this card doesn't have\n");
     if (ok)
-        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells at the PSP and "
-               "device sample positions (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
-               "corner-grid", tnl_cells);
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells at the PSP and device sample positions "
+               "agree with rounded corners at %dx (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
+               "corner-grid", s_scale, tnl_cells);
     return ok;
 }
 
@@ -34648,6 +34709,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "special-first") == 0) return coherence_run_special_first();
         if (strcmp(only, "general-dear") == 0) return coherence_run_general_dear(0);
         if (strcmp(only, "general-dear-warm") == 0) return coherence_run_general_dear(1);
+        if (strcmp(only, "general-dear-prewarm") == 0) return coherence_run_general_dear_prewarm();
         if (strcmp(only, "special-cache") == 0) return coherence_run_special_cache();
         if (strcmp(only, "special-exit") == 0) return coherence_run_special_exit();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
