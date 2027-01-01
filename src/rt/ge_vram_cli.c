@@ -67,7 +67,8 @@ int main(int argc, char **argv) {
     FILE *output = NULL;
     int result = 1;
 
-    if (argc != 12 ||
+    const int depth_8888 = argc == 13 && strcmp(argv[12], "--depth-8888") == 0;
+    if ((argc != 12 && !depth_8888) ||
         !ge_vram_cli_parse_u32(argv[2], &addr) ||
         !ge_vram_cli_parse_u32(argv[3], &width) ||
         !ge_vram_cli_parse_u32(argv[4], &height) ||
@@ -76,7 +77,7 @@ int main(int argc, char **argv) {
         !ge_vram_cli_parse_u32(argv[7], &swizzled) ||
         !ge_vram_cli_parse_u32(argv[8], &clut_addr) ||
         !ge_vram_cli_parse_u32(argv[9], &clut_format)) {
-        fprintf(stderr, "usage: ge-vram-decoder IMAGE ADDR WIDTH HEIGHT STRIDE FORMAT SWIZZLED CLUT_ADDR CLUT_FORMAT CLUT_FILE RGBA_OUT\n");
+        fprintf(stderr, "usage: ge-vram-decoder IMAGE ADDR WIDTH HEIGHT STRIDE FORMAT SWIZZLED CLUT_ADDR CLUT_FORMAT CLUT_FILE RGBA_OUT [--depth-8888]\n");
         return 2;
     }
     /* No GE buffer is wider than 4096 pixels. The cap also keeps every texel offset the
@@ -131,7 +132,7 @@ int main(int argc, char **argv) {
     pixels = (uint32_t *)malloc((size_t)pixel_count * sizeof *pixels);
     if (!pixels) { fprintf(stderr, "VRAM decoder could not allocate the pixel buffer\n"); goto done; }
     ge_vram_cli_decode(addr, width, height, stride, format, swizzled, clut_addr, clut_format,
-                       clut_file, arena, pixels);
+                       clut_file, arena, pixels, depth_8888);
     if (ge_vram_cli_bad_read) {
         fprintf(stderr, "VRAM decoder read outside the captured 2 MiB VRAM image\n"); goto done;
     }

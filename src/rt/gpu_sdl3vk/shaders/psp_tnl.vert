@@ -226,12 +226,67 @@ float line_end_grid(float from_centre, float centre) {
     return s;
 }
 
+/* ge_shared.h ge_corner_rw (PSP-GE-EXACT-009). The leading 16 bits select a
+ * piece and a position on it. A power of two gives 65536, which needs 17 bits. */
+uint reciprocal(uint bits) {
+#define PIECE(base, slope) uint((base << 8) | slope)
+    const uint piece[128] = uint[128](
+        PIECE(131072, 254), PIECE(130055, 250), PIECE(129054, 246), PIECE(128071, 243), PIECE(127099, 239),
+        PIECE(126143, 235), PIECE(125203, 232), PIECE(124274, 228), PIECE(123361, 225), PIECE(122461, 222),
+        PIECE(121574, 219), PIECE(120700, 216), PIECE(119836, 212), PIECE(118986, 209), PIECE(118150, 207),
+        PIECE(117323, 204), PIECE(116508, 201), PIECE(115704, 198), PIECE(114913, 196), PIECE(114130, 193),
+        PIECE(113358, 190), PIECE(112599, 188), PIECE(111847, 185), PIECE(111107, 183), PIECE(110375, 180),
+        PIECE(109654, 178), PIECE(108943, 176), PIECE(108239, 173), PIECE(107545, 171), PIECE(106861, 169),
+        PIECE(106184, 167), PIECE(105517, 165), PIECE(104858, 163), PIECE(104206, 161), PIECE(103563, 159),
+        PIECE(102927, 157), PIECE(102300, 155), PIECE(101680, 153), PIECE(101067, 151), PIECE(100463, 150),
+        PIECE( 99865, 148), PIECE( 99273, 146), PIECE( 98689, 144), PIECE( 98113, 143), PIECE( 97542, 141),
+        PIECE( 96977, 139), PIECE( 96421, 138), PIECE( 95869, 136), PIECE( 95326, 135), PIECE( 94786, 133),
+        PIECE( 94255, 132), PIECE( 93727, 130), PIECE( 93207, 129), PIECE( 92691, 127), PIECE( 92182, 126),
+        PIECE( 91680, 125), PIECE( 91180, 123), PIECE( 90688, 122), PIECE( 90201, 121), PIECE( 89717, 119),
+        PIECE( 89240, 118), PIECE( 88769, 117), PIECE( 88302, 116), PIECE( 87838, 114), PIECE( 87381, 113),
+        PIECE( 86928, 112), PIECE( 86481, 111), PIECE( 86037, 110), PIECE( 85599, 109), PIECE( 85164, 108),
+        PIECE( 84732, 106), PIECE( 84307, 105), PIECE( 83885, 104), PIECE( 83468, 103), PIECE( 83055, 102),
+        PIECE( 82646, 101), PIECE( 82241, 100), PIECE( 81839,  99), PIECE( 81442,  98), PIECE( 81049,  97),
+        PIECE( 80659,  96), PIECE( 80275,  96), PIECE( 79892,  95), PIECE( 79513,  94), PIECE( 79138,  93),
+        PIECE( 78766,  92), PIECE( 78398,  91), PIECE( 78033,  90), PIECE( 77673,  90), PIECE( 77315,  89),
+        PIECE( 76960,  88), PIECE( 76608,  87), PIECE( 76260,  86), PIECE( 75914,  85), PIECE( 75574,  85),
+        PIECE( 75234,  84), PIECE( 74898,  83), PIECE( 74564,  82), PIECE( 74236,  82), PIECE( 73908,  81),
+        PIECE( 73584,  80), PIECE( 73264,  80), PIECE( 72944,  79), PIECE( 72628,  78), PIECE( 72316,  78),
+        PIECE( 72005,  77), PIECE( 71697,  76), PIECE( 71393,  76), PIECE( 71090,  75), PIECE( 70789,  74),
+        PIECE( 70493,  74), PIECE( 70197,  73), PIECE( 69906,  73), PIECE( 69615,  72), PIECE( 69327,  71),
+        PIECE( 69042,  71), PIECE( 68759,  70), PIECE( 68479,  70), PIECE( 68200,  69), PIECE( 67925,  69),
+        PIECE( 67650,  68), PIECE( 67378,  67), PIECE( 67109,  67), PIECE( 66841,  66), PIECE( 66577,  66),
+        PIECE( 66313,  65), PIECE( 66052,  65), PIECE( 65793,  64)
+    );
+#undef PIECE
+    uint bs = piece[(bits >> 16) & 127u];
+    return (64u * (bs >> 8) + 63u - (bs & 255u) * ((bits >> 8) & 255u)) >> 7;
+}
+
+float corner_rw(float w) {
+    uint bits = floatBitsToUint(w);   /* tnl_corners_ok requires positive normal w */
+    return ldexp(float(reciprocal(bits)), 111 - int(bits >> 23));
+}
+
+/* ge_viewport_product cuts the exact product twice. The product of two
+ * 24-bit significands has 47 or 48 bits. Take its leading 16 before
+ * converting back to float so a rounded multiply cannot carry into them. */
+float product16(float a, float b) {
+    if (a == 0.0 || b == 0.0) return 0.0;
+    uint x = floatBitsToUint(a), y = floatBitsToUint(b), hi, lo;
+    int ex, ey;
+    umulExtended(sig24(x, ex), sig24(y, ey), hi, lo);
+    bool wide = hi >= 32768u;
+    uint m = wide ? hi : (hi << 1) | (lo >> 31);
+    float p = ldexp(float(m), ex + ey - (wide ? 268 : 269));
+    return ((x ^ y) >> 31) != 0u ? -p : p;
+}
+
 /* ge_shared.h ge_mapped_depth. Align both terms to the larger exponent. */
 float f24(float x) { return uintBitsToFloat(floatBitsToUint(x) & 0xffffff00u); }
 
 float mapped_depth(float z, float w, float scale, float centre) {
-    precise float ndc = f24(f24(z) * f24(div_rn(1.0, f24(w))));
-    precise float scaled = f24(ndc * scale);
+    float scaled = product16(product16(f24(z), corner_rw(w)), scale);
     uint e = clamp(floatBitsToUint(max(abs(scaled), abs(centre))) >> 23, 26u, 226u);
     float bit = uintBitsToFloat((e - 15u) << 23), per = uintBitsToFloat((269u - e) << 23);
     precise float sum = trunc(scaled * per) + trunc(centre * per);
@@ -353,9 +408,9 @@ void main() {
 
     /* project_corner_cvtx */
     float inv_w = div_rn(1.0, clip.w);
-    float corner = uintBitsToFloat((floatBitsToUint(inv_w) + 0x40u) & 0xFFFFFF80u);   /* ge_corner_rw */
-    precise float ndcx = clip.x * corner, ndcy = clip.y * corner;
-    precise float fx = ndcx * pf(P_VP + 0), fy = ndcy * pf(P_VP + 1);
+    float corner = corner_rw(clip.w);
+    float fx = product16(product16(clip.x, corner), pf(P_VP + 0));
+    float fy = product16(product16(clip.y, corner), pf(P_VP + 1));
     precise float sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
     precise float sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
     /* ge_shared.h ge_whole_depth, for a depth buffer that keeps it */

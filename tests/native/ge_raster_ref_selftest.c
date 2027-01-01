@@ -5,8 +5,8 @@
 // triangle setup and rasterization reference model (src/rt/ge_raster_ref.c,
 // issue #696).
 //
-// Expected values come from the #696 behavioural contract and first-principles
-// geometry, never from another renderer:
+// Expected values come from the #696 contract, geometry and the PSP rules
+// cited below, never from another renderer:
 //   * hand-counted coverage of small triangles under both sample positions;
 //   * a tiling oracle that needs no edge functions: an axis-aligned rectangle
 //     split into triangles must cover exactly the samples in
@@ -17,7 +17,7 @@
 //   * exact-arithmetic plane checks on power-of-two areas, and error bounds on
 //     arbitrary areas against a SYNTHETIC (non-PSP) setup reciprocal table;
 //   * exhaustive colour-factor checks against floor((x + 1/2)(s + 1/2) / 256).
-// None of this is PSP-hardware evidence (SPEC_ASSUMPTION (#343 oracle pending)).
+// See ge_raster_ref.h for the PSP cells behind the rules. This test runs the model.
 
 #include "ge_raster_ref.h"
 
@@ -835,16 +835,31 @@ static void test_color(void) {
           "pinned products");
     CHECK(sr_ge_color_mul(256, 0) == UINT32_MAX, "out-of-range operand");
 
-    /* R7: 1 - 2*alpha is not clamped at zero; "1" is 255 or 256 (A8). */
+    /* PSP-GE-RASTER-001 b-2sa-2isa, b-2isa-2sa and b-2da-2ida use 255. Keep 256 as a comparison. */
     CHECK(sr_ge_inverse_factor(0, 255) == 255 && sr_ge_inverse_factor(0, 256) == 256, "alpha 0");
     CHECK(sr_ge_inverse_factor(200, 255) == -145 && sr_ge_inverse_factor(200, 256) == -144, "alpha 200 unclamped");
     CHECK(sr_ge_inverse_factor(255, 255) == -255, "alpha 255");
     CHECK(sr_ge_inverse_factor(128, 256) == 0 && sr_ge_inverse_factor(128, 255) == -1, "alpha 128");
     CHECK(sr_ge_inverse_factor(1, 254) == INT32_MIN && sr_ge_inverse_factor(256, 255) == INT32_MIN, "bad args");
-    /* a negative factor floors: 511 * -289 = -147679, / 1024 = -144.2 -> -145 */
-    CHECK(sr_ge_color_mul_signed(255, -145) == -145, "signed product floors, got %d",
+    /* R7, A8: apply the sign after cutting the magnitude, even at the first negative factor. */
+    bad = 0;
+    for (x = 0; x < 256; ++x) {
+        for (s = 128; s < 256; ++s) {
+            int32_t factor = sr_ge_inverse_factor(s, 255);
+            if (sr_ge_color_mul_signed(x, factor) != -(int32_t)sr_ge_color_mul(x, 2 * s - 255)) {
+                ++bad;
+            }
+        }
+    }
+    CHECK(bad == 0, "%d negative inverse products wrong", bad);
+    CHECK(sr_ge_color_mul_signed(255, -145) == -145, "signed product, got %d",
           (int)sr_ge_color_mul_signed(255, -145));
-    CHECK(sr_ge_color_mul_signed(0, -1) == -1, "(1)(-1) / 1024 floors to -1");
+    CHECK(sr_ge_color_mul_signed(0, -1) == 0, "a zero channel stays zero");
+    CHECK(sr_ge_color_mul_signed(170, -1) == 0, "1023 / 1024 cuts to zero");
+    CHECK(sr_ge_color_mul_signed(171, -1) == -1, "1029 / 1024 cuts to one before negation");
+    CHECK(sr_ge_color_mul_signed(255, -512) == -511, "lowest model factor");
+    CHECK(sr_ge_color_mul_signed(255, -513) == INT32_MIN, "factor below range");
+    CHECK(sr_ge_color_mul_signed(256, -1) == INT32_MIN, "channel above range");
     CHECK(sr_ge_color_mul_signed(0, 0) == 0, "(1)(1) / 1024 is 0");
     /* 511 * 513 = 262143 -> 255: even factor 256 does not reach 256 */
     CHECK(sr_ge_color_mul_signed(255, 256) == 255, "factor 256 product, got %d",
