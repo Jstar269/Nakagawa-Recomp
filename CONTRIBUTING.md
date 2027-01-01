@@ -216,8 +216,9 @@ The other codes are about the invocation, not about a path: `CANDIDATE_INDEX_STA
 have unstaged edits (run `git add`); `TRUSTED_BASE_REQUIRED` means the revision given with `--base` could not be
 found, and `TRUSTED_BASELINE_MISSING` that it has no common ancestor with your head (run `git fetch origin`, then the
 script without `--base`); `CANDIDATE_TREE_INVALID` means the staged tree could not be
-read; `LEDGER_INVALID` and `BASE_LEDGER_INVALID` mean the committed ledger, yours or the base's, is damaged; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed the public ledger's own
-validator, which is a bug in the tool rather than in your change, so report it;
+read; `LEDGER_INVALID` means the staged ledger or the base tip's failed validation, and `BASE_LEDGER_INVALID` that the
+common ancestor's ledger can't be read as a valid one; `GENERATED_LEDGER_INVALID` means the regenerated ledger failed
+the public ledger's own validator, which is a bug in the tool rather than in your change, so report it;
 `CANDIDATE_POLICY_MISSING`, `CANDIDATE_POLICY_INVALID`, `BASE_POLICY_MISSING` and `BASE_POLICY_INVALID` mean
 `assets/public_source_profile.json` is absent or unreadable in your tree or in the base, so restore it. Exit codes: 0
 refreshed (or `--check` reported), 1 refused, 2 the verifier rejected an input, 3 the refreshed
@@ -251,7 +252,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file that no class rule covers keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally that finding is only an `ADMISSION_PENDING` warning |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as a later step of the same job, markdownlint when Markdown changed | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file that no class rule covers keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally an eligible new file is only an `ADMISSION_PENDING` warning |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Linux GCC 16 canary, Linux arm64 canary | Both run nightly and on manual runs. Pull requests show both as skipped. GCC 16 builds the native core suite and the display smoke in a pinned Fedora container. The arm64 runner also runs the FPU conversion and media selftests. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
@@ -263,7 +264,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
 | Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
 | Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check. They run here when no native gates run: on pushes to `main`, manual and nightly runs and merge-queue groups. When native gates run, their `core` part runs the same commands. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check, on ordinary pushes to `main`. When the native gates run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
 | Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
 | Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
@@ -572,7 +573,7 @@ python -m pre_commit run --all-files
 ```
 
 These are the gates [AGENTS.md section 9](AGENTS.md#9-validation-and-gate-routing) requires. Run the
-focused gate for each changed surface first:
+local focused gates for each changed surface before the push, and the hosted ones a row names on the published head:
 
 | Changed surface | Focused first gate |
 | --- | --- |
@@ -582,7 +583,7 @@ focused gate for each changed surface first:
 | FPU/VFPU conversion | relevant `tools/test_*fpu*.py` plus `fp-convert-selftest`/`vfpu-interp-selftest` |
 | publication/provenance | `tools/policy_sync.py`, both publication-audit legs (the command above, with and without `--worktree`), and `tools/modified_file_notice_audit.py` |
 | docs and agent policy | `python -m unittest tools.test_lint_docs tools.test_dco_policy`, markdownlint (below), and `python tools/audit_public_issue_links.py` |
-| workflow/configuration | `tools/test_ci_paths.py`, pre-commit, and the full applicable hosted matrix on its own head: a fork's pull request runs it on every push once Ready, and for a branch of this repository a maintainer adds the `ci-full-matrix` label ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A change to a CI-protected file (workflows, `.pre-commit-config.yaml`, `tools/requirements-lock.txt`, the CI and publication-gate tools; the `CI_CHANGE_UNAPPROVED` row in [Trusted CI verdict](docs/CI.md#trusted-ci-verdict) is the list) fails `Trusted CI verdict` until the maintainer approves it ("Approving a CI change" in that section): say in the pull request that it needs that approval |
+| workflow/configuration | Local: `tools/test_ci_paths.py` and pre-commit. On the published head: the full applicable hosted matrix. A fork's pull request runs it on every push once Ready, and for a branch of this repository a maintainer adds the `ci-full-matrix` label ([Quick and full checks](docs/CI.md#quick-and-full-checks)). A change to a CI-protected file (workflows, `.pre-commit-config.yaml`, `tools/requirements-lock.txt`, the CI and publication-gate tools; the `CI_CHANGE_UNAPPROVED` row in [Trusted CI verdict](docs/CI.md#trusted-ci-verdict) is the list) fails `Trusted CI verdict` until the maintainer approves it ("Approving a CI change" in that section): say in the pull request that it needs that approval |
 | LLE CPU / domain modes | `tools/test_cpu_lle.py`, `tools/test_domain_mode.py`, then `mingw32-make native-core-tests` |
 
 The whole Python suite
@@ -658,8 +659,9 @@ maintainer then runs or asks you to run `make contrib-refresh` and commit what i
 attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
 that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
 the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
-warning for each new file (the two publication hooks run verbose, so pre-commit shows their output on every run);
-every other finding still stops them. Hosted CI switches this off and still fails a new file until the admission
+warning for each eligible new path whose only findings are about admission (the three hooks that do so run verbose, so
+pre-commit shows their output on every run). Every other finding, a high-risk path such as a font and an unreadable base
+still stop them. Hosted CI switches this off and still fails a new file until the admission
 ([Pushing before admission](docs/PUBLICATION_READINESS.md#pushing-before-admission)).
 
 ## Governance and roles

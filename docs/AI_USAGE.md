@@ -6,7 +6,7 @@ licensing and provenance.
 
 ## Information boundaries
 
-- Nothing the first two [hard limits](../AGENTS.md#hard-limits) name (game data, keys and credentials, private
+- Nothing the first two [hard limits](../AGENTS.md#hard-limits) prohibit (game data, keys and credentials, private
   captures such as oracle traces and memory or framebuffer dumps), no firmware file, and no private vulnerability
   report or embargoed material, goes to any AI service other than the agent doing the authorized task in your private
   workspace (the clause under those two limits, and Section 3).

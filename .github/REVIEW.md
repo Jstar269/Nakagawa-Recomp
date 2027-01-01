@@ -57,12 +57,12 @@ runtime, an interpreter floor, and HLE, moving toward low-level emulation.
 
 - A regenerated `assets/public_provenance_ledger.json` that adds or removes exactly the entries
   for paths the same commit adds or removes, or a focused provenance-refresh commit after a
-  merge from `main`. The ledger carries claims only (#1673), so a commit that only edits
-  existing files leaves it unchanged. `PUBLIC_EXPORT.json` holds the policy profile, its version
+  merge from `main`. The ledger carries claims only (#1673), so editing an existing file's
+  contents leaves its claim unchanged; a refresh may still carry a newer claim from `main`, or
+  an authorized change of a class or its evidence. `PUBLIC_EXPORT.json` holds the policy profile, its version
   and the exclusion lists, with no entry per path, so adding or editing a file leaves it
-  unchanged too. Flag a ledger hunk in a commit that only edits existing files, entries for
-  paths the commit does not add, remove or reclassify, or a refresh commit that changes anything
-  else. Flag a failed or missing "Trusted provenance attestation" on any head that requires it, whether
+  unchanged too. Flag a ledger change that none of these explains, or a refresh commit that
+  changes anything else. Flag a failed or missing "Trusted provenance attestation" on any head that requires it, whether
   or not the head carries regenerated entries. When its only findings are new files that wait for the
   maintainer's admission, that check and **Hygiene and security** are red as expected: note the blocker, not a
   finding ([admission](../CONTRIBUTING.md#what-admission-means-for-your-pull-request)).

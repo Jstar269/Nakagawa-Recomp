@@ -2986,7 +2986,7 @@ network change to the player or runtime.
   answer means off.
 - Each feature's public issue must name its hosts, payload, consent and data boundaries; before it ships it is
   off by default, listed in `docs/SETUP.md` Network use and in the allowlist test.
-- Tests make no network connection.
+- Tests contact no external service. They may use fake transports and their own loopback servers.
 - Anything outside this checklist needs a maintainer decision.
 
 ### Build lifecycle and cleanup targets

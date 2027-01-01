@@ -56,8 +56,8 @@ cited section has the rest of the rule.
   permits, never executable bytes, copied tables or assets.
 - **No private captures in public** (Section 5). Never commit or publish private traces, captures, frame, memory or
   audio dumps, private logs, or anything showing a user name or local path.
-- Prohibited game material and private captures stay in a private workspace, where an authorized task's own agent may
-  collect and examine them. Sending them anywhere else, an AI service included, is disclosure (Section 3). Presentation
+- Everything the two limits above prohibit stays in a private workspace, where an authorized task's own agent may
+  collect and examine it. Sending it anywhere else, an AI service included, is disclosure (Section 3). Presentation
   media are the one exception (Section 5).
 - **No firmware in the project** (Section 5). The project never ships, commits, packages, uploads or sends anywhere PSP
   firmware or anything decrypted or generated from it, and neither the player nor any tool downloads firmware.
@@ -133,8 +133,8 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 
 ## 4. Provenance and publication
 
-- Every public path has a provenance record. Only deterministic documentation/configuration paths and explicitly
-  synthetic tests use their narrow classes; never label implementation a synthetic fixture.
+- Every public path has a provenance record. Only qualifying documentation, configuration, public factual metadata and
+  explicitly synthetic tests use the narrow classes; never label implementation a synthetic fixture.
 - Candidate-controlled policy, ledgers, exports, or marker bytes cannot authorize themselves. Never fabricate a private
   record, expand a wildcard, edit hashes to self-attest, or use `--no-verify` to bypass a publication failure.
 - `--provenance-self-consistency` is a tripwire, not an attestation. Release readiness requires the external trusted
@@ -248,9 +248,9 @@ with default output byte-identical, how HLE code reads its arguments, and when a
 `docs/CI.md`, `docs/SETUP.md`, and the live workflow define hosted behavior. Local gates are not hosted-CI evidence.
 Report each as `PASS`, `FAIL`, `SKIP`, `BLOCKED`, or `NOT_RUN`.
 
-- Before the push, run `contrib-check`, then the focused gate of each changed surface's row in
-  [The full gates](CONTRIBUTING.md#the-full-gates) (Linux: `make CC=gcc` for `mingw32-make`). The other full gates
-  that apply must pass on the published head.
+- Before the push, run `contrib-check`, then the local focused gates of each changed surface's row in
+  [The full gates](CONTRIBUTING.md#the-full-gates) (Linux: `make CC=gcc` for `mingw32-make`). The hosted ones and the
+  other full gates that apply must pass on the published head.
 - A publication or provenance change always runs its row's gates. A workflow or configuration change runs its row's
   gates, the full applicable hosted matrix on its own head included.
 - Before the first push, check [Findings to pre-empt](.github/REVIEW.md#findings-to-pre-empt).
