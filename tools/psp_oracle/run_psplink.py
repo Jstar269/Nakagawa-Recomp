@@ -377,6 +377,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "ge-ret-empty": 300,                # starts no cell after 200 s
     "sas-effect": 240,                  # starts no cell after 170 s
     "sas-generators": 240,              # starts no cell after 170 s, and its main thread gives up after 210 s
+    "sas-atrac-two": 240,               # the same
 }
 
 

@@ -208,6 +208,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 /* #6301, #2807, #5651: the SAS wave generators, voices without an envelope, new sounds on busy voices, VAG loops with
    odd flags, a PCM voice at pitch 0, and the mixes after __sceSasSetGrain; see run_sas_generators. */
 #define PSP_ORACLE_CASE_SAS_GENERATORS 338
+/* #6158: a stereo ATRAC track and two voices on one ID in SAS, other grains, a released ID, a refused frame, and which
+   ATRAC3plus headers a PSP takes; see run_sas_atrac_two. */
+#define PSP_ORACLE_CASE_SAS_ATRAC_TWO 339
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -505,6 +508,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_effect_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
 #define PROBE_HOST0_LOG "host0:/sas_generators_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+#define PROBE_HOST0_LOG "host0:/sas_atrac_two_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -8219,6 +8224,10 @@ static volatile int s_ger_restart_needed;
 /* A SAS call did not return, so its thread still runs this module's code: as above. */
 static volatile int s_sg_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+/* The same for a SAS or an ATRAC call. */
+static volatile int s_at2_restart_needed;
+#endif
 
 int module_stop(SceSize args, void *argp) {
     (void)args;
@@ -8231,6 +8240,9 @@ int module_stop(SceSize args, void *argp) {
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
     if (s_sg_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+    if (s_at2_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_LATE_PRX_TARGET
     return late_prx_module_stop();
@@ -13641,7 +13653,8 @@ static void run_at3_delay_sweep(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_SYNTH_SWEEP || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC3 || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
 /* at3-synth (#3703), the same text in tests/native/atrac3p_bridge_selftest.c and
  * tests/fixtures/psp_oracle/probe.c (tools/test_psp_oracle.py compares them): one channel's sound
  * unit of a plain (not joint-stereo) ATRAC3 frame that decodes to a non-silent, project-authored
@@ -17424,6 +17437,21 @@ static void run_sas_rest(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
 #include <pspsascore.h>
 #include <psputility_avmodules.h>
@@ -17631,19 +17659,6 @@ static const SgCell k_sg_cells[] = {
     SG_PLAY("last-square", SG_SQUARE), SG_PLAY("last-steep", SG_S50),
 };
 #define SG_CELLS (sizeof(k_sg_cells) / sizeof(k_sg_cells[0]))
-
-/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
-__asm__(
-    ".include \"pspimport.s\"\n"
-    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
-    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
-    ".text\n");
-extern int sceKernelSetCompiledSdkVersion606(int version);
 
 /* The structure is no multiple of 64 bytes, and a core has to start at one. */
 static struct {
@@ -17927,6 +17942,803 @@ static void run_sas_generators(int emulated) {
     }
 }
 #endif /* PSP_ORACLE_CASE_SAS_GENERATORS */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+#include <pspatrac3.h>
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* sas-atrac-two (339, PSP-SAS-015, #6158): what sas-atrac3 (227) left open about ATRAC voices in the SAS mixer: a
+ * stereo track on one voice, one ATRAC ID on two voices, the first sound at other grains, an ID that is released while
+ * its voice plays, a frame that does not decode, and ATRAC3plus.
+ *
+ * No game data: every track is built in RAM. An ATRAC3 frame holds a unit of at3_synth_unit for each channel, tag
+ * 3f + 1 for the left and 3f + 2 for the right one; 8 frames, 152 bytes for each channel, offset 0. An ATRAC3plus frame
+ * holds a unit without a spectrum and with one tone for each channel (at2_plus_frame); 6 frames. A voice is bound and
+ * its context written as in sas-atrac3. Each cell starts with an init of 32 voices and stereo output and its own IDs.
+ *
+ * Records, in this order:
+ *   at2-setup (14 words): 0 to 2 the loads of AVCODEC, SASCORE and ATRAC3PLUS; 3 the SDK version before, 4 the answer to
+ *     declaring 6.06 and 5 the version after; 6 init, 7 the grain; five calls that must fail: 8 pitch for voice 32,
+ *     9 a bind to voice 32, 10 an unset of a voice without a track, 11 sceAtracSetData with 8 bytes, 12 the release of
+ *     ID 5, which nobody has; 13 the release of the ID that 11 used. If a load or the init fails, or one of 8 to 12 does
+ *     not, every cell is SKIP.
+ *   at2-ref-<track>-c (32 words): the track through sceAtracDecodeData. 0 SetData, 1 the release; from 2 on four words
+ *     for each of up to 7 calls: answer, samples, end flag, remaining frames; 30 all samples, 31 a hash of left and
+ *     right. Then -l00 and so on (64 words each): the first 3072 left samples, two in a word, the earlier one low; for
+ *     a stereo track -r00 and so on, the right ones. The ATRAC3plus ones (ref-plus-*) stand before their cells.
+ *   at2-<cell>-c (32 words): 0 SetData; 1 the context's state byte, 2 its channels and 3 its bytes for a frame, all
+ *     after SetData; 4 the bind of voice 0, 5 its volume, 6 pitch, 7 envelope, 8 key-on; 9 to 13 the same for voice 1;
+ *     14 the answer of the event, 15 the state byte after it, 16 the answer when the ID is released once more; 17 the
+ *     grain; 18 the mixes; 19 and 20 the unset of voice 0 and 1 at the end, 21 the end flags after that; 22 and 23 the
+ *     releases at the end; 24 init; 25 SetData for voice 1's own track; 26 and 27 the two IDs; 28 and 29 the ATRAC3plus
+ *     header and frame that the cell plays.
+ *   at2-<cell>-x (96 words): the context's 32 info words (from 0x80 on) before the first mix, after the event and after
+ *     the last mix. An address inside voice 0's track reads 0xAA000000 + its offset, inside voice 1's track 0xBB000000 +
+ *     its offset, and any other user address 0xCCCCCCCC.
+ *   at2-<cell>-gNN (64 words): eight words for each of eight mixes: answer, end flags, height of voice 0 and of voice 1,
+ *     a hash of the left and of the right samples, the first sample that is not 0 (left low, right high, 0xffff: none),
+ *     the largest size (left low, right high).
+ *   at2-<cell>-lNN, and -rNN where the two sides can differ: the samples of the first mixes, as above.
+ *   at2-try-<header>-<frame> (24 words): one ATRAC3plus header (k_at2_headers) with one sort of frame: end (only the end
+ *     of the units, which a PSP refused before), quiet (a unit without tones), tone (one quantization unit) and wide (28
+ *     of them). 0 GetAtracID, 1 SetData, 2 state, 3 channels, 4 bytes for a frame, 5 codec; from 6 on four words for each
+ *     of three DecodeData calls: answer, samples, end flag, largest size; 18 a hash of their samples; 19 the answer of
+ *     sceAtracGetInternalErrorInfo and 20 what it wrote; 21 the release; 22 the frame's bytes, 23 the header's bytes.
+ *   at2-teardown (6 words): the unloads of ATRAC3PLUS, SASCORE and AVCODEC, the cells that did not run, how many headers
+ *     were taken, and microseconds.
+ *   sas-atrac-two-done: the records before it.
+ *
+ * The cells: mono is the control, mono-right the right channel's units alone. grain-* is mono at other grains.
+ * Two voices play left only (voice 0) and right only (voice 1); own gives voice 1 an ID of its own and is the control.
+ * together: one ID, both keys down before the first mix. apart: voice 1's key three mixes later. refill: the same, and
+ * the context's buffer is set to the start again before that key-on. late: voice 1 is bound three mixes later. unset:
+ * as together, and voice 0 is unset before mix 6. stereo-left and stereo-right have a silent unit in the other channel.
+ * plus-*: the first six headers, and other, the first of the rest that was taken; each plays the last sort of frame that
+ * SetData and the first DecodeData took. If none was, its records are PASS and hold AT2_FILL only: that no
+ * header is taken is the answer. Last come the cells that disturb a playing voice, and after is mono again.
+ *
+ * PASS: the cell ran, whatever the PSP answered. FAIL: its init was refused, or mono was silent or not the same left and
+ * right; then the last record is FAIL too. SKIP: it did not run. A word that was not asked is AT2_FILL.
+ * Between two runs only word 5 of at2-teardown may differ (a time). IDs are numbers from 0 to 5 that the library gives
+ * out in order, and no word holds an address.
+ *
+ * A worker makes all calls. It starts no cell after 170 s. If it has not ended after 210 s, a call hangs: main writes
+ * the end of the run as FAIL and the program refuses the unload. No file and no setting is touched. */
+#define AT2_CASE "sas-atrac-two"
+#define AT2_TEST_ID "PSP-SAS-015"
+#define AT2_FILL 0xA5A5A5A5u
+#define AT2_LAST_START_US 170000000u
+#define AT2_END_US 210000000u
+#define AT2_LINE_MAX 2000
+#define AT2_TRACK_BYTES 8192u
+#define AT2_UNIT 152u                         /* bytes of an ATRAC3 unit */
+#define AT2_FRAMES 8u
+#define AT2_PLUS_FRAMES 6u
+#define AT2_BROKEN_FRAME 3u
+#define AT2_OUT_FRAMES 1088u                  /* more than the largest grain */
+#define AT2_MOST_MIXES 96u
+#define AT2_HEARD 6144u                       /* samples kept of each side */
+#define AT2_REF_HEARD 3072u
+#define AT2_INFO 0x80u                        /* offsets in the context, as in sas-atrac3 */
+#define AT2_STATE (AT2_INFO + 0x15u)
+#define AT2_CUR_FILE_OFF (AT2_INFO + 0x20u)
+#define AT2_LOOP_NUM (AT2_INFO + 0x28u)
+#define AT2_STREAM_BYTES (AT2_INFO + 0x2cu)
+#define AT2_STREAM_OFF (AT2_INFO + 0x30u)
+#define AT2_BUFFER (AT2_INFO + 0x38u)
+#define AT2_SECOND_BUFFER (AT2_INFO + 0x3cu)
+
+/* PSPSDK's libpspatrac3.a has no stub for _sceAtracGetContextAddress. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"sceAtrac3plus\", 0x00090000\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0x0E2A73AB, sceAtracSetData\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0x231FC6B7, _sceAtracGetContextAddress\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0x61EB33F5, sceAtracReleaseAtracID\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0x6A8C3CD5, sceAtracDecodeData\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0x780F88D1, sceAtracGetAtracID\n"
+    "IMPORT_FUNC \"sceAtrac3plus\", 0xE88F759B, sceAtracGetInternalErrorInfo\n"
+    ".text\n");
+extern unsigned char *_sceAtracGetContextAddress(int id);
+
+/* The tracks. AT2_PLUS + n is the ATRAC3plus header n with the frames that s_at2_taken[n] names. */
+enum { AT2_MONO, AT2_MONO_RIGHT, AT2_STEREO, AT2_STEREO_LEFT, AT2_STEREO_RIGHT, AT2_BROKEN, AT2_BROKEN_FIRST, AT2_PLUS };
+#define AT2_PLUS_OTHER 99u
+/* What happens before mix `at`. */
+enum { AT2_ONE, AT2_KEY, AT2_STATE_ONE, AT2_RELEASE_HELD, AT2_RELEASE,
+       AT2_OWN, AT2_TOGETHER, AT2_APART, AT2_REFILL, AT2_LATE, AT2_UNSET };
+
+typedef struct {
+    const char *name;
+    uint32_t track, grain, how, at, mixes, heard;   /* heard: samples kept */
+    int sides;                                      /* 2: the right ones too */
+    int left, right, pitch;
+} At2Cell;
+static const At2Cell k_at2_cells[] = {
+    {"mono", AT2_MONO, 256u, AT2_ONE, 0u, 40u, 4096u, 1, 0x1000, 0x1000, 0x1000},
+    {"mono-right", AT2_MONO_RIGHT, 256u, AT2_ONE, 0u, 40u, 4096u, 1, 0x1000, 0x1000, 0x1000},
+    {"grain-0064", AT2_MONO, 64u, AT2_ONE, 0u, 96u, 2048u, 1, 0x1000, 0x1000, 0x1000},
+    {"grain-0128", AT2_MONO, 128u, AT2_ONE, 0u, 48u, 2048u, 1, 0x1000, 0x1000, 0x1000},
+    {"grain-0512", AT2_MONO, 512u, AT2_ONE, 0u, 16u, 2048u, 1, 0x1000, 0x1000, 0x1000},
+    {"grain-1024", AT2_MONO, 1024u, AT2_ONE, 0u, 8u, 2048u, 1, 0x1000, 0x1000, 0x1000},
+    {"stereo", AT2_STEREO, 256u, AT2_ONE, 0u, 40u, 3072u, 2, 0x1000, 0x1000, 0x1000},
+    {"stereo-left", AT2_STEREO_LEFT, 256u, AT2_ONE, 0u, 40u, 3072u, 2, 0x1000, 0x1000, 0x1000},
+    {"stereo-right", AT2_STEREO_RIGHT, 256u, AT2_ONE, 0u, 40u, 3072u, 2, 0x1000, 0x1000, 0x1000},
+    {"stereo-volume", AT2_STEREO, 256u, AT2_ONE, 0u, 40u, 3072u, 2, 0x1000, 0, 0x1000},
+    {"stereo-p0800", AT2_STEREO, 256u, AT2_ONE, 0u, 72u, 3072u, 2, 0x1000, 0x1000, 0x800},
+    {"two-own", AT2_MONO, 256u, AT2_OWN, 3u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+    {"two-together", AT2_MONO, 256u, AT2_TOGETHER, 0u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+    {"two-apart", AT2_MONO, 256u, AT2_APART, 3u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+    {"two-refill", AT2_MONO, 256u, AT2_REFILL, 3u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+    {"two-late", AT2_MONO, 256u, AT2_LATE, 3u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+    {"two-unset", AT2_MONO, 256u, AT2_UNSET, 6u, 40u, 4096u, 2, 0x1000, 0, 0x1000},
+};
+static const At2Cell k_at2_plus_cells[] = {
+    {"plus-744", AT2_PLUS, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-560", AT2_PLUS + 1u, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-376", AT2_PLUS + 2u, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-280", AT2_PLUS + 3u, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-mono-376", AT2_PLUS + 4u, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-mono-192", AT2_PLUS + 5u, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+    {"plus-other", AT2_PLUS + AT2_PLUS_OTHER, 256u, AT2_ONE, 0u, 56u, 4096u, 2, 0x1000, 0x1000, 0x1000},
+};
+static const At2Cell k_at2_last_cells[] = {
+    {"state-1", AT2_MONO, 256u, AT2_STATE_ONE, 6u, 24u, 3072u, 1, 0x1000, 0x1000, 0x1000},
+    {"release-held", AT2_MONO, 256u, AT2_RELEASE_HELD, 6u, 24u, 3072u, 1, 0x1000, 0x1000, 0x1000},
+    {"release", AT2_MONO, 256u, AT2_RELEASE, 6u, 24u, 3072u, 1, 0x1000, 0x1000, 0x1000},
+    {"refused", AT2_BROKEN, 256u, AT2_KEY, 24u, 48u, 6144u, 1, 0x1000, 0x1000, 0x1000},
+    {"refused-first", AT2_BROKEN_FIRST, 256u, AT2_KEY, 12u, 40u, 4096u, 1, 0x1000, 0x1000, 0x1000},
+    {"after", AT2_MONO, 256u, AT2_ONE, 0u, 40u, 4096u, 1, 0x1000, 0x1000, 0x1000},
+};
+#define AT2_COUNT(table) (sizeof(table) / sizeof((table)[0]))
+
+/* The ATRAC3plus headers: stereo with `block` bytes for a frame (or mono), and one field that differs. */
+enum { AT2_H_PLAIN, AT2_H_TAG, AT2_H_RATE, AT2_H_AVERAGE, AT2_H_ALIGN, AT2_H_BITS, AT2_H_EXTRA, AT2_H_VALID, AT2_H_MASK,
+       AT2_H_GUID, AT2_H_GUID_END, AT2_H_VERSION, AT2_H_CONFIG, AT2_H_FACT, AT2_H_OFFSET };
+typedef struct {
+    const char *name;
+    uint32_t block, channels, field, value;
+} At2Header;
+static const At2Header k_at2_headers[] = {
+    {"744", 744u, 2u, AT2_H_PLAIN, 0u},
+    {"560", 560u, 2u, AT2_H_PLAIN, 0u},
+    {"376", 376u, 2u, AT2_H_PLAIN, 0u},
+    {"280", 280u, 2u, AT2_H_PLAIN, 0u},
+    {"mono-376", 376u, 1u, AT2_H_PLAIN, 0u},
+    {"mono-192", 192u, 1u, AT2_H_PLAIN, 0u},
+    {"tag-0270", 744u, 2u, AT2_H_TAG, 0x0270u},
+    {"rate-48000", 744u, 2u, AT2_H_RATE, 48000u},
+    {"average-0", 744u, 2u, AT2_H_AVERAGE, 0u},
+    {"align-560", 744u, 2u, AT2_H_ALIGN, 560u},
+    {"bits-16", 744u, 2u, AT2_H_BITS, 16u},
+    {"extra-22", 744u, 2u, AT2_H_EXTRA, 22u},
+    {"valid-0", 744u, 2u, AT2_H_VALID, 0u},
+    {"valid-1024", 744u, 2u, AT2_H_VALID, 1024u},
+    {"mask-0", 744u, 2u, AT2_H_MASK, 0u},
+    {"mask-4", 744u, 2u, AT2_H_MASK, 4u},
+    {"guid-0", 744u, 2u, AT2_H_GUID, 0u},
+    {"guid-end", 744u, 2u, AT2_H_GUID_END, 0u},
+    {"version-0", 744u, 2u, AT2_H_VERSION, 0u},
+    {"version-2", 744u, 2u, AT2_H_VERSION, 2u},
+    {"config-0", 744u, 2u, AT2_H_CONFIG, 0u},
+    {"config-560", 744u, 2u, AT2_H_CONFIG, 0x2845u},
+    {"config-mono", 744u, 2u, AT2_H_CONFIG, 0x245cu},
+    {"config-48000", 744u, 2u, AT2_H_CONFIG, 0x485cu},
+    {"config-turned", 744u, 2u, AT2_H_CONFIG, 0x5c28u},
+    {"fact-none", 744u, 2u, AT2_H_FACT, 0u},
+    {"fact-4", 744u, 2u, AT2_H_FACT, 4u},
+    {"fact-12", 744u, 2u, AT2_H_FACT, 12u},
+    {"offset-0", 744u, 2u, AT2_H_OFFSET, 0u},
+    {"offset-368", 744u, 2u, AT2_H_OFFSET, 368u},
+};
+#define AT2_HEADERS AT2_COUNT(k_at2_headers)
+#define AT2_PLAIN_HEADERS 6u
+enum { AT2_F_END, AT2_F_QUIET, AT2_F_TONE, AT2_F_WIDE, AT2_FRAME_SORTS };
+static const char *const k_at2_sorts[AT2_FRAME_SORTS] = {"end", "quiet", "tone", "wide"};
+static uint32_t s_at2_taken[AT2_HEADERS];     /* the last sort of frame taken, plus one */
+
+/* The structure is no multiple of 64 bytes, and a core has to start at one. */
+static struct {
+    SceSasCore core __attribute__((aligned(64)));
+} s_at2_core;
+static uint8_t s_at2_track[2][AT2_TRACK_BYTES] __attribute__((aligned(64)));
+static int16_t s_at2_out[AT2_OUT_FRAMES][2] __attribute__((aligned(64)));
+static int16_t s_at2_pcm[2048][2] __attribute__((aligned(64)));
+static int16_t s_at2_heard[2][AT2_HEARD];
+static uint32_t s_at2_mixes[AT2_MOST_MIXES][8];
+static uint32_t s_at2_context[96];
+static uint32_t s_at2_records, s_at2_failed, s_at2_skipped, s_at2_start;
+static int s_at2_emulated;
+
+static void at2_record(const char *case_id, const char *status, const uint32_t *out, uint32_t count) {
+    static char line[AT2_LINE_MAX];
+    while (s_at2_restart_needed) sceKernelSleepThread();   /* main has ended the log */
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" AT2_TEST_ID " case_id=%s status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x", (unsigned int)i,
+                         (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_at2_records++;
+    probe_emit_durable(s_at2_emulated, line, (size_t)used);
+}
+
+static void at2_fill(uint32_t *w, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) w[i] = AT2_FILL;
+}
+
+static int at2_may_start(int ready) {
+    return ready && (uint32_t)sceKernelGetSystemTimeLow() - s_at2_start < AT2_LAST_START_US;
+}
+
+/* at2-<name>-<side>NN: `samples` of one side, 128 in a record. */
+static void at2_samples(const char *name, const char *status, int sides, uint32_t samples) {
+    char case_id[48];
+    for (int side = 0; side < sides; side++) {
+        for (uint32_t r = 0; r < samples / 128u; r++) {
+            uint32_t w[64];
+            for (uint32_t i = 0; i < 64u; i++) {
+                const int16_t *const s = &s_at2_heard[side][r * 128u + 2u * i];
+                w[i] = (uint32_t)(uint16_t)s[0] | (uint32_t)(uint16_t)s[1] << 16;
+            }
+            (void)snprintf(case_id, sizeof(case_id), "at2-%s-%c%02u", name, side ? 'r' : 'l', (unsigned int)r);
+            at2_record(case_id, status, w, 64u);
+        }
+    }
+}
+
+static void at2_put(uint8_t *p, uint32_t value, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i++) p[i] = (uint8_t)(value >> (8u * i));
+}
+
+/* One RIFF chunk's name and size; returns where its content starts. */
+static uint32_t at2_chunk(uint8_t *h, uint32_t at, const char *name, uint32_t bytes) {
+    memcpy(h + at, name, 4);
+    at2_put(h + at + 4u, bytes, 4u);
+    return at + 8u;
+}
+
+static uint32_t at2_atrac3(uint8_t *h, uint32_t track) {
+    const uint32_t channels = track >= AT2_STEREO && track <= AT2_STEREO_RIGHT ? 2u : 1u;
+    const uint32_t align = channels * AT2_UNIT;
+    memset(h, 0, AT2_TRACK_BYTES);
+    uint32_t at = at2_chunk(h, 0u, "RIFF", 0u);
+    memcpy(h + at, "WAVE", 4);
+    at = at2_chunk(h, at + 4u, "fmt ", 32u);
+    at2_put(h + at, 0x0270u, 2u);
+    at2_put(h + at + 2u, channels, 2u);
+    at2_put(h + at + 4u, 44100u, 4u);
+    at2_put(h + at + 8u, 44100u * align / 1024u, 4u);
+    at2_put(h + at + 12u, align, 2u);
+    at2_put(h + at + 16u, 14u, 2u);
+    at2_put(h + at + 18u, 1u, 2u);
+    at2_put(h + at + 20u, channels * 2048u, 4u);
+    at2_put(h + at + 28u, 1u, 2u);            /* the mode words before it stay 0: a unit for each channel */
+    at = at2_chunk(h, at + 32u, "fact", 8u);
+    at2_put(h + at, 4096u, 4u);
+    at = at2_chunk(h, at + 8u, "data", AT2_FRAMES * align);
+    at2_put(h + 4, at + AT2_FRAMES * align - 8u, 4u);
+    for (uint32_t f = 0; f < AT2_FRAMES; f++) {
+        for (uint32_t c = 0; c < channels; c++) {
+            uint8_t *const unit = h + at + f * align + c * AT2_UNIT;
+            at3_synth_unit(unit, AT2_UNIT, 3u * f + 1u + (track == AT2_MONO_RIGHT ? 1u : c));
+            if ((track == AT2_STEREO_LEFT && c == 1u) || (track == AT2_STEREO_RIGHT && c == 0u)) {
+                unit[3] &= 0xfeu;             /* the lines are bits 31 to 78: a valid unit without sound */
+                memset(unit + 4, 0, 6);
+            }
+            if ((track == AT2_BROKEN && f == AT2_BROKEN_FRAME) || (track == AT2_BROKEN_FIRST && f == 0u)) {
+                memset(unit, 0, AT2_UNIT);    /* no unit at all: a PSP refuses it (at3-refusals) */
+            }
+        }
+    }
+    return at + AT2_FRAMES * align;
+}
+
+static void at2_bits(uint8_t *frame, uint32_t *bit, uint32_t value, uint32_t width) {
+    for (uint32_t i = 0; i < width; i++, (*bit)++) {
+        if ((value >> (width - 1u - i)) & 1u) frame[*bit >> 3] |= (uint8_t)(0x80u >> (*bit & 7u));
+    }
+}
+
+/* One ATRAC3plus frame, field by field, as tone_frame in tests/native/atrac3p_selftest.c: no spectrum, and one tone
+ * for each channel, whose frequency tells the frame and the channel. */
+static void at2_plus_frame(uint8_t *frame, uint32_t channels, uint32_t sort, uint32_t f) {
+    const uint32_t units = sort == AT2_F_WIDE ? 28u : 1u;
+    uint32_t bit = 0u;
+    at2_bits(frame, &bit, 0u, 1u);                /* start bit */
+    if (sort != AT2_F_END) {
+        at2_bits(frame, &bit, channels - 1u, 2u); /* a mono or a stereo unit */
+        at2_bits(frame, &bit, units - 1u, 5u);
+        at2_bits(frame, &bit, 0u, 1u);            /* not muted */
+        for (uint32_t c = 0; c < channels; c++) {
+            at2_bits(frame, &bit, 0u, 2u);        /* word lengths, coded directly: all 0 */
+            for (uint32_t u = 0; u < units; u++) at2_bits(frame, &bit, 0u, 3u);
+        }
+        if (channels == 2u) at2_bits(frame, &bit, 0u, 2u);   /* no swapped and no negated band */
+        at2_bits(frame, &bit, 0u, 2u * channels); /* sine windows, no gain curve */
+        if (sort == AT2_F_QUIET) {
+            at2_bits(frame, &bit, 0u, 1u);        /* no tones */
+        } else {
+            at2_bits(frame, &bit, 3u, 2u);        /* tones, of amplitude mode 1 */
+            at2_bits(frame, &bit, 0u, 1u);        /* in one subband */
+            if (channels == 2u) at2_bits(frame, &bit, 0u, 3u);   /* none shared, swapped or turned */
+            for (uint32_t c = 0; c < channels; c++) {
+                at2_bits(frame, &bit, 0u, c);     /* the second channel's fields don't refer to the first's */
+                at2_bits(frame, &bit, 0u, 2u);    /* no start and no stop point */
+                at2_bits(frame, &bit, 0u, 1u + c);
+                at2_bits(frame, &bit, 1u, 4u);    /* one tone */
+                at2_bits(frame, &bit, 0u, c);
+                at2_bits(frame, &bit, 32u + 24u * f + 9u * c, 10u);   /* its frequency */
+                at2_bits(frame, &bit, 0u, 1u + c);
+                at2_bits(frame, &bit, 46u, 6u);   /* its level */
+                at2_bits(frame, &bit, 0u, 5u);    /* its phase */
+            }
+        }
+        at2_bits(frame, &bit, 0u, 1u);            /* no noise */
+    }
+    at2_bits(frame, &bit, 3u, 2u);                /* end of the units */
+}
+
+/* Returns the track's bytes; *header: where the frames start. */
+static uint32_t at2_plus(uint8_t *h, uint32_t index, uint32_t sort, uint32_t *header) {
+    static const uint8_t k_guid[16] = {0xbf, 0xaa, 0x23, 0xe9, 0x58, 0xcb, 0x71, 0x44,
+                                       0xa1, 0x19, 0xff, 0xfa, 0x01, 0xe4, 0xce, 0x62};
+    const At2Header *const t = &k_at2_headers[index];
+    const uint32_t config = 0x2000u | t->channels << 10 | (t->block / 8u - 1u);   /* 44100 Hz, channels, block */
+#define AT2_VALUE(which, plain) (t->field == (which) ? t->value : (plain))
+    const uint32_t fact = AT2_VALUE(AT2_H_FACT, 8u), offset = AT2_VALUE(AT2_H_OFFSET, 2048u);
+    const uint32_t bytes = AT2_PLUS_FRAMES * t->block;
+    memset(h, 0, AT2_TRACK_BYTES);
+    uint32_t at = at2_chunk(h, 0u, "RIFF", 0u);
+    memcpy(h + at, "WAVE", 4);
+    at = at2_chunk(h, at + 4u, "fmt ", 52u);
+    at2_put(h + at, AT2_VALUE(AT2_H_TAG, 0xfffeu), 2u);
+    at2_put(h + at + 2u, t->channels, 2u);
+    at2_put(h + at + 4u, AT2_VALUE(AT2_H_RATE, 44100u), 4u);
+    at2_put(h + at + 8u, AT2_VALUE(AT2_H_AVERAGE, (44100u * t->block + 1024u) / 2048u), 4u);
+    at2_put(h + at + 12u, AT2_VALUE(AT2_H_ALIGN, t->block), 2u);
+    at2_put(h + at + 14u, AT2_VALUE(AT2_H_BITS, 0u), 2u);
+    at2_put(h + at + 16u, AT2_VALUE(AT2_H_EXTRA, 34u), 2u);
+    at2_put(h + at + 18u, AT2_VALUE(AT2_H_VALID, 2048u), 2u);
+    at2_put(h + at + 20u, AT2_VALUE(AT2_H_MASK, t->channels == 2u ? 3u : 4u), 4u);
+    if (t->field != AT2_H_GUID) memcpy(h + at + 24u, k_guid, sizeof(k_guid));
+    if (t->field == AT2_H_GUID_END) h[at + 39u] ^= 1u;
+    at2_put(h + at + 40u, AT2_VALUE(AT2_H_VERSION, 1u), 2u);
+    h[at + 42u] = (uint8_t)(AT2_VALUE(AT2_H_CONFIG, config) >> 8);
+    h[at + 43u] = (uint8_t)AT2_VALUE(AT2_H_CONFIG, config);
+#undef AT2_VALUE
+    at += 52u;
+    if (fact != 0u) {
+        at = at2_chunk(h, at, "fact", fact);
+        at2_put(h + at, 8192u, 4u);
+        if (fact >= 8u) at2_put(h + at + 4u, offset, 4u);
+        if (fact >= 12u) at2_put(h + at + 8u, offset + 184u, 4u);
+        at += fact;
+    }
+    at = at2_chunk(h, at, "data", bytes);
+    at2_put(h + 4, at + bytes - 8u, 4u);
+    for (uint32_t f = 0; f < AT2_PLUS_FRAMES; f++) at2_plus_frame(h + at + f * t->block, t->channels, sort, f);
+    *header = at;
+    return at + bytes;
+}
+
+/* The header that an ATRAC3plus track names, or AT2_HEADERS when the PSP took none for it. */
+static uint32_t at2_header(uint32_t track) {
+    uint32_t index = track - AT2_PLUS;
+    if (index == AT2_PLUS_OTHER) {
+        index = AT2_PLAIN_HEADERS;
+        while (index < AT2_HEADERS && s_at2_taken[index] == 0u) index++;
+    }
+    return index < AT2_HEADERS && s_at2_taken[index] != 0u ? index : AT2_HEADERS;
+}
+
+/* An ID with its track; ctx stays 0 when a call refused. */
+typedef struct {
+    int id, set;
+    unsigned char *ctx;
+} At2Atrac;
+
+static At2Atrac at2_open(uint8_t *data, uint32_t track) {
+    At2Atrac a = {-1, -1, NULL};
+    uint32_t codec = PSP_ATRAC_AT3, bytes, header;
+    if (track >= AT2_PLUS) {
+        const uint32_t index = at2_header(track);
+        codec = PSP_ATRAC_AT3PLUS;
+        bytes = at2_plus(data, index, s_at2_taken[index] - 1u, &header);
+    } else {
+        bytes = at2_atrac3(data, track);
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+    a.id = sceAtracGetAtracID(codec);
+    if (a.id < 0) return a;
+    a.set = sceAtracSetData(a.id, data, bytes);
+    if (a.set == 0) a.ctx = _sceAtracGetContextAddress(a.id);
+    return a;
+}
+
+/* An ID whose context says 0x10 is not released (sasstream). */
+static uint32_t at2_close(const At2Atrac *a) {
+    if (a->id < 0) return AT2_FILL;
+    if (a->ctx) a->ctx[AT2_STATE] = 1u;
+    return (uint32_t)sceAtracReleaseAtracID(a->id);
+}
+
+static uint32_t *at2_word(const At2Atrac *a, uint32_t offset) {
+    return (uint32_t *)(void *)(a->ctx + offset);
+}
+
+static void at2_context(const At2Atrac *a, uint32_t part) {
+    for (uint32_t i = 0; a->ctx && i < 32u; i++) {
+        uint32_t v = *(volatile uint32_t *)at2_word(a, AT2_INFO + 4u * i);
+        const uint32_t first = v - (uint32_t)(uintptr_t)s_at2_track[0], second = v - (uint32_t)(uintptr_t)s_at2_track[1];
+        if (first <= AT2_TRACK_BYTES) v = 0xAA000000u + first;
+        else if (second <= AT2_TRACK_BYTES) v = 0xBB000000u + second;
+        else if (v >= 0x08800000u && v < 0x0C000000u) v = 0xCCCCCCCCu;
+        s_at2_context[32u * part + i] = v;
+    }
+}
+
+static uint32_t at2_hash(uint32_t hash, uint32_t value) {
+    return (hash ^ value) * 16777619u;
+}
+
+static uint32_t at2_size(int sample) {
+    return (uint32_t)(sample < 0 ? -sample : sample);
+}
+
+/* Returns 1 when the calls ran. */
+static int at2_reference(const char *name, uint32_t track, int ready) {
+    const int plus = track >= AT2_PLUS, sides = plus || track == AT2_STEREO ? 2 : 1;
+    const int run = at2_may_start(ready);
+    char case_id[48];
+    uint32_t w[32], heard = 0u, hash = 2166136261u;
+    at2_fill(w, 32u);
+    memset(s_at2_heard, 0xA5, sizeof(s_at2_heard));
+    if (run && (!plus || at2_header(track) < AT2_HEADERS)) {
+        probe_step(s_at2_emulated, AT2_CASE, name);
+        const At2Atrac a = at2_open(s_at2_track[0], track);
+        w[0] = (uint32_t)(a.id < 0 ? a.id : a.set);
+        for (uint32_t call = 0; a.set == 0 && call < 7u; call++) {
+            int samples = -1, end = -1, remain = -2;
+            const int rc = sceAtracDecodeData(a.id, (u16 *)s_at2_pcm, &samples, &end, &remain);
+            w[2u + 4u * call] = (uint32_t)rc;
+            w[3u + 4u * call] = (uint32_t)samples;
+            w[4u + 4u * call] = (uint32_t)end;
+            w[5u + 4u * call] = (uint32_t)remain;
+            for (int i = 0; rc == 0 && i < samples && i < 2048; i++) {
+                hash = at2_hash(hash, (uint32_t)(uint16_t)s_at2_pcm[i][0] | (uint32_t)(uint16_t)s_at2_pcm[i][1] << 16);
+                if (heard < AT2_HEARD) {
+                    s_at2_heard[0][heard] = s_at2_pcm[i][0];
+                    s_at2_heard[1][heard] = s_at2_pcm[i][1];
+                }
+                heard++;
+            }
+            if (rc != 0 || end != 0) break;
+        }
+        w[1] = at2_close(&a);
+        w[30] = heard;
+        w[31] = hash;
+    }
+    const char *const status = run ? "PASS" : "SKIP";
+    (void)snprintf(case_id, sizeof(case_id), "at2-%s-c", name);
+    at2_record(case_id, status, w, 32u);
+    at2_samples(name, status, sides, AT2_REF_HEARD);
+    return run;
+}
+
+static void at2_mix(SceSasCore *core, const At2Cell *c, uint32_t mix) {
+    uint32_t *const w = s_at2_mixes[mix];
+    uint32_t hash[2] = {2166136261u, 2166136261u}, first[2] = {0xffffu, 0xffffu}, most[2] = {0u, 0u};
+    memset(s_at2_out, 0xA5, sizeof(s_at2_out));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[0] = (uint32_t)__sceSasCore(core, s_at2_out);
+    sceKernelDcacheWritebackInvalidateAll();
+    w[1] = (uint32_t)__sceSasGetEndFlag(core);
+    w[2] = (uint32_t)__sceSasGetEnvelopeHeight(core, 0);
+    w[3] = (uint32_t)__sceSasGetEnvelopeHeight(core, 1);
+    for (uint32_t f = 0; f < c->grain; f++) {
+        for (uint32_t side = 0; side < 2u; side++) {
+            const int16_t s = s_at2_out[f][side];
+            hash[side] = at2_hash(hash[side], (uint16_t)s);
+            if (s != 0 && first[side] == 0xffffu) first[side] = f;
+            if (at2_size(s) > most[side]) most[side] = at2_size(s);
+            if (mix * c->grain + f < AT2_HEARD) s_at2_heard[side][mix * c->grain + f] = s;
+        }
+    }
+    w[4] = hash[0];
+    w[5] = hash[1];
+    w[6] = first[0] | first[1] << 16;
+    w[7] = most[0] | most[1] << 16;
+}
+
+static uint32_t at2_bind(SceSasCore *core, const At2Atrac *a, int voice) {
+    a->ctx[AT2_STATE] = 0x10u;
+    return (uint32_t)__sceSasSetVoiceATRAC3(core, voice, a->ctx);
+}
+
+/* What the public recordings write into the context after the bind. */
+static void at2_adjust(const At2Atrac *a, int voice) {
+    *at2_word(a, AT2_BUFFER) += *at2_word(a, AT2_STREAM_OFF);
+    *at2_word(a, AT2_LOOP_NUM) = (uint32_t)voice;
+    *at2_word(a, AT2_CUR_FILE_OFF) += *at2_word(a, AT2_STREAM_BYTES);
+    *at2_word(a, AT2_SECOND_BUFFER) = 0xffffffffu;
+}
+
+static void at2_voice(SceSasCore *core, int voice, int left, int right, int pitch, uint32_t *w) {
+    w[0] = (uint32_t)__sceSasSetVolume(core, voice, left, right, 0, 0);
+    w[1] = (uint32_t)__sceSasSetPitch(core, voice, pitch);
+    w[2] = (uint32_t)__sceSasSetADSR(core, voice, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0, 0, 0x400000);
+}
+
+/* Returns 1 when the ID is gone. */
+static int at2_event(SceSasCore *core, const At2Cell *c, const At2Atrac *a, const At2Atrac *b, uint32_t start,
+                     uint32_t *w) {
+    int gone = 0;
+    switch (c->how) {
+    case AT2_KEY: w[14] = (uint32_t)__sceSasSetKeyOn(core, 0); break;
+    case AT2_UNSET: w[14] = (uint32_t)__sceSasUnsetATRAC3(core, 0); break;
+    case AT2_STATE_ONE: a->ctx[AT2_STATE] = 1u; break;
+    case AT2_RELEASE: a->ctx[AT2_STATE] = 1u; /* fall through */
+    case AT2_RELEASE_HELD:
+        w[14] = (uint32_t)sceAtracReleaseAtracID(a->id);
+        gone = w[14] == 0u;
+        break;
+    case AT2_LATE:
+        w[9] = at2_bind(core, a, 1);
+        at2_voice(core, 1, 0, 0x1000, c->pitch, &w[10]);
+        w[13] = (uint32_t)__sceSasSetKeyOn(core, 1);
+        break;
+    case AT2_REFILL: *at2_word(a, AT2_BUFFER) = start; /* fall through */
+    case AT2_APART: w[13] = (uint32_t)__sceSasSetKeyOn(core, 1); break;
+    case AT2_OWN:
+        if (b->ctx) w[13] = (uint32_t)__sceSasSetKeyOn(core, 1);
+        break;
+    default: break;
+    }
+    w[15] = a->ctx[AT2_STATE];
+    if (gone) w[16] = (uint32_t)sceAtracReleaseAtracID(a->id);
+    sceKernelDcacheWritebackInvalidateAll();
+    return gone;
+}
+
+static void at2_cell(const At2Cell *c, int ready) {
+    SceSasCore *const core = &s_at2_core.core;
+    const int run = at2_may_start(ready), two = c->how == AT2_TOGETHER || c->how == AT2_APART || c->how == AT2_REFILL
+                                                || c->how == AT2_UNSET;
+    const int none = c->track >= AT2_PLUS && at2_header(c->track) == AT2_HEADERS;
+    char case_id[48];
+    uint32_t w[32];
+    int good = 1;
+    at2_fill(w, 32u);
+    at2_fill(s_at2_context, 96u);
+    at2_fill(&s_at2_mixes[0][0], AT2_MOST_MIXES * 8u);
+    memset(s_at2_heard, 0xA5, sizeof(s_at2_heard));
+    if (!run) s_at2_skipped++;
+    if (run && !none) {
+        probe_step(s_at2_emulated, AT2_CASE, c->name);
+        At2Atrac a = {-1, -1, NULL}, b = {-1, -1, NULL};
+        w[24] = (uint32_t)__sceSasInit(core, (int)c->grain, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+        w[17] = (uint32_t)__sceSasGetGrain(core);
+        good = w[24] == 0u;
+        if (good) a = at2_open(s_at2_track[0], c->track);
+        if (good && c->how == AT2_OWN) b = at2_open(s_at2_track[1], c->track);
+        w[0] = (uint32_t)a.set;
+        w[26] = (uint32_t)a.id;
+        if (c->how == AT2_OWN) {
+            w[25] = (uint32_t)b.set;
+            w[27] = (uint32_t)b.id;
+        }
+        if (c->track >= AT2_PLUS) {
+            w[28] = at2_header(c->track);
+            w[29] = s_at2_taken[w[28]] - 1u;
+        }
+        int gone = 0;
+        if (a.ctx) {
+            w[1] = a.ctx[AT2_STATE];
+            w[2] = a.ctx[AT2_INFO + 0x17u];
+            w[3] = *(uint16_t *)(void *)(a.ctx + AT2_INFO + 0x18u);
+            w[4] = at2_bind(core, &a, 0);
+            at2_voice(core, 0, c->left, c->right, c->pitch, &w[5]);
+            if (two) w[9] = at2_bind(core, &a, 1);
+            at2_adjust(&a, 0);
+            if (b.ctx) {
+                w[9] = at2_bind(core, &b, 1);
+                at2_adjust(&b, 1);
+            }
+            if (two || b.ctx) at2_voice(core, 1, 0, 0x1000, c->pitch, &w[10]);
+            const uint32_t start = *at2_word(&a, AT2_BUFFER);
+            w[8] = (uint32_t)__sceSasSetKeyOn(core, 0);
+            if (c->how == AT2_TOGETHER || c->how == AT2_UNSET) w[13] = (uint32_t)__sceSasSetKeyOn(core, 1);
+            at2_context(&a, 0u);
+            sceKernelDcacheWritebackInvalidateAll();
+            for (uint32_t mix = 0; mix < c->mixes; mix++) {
+                if (c->at != 0u && mix == c->at) {
+                    gone = at2_event(core, c, &a, &b, start, w);
+                    at2_context(&a, 1u);
+                }
+                at2_mix(core, c, mix);
+            }
+            w[18] = c->mixes;
+            at2_context(&a, 2u);
+            w[19] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+            if (w[9] == 0u) w[20] = (uint32_t)__sceSasUnsetATRAC3(core, 1);
+            w[21] = (uint32_t)__sceSasGetEndFlag(core);
+        }
+        if (!gone) w[22] = at2_close(&a);
+        if (c->how == AT2_OWN) w[23] = at2_close(&b);
+    }
+    if (run && c == &k_at2_cells[0]) {        /* the control */
+        uint32_t most = 0u;
+        for (uint32_t i = 0; i < AT2_HEARD; i++) {
+            if (i < c->heard && at2_size(s_at2_heard[0][i]) > most) most = at2_size(s_at2_heard[0][i]);
+            if (i < c->heard && s_at2_heard[0][i] != s_at2_heard[1][i]) good = 0;
+        }
+        if (w[18] != c->mixes || most < 0x100u) good = 0;
+    }
+    if (!good) s_at2_failed++;
+    const char *const status = !run ? "SKIP" : good ? "PASS" : "FAIL";
+    (void)snprintf(case_id, sizeof(case_id), "at2-%s-c", c->name);
+    at2_record(case_id, status, w, 32u);
+    (void)snprintf(case_id, sizeof(case_id), "at2-%s-x", c->name);
+    at2_record(case_id, status, s_at2_context, 96u);
+    for (uint32_t i = 0; i < c->mixes / 8u; i++) {
+        (void)snprintf(case_id, sizeof(case_id), "at2-%s-g%02u", c->name, (unsigned int)i);
+        at2_record(case_id, status, s_at2_mixes[8u * i], 64u);
+    }
+    at2_samples(c->name, status, c->sides, c->heard);
+}
+
+static void at2_try(uint32_t index, uint32_t sort, int ready) {
+    const int run = at2_may_start(ready);
+    char case_id[48];
+    uint32_t w[24];
+    at2_fill(w, 24u);
+    (void)snprintf(case_id, sizeof(case_id), "at2-try-%s-%s", k_at2_headers[index].name, k_at2_sorts[sort]);
+    if (!run) s_at2_skipped++;
+    if (run) {
+        uint32_t header = 0u, hash = 2166136261u;
+        probe_step(s_at2_emulated, AT2_CASE, case_id);
+        const uint32_t bytes = at2_plus(s_at2_track[0], index, sort, &header);
+        sceKernelDcacheWritebackInvalidateAll();
+        At2Atrac a = {sceAtracGetAtracID(PSP_ATRAC_AT3PLUS), -1, NULL};
+        w[0] = (uint32_t)a.id;
+        w[22] = k_at2_headers[index].block;
+        w[23] = header;
+        if (a.id >= 0) {
+            a.set = sceAtracSetData(a.id, s_at2_track[0], bytes);
+            w[1] = (uint32_t)a.set;
+            if (a.set == 0) a.ctx = _sceAtracGetContextAddress(a.id);
+            if (a.ctx) {
+                w[2] = a.ctx[AT2_STATE];
+                w[3] = a.ctx[AT2_INFO + 0x17u];
+                w[4] = *(uint16_t *)(void *)(a.ctx + AT2_INFO + 0x18u);
+                w[5] = *(uint16_t *)(void *)(a.ctx + AT2_INFO + 0x1au);
+            }
+            for (uint32_t call = 0; a.set == 0 && call < 3u; call++) {
+                int samples = -1, end = -1, remain = -2;
+                uint32_t most = 0u;
+                const int rc = sceAtracDecodeData(a.id, (u16 *)s_at2_pcm, &samples, &end, &remain);
+                for (int i = 0; rc == 0 && i < samples && i < 2048; i++) {
+                    for (uint32_t side = 0; side < 2u; side++) {
+                        hash = at2_hash(hash, (uint16_t)s_at2_pcm[i][side]);
+                        if (at2_size(s_at2_pcm[i][side]) > most) most = at2_size(s_at2_pcm[i][side]);
+                    }
+                }
+                w[6u + 4u * call] = (uint32_t)rc;
+                w[7u + 4u * call] = (uint32_t)samples;
+                w[8u + 4u * call] = (uint32_t)end;
+                w[9u + 4u * call] = most;
+                if (call == 0u && rc == 0) s_at2_taken[index] = sort + 1u;
+                if (rc != 0 || end != 0) break;
+            }
+            w[18] = hash;
+            int error = (int)AT2_FILL;
+            w[19] = (uint32_t)sceAtracGetInternalErrorInfo(a.id, &error);
+            w[20] = (uint32_t)error;
+            w[21] = at2_close(&a);
+        }
+    }
+    at2_record(case_id, run ? "PASS" : "SKIP", w, 24u);
+}
+
+static int at2_setup(uint32_t *w) {
+    SceSasCore *const core = &s_at2_core.core;
+    at2_fill(w, 14u);
+    probe_step(s_at2_emulated, AT2_CASE, "load-avcodec");
+    w[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(s_at2_emulated, AT2_CASE, "load-sascore");
+    w[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    probe_step(s_at2_emulated, AT2_CASE, "load-atrac3plus");
+    w[2] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    w[3] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    w[4] = (uint32_t)sceKernelSetCompiledSdkVersion606(0x06060010);
+    w[5] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    if (w[0] != 0u || w[1] != 0u || w[2] != 0u) return 0;
+    probe_step(s_at2_emulated, AT2_CASE, "setup");
+    w[6] = (uint32_t)__sceSasInit(core, 256, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+    w[7] = (uint32_t)__sceSasGetGrain(core);
+    w[8] = (uint32_t)__sceSasSetPitch(core, 32, 0x1000);
+    const At2Atrac whole = at2_open(s_at2_track[0], AT2_MONO);
+    if (whole.ctx) w[9] = at2_bind(core, &whole, 32);
+    w[10] = (uint32_t)__sceSasUnsetATRAC3(core, 0);
+    (void)at2_close(&whole);
+    At2Atrac a = {sceAtracGetAtracID(PSP_ATRAC_AT3), -1, NULL};
+    if (a.id >= 0) w[11] = (uint32_t)sceAtracSetData(a.id, s_at2_track[0], 8);
+    w[12] = (uint32_t)sceAtracReleaseAtracID(5);
+    w[13] = at2_close(&a);
+    int ready = w[6] == 0u;
+    for (uint32_t i = 8; i <= 12u; i++) ready = ready && w[i] != AT2_FILL && (int)w[i] < 0;
+    return ready;
+}
+
+static int at2_worker(SceSize args, void *argp) {
+    static const char *const k_plus_refs[] = {"ref-plus-744", "ref-plus-560", "ref-plus-376", "ref-plus-280",
+                                              "ref-plus-mono-376", "ref-plus-mono-192", "ref-plus-other"};
+    _Static_assert(AT2_COUNT(k_plus_refs) == AT2_COUNT(k_at2_plus_cells), "a reference for each cell");
+    uint32_t w[14], loads[3], taken = 0u;
+    (void)args;
+    (void)argp;
+    const int ready = at2_setup(w);
+    memcpy(loads, w, sizeof(loads));
+    at2_record("at2-setup", ready ? "PASS" : "FAIL", w, 14u);
+    if (!at2_reference("ref-mono", AT2_MONO, ready)) s_at2_skipped++;
+    if (!at2_reference("ref-mono-right", AT2_MONO_RIGHT, ready)) s_at2_skipped++;
+    if (!at2_reference("ref-stereo", AT2_STEREO, ready)) s_at2_skipped++;
+    for (uint32_t i = 0; i < AT2_COUNT(k_at2_cells); i++) at2_cell(&k_at2_cells[i], ready);
+    for (uint32_t i = 0; i < AT2_HEADERS; i++) {
+        for (uint32_t sort = 0; sort < AT2_FRAME_SORTS; sort++) at2_try(i, sort, ready);
+        if (s_at2_taken[i] != 0u) taken++;
+    }
+    for (uint32_t i = 0; i < AT2_COUNT(k_at2_plus_cells); i++) {
+        if (!at2_reference(k_plus_refs[i], k_at2_plus_cells[i].track, ready)) s_at2_skipped++;
+        at2_cell(&k_at2_plus_cells[i], ready);
+    }
+    for (uint32_t i = 0; i < AT2_COUNT(k_at2_last_cells); i++) at2_cell(&k_at2_last_cells[i], ready);
+
+    /* No SAS and no ATRAC call follows. Newest first. */
+    at2_fill(w, 6u);
+    if (loads[2] == 0u) {
+        probe_step(s_at2_emulated, AT2_CASE, "unload-atrac3plus");
+        w[0] = (uint32_t)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (loads[1] == 0u) {
+        probe_step(s_at2_emulated, AT2_CASE, "unload-sascore");
+        w[1] = (uint32_t)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (loads[0] == 0u) {
+        probe_step(s_at2_emulated, AT2_CASE, "unload-avcodec");
+        w[2] = (uint32_t)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    w[3] = s_at2_skipped;
+    w[4] = taken;
+    w[5] = (uint32_t)sceKernelGetSystemTimeLow() - s_at2_start;
+    at2_record("at2-teardown", "PASS", w, 6u);
+    w[0] = s_at2_records;
+    at2_record(AT2_CASE "-done", ready && s_at2_failed == 0u ? "PASS" : "FAIL", w, 1u);
+    return 0;
+}
+
+static void run_sas_atrac_two(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    s_at2_emulated = emulated;
+    s_at2_start = (uint32_t)sceKernelGetSystemTimeLow();
+    const SceUID worker = sceKernelCreateThread("nk_sas_atrac_two", at2_worker, 0x20, 0x4000,
+                                                PSP_THREAD_ATTR_USER, NULL);
+    SceUInt timeout = AT2_END_US;
+    if (worker >= 0 && sceKernelStartThread(worker, 0, NULL) >= 0) {
+        if (sceKernelWaitThreadEnd(worker, &timeout) >= 0 && sceKernelDeleteThread(worker) >= 0) return;
+        /* A call hangs: no teardown, and module_stop refuses. */
+        s_at2_restart_needed = 1;
+        probe_step(emulated, AT2_CASE, "restart-needed");
+        probe_emit_durable(emulated, line, sizeof(line) - 1u);
+        for (;;) sceKernelSleepThread();
+    }
+}
+#endif /* PSP_ORACLE_CASE_SAS_ATRAC_TWO */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_STARTS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_REFUSALS
@@ -22636,6 +23448,8 @@ int main(int argc, char *argv[]) {
     run_sas_atrac3(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
     run_sas_generators(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_ATRAC_TWO
+    run_sas_atrac_two(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

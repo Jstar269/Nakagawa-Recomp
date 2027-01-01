@@ -676,6 +676,9 @@ CASE_ID = 302
 # 338: #6301, #2807, #5651, the SAS wave generators and busy or bare voices (probe.c, run_sas_generators).
 else ifeq ($(CASE),sas-generators)
 CASE_ID = 338
+# 339: #6158, stereo and shared ATRAC tracks in SAS, and the ATRAC3plus headers a PSP takes (probe.c, run_sas_atrac_two).
+else ifeq ($(CASE),sas-atrac-two)
+CASE_ID = 339
 # 235: #6094, when the SAS end flags change (probe.c, run_sas_end).
 else ifeq ($(CASE),sas-end)
 CASE_ID = 235
@@ -833,7 +836,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed sas-generators,$(CASE)),)
+ifneq ($(filter ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed sas-atrac-two sas-generators,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),sysclock-risk)
@@ -1516,6 +1519,11 @@ LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-generators)
 LIBS += -lpspsascore -lpsputility
+endif
+# #6158: its own sceAtrac3plus import block, as sas-atrac3.
+ifeq ($(CASE),sas-atrac-two)
+LIBS += -lpspsascore -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x231FC6B7,0x61EB33F5,0x6A8C3CD5,0x780F88D1,0xE88F759B
 endif
 ifeq ($(CASE),sas-end)
 LIBS += -lpspsascore -lpsputility

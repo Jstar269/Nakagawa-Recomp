@@ -4734,6 +4734,55 @@ _register_campaign_probe("sas-generators", "PSP-SAS-014", {
     "sg-scan-steep": 11, "sg-scan-tri": 11, "sg-teardown": 4,
 })
 
+# sas-atrac-two (339, probe.c): #6158. The tables k_at2_cells, k_at2_plus_cells and k_at2_last_cells: each cell with its
+# mixes, the samples kept of each side, and the sides; then k_at2_headers, each with every sort of frame.
+SAS_ATRAC_TWO_CELLS: dict[str, tuple[int, int, int]] = {
+    "mono": (40, 4096, 1), "mono-right": (40, 4096, 1),
+    "grain-0064": (96, 2048, 1), "grain-0128": (48, 2048, 1), "grain-0512": (16, 2048, 1), "grain-1024": (8, 2048, 1),
+    **dict.fromkeys(("stereo", "stereo-left", "stereo-right", "stereo-volume"), (40, 3072, 2)),
+    "stereo-p0800": (72, 3072, 2),
+    **{f"two-{name}": (40, 4096, 2) for name in ("own", "together", "apart", "refill", "late", "unset")},
+}
+SAS_ATRAC_TWO_PLUS = ("744", "560", "376", "280", "mono-376", "mono-192", "other")
+SAS_ATRAC_TWO_LAST_CELLS: dict[str, tuple[int, int, int]] = {
+    **dict.fromkeys(("state-1", "release-held", "release"), (24, 3072, 1)),
+    "refused": (48, 6144, 1), "refused-first": (40, 4096, 1), "after": (40, 4096, 1),
+}
+SAS_ATRAC_TWO_HEADERS = (
+    *SAS_ATRAC_TWO_PLUS[:-1], "tag-0270", "rate-48000", "average-0", "align-560", "bits-16", "extra-22", "valid-0",
+    "valid-1024", "mask-0", "mask-4", "guid-0", "guid-end", "version-0", "version-2", "config-0", "config-560",
+    "config-mono", "config-48000", "config-turned", "fact-none", "fact-4", "fact-12", "offset-0", "offset-368",
+)
+
+
+def _sas_atrac_two_samples(name: str, samples: int, sides: int) -> dict[str, int]:
+    return {f"at2-{name}-{side}{r:02d}": 64 for side in "lr"[:sides] for r in range(samples // 128)}
+
+
+def _sas_atrac_two_cell(name: str, shape: tuple[int, int, int]) -> dict[str, int]:
+    mixes, samples, sides = shape
+    return {f"at2-{name}-c": 32, f"at2-{name}-x": 96, **{f"at2-{name}-g{r:02d}": 64 for r in range(mixes // 8)},
+            **_sas_atrac_two_samples(name, samples, sides)}
+
+
+def _sas_atrac_two_reference(name: str, sides: int) -> dict[str, int]:
+    return {f"at2-ref-{name}-c": 32, **_sas_atrac_two_samples(f"ref-{name}", 3072, sides)}
+
+
+_register_campaign_probe("sas-atrac-two", "PSP-SAS-015", {
+    "at2-setup": 14,
+    **_sas_atrac_two_reference("mono", 1), **_sas_atrac_two_reference("mono-right", 1),
+    **_sas_atrac_two_reference("stereo", 2),
+    **{case: count for name, shape in SAS_ATRAC_TWO_CELLS.items() for case, count in _sas_atrac_two_cell(name, shape).items()},
+    **{f"at2-try-{header}-{sort}": 24 for header in SAS_ATRAC_TWO_HEADERS for sort in ("end", "quiet", "tone", "wide")},
+    **{case: count for name in SAS_ATRAC_TWO_PLUS for part in (
+        _sas_atrac_two_reference(f"plus-{name}", 2), _sas_atrac_two_cell(f"plus-{name}", (56, 4096, 2)),
+    ) for case, count in part.items()},
+    **{case: count for name, shape in SAS_ATRAC_TWO_LAST_CELLS.items()
+       for case, count in _sas_atrac_two_cell(name, shape).items()},
+    "at2-teardown": 6,
+})
+
 # sas-end (235, probe.c): #6094, when the SAS end flags change. The cells are probe.c's k_sas_end_cells table, in
 # order; every record is 16 words but the 4-word load record.
 SAS_END_CELLS = ("key", "again", "quick", "vag", "pcm", "pause", "set", "mix", "voices", "bare")

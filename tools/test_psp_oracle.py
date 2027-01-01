@@ -4201,6 +4201,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {336}
                          | {337}
                          | {338}
+                         | {339}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4245,6 +4246,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sas-generators"), "338")
+        self.assertEqual(routes.get("sas-atrac-two"), "339")
         self.assertEqual(routes.get("sysclock-more"), "214")
         self.assertEqual(routes.get("sysclock-risk"), "237")
         self.assertEqual(routes.get("ms-free"), "238")
@@ -15756,6 +15758,239 @@ static void probe_emit_durable(int emulated, const char *line, size_t size) { fw
         self.assertEqual(rows["sg-scan-steep"], ["0x00000065", "0x00000000", "0x00000064", "0xffffffff", "0x00000000",
                                                  *["0xffffffff"] * 3, *["0xfffffffe"] * 3])
         self.assertEqual(rows["sg-square-c"][5 * 5 + 3], "0x00000100")
+
+
+class SasAtracTwoProbeTests(unittest.TestCase):
+    """CASE=sas-atrac-two (339, PSP-SAS-015, #6158)."""
+
+    probe: str
+    section: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("/* sas-atrac-two (339")
+        cls.section = (At3SynthSweepTests._shared(cls.probe)
+                       + cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_SAS_ATRAC_TWO */", start)])
+
+    def test_the_case_is_registered_and_has_its_limits(self) -> None:
+        spec, _counts = CAMPAIGN_PROBE_CASES["sas-atrac-two"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-015", "sas-atrac-two-done"))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("sas-atrac-two"), "sas-atrac-two").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-atrac-two").name, "sas_atrac_two_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_atrac_two_log.txt"\n', self.probe)
+        last_start, end = (int(_matched(re.search(rf"#define AT2_{name}_US (\d+)u", self.section)).group(1)) // 1_000_000
+                           for name in ("LAST_START", "END"))
+        self.assertLess(last_start + 30, end)
+        self.assertLessEqual(end + 30, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["sas-atrac-two"])
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_at2_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+        makefile = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        gate = _matched(re.search(r"ifeq \(\$\(CASE\),sas-atrac-two\)\n.*\n.*sceAtrac3plus=(\S+)\n", makefile)).group(1)
+        self.assertEqual(gate.split(","), re.findall(r'IMPORT_FUNC \\"sceAtrac3plus\\", (0x[0-9A-F]{8})', self.section))
+
+    # Mixer and library with the few rules that the program's own control flow needs; no statement about a PSP. A bound
+    # voice with its key down plays 0x400 while the context's state is 0x10. argv[1] says what goes wrong.
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __asm__(...)
+typedef uint16_t u16;
+typedef struct { int grain, on[2], left[2], right[2]; unsigned char *ctx[2]; } SceSasCore;
+typedef int SceUID; typedef unsigned SceSize, SceUInt;
+enum { PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE = 44100, PSP_SAS_ADSR_EVERYTHING = 15,
+       PSP_AV_MODULE_AVCODEC = 0, PSP_AV_MODULE_SASCORE, PSP_AV_MODULE_ATRAC3PLUS, PSP_THREAD_ATTR_USER = 0,
+       PSP_ATRAC_AT3 = 0x1001, PSP_ATRAC_AT3PLUS = 0x1000 };
+static const char *s_mode;
+static uint32_t s_now;
+static int s_sdk, s_inits, s_loaded, s_used[6], s_codec[6], s_calls[6];
+static _Alignas(64) unsigned char s_ctx[6][0x100];
+static volatile int s_at2_restart_needed;
+static int mode(const char *m) { return !strcmp(s_mode, m); }
+static int __sceSasInit(SceSasCore *c, int grain, int voices, int how, int rate) {
+    if (s_loaded != 7 || ((uintptr_t)c & 63u)) exit(3);
+    if (mode("init") && s_inits++ == 5) return -1;
+    memset(c, 0, sizeof(*c)); c->grain = grain;
+    return 0;
+}
+static int __sceSasGetGrain(SceSasCore *c) { return c->grain; }
+static int __sceSasSetPitch(SceSasCore *c, int v, int pitch) { return !mode("no-error") && v > 31 ? -1 : 0; }
+static int __sceSasSetVolume(SceSasCore *c, int v, int l, int r, int el, int er) { c->left[v] = l; c->right[v] = r; return 0; }
+static int __sceSasSetADSR(SceSasCore *c, int v, int f, int a, int d, int s, int r) { return 0; }
+static int __sceSasSetKeyOn(SceSasCore *c, int v) { if (c->on[v] || !c->ctx[v]) return -3; c->on[v] = 1; return 0; }
+static int __sceSasGetEnvelopeHeight(SceSasCore *c, int v) { return c->on[v] ? 0x40000000 : 0; }
+static int __sceSasGetEndFlag(SceSasCore *c) { return ~(c->on[0] | c->on[1] << 1); }
+static int __sceSasSetVoiceATRAC3(SceSasCore *c, int v, void *ctx) {
+    if (!ctx || ((uintptr_t)ctx & 63u)) exit(4);
+    if (v > 31) return -4;
+    c->ctx[v] = ctx;
+    return 0;
+}
+static int __sceSasUnsetATRAC3(SceSasCore *c, int v) { if (!c->ctx[v]) return -5; c->ctx[v] = 0; c->on[v] = 0; return 0; }
+static int __sceSasCore(SceSasCore *c, void *out) {
+    int l = 0, r = 0;
+    for (int v = 0; v < 2; v++) {
+        if (!c->on[v] || c->ctx[v][0x95] != 0x10 || mode("silent")) continue;
+        l += 0x400 * c->left[v] >> 12; r += 0x400 * c->right[v] >> 12;
+    }
+    for (int i = 0; i < c->grain; i++) { ((int16_t *)out)[2 * i] = (int16_t)l; ((int16_t *)out)[2 * i + 1] = (int16_t)r; }
+    return 0;
+}
+static int sceAtracGetAtracID(unsigned codec) {
+    for (int i = 0; i < 6; i++) {
+        if (s_used[i]) continue;
+        s_used[i] = 1; s_codec[i] = (int)codec; s_calls[i] = 0;
+        memset(s_ctx[i], 0, sizeof(s_ctx[i]));
+        return i;
+    }
+    return -6;
+}
+static int sceAtracSetData(int id, unsigned char *h, unsigned bytes) {
+    uint32_t riff, data;
+    if (bytes < 44u) return -7;
+    memcpy(&riff, h + 4, 4);
+    if (riff + 8u != bytes || memcmp(h, "RIFF", 4)) exit(5);
+    const int plus = s_codec[id] == PSP_ATRAC_AT3PLUS;
+    /* The mode plus takes a mask of 4 in a stereo header with the widest frames, and nothing else. */
+    if (plus && !(mode("plus") && h[40] == 4 && h[22] == 2 && h[96] == 0x3b)) return -8;
+    s_ctx[id][0x95] = 2; s_ctx[id][0x97] = h[22];
+    memcpy(s_ctx[id] + 0x98, h + 32, 2);
+    data = (uint32_t)(uintptr_t)h; memcpy(s_ctx[id] + 0xb8, &data, 4);
+    data = plus ? 96 : 76; memcpy(s_ctx[id] + 0xb0, &data, 4);
+    return 0;
+}
+static unsigned char *_sceAtracGetContextAddress(int id) { return s_ctx[id]; }
+static int sceAtracReleaseAtracID(int id) {
+    if (!s_used[id] || s_ctx[id][0x95] == 0x10) return -9;
+    s_used[id] = 0;
+    return 0;
+}
+static int sceAtracDecodeData(int id, u16 *pcm, int *samples, int *end, int *remain) {
+    for (int i = 0; i < 4096; i++) pcm[i] = (u16)(i & 1 ? 2 : 1);
+    *samples = s_codec[id] == PSP_ATRAC_AT3PLUS ? 2048 : 1024; *end = ++s_calls[id] == 4; *remain = -1;
+    return 0;
+}
+static int sceAtracGetInternalErrorInfo(int id, int *error) { *error = 386; return 0; }
+static int sceUtilityLoadAvModule(int m) { if (m == 2 && mode("no-load")) return -1; s_loaded |= 1 << m; return 0; }
+static int sceUtilityUnloadAvModule(int m) {
+    for (int i = 0; i < 6; i++) if (s_used[i]) exit(6);
+    s_loaded &= ~(1 << m);
+    return 0;
+}
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static uint32_t sceKernelGetSystemTimeLow(void) { return s_now += mode("slow") ? 2000000u : 1u; }
+int sceKernelGetCompiledSdkVersion(void) { return s_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { s_sdk = version; return 0; }
+static int (*s_entry)(SceSize, void *);
+static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int size, int attr, void *o) { s_entry = f; return 1; }
+static int sceKernelStartThread(SceUID id, int n, void *p) { return mode("hang") ? 0 : s_entry(0, NULL); }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *us) { return mode("hang") ? -1 : 0; }
+static int sceKernelDeleteThread(SceUID id) { return 0; }
+static void sceKernelSleepThread(void) { puts(s_at2_restart_needed ? "PARKED" : "ASLEEP"); exit(0); }
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { fwrite(line, 1, size, stdout); }
+"""
+
+    def _source(self, main: str) -> str:
+        return self.HOST + re.sub(r"(?m)^#include .*$", "", self.section) + main
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_writes_the_registered_records_whatever_goes_wrong(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-atrac-two"]
+        expected = [*((case, counts[case]) for case in spec.semantic_cases), ("sas-atrac-two-done", 1)]
+        source = self._source("int main(int argc, char **argv) { s_mode = argv[1]; run_sas_atrac_two(0); return 0; }\n")
+        rows: dict[str, dict[str, list[str]]] = {}
+        fill = "0xa5a5a5a5"
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "at2.exe"
+            subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=source.encode(), check=True)
+            for mode, statuses, done in (("ok", {"PASS"}, "PASS"), ("plus", {"PASS"}, "PASS"),
+                                         ("slow", {"PASS", "SKIP"}, "PASS"), ("init", {"PASS", "FAIL"}, "FAIL"),
+                                         ("silent", {"PASS", "FAIL"}, "FAIL"), ("no-error", {"SKIP"}, "FAIL"),
+                                         ("no-load", {"SKIP"}, "FAIL")):
+                with self.subTest(mode=mode):
+                    out = subprocess.run([program, mode], capture_output=True, text=True, timeout=60, check=True).stdout
+                    lines = [line.split() for line in out.splitlines()]
+                    self.assertEqual([(line[3][8:], len(line) - 6) for line in lines], expected)
+                    self.assertEqual({line[4][7:] for line in lines if line[3].endswith("-c")}, statuses)
+                    self.assertEqual(lines[-1][4:], [f"status={done}", "result=0x00000000", f"out0=0x{len(expected) - 1:08x}"])
+                    rows[mode] = {line[3][8:]: [word.split("=")[1] for word in line[6:]] for line in lines}
+                    if mode == "silent":
+                        self.assertEqual({line[3][8:] for line in lines if line[4] == "status=FAIL" and line[3].endswith("-c")},
+                                         {"at2-mono-c"})
+            out = subprocess.run([program, "hang"], capture_output=True, text=True, timeout=60, check=True).stdout
+            self.assertEqual(out.splitlines(), ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
+        ok, plus = rows["ok"], rows["plus"]
+        # Voice 1 is heard on the right, and only from its own key-on.
+        self.assertEqual([ok["at2-two-apart-g00"][8 * mix + 7] for mix in (2, 3)], ["0x00000400", "0x04000400"])
+        self.assertEqual(ok["at2-two-together-g00"][7], "0x04000400")
+        self.assertEqual([ok["at2-two-unset-g00"][8 * mix + 7] for mix in (5, 6)], ["0x04000400", "0x04000000"])
+        # The ID goes while its voice plays: a held one is refused, and a released one is not released twice by the end.
+        self.assertEqual((ok["at2-release-held-c"][14:17], ok["at2-release-held-c"][22]),
+                         (["0xfffffff7", "0x00000010", fill], "0x00000000"))
+        self.assertEqual((ok["at2-release-c"][14:17], ok["at2-release-c"][22]),
+                         (["0x00000000", "0x00000001", "0xfffffff7"], fill))
+        # The context's buffer reads as an offset in the track.
+        self.assertEqual((ok["at2-mono-x"][14], ok["at2-two-refill-x"][32 + 14]), ("0xaa00004c", "0xaa00004c"))
+        # No header taken: the cells say so. One taken: plus-other plays it.
+        self.assertEqual({*ok["at2-plus-other-c"], *ok["at2-ref-plus-744-l00"], *plus["at2-plus-744-c"]}, {fill})
+        self.assertEqual((ok["at2-teardown"][4], plus["at2-teardown"][4]), ("0x00000000", "0x00000001"))
+        self.assertEqual(plus["at2-plus-other-c"][28:30],
+                         [f"0x{parse_golden.SAS_ATRAC_TWO_HEADERS.index('mask-4'):08x}", "0x00000003"])
+        self.assertEqual(plus["at2-ref-plus-other-c"][30], "0x00002000")
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_made_up_frames_decode_in_the_projects_decoder(self) -> None:
+        """A refusal by a PSP says nothing if the frames are broken: each sort has to decode here and sound as meant."""
+        root = Path(__file__).parents[1]
+        decoder = root / "src/rt/atrac3p"
+        main = r"""
+#include "atrac3p_api.h"
+static uint32_t peaks(Atrac3pHandle *h, const uint8_t *at, int size, int channels, int frames) {
+    static int16_t pcm[2 * 2048];
+    int most[2] = {0, 0}, n = 0;
+    for (int f = 0; f < frames; f++) {
+        if (atrac3p_decode(h, at + f * size, size, pcm, &n) < 0 || n != 2048) return 0xffffffffu;
+        for (int i = 0; i < n * channels; i++) if (abs(pcm[i]) > most[i % channels]) most[i % channels] = abs(pcm[i]);
+    }
+    return (uint32_t)most[0] | (uint32_t)most[1] << 16;
+}
+int main(void) {
+    for (uint32_t i = 0; i < AT2_HEADERS; i++) {
+        for (uint32_t sort = 0; sort < AT2_FRAME_SORTS; sort++) {
+            uint32_t at = 0;
+            Atrac3pHandle *h = 0;
+            at2_plus(s_at2_track[0], i, sort, &at);
+            if (atrac3p_create((int)k_at2_headers[i].channels, (int)k_at2_headers[i].block, &h)) return 1;
+            printf("%s %s %08x\n", k_at2_headers[i].name, k_at2_sorts[sort],
+                   peaks(h, s_at2_track[0] + at, (int)k_at2_headers[i].block, (int)k_at2_headers[i].channels, 6));
+            atrac3p_destroy(h);
+        }
+    }
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "at2-decode.exe"
+            source = Path(tmp) / "at2-decode.c"
+            source.write_text(self._source(main), encoding="utf-8")
+            units = [str(path) for path in sorted(decoder.rglob("*.c")) if not path.stem.endswith("_template")]
+            subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", *(f"-I{decoder / part}" for part in ("", "libavcodec", "libavutil")),
+                            str(source), *units, "-lm", "-o", str(program)], check=True)
+            out = subprocess.run([program], capture_output=True, text=True, timeout=60, check=True).stdout
+        found = {tuple(line.split()[:2]): int(line.split()[2], 16) for line in out.splitlines()}
+        self.assertEqual(len(found), 4 * len(parse_golden.SAS_ATRAC_TWO_HEADERS))
+        for (header, sort), peaks in found.items():
+            with self.subTest(header=header, sort=sort):
+                left, right = peaks & 0xFFFF, peaks >> 16
+                if sort in ("end", "quiet"):
+                    self.assertEqual(peaks, 0)
+                else:
+                    self.assertTrue(0x400 < left < 0x1000)
+                    self.assertTrue(right == 0 if header.startswith("mono") else 0x400 < right < 0x1000)
 
 
 class GeSignalProbeTests(unittest.TestCase):
@@ -28279,6 +28514,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-end", "PSP-SAS-011", "MEASURED"),
             ("sas-effect", "PSP-SAS-013", "MEASURED"),
             ("sas-generators", "PSP-SAS-014", "NOT_RUN"),
+            ("sas-atrac-two", "PSP-SAS-015", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),

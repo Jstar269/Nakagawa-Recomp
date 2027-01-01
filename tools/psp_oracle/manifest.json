@@ -11427,6 +11427,27 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
     },
     {
+      "id": "PSP-SAS-015",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 339 has no PSP capture.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "__sceSasInit", "__sceSasCore", "__sceSasSetVoiceATRAC3", "__sceSasUnsetATRAC3", "__sceSasSetVolume",
+        "__sceSasSetPitch", "__sceSasSetADSR", "__sceSasSetKeyOn", "__sceSasGetEndFlag", "__sceSasGetEnvelopeHeight",
+        "__sceSasGetGrain", "sceAtracGetAtracID", "sceAtracSetData", "sceAtracDecodeData", "sceAtracReleaseAtracID",
+        "_sceAtracGetContextAddress", "sceAtracGetInternalErrorInfo", "sceKernelSetCompiledSdkVersion606"
+      ],
+      "diagnostic_case_ids": ["sas-atrac-two"],
+      "case_ids": ["at2-setup", "at2-ref-*-c", "at2-ref-*-l*", "at2-ref-*-r*", "at2-*-c", "at2-*-x", "at2-*-g*", "at2-*-l*", "at2-*-r*", "at2-try-*", "at2-teardown", "sas-atrac-two-done"],
+      "invariant": "Synthetic ATRAC3 and ATRAC3plus tracks; answers, context words, heights, end flags and raw samples are recorded in a fixed shape. A mono track on one voice is the control, and five calls must fail. No value is asserted as a PSP result.",
+      "issues": [6158],
+      "risk": "low to moderate; synthetic tracks and probe-owned buffers only. One ID on two voices, a frame without a unit, and an ID released while its voice plays come after the plain cells; no cell starts after 170 seconds, and if a call does not return the program refuses the unload after 210 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-SAS-011",
       "status": "implemented",
       "hardware_evidence": "MEASURED",
