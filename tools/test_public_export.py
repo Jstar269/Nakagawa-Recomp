@@ -377,21 +377,46 @@ class TestPublicExport(unittest.TestCase):
             return dict(report, reviewed_findings=[dict(found, reason="checked", **change)],
                         summary=dict(report["summary"], reviewed_findings=1))
 
+        def one_more_ref(object_id, kind, **counts):
+            row = f"{object_id} {kind}\trefs/zz/last"
+            return dict(report, baseline=dict(base, ref_sample=base["ref_sample"] + [row],
+                                              total_refs=base["total_refs"] + 1, **counts))
+
+        def twin(object_id):
+            # Another object whose first twelve digits are the same.
+            return object_id[:12] + object_id[12:].translate(str.maketrans("0123456789abcdef", "123456789abcdef0"))
+
         # The smallest count that holds the commits, and the tree, the three blobs and the two tags the rows name.
         least = base["total_commits"] + 1 + 3 + 2
         other = "blob:" + "0" * 12
+        main = base["git_commit_main"]
+        tag = next(row for row in base["ref_sample"] if row.endswith("/v1")).split()[0]
+        commits = len({row.split()[0] for row in base["ref_sample"] if " commit\t" in row} | {main})
+        nested = dict(report, findings=[dict(found, path="a/b/" + found["path"])])
         good = build_public_export.GateResult("other", True, "checked")
         for rc, body, expected in (
             (0, clean, 0), (1, report, 0), (2, None, 1), (-9, None, 1), (0, {}, 1),
             (1, detached, 0), (1, counted(total_objects=least), 0), (1, counted(total_objects=least - 1), 1),
             (1, counted(total_commits=1), 1), (1, counted(git_commit_main="0" * 40), 1),
+            (1, counted(total_commits=commits), 0), (1, one_more_ref(twin(main), "commit", total_commits=commits), 1),
+            (1, one_more_ref(twin(main), "commit", total_commits=commits + 1), 0),
+            (1, one_more_ref(twin(tag), "tag", total_objects=least), 1),
+            (1, one_more_ref(twin(tag), "tag", total_objects=least + 1), 0),
+            (1, one_more_ref(twin(main), "blob", total_objects=least + 1), 0),
+            (1, one_more_ref(main, "tree", total_objects=least + 9), 1),
+            # A finding in the large file adds no object: its short id is the start of a full one.
+            (1, dict(counted(total_objects=least - 1), findings=[dict(found, commit="blob:" + blob["sha"][:12])]), 0),
+            # Two folders and the root are three trees, where the rows named one.
+            (1, dict(nested, baseline=dict(base, total_objects=least + 1)), 1),
+            (1, dict(nested, baseline=dict(base, total_objects=least + 2)), 0),
+            (1, counted(ref_sample=base["ref_sample"][::-1]), 1),
             (1, counted(ref_sample=base["ref_sample"][:-1] + base["ref_sample"][:1]), 1),
             (1, counted(ref_sample=[base["ref_sample"][0]] * len(base["ref_sample"])), 1),
             (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v..lock")), 1),
             (1, refs(lambda row: row.replace("refs/tags/v1", "refs/tags/v1.lock")), 1),
             (1, refs(lambda row: "0" * 24 + row if row.endswith("/v1") else row), 1),
             (1, dict(report, large_blobs=[dict(blob, sha=blob["sha"] + "0" * 24)]), 1),
-            (1, dict(report, findings=[dict(found, commit="blob:" + base["git_commit_main"][:12])]), 1),
+            (1, dict(report, findings=[dict(found, commit="blob:" + main[:12])]), 1),
             (1, reviewed(commit=other), 0), (1, reviewed(), 1),
             (1, dict(report, baseline=dict(report["baseline"], total_commits=50, total_objects=1)), 1),
             (1, dict(report, baseline=dict(report["baseline"], git_commit_main="")), 1),

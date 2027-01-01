@@ -255,9 +255,9 @@ def _one_history(baseline: dict, findings: list[dict], reviewed: list[dict], lar
 
     Git lists each ref once, in name order, and gives every id one length. The baseline is the listed
     ``origin/main``. A finding is open or reviewed, never both. The commits, trees, blobs and tags the rows
-    name are among the objects counted, and each is of one kind only. Whether an object, a path or a ref
-    really exists is not checked: that would be the scan again. A repository without a ref is possible (a
-    detached ``HEAD``).
+    name are among the objects counted, and each is of one kind only. A path needs a tree for each of its
+    folders and one for the root. Whether an object, a path or a ref really exists is not checked: that would
+    be the scan again. A repository without a ref is possible (a detached ``HEAD``).
     """
     refs = [row.split(maxsplit=2) for row in baseline["ref_sample"]]
     names = [name for _, _, name in refs]
@@ -265,23 +265,31 @@ def _one_history(baseline: dict, findings: list[dict], reviewed: list[dict], lar
     ids = [object_id for object_id, _, _ in refs] + [row["sha"] for row in large]
     ids += [main] if main != "unknown" else []
     named: dict[str, set[str]] = {
-        kind: {object_id[:12] for object_id, listed, _ in refs if listed == kind}
+        kind: {object_id for object_id, listed, _ in refs if listed == kind}
         for kind in ("commit", "tree", "blob", "tag")}
-    named["blob"] |= {row["sha"][:12] for row in large}
-    named["commit"] |= {main[:12]} if main != "unknown" else set()
+    named["blob"] |= {row["sha"] for row in large}
+    named["commit"] |= {main} if main != "unknown" else set()
+    short: dict[str, set[str]] = {kind: set() for kind in named}
     for row in findings + reviewed:
         kind, _, object_id = row["commit"].rpartition(":")
         # A row without the blob prefix is a commit's message, or a gitlink: a commit of another repository.
         if kind or row["path"] == "<commit_message>":
-            named[kind or "commit"].add(object_id)
+            short[kind or "commit"].add(object_id)
+    # A finding's short id is one more object only when no full id of its kind begins with it.
+    for kind, object_ids in short.items():
+        named[kind] |= object_ids - {object_id[:12] for object_id in named[kind]}
+    one_kind = all(not any(other.startswith(object_id) for other in named[kind])
+                   for listed, object_ids in named.items() for object_id in object_ids
+                   for kind in named if kind != listed)
     commits = baseline["total_commits"]
-    others = max(1, len(named["tree"])) + max(large_count, len(named["blob"])) + len(named["tag"])
+    # The folders of one path hold each other, so they are different trees. Two paths may share theirs.
+    trees = max([1, len(named["tree"])] + [row["path"].count("/") + 1 for row in findings + reviewed + large])
+    others = trees + max(large_count, len(named["blob"])) + len(named["tag"])
     return (names == sorted(set(names)) and len({len(object_id) for object_id in ids}) <= 1
             and all(object_id == main for object_id, _, name in refs if name == "refs/remotes/origin/main")
             and not ({(row["commit"], row["code"], row["path"]) for row in findings}
                      & {(row["commit"], row["code"], row["path"]) for row in reviewed})
-            and len(set().union(*named.values())) == sum(map(len, named.values()))
-            and len(named["commit"]) <= commits and commits + others <= baseline["total_objects"])
+            and one_kind and len(named["commit"]) <= commits and commits + others <= baseline["total_objects"])
 
 
 def history_audit_gate_result(data: dict) -> GateResult:
