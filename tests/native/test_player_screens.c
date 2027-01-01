@@ -16430,7 +16430,7 @@ static void test_online_play_text_is_never_cut(void) {
     }
     {
         /* #6397: the answer outlives this build's lack of HTTPS. */
-        static const char *const shipped[] = {"This version can't", "the list that came",
+        static const char *const shipped[] = {"This version can't", "HTTPS,",
                                               NK_ADHOC_LIST_HOST, "how many people"};
         g_online_play_list_downloadable = false;
         g_flow_text_size_pct = 150;
