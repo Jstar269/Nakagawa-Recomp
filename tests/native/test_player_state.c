@@ -12332,6 +12332,30 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
                unreadable.doubt == NK_ANDROID_INBOX_DOUBT_READ);
         g_player_state_test_android_inbox = inbox;
         assert(!player_app_add_build_ask_first(app, 0));
+        /* Records that name no one play mode: both ids in one field, which Import refuses too, a
+           code-hook package with no other, one package twice, and the details of a package that no
+           id names. None is the original game either.
+           Failing before: two ids in one field read as both parts, and Import was offered. */
+        static const char *const unclear[] = {
+            "\"enhancement_package_id\":\"timing+wide\"",
+            "\"enhancement_package_id\":\"timing+wide\",\"code_hook_package_id\":\"wide\"",
+            "\"code_hook_package_id\":\"wide\"",
+            "\"enhancement_package_id\":\"wide\",\"code_hook_package_id\":\"wide\"",
+            "\"enhancement_package_id\":\"\"",
+            "\"enhancement_package_id\":\"wide\",\"code_hook_declaration_sha256_v1\":\"00\"",
+            "\"enhancement_declaration_sha256_v1\":\"00\"" };
+        for (size_t i = 0; i < sizeof(unclear) / sizeof(unclear[0]); ++i) {
+            static const char *const modes[] = { "", "timing", "wide", "timing+wide" };
+            char text[256];
+            snprintf(text, sizeof(text), "{\"cache\":{\"codegen_options\":{%s}}}", unclear[i]);
+            write_text_file(declaration, text);
+            for (size_t mode = 0; mode < sizeof(modes) / sizeof(modes[0]); ++mode)
+                assert(nk_title_manifest_inbox_variant(inbox, disc, modes[mode]) == NK_VARIANT_UNREADABLE);
+            assert(!player_app_add_build_ask_first(app, 0));
+        }
+        write_text_file(declaration, "{\"cache\":{\"codegen_options\":{"
+                                     "\"enhancement_package_id\":\"timing\"}}}");
+        assert(nk_title_manifest_inbox_variant(inbox, disc, "timing") == NK_VARIANT_MATCH);
         assert(nk_platform_remove_tree(inbox, NULL));
         android_exported_file_put(pc, disc, file, inbox);
         /* Import is offered for the parts the build has, and for no others (#6364). */

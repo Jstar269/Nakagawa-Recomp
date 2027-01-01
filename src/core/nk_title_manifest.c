@@ -5962,23 +5962,48 @@ static bool package_optional_digest(const JsonNode *node, char out[65]) {
     return true;
 }
 
+/* The ids of the packages a build records, each read by itself: the enhancement package and the
+   code-hook package beside it, "" for one it doesn't record. False for a value that is not the id
+   of one package (two ids in one field, say), and for records that contradict each other: a
+   code-hook package with no other, the same one twice, or the details of a package that no id
+   names. Import's validation and the page's offer of it both read them here (#6364). */
+static bool package_recorded_ids(const JsonNode *options, const char **id, const char **hook) {
+    static const char *const of_any[] = {
+        "enhancement_declaration_sha256_v1", "enhancement_symbol_map_sha256",
+        "enhancement_explicit_symbol_map", "enhancement_explicit_symbol_map_sha256",
+        "cheat_stock_sha256", "enhancement_package_epoch" };
+    static const char *const of_hook[] = {
+        "code_hook_declaration_sha256_v1", "code_hook_symbol_map_sha256" };
+    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
+    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
+    *id = *hook = "";
+    if (recorded && (!package_string(recorded, id) || !nk_title_manifest_enhancement_id_valid(*id)))
+        return false;
+    if (recorded_hook && (!recorded || !package_string(recorded_hook, hook) ||
+                          !nk_title_manifest_enhancement_id_valid(*hook) || strcmp(*id, *hook) == 0))
+        return false;
+    for (size_t i = 0; !recorded && i < sizeof(of_any) / sizeof(of_any[0]); ++i)
+        if (obj_get(options, of_any[i])) return false;
+    for (size_t i = 0; !recorded_hook && i < sizeof(of_hook) / sizeof(of_hook[0]); ++i)
+        if (obj_get(options, of_hook[i])) return false;
+    return true;
+}
+
 static bool package_validate_variant(const JsonNode *package,
                                      const char *enhancement_package_id,
                                      NkRuntimePackageInfo *info,
                                      char *error, size_t error_size) {
     const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
-    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
-    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
     const JsonNode *declaration = obj_get(options, "enhancement_declaration_sha256_v1");
     const JsonNode *hook_declaration = obj_get(options, "code_hook_declaration_sha256_v1");
     const JsonNode *symbol_map = obj_get(options, "enhancement_symbol_map_sha256");
     const JsonNode *hook_symbol_map = obj_get(options, "code_hook_symbol_map_sha256");
     const JsonNode *explicit_symbol_map = obj_get(options, "enhancement_explicit_symbol_map");
     const JsonNode *explicit_map_digest = obj_get(options, "enhancement_explicit_symbol_map_sha256");
+    const char *recorded_id, *recorded_hook_id;
+    const bool known = package_recorded_ids(options, &recorded_id, &recorded_hook_id);
     if (!enhancement_package_id || !enhancement_package_id[0]) {
-        if (recorded || recorded_hook || declaration || hook_declaration ||
-            symbol_map || hook_symbol_map || explicit_symbol_map || explicit_map_digest ||
-            obj_get(options, "cheat_stock_sha256") || obj_get(options, "enhancement_package_epoch")) {
+        if (!known || recorded_id[0]) {
             snprintf(error, error_size,
                      "The package in the authentic package folder is an enhanced build.");
             return false;
@@ -5994,19 +6019,15 @@ static bool package_validate_variant(const JsonNode *package,
     if (first >= sizeof(timing)) first = sizeof(timing) - 1u;
     memcpy(timing, enhancement_package_id, first);
     timing[first] = '\0';
-    const char *recorded_id = NULL;
-    const char *recorded_hook_id = NULL;
-    bool hook_ok = plus ? package_string(recorded_hook, &recorded_hook_id) &&
-                              strcmp(recorded_hook_id, plus + 1) == 0
-                        : recorded_hook == NULL;
-    if (!package_string(recorded, &recorded_id) || strcmp(recorded_id, timing) != 0 || !hook_ok) {
+    if (known && (strcmp(recorded_id, timing) != 0 ||
+                  strcmp(recorded_hook_id, plus ? plus + 1 : "") != 0)) {
         snprintf(error, error_size,
                  "The enhanced package was not built from enhancement package %s.",
                  enhancement_package_id);
         return false;
     }
     const char *map_digest = NULL;
-    if ((!plus && (hook_declaration || hook_symbol_map)) ||
+    if (!known ||
         ((explicit_symbol_map != NULL) != (explicit_map_digest != NULL)) ||
         (explicit_map_digest && !package_sha256(explicit_map_digest, &map_digest)) ||
         (explicit_symbol_map && (explicit_symbol_map->type != JSON_BOOL ||
@@ -7505,17 +7526,14 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
 static bool package_recorded_variant(const char *path, char out[NK_MAX_ENHANCEMENT_PACKAGE_ID]) {
     char *text = NULL;
     size_t length = 0;
-    const char *id = "", *hook = "";
+    const char *id, *hook;
     if (!package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length, NULL, 0)) return false;
     JsonNode *package = json_parse(text, length, NULL, 0);
     free(text);
     const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
-    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
-    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
-    bool known = options && options->type == JSON_OBJECT && (!recorded || package_string(recorded, &id)) &&
-                 (!recorded_hook || package_string(recorded_hook, &hook));
+    bool known = options && options->type == JSON_OBJECT && package_recorded_ids(options, &id, &hook);
     if (known) {
-        int n = snprintf(out, NK_MAX_ENHANCEMENT_PACKAGE_ID, "%s%s%s", id, recorded_hook ? "+" : "", hook);
+        int n = snprintf(out, NK_MAX_ENHANCEMENT_PACKAGE_ID, "%s%s%s", id, hook[0] ? "+" : "", hook);
         known = n >= 0 && n < (int)NK_MAX_ENHANCEMENT_PACKAGE_ID &&
                 (!n || nk_title_manifest_enhancement_variant_valid(out));
     }
