@@ -164,7 +164,8 @@ class ShaderEmbedTests(unittest.TestCase):
                     active = "\n".join(kept)
                     self.assertIn("void main()", active)
                     for word in ("noperspective", "push_constant", "set =", "constant_id", "precise",
-                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract"):
+                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract",
+                                 "umulExtended", "ldexp(", "u_words", "textureGather"):
                         self.assertNotIn(word, active)
 
     def test_gl_source_refuses_a_shader_its_rewrites_no_longer_fit(self) -> None:
