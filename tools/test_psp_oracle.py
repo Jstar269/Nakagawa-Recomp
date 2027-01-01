@@ -4199,6 +4199,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {235}
                          | {302}
                          | {336}
+                         | {337}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4239,6 +4240,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual((routes.get("at3-starts"), routes.get("at3-refusals")), ("295", "297"))
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual(routes.get("ge-list-in-handler"), "336")
+        self.assertEqual(routes.get("ge-ret-empty"), "337")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sysclock-more"), "214")
@@ -15180,6 +15182,79 @@ class GeListInHandlerProbeTests(unittest.TestCase):
 
     def test_the_lists_draw_nothing(self) -> None:
         self.assertEqual(set(re.findall(r"0x([0-9A-F]{2})000000u", self.bodies["glh_build"])), {"0E", "0C", "0F"})
+
+
+class GeRetEmptyProbeTests(unittest.TestCase):
+    """CASE=ge-ret-empty (337, PSP-GE-RET-001, #6327, #6266)."""
+
+    probe: str
+    section: str
+    code: str
+    bodies: dict[str, str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY\n/* ge-ret-empty")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_RET_EMPTY */", start)]
+        cls.code = _c_code(cls.section)
+        cls.bodies = _c_function_bodies(cls.code)
+
+    def test_the_stream_is_the_probes(self) -> None:
+        names = tuple(re.findall(r'^    \{"([a-z0-9-]+)", GER_K_', self.section, re.MULTILINE))
+        self.assertEqual(names, parse_golden.GE_RET_EMPTY_CELLS)
+        self.assertIn(f"#define GER_CELLS {len(names)}u\n", self.section)
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-ret-empty"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-RET-001", "ge-ret-empty-done"))
+        self.assertEqual(len(spec.semantic_cases), 2 + 5 * 3 * len(names))
+        self.assertIn("uint32_t done = 2u + GER_RECORDS * GER_PASSES * GER_CELLS;", self.section)
+        self.assertEqual([counts[f"ger-plain-p2-{part}"] for part in ("cb", "s0", "s1", "end", "ctx")],
+                         [16 + 2 + 2 + 4 + 3 * 7, *[2 + 12 + 6 + 1 + 24] * 3, 3 + 2 * 17])
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-ret-empty"), "ge-ret-empty").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-ret-empty").name, "ge_ret_empty_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"\n', self.probe)
+
+    def test_the_controls_come_first(self) -> None:
+        names = parse_golden.GE_RET_EMPTY_CELLS
+        self.assertEqual(names[:7], ("call", "call2", "nest3", "nest3-in", "call-offset", "sig3", "sig2-hw"))
+        self.assertEqual(names[7], "plain")
+
+    def test_every_wait_is_a_poll_with_a_limit(self) -> None:
+        self.assertNotIn("while (", self.code)
+        self.assertNotRegex(self.code, r"sceGeListSync\([^;]*,\s*0\s*\)|sceGeDrawSync\(\s*0\s*\)|sceGeContinue")
+        self.assertIn("if (*elapsed >= GER_WAIT_US) return 0;", self.bodies["ger_wait_stop"])
+        self.assertIn("#define GER_WAIT_US 200000u\n", self.section)
+        last_start = int(_matched(re.search(r"#define GER_LAST_START_US (\d+)u", self.section)).group(1))
+        self.assertLessEqual(last_start // 1_000_000 + 60, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-ret-empty"])
+
+    def test_a_list_that_does_not_end_gets_one_break_and_keeps_the_program(self) -> None:
+        cell = self.bodies["ger_cell"]
+        self.assertEqual(self.code.count("ge_reset_queues("), 1)
+        stuck = cell[cell.rindex("if (!ended) {"):]
+        self.assertLess(stuck.index("s_ger_restart_needed = 1;"), stuck.index("ge_reset_queues("))
+        self.assertLess(stuck.index("ge_reset_queues("), stuck.index("ger_emit_cell("))
+        run = self.bodies["run_ge_ret_empty"]
+        self.assertIn("if (ready && !s_ger_restart_needed && ", run)
+        self.assertLess(run.index("if (s_ger_restart_needed) ger_park_for_restart(emulated);"),
+                        run.index("ger_run_now("))
+        self.assertLess(run.rindex("ger_park_for_restart(emulated);"), run.index("sceGeUnsetCallback("))
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_ger_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+
+    def test_old_return_addresses_are_landings_before_an_empty_ret(self) -> None:
+        """A RET that took one of them would otherwise run the same words for ever."""
+        cell = self.bodies["ger_cell"]
+        self.assertLess(cell.index("ger_run_now(s_ger_prime"), cell.index("ger_landing(&s_ger_prime[7], 1u);"))
+        self.assertLess(cell.index("ger_landing(&s_ger_prime[33], 2u);"), cell.index("sceGeListEnQueue(list"))
+        self.assertLess(cell.index("ger_landing(s_ger_site[n], 3u + n);"),
+                        cell.index("&s_ger_list[GER_LIST_WORDS]"))
+        build = self.bodies["ger_build"]
+        for kind in ("PAIR", "PAIR2", "PAIR_OFFSET"):
+            part = build[build.index(f"case GER_K_{kind}:"):]
+            part = part[:part.index("break;")]
+            self.assertEqual(part.count("ger_call("), part.count("] = ger_call("), kind)
+            self.assertLess(part.index("s_ger_site[0] = ger_call("), part.index("ger_empty_ret(1u);"))
 
 
 class GeSignalProbeTests(unittest.TestCase):
@@ -27694,6 +27769,7 @@ class Record20261015Tests(unittest.TestCase):
             ("at3-refusals", "PSP-AT3-006", "MEASURED"),
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("ge-list-in-handler", "PSP-GE-SIGNAL-003", "NOT_RUN"),
+            ("ge-ret-empty", "PSP-GE-RET-001", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),

@@ -143,6 +143,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS 296
 /* #6341: the GE callbacks of a list that a VBLANK or alarm handler starts; see run_ge_list_in_handler. */
 #define PSP_ORACLE_CASE_GE_LIST_IN_HANDLER 336
+/* #6327, #6266: a RET without a CALL, and sceGeGetStack inside nested calls; see run_ge_ret_empty. */
+#define PSP_ORACLE_CASE_GE_RET_EMPTY 337
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -386,6 +388,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_signal_handlers_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
 #define PROBE_HOST0_LOG "host0:/ge_list_in_handler_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
+#define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -3007,6 +3011,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -8201,12 +8206,19 @@ static int late_prx_module_stop(void) {
 /* The GE or a helper thread may still use this module: main parks for good and module_stop refuses. */
 static volatile int s_glh_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
+/* A list did not end, so the GE may still use this module: as above. */
+static volatile int s_ger_restart_needed;
+#endif
 
 int module_stop(SceSize args, void *argp) {
     (void)args;
     (void)argp;
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
     if (s_glh_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
+    if (s_ger_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_LATE_PRX_TARGET
     return late_prx_module_stop();
@@ -11742,6 +11754,706 @@ static void run_ge_list_in_handler(int emulated) {
     emit_record_extended(emulated, GLH_TEST_ID, GLH_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_LIST_IN_HANDLER */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
+/* ge-ret-empty (337, PSP-GE-RET-001, #6327, #6266): what the GE does with a RET when no CALL is open, and what
+ * sceGeGetStack gives inside nested calls.
+ *
+ * Nothing is drawn. The marks are the material colour commands 0x54-0x57, read back with sceGeGetCmd: 0x55 is the
+ * list's own progress (A before the RET, B after it), 0x57 the sub-list that ran last, 0x56 a place the list should
+ * not have reached, 0x54 where a JUMP after a changed OFFSET landed. Each landing ends the list with a FINISH id of
+ * its own, so the finish callback names the way the list took:
+ *   0x5000 the normal end, 0x5001 the earlier list that ends inside its CALL,
+ *   0x6001-0x6005 an old return address, 0x6100-0x6103 the word after the RET of sub-list 0-3,
+ *   0x7000-0x7003 the JUMP with OFFSET 0, 0x100, 0x200, 0x300, 0x7F00 the end of the buffer.
+ *
+ * An empty RET may take a return address that is left from an earlier CALL, and that could loop for ever. So a list
+ * with two nested CALLs runs before every cell, and its two return addresses are then overwritten with a landing.
+ * A cell with a CALL and RET pair of its own stops (stall address) before the empty RET, and its return addresses
+ * are overwritten there too.
+ *
+ * Main only polls, at most 200 ms for each step. A list that does not end by then gets one sceGeBreak(1); its
+ * records are written, the other cells are SKIP, and the program refuses the unload. */
+#define GER_CASE "ge-ret-empty"
+#define GER_TEST_ID "PSP-GE-RET-001"
+#define GER_PASSES 3u
+#define GER_WAIT_US 200000u
+#define GER_POLL_US 50u
+#define GER_LAST_START_US 200000000u
+#define GER_LIST_WORDS 384u
+#define GER_TAIL 380u
+#define GER_SUB_AT(k) (64u + 16u * (k))
+#define GER_SLOT_AT(k) (128u + 64u * (k))    /* 0x100 bytes apart, the step of OFFSET */
+#define GER_PRIME_WORDS 64u
+#define GER_NO_STOP 0xffffu
+#define GER_SITES 2u
+#define GER_STACKS 4u
+#define GER_FILL 0xA5A5A5A5u
+#define GER_CONTEXT_WORDS 17u                /* the words before the saved commands */
+#define GER_FINISH_ID 0x5000u
+
+enum { GER_NOP = 0x00, GER_JUMP = 0x08, GER_CALL = 0x0A, GER_RET = 0x0B, GER_END = 0x0C, GER_SIGNAL = 0x0E,
+       GER_FINISH = 0x0F, GER_BASE = 0x10, GER_OFFSET = 0x13, GER_AT = 0x54, GER_MARK = 0x55, GER_WRONG = 0x56,
+       GER_SUB = 0x57 };
+#define GER_SIGNAL_RET 0x12u
+#define GER_SIGNAL_RCALL 0x14u
+
+#define GER_F_FREE 1u         /* queued without a stall address, as a game does */
+#define GER_F_CONTEXT 2u      /* a context in the arguments */
+#define GER_F_STACKS 4u       /* stacks for SIGNAL CALLs in the arguments */
+#define GER_F_CARRY 8u        /* the list before it ends inside its CALL */
+#define GER_F_QUEUED 16u      /* and that list is still queued when this one is queued */
+
+enum {
+    GER_K_CALL, GER_K_CALL2, GER_K_NEST3, GER_K_NEST3_IN, GER_K_SIG3, GER_K_SIG2_HW, GER_K_CALL_OFFSET,
+    GER_K_PLAIN, GER_K_LAST, GER_K_FIRST, GER_K_TWICE, GER_K_EIGHT, GER_K_JUMPED, GER_K_PAIR, GER_K_PAIR2,
+    GER_K_OFFSET, GER_K_PAIR_OFFSET, GER_K_THEN_CALL, GER_K_THEN_NEST3, GER_K_SIG_RET, GER_K_SIG_HW_RET
+};
+
+typedef struct {
+    const char *name;
+    uint8_t kind;
+    uint8_t flags;
+} GerCell;
+
+#define GER_CELLS 27u
+static const GerCell s_ger_cells[GER_CELLS] = {
+    /* the controls: no RET without its CALL */
+    {"call", GER_K_CALL, 0u},
+    {"call2", GER_K_CALL2, 0u},
+    {"nest3", GER_K_NEST3, 0u},
+    {"nest3-in", GER_K_NEST3_IN, 0u},
+    {"call-offset", GER_K_CALL_OFFSET, 0u},
+    {"sig3", GER_K_SIG3, GER_F_STACKS},
+    {"sig2-hw", GER_K_SIG2_HW, GER_F_STACKS},
+    {"plain", GER_K_PLAIN, 0u},
+    {"free", GER_K_PLAIN, GER_F_FREE},
+    {"last", GER_K_LAST, 0u},
+    {"last-free", GER_K_LAST, GER_F_FREE},
+    {"first", GER_K_FIRST, 0u},
+    {"jumped", GER_K_JUMPED, 0u},
+    {"twice", GER_K_TWICE, 0u},
+    {"eight", GER_K_EIGHT, 0u},
+    {"pair", GER_K_PAIR, 0u},
+    {"pair2", GER_K_PAIR2, 0u},
+    {"offset", GER_K_OFFSET, 0u},
+    {"pair-offset", GER_K_PAIR_OFFSET, 0u},
+    {"then-call", GER_K_THEN_CALL, 0u},
+    {"then-nest3", GER_K_THEN_NEST3, 0u},
+    {"ctx", GER_K_PLAIN, GER_F_CONTEXT},
+    {"ctx-pair", GER_K_PAIR, GER_F_CONTEXT},
+    {"carry", GER_K_PLAIN, GER_F_CARRY},
+    {"carry-queued", GER_K_PLAIN, GER_F_CARRY | GER_F_QUEUED | GER_F_FREE},
+    {"sig-ret", GER_K_SIG_RET, GER_F_STACKS},
+    {"sig-hw-ret", GER_K_SIG_HW_RET, GER_F_STACKS},
+};
+
+static uint32_t s_ger_list[GER_LIST_WORDS] __attribute__((aligned(256)));
+static uint32_t s_ger_prime[GER_PRIME_WORDS] __attribute__((aligned(64)));
+static uint32_t s_ger_prev[GER_PRIME_WORDS] __attribute__((aligned(64)));
+static uint32_t s_ger_restore[16] __attribute__((aligned(64)));
+static PspGeContext s_ger_list_context __attribute__((aligned(64)));
+static PspGeContext s_ger_saved_context __attribute__((aligned(64)));
+static SceGeStack s_ger_stacks[GER_STACKS] __attribute__((aligned(64)));
+static uint32_t *s_ger_w;                    /* where the next word goes */
+static uint32_t s_ger_stop[2];               /* words of s_ger_list the list stops at */
+static uint32_t *s_ger_site[GER_SITES];      /* its return addresses that are used up at the first stop */
+static int s_ger_cbid = -1;
+static uint32_t s_ger_tag;                   /* the low byte of every mark: this run of a cell */
+
+#define GER_FINISH_CALLS 3u
+#define GER_FINISH_WORDS 7u
+static volatile int s_ger_qid = -1;
+static volatile uint32_t s_ger_t0;
+static volatile uint32_t s_ger_finishes;
+static volatile uint32_t s_ger_signals;
+static volatile uint32_t s_ger_finish[GER_FINISH_CALLS][GER_FINISH_WORDS];
+static volatile uint32_t s_ger_signal[4];
+
+static uint32_t ger_time(void) { return (uint32_t)sceKernelGetSystemTimeLow(); }
+
+/* Both run in the GE interrupt; the third argument register is kept as it comes. */
+static void ger_finish_cb(int id, void *arg, void *a2) {
+    const uint32_t t = ger_time() - s_ger_t0;
+    const uint32_t n = s_ger_finishes;
+    s_ger_finishes = n + 1u;
+    if (n >= GER_FINISH_CALLS) return;
+    volatile uint32_t *f = s_ger_finish[n];
+    const int qid = s_ger_qid;
+    f[0] = (uint32_t)id;
+    f[1] = (uint32_t)(uintptr_t)arg;
+    f[2] = (uint32_t)(uintptr_t)a2;
+    f[3] = (uint32_t)(qid >= 0 ? sceGeListSync(qid, 1) : qid);
+    f[4] = t;
+    f[5] = sceGeGetCmd(GER_MARK);
+    f[6] = sceGeGetCmd(GER_WRONG);
+}
+
+static void ger_signal_cb(int id, void *arg, void *a2) {
+    if (s_ger_signals++ != 0u) return;
+    s_ger_signal[0] = (uint32_t)id;
+    s_ger_signal[1] = (uint32_t)(uintptr_t)arg;
+    s_ger_signal[2] = (uint32_t)(uintptr_t)a2;
+    s_ger_signal[3] = ger_time() - s_ger_t0;
+}
+
+static void ger_put(uint32_t cmd, uint32_t data) { *s_ger_w++ = (cmd << 24) | (data & 0xffffffu); }
+static void ger_mark(uint32_t reg, uint32_t value) { ger_put(reg, (value << 8) | s_ger_tag); }
+
+static void ger_finish(uint32_t id) {
+    ger_put(GER_FINISH, id);
+    ger_put(GER_END, 0u);
+}
+
+static void ger_branch(uint32_t cmd, const uint32_t *to, uint32_t offset) {
+    ger_put(cmd, (uint32_t)(uintptr_t)to - offset);
+}
+
+/* A CALL with room for a landing at its return address. */
+static uint32_t *ger_call(const uint32_t *to, uint32_t offset) {
+    ger_branch(GER_CALL, to, offset);
+    uint32_t *const site = s_ger_w;
+    for (uint32_t k = 0; k < 3u; k++) ger_put(GER_NOP, 0u);
+    return site;
+}
+
+static void ger_offset(uint32_t offset) { ger_put(GER_OFFSET, offset >> 8); }
+
+/* The target counts from the SIGNAL word (PSP-GE-SIGNAL-002, rcall-al). */
+static void ger_signal_call(const uint32_t *to) {
+    const uint32_t off = (uint32_t)((uintptr_t)to - (uintptr_t)s_ger_w);
+    ger_put(GER_SIGNAL, (GER_SIGNAL_RCALL << 16) | (off >> 16));
+    ger_put(GER_END, off & 0xffffu);
+}
+
+static const uint32_t *ger_sub(uint32_t k) { return &s_ger_list[GER_SUB_AT(k)]; }
+
+static void ger_sub_begin(uint32_t k) {
+    s_ger_w = &s_ger_list[GER_SUB_AT(k)];
+    ger_mark(GER_SUB, 0x50u + k);
+}
+
+static void ger_sub_end(uint32_t k, int signal_ret) {
+    if (signal_ret) {
+        ger_put(GER_SIGNAL, GER_SIGNAL_RET << 16);
+        ger_put(GER_END, 0u);
+    } else {
+        ger_put(GER_RET, 0u);
+    }
+    ger_mark(GER_WRONG, 0x80u + k);
+    ger_finish(0x6100u + k);
+}
+
+static void ger_landing(uint32_t *site, uint32_t number) {
+    s_ger_w = site;
+    ger_mark(GER_WRONG, 0x70u + number);
+    ger_finish(0x6000u + number);
+}
+
+static void ger_stop_here(uint32_t which) { s_ger_stop[which] = (uint32_t)(s_ger_w - s_ger_list); }
+
+/* The empty RET, or several, with the first stop before it. */
+static void ger_empty_ret(uint32_t count) {
+    ger_mark(GER_MARK, 0xA1u);
+    ger_stop_here(0u);
+    for (uint32_t k = 0; k < count; k++) ger_put(GER_RET, 0u);
+}
+
+/* The normal end, with the second stop before it. */
+static void ger_normal_end(void) {
+    ger_mark(GER_MARK, 0xB1u);
+    ger_stop_here(1u);
+    ger_finish(GER_FINISH_ID);
+}
+
+/* The JUMP whose target says which OFFSET was in force. */
+static void ger_offset_jump(uint32_t offset_zero_slot) {
+    ger_mark(GER_MARK, 0xB1u);
+    ger_branch(GER_JUMP, &s_ger_list[GER_SLOT_AT(offset_zero_slot)], 0u);
+}
+
+static void ger_build(uint32_t kind) {
+    for (uint32_t k = 0; k < GER_LIST_WORDS; k++) s_ger_list[k] = 0u;
+    for (uint32_t k = 0; k < GER_SITES; k++) s_ger_site[k] = NULL;
+    s_ger_stop[0] = s_ger_stop[1] = GER_NO_STOP;
+    for (uint32_t k = 0; k < 4u; k++) {
+        s_ger_w = &s_ger_list[GER_SLOT_AT(k)];
+        ger_mark(GER_AT, 0xC0u + k);
+        ger_finish(0x7000u + k);
+    }
+    s_ger_w = &s_ger_list[GER_TAIL];
+    ger_mark(GER_WRONG, 0x8Fu);
+    ger_finish(0x7F00u);
+    s_ger_w = s_ger_list;
+
+    switch (kind) {
+    case GER_K_CALL:
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        ger_stop_here(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_CALL2:
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        (void)ger_call(ger_sub(1u), 0u);
+        ger_sub_end(0u, 0);
+        ger_sub_begin(1u);
+        ger_stop_here(0u);
+        ger_sub_end(1u, 0);
+        break;
+    case GER_K_NEST3:             /* stops after the third CALL, in the second sub-list */
+    case GER_K_NEST3_IN:          /* stops in the third sub-list, if the list gets there */
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        (void)ger_call(ger_sub(1u), 0u);
+        ger_mark(GER_SUB, 0x60u);
+        ger_sub_end(0u, 0);
+        ger_sub_begin(1u);
+        (void)ger_call(ger_sub(2u), 0u);
+        if (kind == GER_K_NEST3) ger_stop_here(0u);
+        ger_mark(GER_AT, 0x61u);
+        ger_sub_end(1u, 0);
+        ger_sub_begin(2u);
+        if (kind == GER_K_NEST3_IN) ger_stop_here(0u);
+        ger_mark(GER_WRONG, 0x52u);
+        ger_sub_end(2u, 0);
+        break;
+    case GER_K_SIG3:              /* three SIGNAL CALLs, the stop in the third */
+        ger_signal_call(ger_sub(0u));
+        ger_normal_end();
+        for (uint32_t k = 0; k < 3u; k++) {
+            ger_sub_begin(k);
+            if (k < 2u) ger_signal_call(ger_sub(k + 1u));
+            else ger_stop_here(0u);
+            ger_sub_end(k, 1);
+        }
+        break;
+    case GER_K_SIG2_HW:           /* CALL, SIGNAL CALL, CALL, SIGNAL CALL */
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        for (uint32_t k = 0; k < 4u; k++) {
+            ger_sub_begin(k);
+            if (k == 1u) (void)ger_call(ger_sub(2u), 0u);
+            else if (k < 3u) ger_signal_call(ger_sub(k + 1u));
+            else ger_stop_here(0u);
+            ger_sub_end(k, (k & 1u) != 0u);
+        }
+        break;
+    case GER_K_CALL_OFFSET:       /* does a normal RET bring the OFFSET of its CALL back? */
+        ger_offset(0x200u);
+        (void)ger_call(ger_sub(0u), 0x200u);
+        ger_offset_jump(0u);
+        ger_sub_begin(0u);
+        ger_offset(0x100u);
+        ger_stop_here(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_LAST:
+        ger_empty_ret(1u);
+        ger_finish(GER_FINISH_ID);
+        break;
+    case GER_K_FIRST:
+        ger_stop_here(0u);
+        ger_put(GER_RET, 0u);
+        ger_normal_end();
+        break;
+    case GER_K_TWICE:
+        ger_empty_ret(1u);
+        ger_mark(GER_MARK, 0xA2u);
+        ger_stop_here(1u);
+        ger_put(GER_RET, 0u);
+        ger_mark(GER_MARK, 0xB1u);
+        ger_finish(GER_FINISH_ID);
+        break;
+    case GER_K_EIGHT:
+        ger_empty_ret(8u);
+        ger_normal_end();
+        break;
+    case GER_K_JUMPED:            /* a sub-list that a JUMP enters instead of a CALL */
+        ger_branch(GER_JUMP, ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        ger_stop_here(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_PAIR:
+        s_ger_site[0] = ger_call(ger_sub(0u), 0u);
+        ger_empty_ret(1u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_PAIR2:
+        s_ger_site[0] = ger_call(ger_sub(0u), 0u);
+        ger_empty_ret(1u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        s_ger_site[1] = ger_call(ger_sub(1u), 0u);
+        ger_sub_end(0u, 0);
+        ger_sub_begin(1u);
+        ger_sub_end(1u, 0);
+        break;
+    case GER_K_OFFSET:
+        ger_offset(0x100u);
+        ger_empty_ret(1u);
+        ger_offset_jump(0u);
+        break;
+    case GER_K_PAIR_OFFSET:       /* the CALL had another OFFSET than the one in force at the empty RET */
+        ger_offset(0x200u);
+        s_ger_site[0] = ger_call(ger_sub(0u), 0x200u);
+        ger_offset(0x100u);
+        ger_empty_ret(1u);
+        ger_offset_jump(0u);
+        ger_sub_begin(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_THEN_CALL:         /* is a CALL after it still whole? */
+        ger_empty_ret(1u);
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        ger_sub_end(0u, 0);
+        break;
+    case GER_K_THEN_NEST3:        /* and does the depth still end at two? */
+        ger_empty_ret(1u);
+        (void)ger_call(ger_sub(0u), 0u);
+        ger_normal_end();
+        ger_sub_begin(0u);
+        (void)ger_call(ger_sub(1u), 0u);
+        ger_sub_end(0u, 0);
+        ger_sub_begin(1u);
+        (void)ger_call(ger_sub(2u), 0u);
+        ger_mark(GER_AT, 0x61u);
+        ger_sub_end(1u, 0);
+        ger_sub_begin(2u);
+        ger_mark(GER_WRONG, 0x52u);
+        ger_sub_end(2u, 0);
+        break;
+    case GER_K_SIG_RET:           /* empty inside a SIGNAL CALL */
+    case GER_K_SIG_HW_RET:        /* and with a CALL open outside it */
+        if (kind == GER_K_SIG_RET) {
+            ger_signal_call(ger_sub(1u));
+        } else {
+            (void)ger_call(ger_sub(0u), 0u);
+        }
+        ger_normal_end();
+        ger_sub_begin(0u);
+        ger_signal_call(ger_sub(1u));
+        ger_mark(GER_SUB, 0x60u);
+        ger_sub_end(0u, 0);
+        ger_sub_begin(1u);
+        ger_stop_here(0u);
+        ger_put(GER_RET, 0u);
+        ger_mark(GER_AT, 0x61u);
+        ger_sub_end(1u, 1);
+        break;
+    default:                      /* GER_K_PLAIN */
+        ger_empty_ret(1u);
+        ger_normal_end();
+        break;
+    }
+}
+
+/* Two nested CALLs that end normally. They also set BASE, OFFSET 0 and the marks that every cell starts from. */
+static void ger_prime_build(void) {
+    for (uint32_t k = 0; k < GER_PRIME_WORDS; k++) s_ger_prime[k] = s_ger_prev[k] = 0u;
+    s_ger_w = s_ger_prime;
+    for (uint32_t r = GER_AT; r <= GER_SUB; r++) ger_mark(r, 0xE0u);
+    ger_put(GER_BASE, ((uint32_t)(uintptr_t)s_ger_list >> 8) & 0x0f0000u);
+    ger_offset(0u);
+    (void)ger_call(&s_ger_prime[32], 0u);
+    ger_mark(GER_SUB, 0xE1u);
+    ger_finish(0u);
+    s_ger_w = &s_ger_prime[32];
+    (void)ger_call(&s_ger_prime[48], 0u);
+    ger_put(GER_RET, 0u);
+    s_ger_w = &s_ger_prime[48];
+    ger_mark(GER_MARK, 0xE2u);
+    ger_put(GER_RET, 0u);
+
+    /* The list that ends inside its CALL; its return address is a landing from the start. */
+    s_ger_w = s_ger_prev;
+    ger_landing(ger_call(&s_ger_prev[32], 0u), 5u);
+    s_ger_w = &s_ger_prev[32];
+    ger_mark(GER_SUB, 0x5Fu);
+    ger_finish(0x5001u);
+}
+
+/* A list that holds no longer than the limit. */
+static int ger_run_now(const uint32_t *list, int *qid, int *state) {
+    *qid = sceGeListEnQueue((const void *)list, NULL, -1, NULL);
+    const GeIdleWait w = ge_wait_idle(*qid, GER_WAIT_US);
+    *state = w.draw_state;
+    return w.idle;
+}
+
+/* Polls until the list is at its stall address (3, seen twice) or has ended. Returns 0 after the limit. */
+static int ger_wait_stop(int qid, uint32_t *elapsed) {
+    const uint32_t start = ger_time();
+    uint32_t at_stall = 0u;
+    for (;;) {
+        const int state = sceGeListSync(qid, 1);
+        *elapsed = ger_time() - start;
+        at_stall = state == PSP_GE_LIST_STALL_REACHED ? at_stall + 1u : 0u;
+        if (at_stall >= 2u || state == PSP_GE_LIST_DONE || state < 0) return 1;
+        if (*elapsed >= GER_WAIT_US) return 0;
+        sceKernelDelayThread(GER_POLL_US);
+    }
+}
+
+/* -s0, -s1 and -end: sceGeListSync(qid, 1), sceGeDrawSync(1); sceGeGetCmd of 0x54-0x57, RET, CALL, JUMP, FINISH,
+ * END, SIGNAL, BASE and OFFSET; sceGeGetStack(-1, NULL) and (0 to 4, stack); how many words the last two of these
+ * wrote; the 8 words each that the first three wrote (GER_FILL: not written). */
+#define GER_SNAP_WORDS (2u + 12u + 6u + 1u + 24u)
+static void ger_snap(int qid, uint32_t *out) {
+    static const uint8_t cmds[12] = {GER_AT, GER_MARK, GER_WRONG, GER_SUB, GER_RET, GER_CALL, GER_JUMP, GER_FINISH,
+                                     GER_END, GER_SIGNAL, GER_BASE, GER_OFFSET};
+    PspGeStack stack;
+    uint32_t n = 0u;
+    uint32_t extra = 0u;
+    out[n++] = (uint32_t)(qid >= 0 ? sceGeListSync(qid, 1) : qid);
+    out[n++] = (uint32_t)sceGeDrawSync(1);
+    for (uint32_t k = 0; k < 12u; k++) out[n++] = sceGeGetCmd((int)cmds[k]);
+    out[n++] = (uint32_t)sceGeGetStack(-1, NULL);
+    for (uint32_t level = 0; level < 5u; level++) {
+        for (uint32_t k = 0; k < 8u; k++) stack.stack[k] = GER_FILL;
+        out[n++] = (uint32_t)sceGeGetStack((int)level, &stack);
+        for (uint32_t k = 0; k < 8u; k++) {
+            if (level < 3u) out[21u + 8u * level + k] = stack.stack[k];
+            else if (stack.stack[k] != GER_FILL) extra++;
+        }
+    }
+    out[n] = extra;
+}
+
+static void ger_fill_context(PspGeContext *c) {
+    for (uint32_t k = 0; k < 512u; k++) c->context[k] = GER_FILL;
+}
+
+static uint32_t ger_copy_context(const PspGeContext *c, uint32_t *out) {
+    uint32_t written = 0u;
+    for (uint32_t k = 0; k < 512u; k++) {
+        if (c->context[k] != GER_FILL) written++;
+        if (k < GER_CONTEXT_WORDS) out[k] = c->context[k];
+    }
+    return written;
+}
+
+/* -cb: the list's id, the earlier list's id; the list before the cell: id, sceGeDrawSync(1) after it, 0x55, 0x57;
+ *   the three stall updates' results; us until the first stop, the second stop and the end; whether the limit ran
+ *   out, sceGeBreak(1)'s result, sceGeDrawSync(1) after it; the list's address; the words of its two stops; signal
+ *   and finish calls; the first signal call (id, argument, third argument, us); the first three finish calls (id,
+ *   argument, third argument, list state, us, 0x55, 0x56).
+ * -ctx: sceGeSaveContext's result once the GE is idle, how many words it wrote, its first 17; how many words of the
+ *   context in the list's arguments were written, its first 17. */
+#define GER_CB_WORDS (16u + 2u + 2u + 4u + GER_FINISH_CALLS * GER_FINISH_WORDS)
+#define GER_CTX_WORDS (3u + 2u * GER_CONTEXT_WORDS)
+#define GER_RECORDS 5u
+
+static uint32_t s_ger_snaps[3][GER_SNAP_WORDS];
+static uint32_t s_ger_cb[GER_CB_WORDS];
+static uint32_t s_ger_ctx[GER_CTX_WORDS];
+
+static void ger_clear(void) {
+    memset(s_ger_snaps, 0, sizeof(s_ger_snaps));
+    memset(s_ger_cb, 0, sizeof(s_ger_cb));
+    memset(s_ger_ctx, 0, sizeof(s_ger_ctx));
+    s_ger_qid = -1;
+    s_ger_finishes = s_ger_signals = 0u;
+    for (uint32_t k = 0; k < 4u; k++) s_ger_signal[k] = 0u;
+    for (uint32_t n = 0; n < GER_FINISH_CALLS; n++) {
+        for (uint32_t k = 0; k < GER_FINISH_WORDS; k++) s_ger_finish[n][k] = 0u;
+    }
+}
+
+static void ger_emit(int emulated, const GerCell *cell, uint32_t pass, const char *part, const char *status,
+                     const uint32_t *out, size_t count) {
+    char case_id[48];
+    snprintf(case_id, sizeof(case_id), "ger-%s-p%u-%s", cell->name, (unsigned int)pass, part);
+    emit_record_extended(emulated, GER_TEST_ID, case_id, status, s_ger_cb[0], out, count);
+}
+
+static void ger_emit_cell(int emulated, const GerCell *cell, uint32_t pass, const char *status) {
+    ger_emit(emulated, cell, pass, "cb", status, s_ger_cb, GER_CB_WORDS);
+    ger_emit(emulated, cell, pass, "s0", status, s_ger_snaps[0], GER_SNAP_WORDS);
+    ger_emit(emulated, cell, pass, "s1", status, s_ger_snaps[1], GER_SNAP_WORDS);
+    ger_emit(emulated, cell, pass, "end", status, s_ger_snaps[2], GER_SNAP_WORDS);
+    ger_emit(emulated, cell, pass, "ctx", status, s_ger_ctx, GER_CTX_WORDS);
+}
+
+static void ger_cell(int emulated, const GerCell *cell, uint32_t pass) {
+    char step[40];
+    uint32_t *const cb = s_ger_cb;
+    snprintf(step, sizeof(step), "%s-p%u", cell->name, (unsigned int)pass);
+    probe_step(emulated, GER_CASE, step);
+    ger_clear();
+    s_ger_tag = (s_ger_tag + 1u) & 0xffu;
+    ger_prime_build();
+    ger_build(cell->kind);
+    memset(s_ger_stacks, 0, sizeof(s_ger_stacks));
+    ger_fill_context(&s_ger_list_context);
+    ger_fill_context(&s_ger_saved_context);
+    sceKernelDcacheWritebackInvalidateAll();
+
+    int qid = -1;
+    int before = -1;
+    int before_state = -1;
+    int ended = ger_run_now(s_ger_prime, &before, &before_state);
+    cb[2] = (uint32_t)before;
+    cb[3] = (uint32_t)before_state;
+    cb[4] = sceGeGetCmd(GER_MARK);
+    cb[5] = sceGeGetCmd(GER_SUB);
+    ger_landing(&s_ger_prime[7], 1u);
+    ger_landing(&s_ger_prime[33], 2u);
+    sceKernelDcacheWritebackAll();
+
+    PspGeListArgs args;
+    memset(&args, 0, sizeof(args));
+    args.size = sizeof(args);
+    if ((cell->flags & GER_F_CONTEXT) != 0u) args.context = &s_ger_list_context;
+    if ((cell->flags & GER_F_STACKS) != 0u) {
+        args.numStacks = GER_STACKS;
+        args.stacks = s_ger_stacks;
+    }
+    void *const list = (void *)s_ger_list;
+    const int cbid = s_ger_cbid;
+    const int queued = (cell->flags & GER_F_QUEUED) != 0u;
+    const int is_free = (cell->flags & GER_F_FREE) != 0u;
+    int prev = -1;
+    s_ger_t0 = ger_time();
+    if (ended && (cell->flags & GER_F_CARRY) != 0u) {
+        prev = sceGeListEnQueue((const void *)s_ger_prev, queued ? (void *)s_ger_prev : NULL, cbid, NULL);
+        if (!queued) ended = ge_wait_idle(prev, GER_WAIT_US).idle;
+    }
+    if (ended) {
+        qid = sceGeListEnQueue(list, is_free ? NULL : list, cbid,
+                               (cell->flags & (GER_F_CONTEXT | GER_F_STACKS)) != 0u ? &args : NULL);
+        s_ger_qid = qid;
+        if (queued && prev >= 0) cb[6] = (uint32_t)sceGeListUpdateStallAddr(prev, &s_ger_prev[GER_PRIME_WORDS]);
+    }
+    cb[0] = (uint32_t)qid;
+    cb[1] = (uint32_t)prev;
+    for (uint32_t k = 0; k < 2u && ended && !is_free && qid >= 0; k++) {
+        if (s_ger_stop[k] == GER_NO_STOP) continue;
+        cb[6u + k] = (uint32_t)sceGeListUpdateStallAddr(qid, &s_ger_list[s_ger_stop[k]]);
+        ended = ger_wait_stop(qid, &cb[9u + k]);
+        ger_snap(qid, s_ger_snaps[k]);
+        if (k != 0u) continue;
+        for (uint32_t n = 0; n < GER_SITES; n++) {
+            if (s_ger_site[n] != NULL) ger_landing(s_ger_site[n], 3u + n);
+        }
+        sceKernelDcacheWritebackAll();
+    }
+    if (ended && !is_free && qid >= 0) {
+        cb[8] = (uint32_t)sceGeListUpdateStallAddr(qid, &s_ger_list[GER_LIST_WORDS]);
+    }
+    if (ended) {
+        const GeIdleWait w = ge_wait_idle(qid, GER_WAIT_US);
+        cb[11] = w.elapsed_us;
+        ended = w.idle;
+    }
+    ger_snap(qid, s_ger_snaps[2]);
+    if (!ended) {
+        GeIdleWait w;
+        s_ger_restart_needed = 1;
+        probe_step(emulated, GER_CASE, "break");
+        cb[12] = 1u;
+        cb[13] = (uint32_t)ge_reset_queues(&w);
+        cb[14] = (uint32_t)w.draw_state;
+    } else {
+        s_ger_ctx[0] = (uint32_t)sceGeSaveContext(&s_ger_saved_context);
+        s_ger_ctx[1] = ger_copy_context(&s_ger_saved_context, &s_ger_ctx[2]);
+        s_ger_ctx[2u + GER_CONTEXT_WORDS] = ger_copy_context(&s_ger_list_context, &s_ger_ctx[3u + GER_CONTEXT_WORDS]);
+    }
+    cb[15] = (uint32_t)(uintptr_t)s_ger_list;
+    cb[16] = s_ger_stop[0];
+    cb[17] = s_ger_stop[1];
+    cb[18] = s_ger_signals;
+    cb[19] = s_ger_finishes;
+    for (uint32_t k = 0; k < 4u; k++) cb[20u + k] = s_ger_signal[k];
+    for (uint32_t k = 0; k < GER_FINISH_CALLS * GER_FINISH_WORDS; k++) {
+        cb[24u + k] = s_ger_finish[k / GER_FINISH_WORDS][k % GER_FINISH_WORDS];
+    }
+    ger_emit_cell(emulated, cell, pass, "PASS");
+}
+
+/* A list did not end: no teardown, and module_stop refuses (s_ger_restart_needed). */
+static void ger_park_for_restart(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    probe_step(emulated, GER_CASE, "restart-needed");
+    probe_emit_durable(emulated, line, sizeof(line) - 1u);
+    for (;;) sceKernelSleepThread();
+}
+
+static void run_ge_ret_empty(int emulated) {
+    static const uint8_t regs[6] = {GER_AT, GER_MARK, GER_WRONG, GER_SUB, GER_BASE, GER_OFFSET};
+    uint32_t out[12];
+    probe_step(emulated, GER_CASE, "setup");
+    const uint32_t start = ger_time();
+    PspGeCallbackData data;
+    memset(&data, 0, sizeof(data));
+    data.signal_func = (PspGeCallback)(void (*)(void))ger_signal_cb;
+    data.signal_arg = (void *)0x5161;
+    data.finish_func = (PspGeCallback)(void (*)(void))ger_finish_cb;
+    data.finish_arg = (void *)0xf161;
+    const int callbacks = sceGeSetCallback(&data);
+    s_ger_cbid = callbacks;
+    const GeIdleWait first = ge_wait_idle(-1, GER_WAIT_US);
+    const int ready = callbacks >= 0 && first.idle;
+    s_ger_w = s_ger_restore;
+    out[0] = (uint32_t)callbacks;
+    out[1] = (uint32_t)first.draw_state;
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    for (uint32_t k = 0; k < 6u; k++) {
+        out[3u + k] = sceGeGetCmd((int)regs[k]);
+        ger_put(regs[k], out[3u + k]);
+    }
+    ger_finish(0u);
+    out[9] = (uint32_t)sceGeGetStack(-1, NULL);
+    emit_record_extended(emulated, GER_TEST_ID, "ger-setup", ready ? "PASS" : "SKIP", (uint32_t)callbacks, out, 10);
+
+    uint32_t skipped = 0u;
+    for (uint32_t pass = 0; pass < GER_PASSES; pass++) {
+        for (uint32_t i = 0; i < GER_CELLS; i++) {
+            if (ready && !s_ger_restart_needed && ger_time() - start < GER_LAST_START_US) {
+                ger_cell(emulated, &s_ger_cells[i], pass);
+            } else {
+                ger_clear();
+                ger_emit_cell(emulated, &s_ger_cells[i], pass, "SKIP");
+                skipped++;
+            }
+        }
+    }
+    if (s_ger_restart_needed) ger_park_for_restart(emulated);
+
+    /* The marks, BASE and OFFSET as they were. */
+    probe_step(emulated, GER_CASE, "teardown");
+    int restore = -1;
+    int state = first.draw_state;
+    sceKernelDcacheWritebackAll();
+    if (!ready || !ger_run_now(s_ger_restore, &restore, &state)) {
+        if (!first.idle || ready) {
+            s_ger_restart_needed = 1;
+            ger_park_for_restart(emulated);
+        }
+    }
+    const int unset = sceGeUnsetCallback(callbacks);
+    out[0] = (uint32_t)restore;
+    out[1] = (uint32_t)state;
+    for (uint32_t k = 0; k < 6u; k++) out[2u + k] = sceGeGetCmd((int)regs[k]);
+    out[8] = (uint32_t)unset;
+    out[9] = skipped;
+    out[10] = ger_time() - start;
+    emit_record_extended(emulated, GER_TEST_ID, "ger-teardown", "PASS", (uint32_t)unset, out, 11);
+
+    uint32_t done = 2u + GER_RECORDS * GER_PASSES * GER_CELLS;      /* the records above */
+    emit_record_extended(emulated, GER_TEST_ID, GER_CASE "-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_GE_RET_EMPTY */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 /* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
@@ -21077,6 +21789,8 @@ int main(int argc, char *argv[]) {
     run_ge_signal(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER
     run_ge_list_in_handler(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
+    run_ge_ret_empty(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY

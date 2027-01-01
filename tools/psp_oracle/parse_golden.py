@@ -1609,6 +1609,19 @@ _register_campaign_probe(
             for part, count in (("run", 20), ("ev0", 48), ("ev1", 48)))
     + (("glh-teardown", 5),),
 )
+# ge-ret-empty (337, probe.c): #6327, #6266, a RET without a CALL. Five records for each cell of a pass.
+GE_RET_EMPTY_CELLS = (
+    "call", "call2", "nest3", "nest3-in", "call-offset", "sig3", "sig2-hw",
+    "plain", "free", "last", "last-free", "first", "jumped", "twice", "eight", "pair", "pair2", "offset",
+    "pair-offset", "then-call", "then-nest3", "ctx", "ctx-pair", "carry", "carry-queued", "sig-ret", "sig-hw-ret",
+)
+_register_campaign_probe(
+    "ge-ret-empty", "PSP-GE-RET-001",
+    (("ger-setup", 10),)
+    + tuple((f"ger-{cell}-p{number}-{part}", count) for number in range(3) for cell in GE_RET_EMPTY_CELLS
+            for part, count in (("cb", 45), ("s0", 45), ("s1", 45), ("end", 45), ("ctx", 37)))
+    + (("ger-teardown", 11),),
+)
 _register_campaign_probe(
     "kernel-misc", "PSP-KERNEL-MISC-001",
     {"sysclock-wide": 4, "ctrl-sampling-mode": 2, "thread-profiler": 2,

@@ -173,6 +173,9 @@ CASE_ID = 296
 # 336: #6341, the GE callbacks of a list that an interrupt handler starts (probe.c, run_ge_list_in_handler).
 else ifeq ($(CASE),ge-list-in-handler)
 CASE_ID = 336
+# 337: #6327, a RET without a CALL, and sceGeGetStack in nested calls (probe.c, run_ge_ret_empty).
+else ifeq ($(CASE),ge-ret-empty)
+CASE_ID = 337
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)

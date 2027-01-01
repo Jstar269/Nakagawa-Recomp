@@ -569,6 +569,25 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
     },
     {
+      "id": "PSP-GE-RET-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 337 has no PSP capture.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceGeSetCallback", "sceGeUnsetCallback", "sceGeListEnQueue", "sceGeListUpdateStallAddr", "sceGeListSync",
+        "sceGeDrawSync", "sceGeGetCmd", "sceGeGetStack", "sceGeSaveContext", "sceGeBreak"
+      ],
+      "diagnostic_case_ids": ["ge-ret-empty"],
+      "case_ids": ["ger-setup", "ger-*-cb", "ger-*-s0", "ger-*-s1", "ger-*-end", "ger-*-ctx", "ger-teardown", "ge-ret-empty-done"],
+      "invariant": "Every way a list can take after a RET without a CALL ends in a FINISH id and a mark of its own, and lists without such a RET are the control. No value is asserted as a PSP result.",
+      "issues": [6327, 6266],
+      "risk": "high; a RET without a CALL may stop the GE for good: every wait is a poll of at most 200 ms, the first list that does not end gets one sceGeBreak(1), nothing more starts, and the program refuses the unload; run it attended, as the last launch of a queue; lists of marks in probe RAM, nothing is drawn",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-GE-SIGNAL-001",
       "status": "implemented",
       "hardware_evidence": "CAPTURED",
