@@ -15,7 +15,7 @@
     "Windows"
   ],
   "toolchain": "Nakagawa",
-  "approach": "Static recompiler for PSP games in general: add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
+  "approach": "Static recompiler for PSP games in general: on a PC, add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
   "maintainers": [
     {
       "name": "Jstar269",
@@ -42,5 +42,5 @@
     "vulkan",
     "sdl3"
   ],
-  "notes": "Experimental. On disc version 2.00 it reaches the first tutorial level in a test. Nothing past the start of that level has been checked. Bring your own copy of the game: no game data is included and nothing is downloaded."
+  "notes": "Experimental. On disc version 2.00 it reaches the first tutorial level in a private test run without a window. Nothing past the start of that level has been checked. Bring your own copy of the game: no game data is included and nothing is downloaded."
 }

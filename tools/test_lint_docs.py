@@ -2273,30 +2273,48 @@ class RecompListingMetadataTests(unittest.TestCase):
 
     def test_each_listing_claims_what_the_compatibility_page_says(self) -> None:
         # The board reads one game from .recomp.json and the next ones from .recomp-2.json and .recomp-3.json.
-        first, second, third = (json.loads((ROOT / name).read_text(encoding="utf-8"))
-                                for name in (".recomp.json", ".recomp-2.json", ".recomp-3.json"))
+        names = (".recomp.json", ".recomp-2.json", ".recomp-3.json")
+        first, second, third = listings = [
+            json.loads((ROOT / name).read_text(encoding="utf-8")) for name in names]
         page = " ".join((ROOT / "docs/COMPATIBILITY.md").read_text(encoding="utf-8").split())
-        for key in ("$schema", "project", "system", "type", "toolchain", "approach", "maintainers"):
-            self.assertEqual(first[key], second[key], key)
-            self.assertEqual(first[key], third[key], key)
-        self.assertEqual((first["status"], first["original"]["serial"]), ("released", "UCUS98701"))
+        own = ("game", "wikidata", "status", "original", "targets")
+        self.assertEqual([{key: listing[key] for key in own} for listing in listings], [
+            {"game": "Hot Shots Tennis: Get a Grip", "wikidata": "Q5417674", "status": "released",
+             "original": {"region": "USA", "serial": "UCUS98701"},
+             "targets": ["Windows", "Linux", "Android"]},
+            {"game": "LittleBigPlanet", "wikidata": "Q282548", "status": "in-progress",
+             "original": {"region": "USA", "revision": "2.00", "serial": "UCUS98744"},
+             "targets": ["Windows"]},
+            {"game": "Star Wars Battlefront: Elite Squadron", "wikidata": "Q54870", "status": "in-progress",
+             "original": {"region": "USA", "serial": "ULUS10390"}, "targets": ["Windows"]}])
+        for name, listing in zip(names, listings):
+            with self.subTest(listing=name):
+                for key in ("$schema", "project", "system", "type", "toolchain", "approach", "maintainers"):
+                    self.assertEqual(listing[key], first[key], key)
+                self.assertEqual((listing["system"], listing["type"], listing["toolchain"]),
+                                 ("PSP", "recomp", "Nakagawa"))
+                # A game for the Android app is built on a PC first.
+                self.assertIn("on a PC, add a disc image you own", listing["approach"])
+                # The board cuts longer notes off.
+                self.assertLessEqual(len(listing["notes"]), 600)
+                self.assertIn("no game data", listing["notes"])
+        # Hot Shots Tennis: full matches and Story Mode were played on Windows only.
         self.assertIn("is playable, with full matches and Story Mode", page)
-        self.assertIn("full matches and Story Mode", first["notes"])
-        self.assertIn("Linux and Android are Experimental", first["notes"])
-        # LittleBigPlanet: no more than the page records, in the same words.
-        self.assertEqual((second["status"], second["original"]["serial"]), ("in-progress", "UCUS98744"))
-        for text in (page, second["notes"]):
-            self.assertIn("othing past the start of that level has been checked", text)
-        # Star Wars Battlefront: Elite Squadron: one battle on Windows, and no other mission.
-        self.assertEqual((third["status"], third["original"]["serial"], third["targets"]),
-                         ("in-progress", "ULUS10390", ["Windows"]))
-        for text in (page, third["notes"]):
-            self.assertIn("the Bespin ground battle played through at about 20 frames per second", text)
-        self.assertIn("does not establish how other missions or the Internet multiplayer menu behave", page)
-        self.assertIn("Other missions and the Internet multiplayer menu have not been checked", third["notes"])
-        for entry in (second, third):
-            self.assertIn("Experimental", entry["notes"])
-            self.assertIn("no game data is included", entry["notes"])
+        self.assertIn("On Windows: full matches and Story Mode", first["notes"])
+        self.assertIn("Linux and Android are Experimental; for Android, a PC builds the game first", first["notes"])
+        # The other two: no more than the page records, in the same words.
+        for listing, both in (
+            (second, ("On disc version 2.00 it reaches the first tutorial level",
+                      "othing past the start of that level has been checked")),
+            (third, ("Windows 11 test on December 4, 2026",
+                     "the Bespin ground battle played through at about 20 frames per second",
+                     "This result does not establish how other missions or the Internet multiplayer menu behave "
+                     "on the current build")),
+        ):
+            self.assertTrue(listing["notes"].startswith("Experimental. "))
+            for words in both:
+                self.assertIn(words, page)
+                self.assertIn(words, listing["notes"])
 
 
 class TestFontUpdaterLimit(unittest.TestCase):

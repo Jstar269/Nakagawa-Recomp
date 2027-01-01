@@ -14,7 +14,7 @@
     "Windows"
   ],
   "toolchain": "Nakagawa",
-  "approach": "Static recompiler for PSP games in general: add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
+  "approach": "Static recompiler for PSP games in general: on a PC, add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
   "maintainers": [
     {
       "name": "Jstar269",
@@ -37,5 +37,5 @@
     "vulkan",
     "sdl3"
   ],
-  "notes": "Experimental. In one test on Windows, the Bespin ground battle played through at about 20 frames per second. Other missions and the Internet multiplayer menu have not been checked on the current build. Bring your own copy of the game: no game data is included and nothing is downloaded."
+  "notes": "Experimental. In one Windows 11 test on December 4, 2026, the Bespin ground battle played through at about 20 frames per second. This result does not establish how other missions or the Internet multiplayer menu behave on the current build. Bring your own copy of the game: no game data is included and nothing is downloaded."
 }
