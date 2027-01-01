@@ -226,8 +226,8 @@ static void hle_finish(int ok)
    then runs the CRT's de-initialisation and exits; module_stop deletes it. */
 static volatile SceUID s_hle_main_thread = -1;
 static volatile int s_hle_stop_requested;
-/* Set when a thread or a library may still use this program's memory, and never cleared: the PSP needs a
-   restart. Main then sleeps for good, before the CRT is taken down, and module_stop refuses. */
+/* A thread or a library may still use this program's memory, so the PSP needs a restart. Only main sets it,
+   and nothing clears it. Main then sleeps for good, before the CRT is taken down, and module_stop refuses. */
 static volatile int s_hle_restart_needed;
 extern void _fini(void);
 extern void __libcglue_deinit(void);
@@ -241,6 +241,15 @@ static void hle_park_until_stop(void)
     _fini();
     __libcglue_deinit();
     sceKernelExitThread(0);
+}
+
+/* Main's line for a run that needs a restart. It is complete at build time: a worker that still runs may be
+   writing a step of its own, and hle_step has one buffer for all. */
+#define HLE_STEP_LINE(step) "NAKAGAWA_PSP_STEP schema=1 case_id=" HLE_CAMPAIGN_ID " step=" step "\n"
+__attribute__((unused)) static void hle_need_restart(const char *line)
+{
+    s_hle_restart_needed = 1;
+    hle_write(line, 0);
 }
 #endif /* PROBE_HLE_HARNESS_NO_LIFECYCLE */
 

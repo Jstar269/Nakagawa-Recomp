@@ -10,6 +10,7 @@ import ast
 import functools
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -10922,7 +10923,7 @@ class HleIssuesProbeTests(unittest.TestCase):
             with self.subTest(function=signature):
                 body = HleMeasureProbeTests._function_body(self.measure, signature)
                 if "module_stop" in signature:      # only the cases of that file can need a restart
-                    self.assertEqual(body.count(" || s_hle_restart_needed"), 2)
+                    self.assertEqual(body.count(" || s_hle_restart_needed"), 1)
                     body = body.replace(" || s_hle_restart_needed", "")
                 self.assertEqual(HleMeasureProbeTests._function_body(self.probe, signature), body)
         for define in ('#define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"',
@@ -20147,10 +20148,11 @@ class HleHprmKeysProbeTests(unittest.TestCase):
 
 
 class PendingHleTests(unittest.TestCase):
-    # The kernel a pending case runs on here. Main and the module's stop share one thread, the worker has its own,
-    # and one of the two runs at a time. The worker runs while main waits for it, until it ends or hangs in its last
-    # library call. The witness of case 310 (a weaker thread) runs when the next library call lets it. The mode
-    # moves that, or names a fault. "name:5" is a fault in the fifth call alone.
+    # The kernel a pending case runs on here. Main and the module's stop share one thread, each worker has its own,
+    # and one thread runs at a time. A worker runs while main waits for it, until it ends or stalls. The mode names the
+    # place: "hang x" never comes back from x, "back x" does after main has parked, and "log x" does while main opens
+    # the log for its restart line. The witness of case 310 (a weaker thread) runs when the next library call lets it.
+    # Another mode moves that, or names a fault. "name:5" is a fault in the fifth call alone.
     KERNEL = r"""
 #include <pthread.h>
 #include <setjmp.h>
@@ -20158,14 +20160,15 @@ class PendingHleTests(unittest.TestCase):
 #define HLE_SENTINEL 0xA5A5A5A5u
 #define _fini host_fini
 #define __libcglue_deinit host_deinit
-enum { MAIN = 99, WITNESS = 0x50, TIMED_OUT = (int)0x800201a8u };
+enum { MAIN = 99, TIMED_OUT = (int)0x800201a8u };
 static int fault(const char *name, int call) {
     const size_t length = strlen(name);
     return !strncmp(s_mode, name, length) &&
            (!s_mode[length] || (s_mode[length] == ':' && atoi(s_mode + length + 1) == call));
 }
-static struct { int (*entry)(SceSize, void *); int priority, status; } s_threads[4];
-static int s_threads_made, s_ready, s_hung, s_ended, s_worker_runs, s_main_ran;
+static struct { int (*entry)(SceSize, void *); const char *name; int ended; } s_threads[16];
+static int s_threads_made, s_ready, s_hung, s_worker_runs, s_main_ran;
+static volatile int s_hle_restart_needed;
 static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_turn = PTHREAD_COND_INITIALIZER;
 static jmp_buf s_main;
@@ -20174,27 +20177,60 @@ int sceKernelExitThread(int status);
 static void hle_park_until_stop(void);
 static void give(int worker) { s_worker_runs = worker; pthread_cond_broadcast(&s_turn); }
 static void await(int worker) { while (s_worker_runs != worker) pthread_cond_wait(&s_turn, &s_lock); }
-static void *worker(void *unused) {
+static int is_witness(SceUID id) { return !strcmp(s_threads[id].name, "witness"); }
+static void *worker(void *id) {
     pthread_mutex_lock(&s_lock);
     await(1);
-    s_threads[1].status = s_threads[1].entry(0, unused);
-    s_ended = 1;
+    s_threads[(intptr_t)id].entry(0, NULL);
+    s_threads[(intptr_t)id].ended = 1;
     give(0);
     pthread_mutex_unlock(&s_lock);
     return NULL;
 }
-static void run_witness(void) { if (s_ready) { s_ready = 0; s_threads[2].entry(0, NULL); } }
-static uint32_t library(void) { if (s_hung) exit(9); if (!mode("late")) run_witness(); return 0; }
-static void last_call(void) {
-    static int call;
-    call++;
-    if (fault("hang", call) || fault("stuck", call) || fault("back", call)) {
-        s_hung = 1;
-        give(0);
-        await(1);
-        s_hung = 0;
-    }
+static void run_witness(void) {
+    if (!s_ready) return;
+    s_ready = 0;
+    for (int id = 1; id <= s_threads_made; id++) if (is_witness(id)) s_threads[id].entry(0, NULL);
 }
+static uint32_t library(void) { if (s_hung) exit(9); if (!mode("late")) run_witness(); return 0; }
+static void stall(const char *place, int call) {
+    static int stalled;
+    if (strncmp(s_mode, "hang ", 5) && strncmp(s_mode, "back ", 5) && strncmp(s_mode, "log ", 4)) return;
+    const char *whole = s_mode;
+    s_mode = strchr(s_mode, ' ') + 1;
+    const int here = fault(place, call);
+    s_mode = whole;
+    if (!here || stalled++) return;
+    s_hung = 1;
+    give(0);
+    await(1);
+    s_hung = 0;
+}
+static void last_call(void) { static int call; stall("last", ++call); }
+/* The log's own lines go through the harness's writer. Case 322 also opens its module file. */
+#define HLE_LOG "log"
+#define HLE_CAMPAIGN_ID "pending"
+enum { PSP_O_RDONLY = 1, PSP_O_WRONLY, PSP_O_CREAT = 0x200, PSP_O_TRUNC = 0x400, PSP_O_APPEND = 0x100 };
+static SceUID sceIoOpen(const char *path, int flags, int access) {
+    (void)access;
+    if (strcmp(path, HLE_LOG)) return mode("no file") ? -2 : 5;
+    if (!(flags & PSP_O_APPEND)) exit(4);
+    if (s_worker_runs) stall("open", 1);
+    else if (s_hung) {
+        if (!s_hle_restart_needed) exit(4);     /* a stop is refused already while the line is written */
+        if (!strncmp(s_mode, "log ", 4)) { give(1); await(0); }
+    }
+    return 3;
+}
+static int sceIoWrite(SceUID fd, const void *text, SceSize size) { (void)fd; return printf("%.*s", (int)size, (const char *)text); }
+static int sceIoClose(SceUID fd) { if (fd == 5) { puts("close"); stall("close", 1); } return 0; }
+static int sceKernelLoadModuleByID(SceUID fd, int flags, void *option) {
+    (void)flags; (void)option;
+    if (fd != 5) exit(4);
+    last_call();
+    return mode("no module") ? (int)0x80020149 : 42;
+}
+static int sceKernelUnloadModule(SceUID id) { printf("unload %d\n", id); stall("unload", 1); return mode("loaded for good") ? -1 : id; }
 /* Main runs until it ends (1) or sleeps (0). */
 static int main_runs(void) {
     switch (setjmp(s_main)) {
@@ -20209,39 +20245,40 @@ static int sceKernelSleepThread(void) { longjmp(s_main, 2); }
 static SceUID sceKernelGetThreadId(void) { return MAIN; }
 static SceUID sceKernelCreateThread(const char *name, int (*entry)(SceSize, void *), int priority, int stack,
                                     int attributes, void *option) {
-    (void)name; (void)stack; (void)attributes; (void)option;
+    (void)priority; (void)stack; (void)attributes; (void)option;
+    if (s_hung) exit(8);    /* no part starts once one is late */
     s_threads[++s_threads_made].entry = entry;
-    s_threads[s_threads_made].priority = priority;
+    s_threads[s_threads_made].name = strcmp(name, "nk-witness") ? "worker" : "witness";
     return s_threads_made;
 }
 static int sceKernelStartThread(SceUID id, SceSize size, void *args) {
     (void)size; (void)args;
-    if (s_threads[id].priority == WITNESS) {
+    if (is_witness(id)) {
         s_ready = 1;
         if (mode("early")) run_witness();
         return 0;
     }
     pthread_t thread;
-    return pthread_create(&thread, NULL, worker, NULL) || pthread_detach(thread);
+    return pthread_create(&thread, NULL, worker, (void *)(intptr_t)id) || pthread_detach(thread);
 }
+/* A part takes a second here, and the kernel writes back what is left of the 50. */
 static int sceKernelWaitThreadEnd(SceUID id, SceUInt *limit) {
+    static unsigned left = 50000000u;
     if (id == MAIN) return main_runs() ? 0 : TIMED_OUT;
-    if (s_threads[id].priority == WITNESS) { run_witness(); return 0; }
-    if (*limit != 50000000u) exit(5);    /* 50 seconds for the whole worker */
+    if (is_witness(id)) { run_witness(); return 0; }
+    if (*limit != left) exit(5);
     give(1);
     await(0);
-    return s_ended ? 0 : TIMED_OUT;
+    *limit = left = s_threads[id].ended ? left - 1000000u : 0;
+    return s_threads[id].ended ? 0 : TIMED_OUT;
 }
-static int sceKernelGetThreadExitStatus(SceUID id) { return s_threads[id].status; }
-static volatile int s_hle_restart_needed;
 static int sceKernelWakeupThread(SceUID id) { if (s_hle_restart_needed) printf("woken %d\n", id); return 0; }
 static int sceKernelDeleteThread(SceUID id) {
-    printf("delete %d\n", id);
-    return id == 2 && (mode("witness stays") || mode("witness runs")) ? -1 : 0;
+    printf("delete %s\n", id == MAIN ? "main" : s_threads[id].name);
+    return id != MAIN && is_witness(id) && (mode("witness stays") || mode("witness runs")) ? -1 : 0;
 }
-static int sceKernelTerminateThread(SceUID id) { printf("end %d\n", id); return fault("hang", 1) || fault("hang", 2) ? 0 : -1; }
-static int sceKernelTerminateDeleteThread(SceUID id) { printf("end and delete %d\n", id); return mode("witness stays") ? -1 : 0; }
-int kernel_print(const char *format, ...) { (void)format; return mode("no control") ? 5 : 0; }
+static int sceKernelTerminateDeleteThread(SceUID id) { printf("end and delete %s\n", s_threads[id].name); return mode("witness stays") ? -1 : 0; }
+int kernel_print(const char *format, ...) { (void)format; stall("print", 1); return mode("no control") ? 5 : 0; }
 static void hle_begin(void) {}
 static void hle_finish(int ok) { printf("run %d\n", ok); }
 """
@@ -20250,11 +20287,14 @@ static void hle_finish(int ok) { printf("run %d\n", ok); }
 enum { PSP_AV_MODULE_SASCORE = 2, PSP_AV_MODULE_ATRAC3PLUS, PSP_ATRAC_AT3PLUS };
 static unsigned tick;
 static int audio_ready, s_primed;
+uint32_t nkMpegInit(void) { if (s_init++) exit(7); return library(); }
 static unsigned sceKernelGetSystemTimeLow(void) { return tick++; }
 uint32_t nkMpegFinish(void) {
     static int call;
     last_call();
-    return s_live || fault("busy", ++call) ? 0x80618009u : library();
+    if (s_live || fault("busy", ++call)) return 0x80618009u;
+    s_init = 0;
+    return library();
 }
 uint32_t nkMpegDelete(void **m) { if (!mode("handle stays")) s_live--; return library(); }
 uint32_t nkMpegGetAvcAu(void **m, void *s, uint32_t *a, int *p) {
@@ -20267,6 +20307,17 @@ uint32_t nkMpegGetAvcAu(void **m, void *s, uint32_t *a, int *p) {
            : fault("long picture unit", call) ? 65537 : fault("huge picture unit", call) ? 0xFFFFFFFF : 2000;
     return 0;
 }
+/* A picture's visible part. Its rows are 512 pixels long and the last 32 of each stay as they were. */
+static void draw(const char *way, int call, uint32_t *to, int value) {
+    char none[32], padding[32], most[32];
+    snprintf(none, sizeof(none), "no %s", way);
+    snprintf(padding, sizeof(padding), "padding %s", way);
+    snprintf(most, sizeof(most), "short %s", way);
+    if (fault(padding, call)) for (int y = 0; y < 272; y++) memset(to + y * 512 + 480, value, 32 * 4);
+    if (fault(none, call) || fault(padding, call)) return;
+    for (int y = 0; y < 272; y++) memset(to + y * 512, value, 480 * 4);
+    if (fault(most, call)) memset(to + 271 * 512 + 479, 0x5A, 4);
+}
 static uint32_t picture(const char *way, int call, void *to, uint32_t size, int *count) {
     char none[32], blank[32], unsaid[32];
     snprintf(none, sizeof(none), "no %s", way);
@@ -20275,12 +20326,13 @@ static uint32_t picture(const char *way, int call, void *to, uint32_t size, int 
     const int given = s_primed && !fault(blank, call);
     s_primed = 1;
     if (!fault(unsaid, call)) *count = given;
-    if (given && !fault(none, call)) memset(to, call % 16 + 1, size);
+    if (given && !size) draw(way, call, to, call % 16 + 1);
+    else if (given && !fault(none, call)) memset(to, call % 16 + 1, size);
     return library();
 }
 uint32_t nkMpegAvcDecode(void **m, uint32_t *a, int w, void **p, int *n) {
     static int call;
-    return picture("rgb", ++call, *p, 512 * 272 * 4, n);
+    return picture("rgb", ++call, *p, 0, n);
 }
 uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *a, void **p, int *n) {
     static int call;
@@ -20311,7 +20363,7 @@ uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *n) { *n 
 uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *p) { return library(); }
 uint32_t nkMpegAvcCsc(void **m, void *p, const int *r, int w, void *d) {
     static int call;
-    if (!fault("no conversion", ++call)) memset(d, 3, 2048);
+    draw("conversion", ++call, d, 3);
     return library();
 }
 uint32_t nkMpegAvcCopyYCbCr(void **m, void *d, void *s) {
@@ -20331,36 +20383,41 @@ int end_entry(void) { last_call(); return 0; }
         library = HleMovieProbeTests.FEED_LIBRARY
         for old, new in (
                 ("#define PSP_ORACLE_CASE 263\n", ""),
-                ("static int s_hung, s_held", "static int s_held"),
-                ("static void hle_step(const char *id) { s_step = id; }",
-                 'static void hle_step(const char *id) { printf("step %s\\n", id); }'),
+                ("static int s_hung, s_held", "static int s_init, s_held"),
+                ("static void hle_step(const char *id) { s_step = id; }\n", ""),
                 ("static uint32_t library(void) { if (s_hung) exit(9); return 0; }\n", ""),
                 ("{ (void)id; return (int)library(); }\nuint32_t nkMpegInit",
-                 '{ printf("unload %d\\n", id); return (int)library(); }\nuint32_t nkMpegInit'),
-                ("    s_live++;\n", "    if (s_live++) exit(7);    /* its memory is in use */\n"),
-                ("*size = 4 * 2048", "*size = __builtin_bswap32(((uint32_t *)header)[3])")):
+                 '{ static int call; printf("unload %d\\n", id); stall("unload", ++call); return (int)library(); }\n'
+                 "uint32_t nkMpegInit"),
+                ("    s_live++;\n", "    if (!s_init || s_live++) exit(7);    /* its memory is in use */\n"),
+                ("{ (void)header; *size = 4 * 2048",
+                 '{ static int call; stall("size", ++call); *size = __builtin_bswap32(((uint32_t *)header)[3])')):
             self.assertEqual(library.count(old), 1, old)
             library = library.replace(old, new)
-        for name in ("Finish", "Delete"):   # MOVIE has its own
+        for name in ("Init", "Finish", "Delete"):   # MOVIE has its own
             library, count = re.subn(rf"uint32_t nkMpeg{name}\(.*\n", "", library)
             self.assertEqual(count, 1, name)
         library = library[:library.index("uint32_t nkMpegGetAvcAu(")]
         threads = library.index("static SceUID sceKernelCreateThread(")
         library = library[:threads] + self.KERNEL + library[library.index("static void sceKernelDcache", threads):]
         lifecycle = c[c.index("static volatile SceUID s_hle_main_thread"):]
-        lifecycle = lifecycle[:lifecycle.index("\n}\n") + 3]
+        lifecycle = lifecycle[:lifecycle.index("\n}\n", lifecycle.index("static void hle_need_restart(")) + 3]
+        writer = c[c.index("static int s_log_failed;"):]
+        writer = writer[:writer.index("static void hle_begin(")]
+        step = c[c.index("static void hle_step("):]
         stop = c[c.index("int module_stop("):]
         pending = c[c.rindex("#ifdef HLE_PENDING\n"):c.index("#endif /* HLE_PENDING */")] + "#endif\n"
         source = "".join((
-            library, self.MOVIE, lifecycle, stop[:stop.index("\n}\n") + 3],
+            library, self.MOVIE, writer, step[:step.index("\n}\n") + 3], lifecycle, stop[:stop.index("\n}\n") + 3],
             c[c.index("#ifdef HLE_PENDING\n"):c.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n")],
-            "#define mv_linked(fn, nid) 1\n", pending, "#define main probe_main\n", c[c.rindex("int main(int argc"):], r"""
+            "#define mv_linked(fn, nid) 1\n",
+            '#define yc_hash(data, size) (mode("zero checksum") ? 0 : yc_hash(data, size))\n' if "yc_hash(" in pending else "",
+            pending, "#define main probe_main\n", c[c.rindex("int main(int argc"):], r"""
 #undef main
 void host_fini(void) { puts("teardown"); }
 void host_deinit(void) {}
 int sceKernelExitThread(int status) {
     puts("main ended");
-    if (mode("needed at the end")) s_hle_restart_needed = 1;
     longjmp(s_main, 1);
 }
 /* A second argument: the stop comes first, and main runs while it waits. */
@@ -20370,7 +20427,7 @@ int main(int argc, char **argv) {
     s_hle_main_thread = MAIN;
     if (argc < 3) main_runs();
     printf("stop %d\n", module_stop(0, NULL));
-    if (!strncmp(s_mode, "back", 4) && s_hung) {
+    if (!strncmp(s_mode, "back ", 5)) {
         puts("worker back");
         give(1);
         await(0);
@@ -20393,10 +20450,11 @@ int main(int argc, char **argv) {
         """The lines of one run, without the cache calls and puts."""
         done = subprocess.run([program, *args], capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, f"{program.name} {args}: {done.stdout[-400:]}")
-        return [line for line in done.stdout.splitlines() if line != "flush" and not line.startswith("put ")]
+        return [re.sub(r"^NAKAGAWA_PSP_STEP schema=1 case_id=pending (step)=", r"\1 ", line)
+                for line in done.stdout.splitlines() if line != "flush" and not line.startswith("put ")]
 
     TIMED = ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")
-    CLOSED = ("teardown", "main ended", "delete 99", "stop 0")
+    CLOSED = ("teardown", "main ended", "delete main", "stop 0")
 
     def _timed_rows(self, lines: list[str]) -> dict[str, list[str]]:
         """Case 310's rows: status, last return, then the eight words."""
@@ -20451,10 +20509,11 @@ int main(int argc, char **argv) {
                 faults += [(f"{kind} picture unit", n, direct(n - 1, n - 1)),
                            (f"{kind} picture unit", 100 + n, planes(n - 1))]
             faults += [("unsaid rgb", n, direct(n, n - 1)), ("unsaid planes", n, planes(n - 1)),
-                       ("no conversion", n, after(n - 1, n - 1)),
+                       *((f"{kind} conversion", n, after(n - 1, n - 1)) for kind in ("no", "padding", "short")),
                        ("no copy", n, after(n, n - 1)), ("short copy", n, after(n, n - 1))]
             if n > 1:                                   # the first call gives no picture anyway
-                faults += [("no rgb", n, direct(n, n - 1)), ("no planes", n, planes(n - 1))]
+                faults += [*((f"{kind} rgb", n, direct(n, n - 1)) for kind in ("no", "padding", "short")),
+                           ("no planes", n, planes(n - 1))]
         order = ("empty", "atrac-au", "audio", "avc-au", "rgb", "yuv", "csc", "copy")
         with tempfile.TemporaryDirectory() as tmp:
             program = self._pending_program(Path(tmp), 310)
@@ -20476,6 +20535,8 @@ int main(int argc, char **argv) {
                     self.assertEqual({(row[0], row[2]) for row in rows.values()}, {("PASS", "64")})
                     self.assertEqual((rows["rgb"][9], rows["yuv"][9]), blank)
                     self.assertIn("run 1", lines)
+            # A checksum of 0 is a checksum like any other.
+            self.assertIn("run 1", self._pending_lines(program, "zero checksum"))
             # No picture at all, or none for the conversion and the copy to read.
             self.assertEqual(self._timed_rows(self._pending_lines(program, "blank rgb"))["rgb"][9], "64")
             for mode in ("blank rgb", "blank planes", "blank planes:100"):
@@ -20492,55 +20553,85 @@ int main(int argc, char **argv) {
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_a_worker_or_a_library_that_does_not_finish_needs_a_restart(self) -> None:
-        """Nothing is printed as an answer or taken down, whether the stop comes after main or main runs while the
-        stop waits for it, and a worker that comes back later changes nothing."""
-        # 318 stands for the cases without a movie. Its last library call is the one that hangs.
+        """Whichever call is late, and whether it stays away, comes back later or comes back just as main writes its
+        line: the line is in the log, nothing is printed as an answer, no further unload begins and every stop is
+        refused. The stop comes after main, or main runs while the stop waits for it."""
+        # 318 stands for the cases without a movie. `removed` is what a run takes down, in order.
+        runs: dict[int, tuple[str, ...]] = {
+            310: ("unload 1", "unload 0"), 317: ("unload 1", "unload 0"), 318: ("unload 3", "unload 0"),
+            322: ("unload 42", "close"), 323: ("unload 1", "unload 0"), 324: ("unload 1", "unload 0")}
         with tempfile.TemporaryDirectory() as tmp:
-            for case in (310, 317, 318, 323, 324):
+            for case, removed in runs.items():
                 program = self._pending_program(Path(tmp), case)
+                places = {"print": 0, "open": 0, "last": 0, "unload": 1, "close" if case == 322 else "unload:2": 2}
+                if case not in (318, 322):
+                    places["size"] = 0
+                if case == 323:     # it closes the library after its first handle and at the end
+                    places["last:2"] = 0
                 for order in ((), ("stop first",)):
                     with self.subTest(case=case, mode="ok", order=order):
                         lines = self._pending_lines(program, "ok", *order)
                         self.assertEqual(lines[-5:], ["run 1", *self.CLOSED])
-                        self.assertEqual([line for line in lines if line.startswith(("unload", "delete"))],
-                                         [f"unload {3 if case == 318 else 1}", "unload 0",
-                                          *(["delete 2"] if case == 310 else []), "delete 1", "delete 99"])
+                        self.assertEqual([line for line in lines if line.startswith(("unload", "close", "delete"))], [
+                            "delete worker", "delete worker", *(["delete witness"] if case == 310 else []),
+                            removed[0], "delete worker", removed[1], "delete worker", "delete main"])
                         answers = [line.split() for line in lines if re.match(r"[\w-]+ PASS ", line)]
                         self.assertEqual([row[0] for row in answers], ["control", *(
                             self.TIMED if case == 310 else ("first", "reopen", "stop", "flush") if case == 323 else
                             ("answer",))])
                         self.assertEqual({len(row) for row in answers[1:]}, {3 + 8})
-                    # 323 closes the library twice: after its first handle and at the end.
-                    for mode in ("busy", "hang", "stuck", "back", "busy:2", "hang:2", "stuck:2", "back:2"):
-                        if (case == 318 and "busy" in mode) or (case not in (318, 323) and ":" in mode):
-                            continue
+                    for kind, (place, taken) in itertools.product(("hang", "back", "log"), places.items()):
+                        with self.subTest(case=case, mode=f"{kind} {place}", order=order):
+                            lines = self._pending_lines(program, f"{kind} {place}", *order)
+                            line = lines.index("step restart-needed")
+                            self.assertEqual(lines[line - 1:line + 3],
+                                             ["step worker-timeout", "step restart-needed", "run 0", "stop 1"])
+                            after = lines[line + 3:]
+                            self.assertEqual([after[:1], after[-1:]], [["worker back"], ["stop 1"]] if kind == "back" else [[], []])
+                            self.assertFalse([line for line in after[1:-1] if not line.startswith("step ")])
+                            self.assertEqual([line for line in lines if re.match(r"unload|close|teardown|main|delete main", line)],
+                                             list(removed[:taken]))
+                            self.assertEqual([line for line in lines if re.match(r"[\w-]+ (PASS|FAIL) ", line)],
+                                             [] if place == "print" else ["control PASS 0"])
+                    for mode in ("busy", "busy:2") if case == 323 else ("busy",) if case not in (318, 322) else ():
                         with self.subTest(case=case, mode=mode, order=order):
                             lines = self._pending_lines(program, mode, *order)
-                            self.assertEqual([line for line in lines if not line.startswith("step ") or "-" in line][:1],
-                                             ["control PASS 0"])
-                            tail = ["step restart-needed", "run 0", "stop 1"]
-                            if "busy" not in mode:
-                                tail = ["end 1", "step worker-timeout", *tail]
-                            if "back" in mode:
-                                tail += ["worker back", "stop 1"]
-                            self.assertEqual(lines[-len(tail):], tail)
-                            self.assertFalse([line for line in lines if re.match(r"unload|delete|end and|teardown|main", line)])
-                            self.assertEqual([line for line in lines if re.match(r"[\w-]+ (PASS|FAIL) ", line)],
-                                             ["control PASS 0"])
+                            self.assertEqual(lines[-3:], ["step restart-needed", "run 0", "stop 1"])
+                            self.assertFalse([line for line in lines if re.match(
+                                r"unload|teardown|main|delete main|step worker|(?!control)[\w-]+ (PASS|FAIL) ", line)])
+            # The late worker's own step is in the log too, before main's two lines.
+            lines = self._pending_lines(Path(tmp) / "case317", "log size")
+            self.assertEqual(lines, ["delete worker", "control PASS 0", "step answer", "step answer", "step worker-timeout",
+                                     "step restart-needed", "run 0", "stop 1"])
             # The library keeps the first handle: 323 makes no second one in its memory (exit 7).
             lines = self._pending_lines(Path(tmp) / "case323", "handle stays")
             self.assertEqual(lines[-3:], ["step restart-needed", "run 0", "stop 1"])
             self.assertNotIn("step reopen", lines)
-            # The state is looked at again after the wait for main.
-            lines = self._pending_lines(Path(tmp) / "case317", "needed at the end")
-            self.assertEqual(lines[-4:], ["run 1", "teardown", "main ended", "stop 1"])
             lines = self._pending_lines(Path(tmp) / "case317", "no control")
-            self.assertEqual(lines, ["control FAIL 5", "run 0", *self.CLOSED])
+            self.assertEqual(lines, ["delete worker", "control FAIL 5", "run 0", *self.CLOSED])
             # A witness that can't be deleted fails the run. One that can't even be ended needs the restart.
             lines = self._pending_lines(Path(tmp) / "case310", "witness runs")
-            self.assertEqual(lines[-8:], ["delete 2", "end and delete 2", "delete 1", "run 0", *self.CLOSED])
+            self.assertEqual(lines[-5:], ["run 0", *self.CLOSED])
+            self.assertIn("unload 0", lines)
             lines = self._pending_lines(Path(tmp) / "case310", "witness stays")
-            self.assertEqual(lines[-6:], ["delete 2", "end and delete 2", "step restart-needed", "delete 1", "run 0", "stop 1"])
+            self.assertEqual(lines[-6:], ["delete worker", "delete witness", "end and delete witness", "step restart-needed",
+                                          "run 0", "stop 1"])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_module_loaded_by_its_open_file_is_unloaded_and_the_file_closed(self) -> None:
+        """Case 322. A PSP answers an unload with the module's UID (case 197), so that is the good answer."""
+        with tempfile.TemporaryDirectory() as tmp:
+            program = self._pending_program(Path(tmp), 322)
+            for mode, removed, answer in (
+                    ("ok", ["unload 42", "close"], "PASS 2a 0 2a 2a 0"),
+                    ("no module", ["close"], "PASS 80020149 0 80020149 0 0"),       # a refusal is an answer
+                    ("loaded for good", ["unload 42", "close"], "FAIL 2a 0 2a ffffffff 0"),
+                    ("no file", [], "FAIL 0 0 0 0 0")):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    self.assertEqual([line for line in lines if re.match("unload|close", line)], removed)
+                    self.assertIn(f"answer {answer} 0 0 0 0", lines)
+                    self.assertEqual(lines[-5:], [f"run {int(answer.startswith('PASS'))}", *self.CLOSED])
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_lookup_masks_and_cache_imports(self) -> None:
@@ -20554,7 +20645,7 @@ int main(int argc, char **argv) {
         self.assertNotIn('MV_LIBRARY("cache"', pending)
         self.assertIn('__asm__("sceKernelIcacheInvalidateAll")', pending)
         self.assertIn('__asm__("sceKernelIcacheInvalidateRange")', pending)
-        observe = pending[pending.index("static int observe("):pending.index("static int pending_worker(")]
+        observe = pending[pending.index("static int observe("):pending.index("static uint32_t s_answer[8];")]
         source = r"""
 #include <stdint.h>
 #include <string.h>
@@ -20752,12 +20843,12 @@ class HleMovieProbeTests(unittest.TestCase):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
 
     def test_a_call_that_never_returns_keeps_the_program_loaded(self) -> None:
-        """Its thread still runs code of the program inside the library, in all five movie cases."""
+        """Its thread still runs code of the program inside the library, in all six movie cases. Case 263 tries to end
+        it, which may fail or leave the library locked."""
         call = _c_function_bodies(self.shared)["mv_call"]
         stuck = call[call.index("if (!s_mv_call.done)"):]
-        stuck = stuck[:stuck.index("}")]
-        for line in ("s_mv_blocked = 1;", "s_hle_restart_needed = 1;", "return MV_WAIT_TIMEOUT;"):
-            self.assertIn(line, stuck)
+        self.assertLess(stuck.index("s_hle_restart_needed = 1;"), stuck.index("#if"))
+        self.assertIn("return MV_WAIT_TIMEOUT;", stuck[:stuck.index("}")])
         self.assertRegex(_c_code(self.probe), r"int module_stop\(SceSize args, void \*argp\)\s*\{\s*"
                          r"\(void\)args;\s*\(void\)argp;\s*const SceUID main_thread = s_hle_main_thread;\s*"
                          r"if \(main_thread < 0 \|\| s_hle_restart_needed\) \{\s*return 1;\s*\}")
@@ -20998,10 +21089,12 @@ uint32_t nkMpegAvcDecodeStop(void **mpeg, int width, void **buffer, int *status)
                              self.probe.index("#endif /* HLE_CASE_MPEG_FEED */")] + "#endif\n"
         section = re.sub(r"#include <psputility_\w+\.h>\n", "", section)
         self.assertEqual(section.count("(const void *)nkMpegInit"), 4)
-        source = self.FEED_LIBRARY + section.replace("(const void *)nkMpegInit", "(const void *)s_linked") + """
+        source = (self.FEED_LIBRARY + "static volatile int s_hle_restart_needed;\n"
+                  + section.replace("(const void *)nkMpegInit", "(const void *)s_linked")) + """
 int main(int argc, char **argv) {
     s_mode = argc > 1 ? argv[1] : "";
     printf("run %d\\n", hle_run());
+    printf("restart %d\\n", s_hle_restart_needed);
     if (!*s_mode) for (uint32_t i = 0; i < s_mv_movie_bytes; i++) printf("%02x", s_mv_movie[i]);
     return 0;
 }
@@ -21024,7 +21117,7 @@ int main(int argc, char **argv) {
             self.assertEqual(len(movie), 5 * 2048)
             self._check_group([movie[i * 2048:(i + 1) * 2048] for i in range(1, 5)], 90000, 4)
             self.assertEqual({row[0] for row in rows.values()}, {"PASS"})
-            self.assertIn("run 1", lines)
+            self.assertEqual(lines[-3:-1], ["run 1", "restart 0"])
             # Asked, room, calls, requests, supplied, packs so far, room after.
             self.assertEqual({name: row[1:] for name, row in rows.items() if name.endswith(("-put", "-next"))}, {
                 "mf-dry-put": ("2", "4 20 1 4 2 2 1e".split()), "mf-more-put": ("2", "4 20 1 4 2 2 1e".split()),
@@ -21056,7 +21149,7 @@ int main(int argc, char **argv) {
             self.assertEqual([rows[name][0] for name in cases],
                              ["PASS"] * hung + ["TIMEOUT"] + ["SKIP"] * (len(cases) - hung - 1))
             self.assertEqual(lines.count("terminated"), 1)
-            self.assertIn("run 0", lines)
+            self.assertEqual(lines[-2:], ["run 0", "restart 1"])
 
             lines, rows = run("no ring")
             self.assertEqual({name for name, row in rows.items() if row[0] == "PASS"},
@@ -22155,10 +22248,9 @@ static void hle_park_until_stop(void)
     printf("parked may-unload %d\n", may_unload());
     exit(0);
 }
-static void hle_step(const char *step)
-{
-    if (strncmp(step, "pdp-unsafe", 10) == 0) printf("step %s\n", step);
-}
+static void hle_step(const char *step) { (void)step; }
+#define HLE_STEP_LINE(step) "step " step "\n"
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; fputs(line, stdout); }
 static void hle_record(const char *id, const char *status, uint32_t result,
                        const uint32_t *out, uint32_t count)
 {
@@ -22170,8 +22262,11 @@ static int sceUtilityLoadNetModule(int id)
 {
     return id == PSP_NET_MODULE_ADHOC && strcmp(scenario, "failed-load") == 0 ? -1 : 0;
 }
+/* late-term and late-unload: main has given the run up before this call comes back. */
 static int sceUtilityUnloadNetModule(int id)
 {
+    if (is("late-unload")) s_hle_restart_needed = 1;
+    if (s_hle_restart_needed) printf("unload %d\n", id == PSP_NET_MODULE_ADHOC);
     return id == PSP_NET_MODULE_ADHOC && is("unload-fails") ? -1 : 0;
 }
 static int sceNetInit(int a, int b, int c, int d, int e)
@@ -22179,7 +22274,7 @@ static int sceNetInit(int a, int b, int c, int d, int e)
     (void)a; (void)b; (void)c; (void)d; (void)e;
     return 0;
 }
-static int sceNetTerm(void) { return 0; }
+static int sceNetTerm(void) { if (is("late-term")) s_hle_restart_needed = 1; return 0; }
 static int sceNetAdhocInit(void) { return 0; }
 static int sceNetAdhocTerm(void) { return 0; }
 static void (*handler)(int, int, void *);
@@ -22755,12 +22850,15 @@ int main(int argc, char **argv)
         self.assertIn(refusal, stop)
         self.assertLess(stop.index(refusal), stop.index("s_hle_stop_requested = 1;"))
         unsafe = self._function("static void hle_pdp_unsafe_stop(")
-        self.assertLess(unsafe.index("s_hle_restart_needed = 1;"),
+        self.assertLess(unsafe.index("hle_need_restart(line);"),
                         unsafe.index("hle_park_until_stop();"))
-        self.assertEqual(self.section.count("s_hle_restart_needed"), 1)
+        # A teardown that comes back later begins no further unload.
+        runs = self._run_host(("normal", "late-term", "late-unload"))
+        self.assertEqual({name: [line for line in lines if line.startswith("unload")] for name, lines in runs.items()},
+                         {"normal": [], "late-term": [], "late-unload": ["unload 1"]})
         run = self._function("static int hle_run(void)")
         self.assertNotIn("hle_finish", run)
-        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\("([a-z-]+)"\);\n\s+return 0;', run),
+        self.assertEqual(re.findall(r'hle_pdp_unsafe_stop\(HLE_STEP_LINE\("([a-z-]+)"\)\);\n\s+return 0;', run),
                          ["pdp-unsafe-measure-worker", "pdp-unsafe-teardown-worker",
                           "pdp-unsafe-handler"])
 

@@ -6054,9 +6054,10 @@ def _condition_delays(elf, insns):
 
 def _condition_crosses(elf, entry):
     """Whether the words right before ``entry`` change what a branch at or after it reads: an ``mtvc``
-    to the condition bits whose branch is still to come, or a ``vcmp`` with that ``mtvc`` at ``entry``,
-    which the branch then sees at once. A body goes on through such an entry to the branch. A call to
-    ``entry`` has its own body. The words alone decide, as a body isn't walked from top to bottom.
+    to the condition bits whose branch is still to come, at most five words after it, or a ``vcmp`` with
+    that ``mtvc`` at ``entry``, which the branch then sees at once. A body goes on through such an entry to
+    the branch. A call to ``entry`` has its own body. The words alone decide, as a body isn't walked from
+    top to bottom.
     """
     for pc in range(entry, entry - 28, -4):
         if (read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083:

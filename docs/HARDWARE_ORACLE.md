@@ -7014,14 +7014,20 @@ answer but `0x80618001` there is kept, and the run fails. The weaker thread ran 
 once, which doesn't say for how long.
 
 Every call is checked by itself, outside the timed part. The run fails at the first getter that gives a unit of size
-0, or one longer than the ring or the sound buffer, before anything decodes it. It also fails at the first output that
-still holds what the program had filled it with, and at a copy that differs. A video decoder gives its pictures one
-call late, so its first call answers 0 without one (`PSP-MPEG-YCBCR-001`). Such calls are counted, not failed. The
-last call for planes has to give a picture, because the conversion and the copy read it.
+0, or one longer than the ring or the sound buffer, before anything decodes it. It also fails at the first RGB picture
+or conversion that leaves one of the 480x272 visible pixels as the program had filled it, at planes or sound in which
+no byte changed, and at a copy that differs. A video decoder gives its pictures one call late, so its first call
+answers 0 without one (`PSP-MPEG-YCBCR-001`). A call that says it gave no picture is counted, and its output isn't
+looked at. Two things are still required: one RGB call has to give a picture, and the last call for planes has to,
+because the conversion and the copy read it.
 
-A case whose worker isn't done after 50 seconds, or whose `sceMpegFinish` doesn't give 0, has failed. Its log says
-`restart-needed`. From then on it prints no answer and unloads no module, also if the worker comes back and goes on
-with its own steps. The program refuses to unload until the PSP starts again, also if the stop was already waiting.
+The cases 310 and 314 to 335 run in parts, each on a worker of its own: the control, the question, then each unload
+and, in 322, the close. All parts together have 50 seconds. When these are over, or when `sceMpegFinish` doesn't give
+0, the run has failed and the PSP needs a restart. Main writes `restart-needed` to the log, prints no answer, starts no
+further part, and the program refuses to unload until the PSP starts again. A worker that comes back after that can
+only finish its own part, and the names of its steps may still reach the log. The log goes over USB and has no time
+limit: if that blocks, the line is missing, but the program still refuses to unload.
+
 `sceMpegFinish` answers `0x80618009` with a handle left and after an earlier finish, so a refusal doesn't show that
 the library is done with the program's memory. 323 closes the library between its two handles, because both use the
 same memory.
@@ -7030,7 +7036,7 @@ same memory.
 325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.
 315 tests four libraries, two of them without a control. A miss says nothing about other exports. 321 and 335
 use the same missing path, so `0x80020149` from 335 too cannot establish whether the parameter size was checked.
-322 needs case 197 on host0.
+322 needs case 197 on host0. Its unload should answer the module's UID, as in case 197.
 324 uses a released stream whose storage still belongs to the live handle.
 
 The original questions follow.

@@ -809,8 +809,9 @@ the areas it names. Re-check live source before changing these; PR numbers are n
   six. With three to five intervening nops, ordinary CC0 `bvt` reads the old bit. CC0 `bvf` does so after
   three nops. Other reads in that gap stop on both paths as `Unknown branch timing after mtvc`, including `bvf`
   after four or five (both initial values fell through on PSP-VFPU-OVERLAP-001). Functions that start between
-  the `mtvc` and the branch change none of this: the body that runs the `mtvc` goes on through such an entry to the
-  branch, and a call to the entry reads the live bit. Right after a `vcmp` an `mtvc` has no such delay: the branch
+  the `mtvc` and a branch with at most five words in between change none of this: the body that runs the `mtvc` goes on
+  through such an entry to the branch, and a call to the entry reads the live bit. With six words the body ends at the
+  entry as usual. Right after a `vcmp` an `mtvc` has no such delay: the branch
   sees its value at once. If a function starts at that `mtvc`, a body that runs the `vcmp` goes on through it in the
   same way, and a call to it takes the `mtvc` as an isolated one. Limits: the old bit isn't carried through dispatch,
   so the branch reads the live bit where the interpreter runs the `mtvc` and hands over to translated code at that

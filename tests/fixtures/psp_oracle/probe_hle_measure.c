@@ -378,7 +378,7 @@ int module_stop(SceSize args, void *argp)
     s_hle_stop_requested = 1;
     (void)sceKernelWakeupThread(main_thread);
     SceUInt timeout = HLE_MAIN_STOP_TIMEOUT_US;
-    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0 || s_hle_restart_needed) {
+    if (sceKernelWaitThreadEnd(main_thread, &timeout) < 0) {
         return 1;
     }
     if (sceKernelDeleteThread(main_thread) < 0) {
@@ -4438,8 +4438,9 @@ static int hle_pdp_teardown_thread(SceSize args, void *argp)
             s_pdp_net_inited = 0;
         }
     }
+    /* A worker that comes back after the unsafe stop begins no unload. */
     clear = clear && !s_pdp_net_inited;
-    if (clear && s_pdp_adhoc_loaded) {
+    if (clear && s_pdp_adhoc_loaded && !s_hle_restart_needed) {
         hle_step("pdp-unload-adhoc");
         w[7] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
         if ((int)w[7] >= 0) {
@@ -4447,7 +4448,7 @@ static int hle_pdp_teardown_thread(SceSize args, void *argp)
         }
     }
     clear = clear && !s_pdp_adhoc_loaded;
-    if (clear && s_pdp_common_loaded) {
+    if (clear && s_pdp_common_loaded && !s_hle_restart_needed) {
         hle_step("pdp-unload-common");
         w[8] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
         if ((int)w[8] >= 0) {
@@ -4499,10 +4500,9 @@ static int hle_pdp_run_worker(const char *name, SceKernelThreadEntry entry, uint
 /* The unsafe stop (see the header): code in this module may still run, so it must stay loaded.
    The shared module_stop refuses (returns 1), also when it was already waiting for main, which
    names the stop and parks for good without a completion line. */
-static void hle_pdp_unsafe_stop(const char *step)
+static void hle_pdp_unsafe_stop(const char *line)
 {
-    s_hle_restart_needed = 1;
-    hle_step(step);
+    hle_need_restart(line);
     hle_park_until_stop();
 }
 
@@ -4512,7 +4512,7 @@ static int hle_run(void)
     const int measured = hle_pdp_run_worker("nk_pdp_measure", hle_pdp_measure_thread,
                                             HLE_PDP_MEASURE_WAIT_US, &dog[0]);
     if (measured < 0) {
-        hle_pdp_unsafe_stop("pdp-unsafe-measure-worker");
+        hle_pdp_unsafe_stop(HLE_STEP_LINE("pdp-unsafe-measure-worker"));
         return 0;
     }
     hle_pdp_skip_to(HLE_PDP_MEASURE_ROWS, measured ? HLE_PDP_SKIP_SETUP : HLE_PDP_SKIP_WATCHDOG);
@@ -4520,7 +4520,7 @@ static int hle_run(void)
     const int torn_down = hle_pdp_run_worker("nk_pdp_teardown", hle_pdp_teardown_thread,
                                              HLE_PDP_TEARDOWN_WAIT_US, &dog[2]);
     if (torn_down < 0) {
-        hle_pdp_unsafe_stop("pdp-unsafe-teardown-worker");
+        hle_pdp_unsafe_stop(HLE_STEP_LINE("pdp-unsafe-teardown-worker"));
         return 0;
     }
     hle_pdp_skip_to((uint32_t)HLE_PDP_ROWS - 1u, HLE_PDP_SKIP_WATCHDOG);
@@ -4530,7 +4530,7 @@ static int hle_run(void)
     /* A handler still registered, or perhaps registered (its id never stored), while the control
        library runs is a callback into this module. */
     if ((s_pdp_handler_id >= 0 || s_pdp_handler_pending) && s_pdp_ctl_inited) {
-        hle_pdp_unsafe_stop("pdp-unsafe-handler");
+        hle_pdp_unsafe_stop(HLE_STEP_LINE("pdp-unsafe-handler"));
         return 0;
     }
     return ok;
@@ -9871,13 +9871,12 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
     SceUInt timeout = MV_CALL_LIMIT_US;
     (void)sceKernelWaitThreadEnd(thid, &timeout);
     if (!s_mv_call.done) {
+        /* The helper may hold the library's locks: no more calls into those modules. It, or the library, still
+           uses this program, so module_stop has to refuse. Only case 263 tries to end the helper. */
         s_mv_blocked = 1;
+        s_hle_restart_needed = 1;
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
-        /* The helper may hold library locks. Make no more calls into those modules. */
         (void)sceKernelTerminateDeleteThread(thid);
-#else
-        s_hle_restart_needed = 1;   /* The helper is left alone, as it may hold the library's locks. It still
-                                       runs code of this program, so module_stop has to refuse. */
 #endif
         return MV_WAIT_TIMEOUT;
     }
@@ -14211,8 +14210,7 @@ static int hle_run(void)
    misc-printf does (PSP-HLE-USER-MISC-001). BAD is outside PSP RAM. */
 #define BAD ((void *)0x0C000000u)
 extern int kernel_print(const char *, ...) __asm__("sceKernelPrintf");
-/* What the worker leaves for main, which alone prints answers and unloads: a worker that comes back after
-   its time is up has neither to do. */
+/* What the worker leaves for main, which alone prints answers, unloads and decides that a restart is needed. */
 static int s_rows;
 static struct { const char *name, *status; uint32_t rc, w[8]; } s_row[8];
 __attribute__((unused)) static void keep(const char *name, int ok, uint32_t rc, const uint32_t *w)
@@ -14232,6 +14230,11 @@ __attribute__((unused)) static void keep(const char *name, int ok, uint32_t rc, 
 #endif
 #ifdef PENDING_CODEC
 static int s_codecs;    /* loaded: PSP_AV_MODULE_AVCODEC, then PENDING_CODEC */
+#endif
+#if PENDING_MOVIE
+static int s_library_busy;    /* sceMpegFinish refused */
+#elif PSP_ORACLE_CASE == 322
+static int s_file = -1, s_helper = -1;
 #endif
 
 #if PSP_ORACLE_CASE == 314 || PSP_ORACLE_CASE == 315
@@ -14293,8 +14296,7 @@ extern int invalidate(const void *, unsigned) __asm__("sceKernelIcacheInvalidate
 #endif
 
 #if PENDING_MOVIE
-/* #6301. Only this worker calls the movie library. Its one deadline covers setup,
-   sampling and release. PSP-MPEG-REST-001 supplies the mode, copy order and full range. */
+/* #6301. Only the worker calls the movie library. PSP-MPEG-REST-001 supplies the mode, copy order and full range. */
 static uint32_t rgb[YC_PIXELS] __attribute__((aligned(64)));
 
 static int fill_ring(void)
@@ -14380,7 +14382,19 @@ static int witness(SceSize size, void *arg)
    for how long. A refusal is evidence for that return alone.
    Outside the time stamps the output is filled with a marker and then read,
    for each call. A decoder gives a picture one call late (PSP-MPEG-YCBCR-001).
-   Such a call answers 0 with no picture, and the row counts it. */
+   A call that says it gave no picture is counted, and its output isn't read. */
+static int written(const Samples *s)
+{
+    /* Each visible pixel of a picture. A PSP leaves its alpha byte 0 (PSP-MPEG-YCBCR-001). */
+    if (s->to == (uint8_t *)rgb) {
+        for (uint32_t i = 0; i < YC_PIXELS; i++)
+            if (i % YC_STRIDE < YC_W && rgb[i] == 0x5A5A5A5Au) return 0;
+        return 1;
+    }
+    for (uint32_t i = 0; i < s->size; i++) if (s->to[i] != 0x5A) return 1;
+    return 0;
+}
+
 static int sample(int op)
 {
     Samples *s = &samples[op];
@@ -14417,9 +14431,7 @@ static int sample(int op)
         s->hash = yc_hash(unit, 16) ^ unit[5]; /* timestamps and length, omit the pointer */
     else if ((op == RGB || op == YUV) && !s_yc_pictures) s->blank++;
     else {
-        uint32_t i = 0;
-        for (; i < s->size && s->to[i] == 0x5A; i++);
-        if (i == s->size || ((op == RGB || op == YUV) && s_yc_pictures < 0)) return 0;
+        if (!written(s) || ((op == RGB || op == YUV) && s_yc_pictures < 0)) return 0;
         s->hash = yc_hash(s->to, s->size);
     }
     uint32_t i = s->count++;
@@ -14466,7 +14478,7 @@ static int timing(void)
         s_yc_pointer = rgb;
         if (!fill_ring() || !sample(AVC) || !sample(RGB)) return 0;
     }
-    if (!samples[RGB].hash || yc_stop_direct(NULL)) return 0;
+    if (samples[RGB].blank == samples[RGB].count || yc_stop_direct(NULL)) return 0;
     hle_step("yuv");
     for (int i = 0; i < 100; i++) {
         s_yc_pointer = s_yc_buffer;
@@ -14509,8 +14521,8 @@ static int pair(const char *name, int boundary)
    and the same when it was already finished. So only a 0 shows that it is done with this program's memory. */
 static int finished(void)
 {
-    if (nkMpegFinish()) s_hle_restart_needed = 1;
-    return !s_hle_restart_needed;
+    s_library_busy = nkMpegFinish() != 0;
+    return !s_library_busy;
 }
 
 static int movie_cells(uint32_t *w)
@@ -14679,13 +14691,10 @@ static int observe(uint32_t *w)
 #elif PSP_ORACLE_CASE == 322
     /* src/rt/hle_kernel_module.c h_LoadModuleByID. A UID supports the path model.
        Match any rejection and whether the descriptor remains open. */
-    int fd = sceIoOpen("host0:/hle_nostart_helper.prx", PSP_O_RDONLY, 0);
-    if (fd < 0) return 0;
-    int id = sceKernelLoadModuleByID(fd, 0, NULL);
-    w[1] = id;
-    if (id >= 0) w[2] = sceKernelUnloadModule(id);
-    w[3] = sceIoClose(fd);
-    return !w[2] && !w[3];
+    s_file = sceIoOpen("host0:/hle_nostart_helper.prx", PSP_O_RDONLY, 0);
+    if (s_file < 0) return 0;
+    s_helper = sceKernelLoadModuleByID(s_file, 0, NULL);
+    w[1] = s_helper;
 #else
     /* src/rt/hle_kernel_utils.c h_KernelStdioPrintf and h_KernelPrintf.
        Model a return only for that format. A fault keeps a named stop. */
@@ -14702,62 +14711,90 @@ static int observe(uint32_t *w)
 
 static uint32_t s_answer[8];
 
-static int pending_worker(SceSize args, void *argp)
+/* The parts of a run that can block. Each has a worker of its own, and main waits for it. */
+static int print_control(int unused) { (void)unused; return kernel_print("nk\n"); }
+static int ask(int unused)
+{
+    (void)unused;
+    hle_step("answer");
+#ifdef PENDING_CODEC
+    if (sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC)) return 0;
+    s_codecs = 1;
+    if (sceUtilityLoadAvModule(PENDING_CODEC)) return 0;
+    s_codecs = 2;
+#endif
+    return observe(s_answer);
+}
+#ifdef PENDING_CODEC
+static int unload_codec(int id) { return sceUtilityUnloadAvModule(id); }
+#elif PSP_ORACLE_CASE == 322
+static int unload_helper(int id) { return sceKernelUnloadModule(id); }
+static int close_file(int fd) { return sceIoClose(fd); }
+#endif
+
+static struct { int (*call)(int); int arg, answer; } s_part;
+static int part_worker(SceSize args, void *argp)
 {
     (void)args;
     (void)argp;
-    hle_step("answer");
-#ifdef PENDING_CODEC
-    if (sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC)) return 1;
-    s_codecs = 1;
-    if (sceUtilityLoadAvModule(PENDING_CODEC)) return 1;
-    s_codecs = 2;
-#endif
-    return !observe(s_answer);
+    s_part.answer = s_part.call(s_part.arg);
+    return 0;
 }
 
-static int hle_run(void)
+/* One part's answer, or -1 without one. All parts share 50 seconds: a wait leaves the rest of its time in
+   s_left. When that is over, main says that a restart is needed and starts no further part. So a worker that
+   comes back can finish its own part, and no unload begins after that. It isn't ended, as it may hold a lock. */
+static int within_time(int (*call)(int), int arg)
 {
-    int control = kernel_print("nk\n");
-    hle_record("control", control ? "FAIL" : "PASS", control, NULL, 0);
-    if (control) return 0;
-    SceUID id = sceKernelCreateThread("nk-observe", pending_worker, 0x28, 0x10000, 0, NULL);
-    if (id < 0) return 0;
+    static SceUInt s_left = 50000000;
+    if (s_hle_restart_needed) return -1;
+    SceUID id = sceKernelCreateThread("nk-observe", part_worker, 0x28, 0x10000, 0, NULL);
+    if (id < 0) return -1;
+    s_part.call = call;
+    s_part.arg = arg;
     if (sceKernelStartThread(id, 0, NULL)) {
         (void)sceKernelDeleteThread(id);
-        return 0;
+        return -1;
     }
-    SceUInt limit = 50000000;
-    if (sceKernelWaitThreadEnd(id, &limit) < 0) {
-        s_hle_restart_needed = 1;               /* first, as the worker may not let itself be ended */
-        (void)sceKernelTerminateThread(id);     /* not deleted: a library may still use its stack */
-        hle_step("worker-timeout");
+    if (sceKernelWaitThreadEnd(id, &s_left) < 0) {
+        hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+        return -1;
     }
-    if (s_hle_restart_needed) {
-        /* The run has failed. A library may still hold this program's memory or its own locks: nothing is
-           printed as an answer and nothing is taken down. */
-        hle_step("restart-needed");
-        return 0;
-    }
-    int ok = sceKernelGetThreadExitStatus(id) == 0;
-#ifdef PENDING_CODEC
-    if (s_codecs > 1 && sceUtilityUnloadAvModule(PENDING_CODEC)) ok = 0;
-    if (s_codecs && sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)) ok = 0;
+    return sceKernelDeleteThread(id) ? -1 : s_part.answer;
+}
+
+/* No row after a restart is needed: the run has failed, and none of it counts as an answer. */
+static int hle_run(void)
+{
+    int control = within_time(print_control, 0);
+    if (s_hle_restart_needed) return 0;
+    hle_record("control", control ? "FAIL" : "PASS", control, NULL, 0);
+    if (control) return 0;
+    int ok = within_time(ask, 0) == 1;
+    if (s_hle_restart_needed) return 0;
+#if PENDING_MOVIE
+    if (s_library_busy) hle_need_restart(HLE_STEP_LINE("restart-needed"));
 #endif
+#if PSP_ORACLE_CASE == 310
+    if (!s_hle_restart_needed && peer >= 0 && sceKernelDeleteThread(peer) < 0) {
+        ok = 0;
+        if (sceKernelTerminateDeleteThread(peer) < 0) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    }
+#endif
+#ifdef PENDING_CODEC
+    for (; s_codecs > 0; s_codecs--)
+        if (within_time(unload_codec, s_codecs > 1 ? PENDING_CODEC : PSP_AV_MODULE_AVCODEC)) ok = 0;
+#elif PSP_ORACLE_CASE == 322
+    /* An unload answers the module's UID (docs/HARDWARE_ORACLE.md, case 197). */
+    if (s_helper >= 0 && (s_answer[2] = within_time(unload_helper, s_helper)) != (uint32_t)s_helper) ok = 0;
+    if (s_file >= 0 && (s_answer[3] = within_time(close_file, s_file))) ok = 0;
+#endif
+    if (s_hle_restart_needed) return 0;
 #if PSP_ORACLE_CASE != 310 && PSP_ORACLE_CASE != 316 && PSP_ORACLE_CASE != 323
     keep("answer", ok, s_answer[1], s_answer);
 #endif
     for (int i = 0; i < s_rows; i++) hle_record(s_row[i].name, s_row[i].status, s_row[i].rc, s_row[i].w, 8);
-#if PSP_ORACLE_CASE == 310
-    if (peer >= 0 && sceKernelDeleteThread(peer) < 0) {
-        ok = 0;
-        if (sceKernelTerminateDeleteThread(peer) < 0) {
-            s_hle_restart_needed = 1;
-            hle_step("restart-needed");
-        }
-    }
-#endif
-    return !sceKernelDeleteThread(id) && ok;
+    return ok;
 }
 #endif /* HLE_PENDING */
 
