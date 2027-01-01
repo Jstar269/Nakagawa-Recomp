@@ -88,11 +88,11 @@ While initial development began by adapting upstream open-source toolkits, the a
 
 See [`LLE_FIDELITY_ARCHITECTURE.md`](LLE_FIDELITY_ARCHITECTURE.md) for the fidelity doctrine and [`HLE_AND_WORKAROUND_INVENTORY.md`](HLE_AND_WORKAROUND_INVENTORY.md) for the HLE budget that drives title-specific overrides to zero.
 
-## Roadmap (next 12 months)
+## Roadmap for 2027
 
 The project intends to:
 
-- keep publishing Windows releases with build provenance attestations, as v0.0.1 (2026-10-28) and v0.0.2 did;
+- keep publishing Windows releases with build provenance attestations, as v0.1.0 (2026-12-24) did;
 - broaden title support through generic fixes rather than per-title patches. PAC-MAN Championship Edition reaches
   its menu, plays a stage, and saves, closes and resumes in the native player with no title-specific branch
   or HLE override ([#1126](https://github.com/Jstar269/nakagawa-recomp/issues/1126), met 2026-10-28);
