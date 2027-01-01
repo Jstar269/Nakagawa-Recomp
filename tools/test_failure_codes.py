@@ -194,7 +194,7 @@ PLAYER_NOT_CODES = {
     "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_UP", "PAD_DPAD_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD", "PICK_HOLD", "PICK_HELD", "RELEASE_REMOVAL",
-    "RELEASE_BUILD_DISC", "WITH_NEXT", "WINDOW_AWAY",
+    "RELEASE_BUILD_DISC", "RELEASE_HOLD", "WITH_NEXT", "WINDOW_AWAY",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
