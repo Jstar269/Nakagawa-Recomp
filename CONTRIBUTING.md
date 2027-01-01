@@ -96,9 +96,9 @@ ordinary edit. The third, `assets/public_source_profile.json`, changes only thro
 [test-file](#new-test-files), [documentation](#new-documentation-pages) and
 [form, title and Ace](#new-forms-titles-and-ace-packages) class rules. For each published file, the
 ledger records its classification (where it came from) and the evidence for it. It
-carries no content hash: the maintainer's **Trusted provenance attestation** regenerates every file's
-SHA-256 from the private authority at landing and compares the committed claims with it, so editing an
-existing file does not change the ledger. The export records what the publication policy decides: the profile, its
+carries no content hash: **Trusted provenance attestation** hashes the files of your change itself and compares the
+committed claims with the ones the maintainer's private record gives, so editing an existing file does not change
+the ledger. The export records what the publication policy decides: the profile, its
 version and the exclusion lists. The policy's digest, like the tree-wide counts, is recomputed when the
 checks run, so admitting a new file does not change the export.
 
@@ -228,9 +228,11 @@ files could not be staged.
 `TRUSTED_PATH_MISSING`, `TRUSTED_PATH_UNQUALIFIED`, or a new path the publication scope has not
 admitted yet, the job summary says so in its heading, `Provenance: a maintainer admits N new
 file(s) -- nothing for you to do`. That is the gate's real answer, not a reprieve — the check still fails
-closed until the admission lands. Any other finding (`CONTENT_MISMATCH`, `CLAIM_UNBACKED`,
-`EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is yours to fix. The
-summary distinguishes the two so a new file never reads as a mistake you made.
+closed until the admission lands. The same heading also covers a test the class rule no longer admits
+(`TEST_RULE_REFUSED`: either the change that made the rule refuse it goes, or it needs a record). Any other finding
+(`CONTENT_MISMATCH`, `CLAIM_UNBACKED`, `EXPORT_FIELD_MISMATCH`, a policy or CI finding) is about your change and is
+yours to fix, except the two `VENDORED_ROW` findings below. The summary distinguishes the two so a new file never
+reads as a mistake you made.
 
 A `VENDORED_*` finding means a file that a `PROVENANCE.md` manifest lists as imported byte-identical no longer
 matches the blob ID or SHA-256 in its row. It can also mean such a row was removed or reclassified. The check
@@ -244,15 +246,15 @@ approves the new bytes, or re-admits a file that has not landed yet.
 ### What the pull-request checks mean
 
 A pull request from a fork runs the checks below that its changed files route, on each push; a Draft runs only the
-quick checks (the first two rows, the public export audit, `Generated files and repository lints` and `CI quick
-checks`), and the Python, native, canary, Windows, installer, guest-fixture, coverage and Android jobs and `CI
-required` then show as skipped. The maintainer's own branches follow the
-tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
+quick checks (the first two rows, the public export audit, `Generated files and repository lints`, the routed
+early gates and `CI quick checks`), and the full Python, native, canary, Windows, installer,
+guest-fixture, coverage and Android jobs and `CI required` show as skipped. The maintainer's own branches
+follow the tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as a later step of the same job, markdownlint when Markdown changed | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file that no class rule covers keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally an eligible new file is only an `ADMISSION_PENDING` warning |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, the main smoke when it runs here (its row is below) and markdownlint when Markdown changed | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>`. A new file that no class rule covers keeps this check red until a maintainer admits it ([What admission means](#what-admission-means-for-your-pull-request)); locally an eligible new file is only an `ADMISSION_PENDING` warning |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Linux GCC 16 canary, Linux arm64 canary | Both run nightly and on manual runs. Pull requests show both as skipped. GCC 16 builds the native core suite and the display smoke in a pinned Fedora container. The arm64 runner also runs the FPU conversion and media selftests. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
@@ -262,16 +264,16 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Fork provenance check | Runs only in a fork, in place of the attestation: the trusted publication audit and public-ledger self-consistency on your exact tree ([docs/FORKING.md](docs/FORKING.md)) | Read the listed findings; the fork's maintainer admits new paths |
 | dependency-review, OSV | Dependency scans | Read the finding; ask if unsure |
 | CodeQL | The static security scan. It runs when a maintainer batches or dispatches the pull request; until then GitHub shows it as expected and waiting | Nothing while it waits: that is not a failure. When it reports, read the finding; ask if unsure |
-| Public export audit | The publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
-| Guest fixtures built from source | When the Python or Windows gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
-| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check, on ordinary pushes to `main`. When the native gates run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
-| Android launcher build | The Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
+| Public export audit | When the change touches the publication controls, or every area runs: the publication gates and the public-safe export candidate, which must fail closed without the trusted ledger and leave nothing at the requested path | Read the failing step in the job log. A provenance finding in the publication audit (a missing or unresolved claim) stops the job before the candidate audit, so the step then says it failed for a reason other than the named fail-closed candidate audit; fix that finding first |
+| Guest fixtures built from source | When the Python, Windows or installer gates run: the profile-zero fixture built from source and checked against its digests, its HLE import gate, Nakagawa Font Copy, and the homebrew fixtures the Windows homebrew part runs | Read the failing step in the job log |
+| Main smoke steps of Hygiene and security | The compact import and publication smoke (`tools/import_audit_gate.py`) and the provenance record gap check, on pushes to `main` and on manual, nightly and merge-group runs. When the native gates run, their `core` part runs the same commands instead. On pull requests these steps are skipped | Run `python tools/import_audit_gate.py` and `python tools/provenance_record_gap.py --check` |
+| Android launcher build | When the native gates run: the Android launcher builds into an APK with Gradle and the pinned NDK, and the APK carries its native libraries | Read the failing step in the log; [`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md) has the local build |
 | C coverage (informational), Upload coverage to Codecov (informational) | Coverage measurement only: the upload sends the Python tooling gates' coverage to Codecov when they ran; C coverage runs only nightly and on a manual run, so a pull request shows it skipped. Neither is required, and an upload failure or a Codecov outage never fails a gate | Nothing in your change to fix ([Coverage](docs/CI.md#coverage)) |
 | Static analysis (informational) | On a manual run only, so a pull request shows it skipped: cppcheck and a small set of clang-tidy's checks read the project's own C sources and list what they find. Not required | Nothing in your change to fix ([Static analysis on request](docs/CI.md#static-analysis-on-request)) |
 | nk_json parser (AddressSanitizer) | Only when the change touches `src/core/nk_json.c`, `src/core/nk_json.h`, `tests/fuzzers/`, `.clusterfuzzlite/` or its workflow: ClusterFuzzLite fuzzes the changed parser code under AddressSanitizer. Not required | Read the crash in the log ([ClusterFuzzLite C fuzzing](docs/CI.md#clusterfuzzlite-c-fuzzing)) |
 | Build site | Only when the change touches the project website (`docs/index.html`, its share card, screenshots or clip, `tools/test_site_mobile.py`) or its workflow: the site is assembled and rendered at phone and desktop widths | Run `python -m unittest tools.test_site_mobile` (its browser half reports SKIP without Playwright and its Chromium) |
-| Generated files and repository lints | On a quick run: every generated file is current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
-| Quick Linux C compile, Quick Python tests (selected), Quick player UI tests | On a quick run only, each when your changed paths route it: every CMake target built with the strict Linux flags (the default and the Release configuration) after a C or CMake change; the Python test modules `contrib-check` selects for your change; the player UI tests after a change under `src/player/` or `src/ui/` or to their tests. The full checks run the same commands again before landing ([Early gates](docs/CI.md#early-gates)) | Run the command the failing step shows; for the Python job, `python -m unittest tools.<module>` |
+| Generated files and repository lints | On a quick run: the outputs `regen_all.py --check` verifies are current, the documentation lints and the README image tests pass, format specifiers in the portable core are 32-bit clean, and the tools mypy baseline holds | Run `python tools/regen_all.py --check`, `python -m unittest tools.test_lint_docs`, `python -m unittest tools.test_readme_images`, `python tools/format_portability_check.py` or `python tools/mypy_baseline.py`, whichever the log names |
+| Quick Linux C compile, Quick Python tests (selected), Quick player UI tests | On a quick run only, each when your changed paths route it: every CMake target built with the strict Linux flags (the default and the Release configuration) after a C, C++ or CMake change; a time-limited selection of Python tests and tree readers; the player UI tests after a change under `src/player/` or `src/ui/`, to their tests or to a document a native test reads. The full checks run the same commands again before landing ([Early gates](docs/CI.md#early-gates)) | Run the command the failing step shows; for the Python job, `python -m unittest tools.<module>` |
 | CI quick checks | The aggregate of the quick checks, the routed quick jobs above included | Fix the failing job it names |
 | CI required | The aggregate of the full checks; skipped on a quick run | Fix the failing job it names |
 | Trusted CI verdict | The status the `main` ruleset requires: the default branch's copy of the verdict checks that each job your change routes ran once at your exact head and passed, and refuses a change to a workflow, an action or a CI tool until a maintainer approves it | Fix the job it names; a CI change waits for the maintainer ([Trusted CI verdict](docs/CI.md#trusted-ci-verdict)) |
@@ -330,9 +332,9 @@ Two more routes also need no game:
   [docs/SETUP.md](docs/SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev)). They need no disc either.
 
 The full Python suite (`python -m unittest discover -s tools -p "test_*.py"`) takes over an hour, because it
-also runs heavy native fixtures. Hosted CI runs it in shards before a change lands: on the
-landing batch, and on a pull request that runs the full checks. So run only the modules for the files you
-changed.
+also runs heavy native fixtures. Hosted CI runs it in shards before a change that needs it lands
+([which changes](docs/CI.md#workflow-topology)): on the landing batch, and on a pull request that runs the full
+checks. So run only the modules for the files you changed.
 
 What does need your own copy of a game: building or running a title (`tools/nk_manager.ps1 -Action BuildFull` with a
 title manifest, the [library sweep](docs/COMPATIBILITY.md#library-sweep-scoreboard), `make verify` and the private-title routes) and matching work in a
@@ -392,9 +394,10 @@ mingw32-make contrib-check   # Windows (MSYS2 UCRT64 on PATH)
 `contrib-check` uses changes since the merge base with `origin/main` and local edits to select
 gates. A deleted path, committed, staged or unstaged, selects gates like any other change; the
 gates themselves check only the files that remain. If Git cannot list the changes, the check stops
-with that error instead of running on an empty list. The available gates include Ruff,
+with that error instead of running on an empty list. The gates are Ruff,
 Python test modules selected for the changed paths, a strict `-Werror` C compile of the changed C,
-markdownlint and the documentation-freshness lint for changed Markdown, and the publication-safety audit.
+markdownlint and the documentation-freshness lint for changed Markdown, the core runtime purity gate, and the
+publication-safety audit.
 A changed C file that a vendored folder's
 `PROVENANCE.md` lists as imported upstream code (byte-identical or a LOCAL DELTA, in the FFmpeg
 subsets under `src/rt/` or in libchdr) is compiled with the flags the build uses for that folder
@@ -404,13 +407,13 @@ change takes about a minute. It is a *subset*: `make check` and `make readiness`
 authoritative gates, and CI still runs the hosted matrix.
 
 For Markdown, `contrib-check` runs the version of `markdownlint-cli2` that hosted CI runs. It installs
-nothing: without that version it fails and names the `npm ci` line of the
-[documentation check](#the-full-gates). Run that line once with network access, then retry.
+nothing. Without Node.js it reports `SKIP`. With Node.js but no matching linter it fails and names the
+`npm ci` line of the [documentation check](#the-full-gates). Run that line once with network access, then retry.
 
 Each Python test module runs in a `unittest` process of its own, in parallel lanes (two by default;
 see below). Its time limit is six times its measured seconds in `tools/ci_test_weights.json`, never
-less than 30 minutes, and counts from that module's own start, so slow modules before it, or a
-machine busy with other builds, do not spend it. A module's output goes to temporary files, so a
+less than 30 minutes (60 for `tools.test_player_package_route`), and counts from that module's own
+start, so slow modules before it do not spend it. A module's output goes to temporary files, so a
 process it leaves behind cannot hold the step, and every process it started (the player, Make, the
 compiler) is stopped when it ends. A module that passes needs `unittest`'s closing `OK`; one whose
 process ends without it is a `FAIL` with its exit status and the last test it started. A module that
@@ -550,7 +553,7 @@ In `contrib-check`'s output, every gate reports one of these outcomes, and they 
 | `PASS` | The gate ran and the change satisfies it. |
 | `FAIL` | The gate ran and the change does not satisfy it. This fails the target. |
 | `SKIP` | The tool is not installed in this environment, or no test of a selected test module is known to have run: every test skipped, or the gate could not tell (the line gives the reasons). **Not a pass** — install what is missing and re-run. |
-| `NOT_RUN` | Your change does not touch that surface. |
+| `NOT_RUN` | A gate did not apply or could not run, a module never started, or a changed file went unchecked. The line says why. |
 | `MAINTAINER-SIDE` | Publication findings only a maintainer can clear, by regenerating the controls. Printed, never hidden, and never counted as your failure. |
 
 The helper uses the hosted classifier in `tools/ci_paths.py` and selects its own local gates and Python
@@ -588,8 +591,8 @@ local focused gates for each changed surface before the push, and the hosted one
 
 The whole Python suite
 (`python -m unittest discover -s tools -p "test_*.py"`) is not on this list: hosted CI runs it in shards before a
-change lands (on the landing batch, and on a pull request that runs the full checks), so run it locally only
-when hosted CI cannot
+change that needs it lands (on the landing batch, and on a pull request that runs the full checks), so run it
+locally only when hosted CI cannot
 ([what hosted CI does not run](docs/CI.md#what-hosted-ci-does-not-run)).
 
 To rebuild a game you own, pass its local title manifest:
@@ -625,7 +628,7 @@ python -m pre_commit run --all-files
 
 What the hooks check. Both stages run `ruff-check`, `mypy-tools` (the tools type-check baseline), the generic
 hygiene hooks (trailing whitespace,
-end of file, YAML, JSON and TOML syntax, merge-conflict markers, private-key detection, files over 25 MB),
+end of file, YAML, JSON and TOML syntax, merge-conflict markers, private-key detection, files over 25 MiB),
 `documentation-freshness` (`tools/lint_docs.py`), `publication-policy-sync` (`tools/policy_sync.py`),
 the publication audit (`tools/publish_audit.py`), the modified-file notice audit and the provenance-record gap
 check. The commit stage adds a secret scan (`betterleaks`) and a staged-whitespace check. The hooks never need
@@ -655,7 +658,9 @@ tool checks the new files against the rewriting hooks the base branch's `.pre-co
 trailing whitespace and end of file) and against Git's LF line-ending normalization. It refuses if either would
 change a byte. Run `python -m pre_commit run --files <new files>`, convert any CRLF line endings to LF yourself
 (pre-commit does not), and commit the result before asking for admission. The
-maintainer then runs or asks you to run `make contrib-refresh` and commit what it stages. The **Trusted provenance
+maintainer then runs the
+[trusted refresh](docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)
+on the pull request branch and commits what it stages. The **Trusted provenance
 attestation** and **Hygiene and security** checks stay red until the admission, which is expected: a pull request
 that is otherwise green with only these two red is ready for review. Edits to existing files need no admission. Until
 the admission, the local commit and push hooks let the commit and the push go ahead and print an `ADMISSION_PENDING`
@@ -700,8 +705,9 @@ is no longer used.
   toolchain from the release and SHA-256 pinned in
   [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); the Markdown linter from the hashes in
   [`package-lock.json`](.github/markdownlint/package-lock.json) (`npm ci`); GitHub Actions by full commit SHA.
-- **Tracking.** Dependabot, GitHub dependency review and OSV-Scanner flag outdated or vulnerable
-  dependencies on every change, and `tools/generate_sbom.py` produces the software bill of materials.
+- **Tracking.** Dependabot checks for version updates monthly. Dependency Review and OSV-Scanner check pull
+  requests and merge groups targeting `main`. OSV-Scanner also runs weekly and on pushes to `main`.
+  `tools/generate_sbom.py` produces the software bill of materials.
 
 ## Pull requests
 

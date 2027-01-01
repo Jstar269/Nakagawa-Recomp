@@ -5,7 +5,7 @@ and carry on: fix bugs, add community features, improve Enhanced and Ace modes, 
 nobody has tested yet. This page is the path for a fork maintainer, from the first build to sending
 fixes back. It applies to any copy of the repository that is not `Jstar269/Nakagawa-Recomp` itself.
 
-The safety rules come with the fork and do not change: no game data, no keys or credentials, no
+The safety rules come with the fork and do not change: no game data, no console or user keys or credentials, no
 firmware, no private captures, no hidden failures ([`AGENTS.md`](../AGENTS.md#hard-limits)). What
 changes is who holds the provenance authority. Upstream, the maintainer holds it in a private ledger.
 In your fork, you do.
@@ -26,10 +26,10 @@ hosted rows come from reading each workflow, because a clone that is never pushe
 | `provenance-attestation.yml`, **Trusted provenance attestation** | Fails on every pull request | It needs the `PROVENANCE_AUTHORITY_TOKEN` secret and reads the upstream's private repository, `Jstar269/nakagawa-recomp-history-private`. A fork has neither. | Skipped. It runs only in the upstream, matched by repository ID or name. |
 | `provenance-attestation.yml`, **Fork provenance check** | Did not exist | | Runs on a fork's pull requests into its default branch, with no secret (below). |
 | `ci-trust-verdict.yml`, **Compute trusted CI verdict** | Fails | It requires **Trusted provenance attestation** to succeed. `VERDICT_READ_TOKEN` is optional; without it the reads use `GITHUB_TOKEN`. | Requires **Fork provenance check** in a fork, everything else unchanged. Advisory unless you add a ruleset (rulesets are not copied). |
-| `ci-trust-verdict.yml`, **Record, carry or withdraw CI-change approval** | Never triggers | It reacts to the `ci-change-approved` label, and a fork has no labels. A pull request that changes CI files fails the verdict with `CI_CHANGE_UNAPPROVED` until someone with write access applies it. | Same; create the label once (`gh label create ci-change-approved`). |
+| `ci-trust-verdict.yml`, **Record, carry or withdraw CI-change approval** | Never triggers | It reacts to the `ci-change-approved` label, and a fork has no labels. A pull request that changes CI files fails the verdict with `CI_CHANGE_UNAPPROVED` until someone with write access applies it. | Create `ci-change-approved` if missing. [Record the approval](CI.md#trusted-ci-verdict) with a dispatch naming the reviewed head. |
 | `provenance-attestation-merge-group.yml` | Starts after each `CI` run; its job is skipped | Its job runs only for merge-queue groups, which a fork has only if it sets up a merge queue. If you set one up, this job needs the upstream's secret and fails. | Same. A fork does not need a merge queue. |
-| `ci.yml`, all jobs (**Classify change** to **CI required**) | Run | GitHub-hosted runners. The self-hosted pool is used only in the upstream (`tools/ci_paths.py`, `SELF_HOSTED_REPOSITORY`), and `NK_SELF_HOSTED_*` variables are unset in a fork. On a pull request that adds a file, **Hygiene and security** (publication safety) and **Public export audit** fail until the path is admitted, as they do upstream. | Same. Once you admit the path in your fork (below), they pass. |
-| `codeql.yml`, **Trusted CodeQL** | Runs on pushes to the default branch | Pull requests are scanned only on `batch/` branches and merge groups, the upstream's landing routes. | Same. |
+| `ci.yml`, all jobs (**Classify change** to **CI required**) | Run | GitHub-hosted runners. The self-hosted pool is used only in the upstream (`tools/ci_paths.py`, `SELF_HOSTED_REPOSITORY`), and `NK_SELF_HOSTED_*` variables are unset in a fork. On a pull request that adds a file, **Hygiene and security** (publication safety) and **Public export audit** fail until the path is admitted, as they do upstream. | Use the [class rules or admission](#become-your-forks-provenance-authority) below. The export step runs only when routed. |
+| `codeql.yml`, **Trusted CodeQL** | Runs on pushes to the default branch | Pull requests are scanned only on `batch/` branches and merge groups, the upstream's landing routes. | Same. A weekly schedule and a manual dispatch also start it; the dispatch can name an ordinary pull request. |
 | `dependency-review.yml`, `osv-scanner.yml`, `clusterfuzzlite.yml` | Run | No secret or repository condition. | Same. |
 | `pages.yml`, **Deploy to GitHub Pages** | Fails on pushes to the default branch | The fork has GitHub Pages turned off. **Build site** passes. | Same; turn Pages on (**Settings**, **Pages**, source **GitHub Actions**) or ignore the job. |
 | `scorecards.yml` | Off | Scheduled only (manual runs work). | Same. |
@@ -64,7 +64,8 @@ hosted rows come from reading each workflow, because a clone that is never pushe
    ```
 
    On Linux, `make CC=gcc native-core-tests` and `make contrib-check`. Run one Python test module
-   with `python -m unittest tools.test_<name>`; hosted CI runs the whole suite.
+   with `python -m unittest tools.test_<name>`. The [CI routes](CI.md#workflow-topology) decide when
+   the whole suite runs.
 4. Keep up with the upstream: `git remote add upstream https://github.com/Jstar269/Nakagawa-Recomp.git`,
    then `git fetch upstream` and merge `upstream/main` into your branch. Never rewrite published history.
    Push the merge to your default branch yourself: as a pull request it fails the Fork provenance
@@ -110,8 +111,8 @@ Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
 copyright line in the version resource and the OpenXR engine name all name the upstream in every build.
 Those are credit and licence text, not your application's identity, and the licence asks you to keep
 them. The sentences inside the launcher, the executable and release file names, the update source
-and the Android package are not changed by the two settings either. A renamed player's **Build for
-Android** builds the game without them.
+and the Android package are not changed by the two settings either. A renamed player's
+**Build for Android (Experimental)** builds the game without them.
 
 **Values that are refused.** The build stops and names the reason; it never falls back to the
 default identity. `APP_NAME` holds ASCII letters, digits, single spaces and `. _ + -`, starts and ends
@@ -122,7 +123,7 @@ each part ASCII letters and digits starting with a letter, at most 64 characters
 | --- | --- |
 | `APP_IDENTITY_INCOMPLETE` | Only one of the two settings is set. |
 | `APP_IDENTITY_INVALID_CHARACTER`, `APP_NAME_INVALID_CHARACTER`, `APP_ID_INVALID_CHARACTER` | A character a file name, a registry key or a desktop ID cannot hold. |
-| `APP_NAME_INVALID_SHAPE`, `APP_ID_INVALID_SHAPE` | A leading, trailing or doubled space; an ID with one part, an empty part or a part that starts with a digit. |
+| `APP_NAME_INVALID_SHAPE`, `APP_ID_INVALID_SHAPE` | A name that starts or ends with punctuation or a space, or has a doubled space; an ID with one part, an empty part or a part that starts with a digit. |
 | `APP_NAME_TOO_LONG`, `APP_ID_TOO_LONG` | More than 64 characters. |
 | `APP_NAME_RESERVED`, `APP_ID_RESERVED` | A Windows device name such as `NUL` or `COM1`. |
 | `APP_NAME_IS_UPSTREAM`, `APP_ID_IS_UPSTREAM` | The name or an ID that Nakagawa Recomp itself uses, with a different other half. |
@@ -147,16 +148,15 @@ game's window joins your application's taskbar group.
 
 The defaults are one block in [`src/core/nk_platform.h`](../src/core/nk_platform.h)
 ("The application's identity"), and `python tools/build_profile.py app-identity --name "Example Port"
---id Example.Port` prints every value a pair gives. A build with neither setting is byte for byte
-the build it was before the settings existed.
+--id Example.Port` prints the values for that pair. A build with neither setting uses the defaults.
 
 ## Become your fork's provenance authority
 
-Every public file has a provenance entry in `assets/public_provenance_ledger.json`, and every new
-file needs an admission before the gates pass, except a new test that the
-[test-file class rule](../CONTRIBUTING.md#new-test-files) covers: `make contrib-refresh` publishes
-such a test with no record and no admission. Upstream, admissions come from the maintainer's
-private ledger. In your fork, they come from an authority you create once:
+Every public file has an entry in `assets/public_provenance_ledger.json`. For a new
+[test](../CONTRIBUTING.md#new-test-files), [page](../CONTRIBUTING.md#new-documentation-pages),
+[issue form, title or Ace package](../CONTRIBUTING.md#new-forms-titles-and-ace-packages) covered by a
+class rule, stage it and run `make contrib-refresh`. Other new paths need admission. Upstream,
+admissions come from the maintainer's private ledger. In your fork, create an authority once:
 
 ```powershell
 python tools/fork_init.py init --authority ..\my-fork-authority
@@ -183,10 +183,10 @@ back up. Nothing in your fork reads it automatically.
 
 ### Admit a new file
 
-Say your pull request adds `tools/my_tool.py` and `docs/MY_TOOL.md`.
+Say your pull request adds `tools/my_tool.py`. Stage the file, run
+`python tools/policy_sync.py --apply --regen-export` and commit the file and changed controls.
 
-1. **Record an implementation file.** Documentation, configuration, fixtures and tests are classified
-   by their path and need no record. Code needs an exact record, which is your own statement of where
+1. **Record the implementation file.** It needs an exact record, your own statement of where
    it came from:
 
    ```powershell
@@ -199,10 +199,10 @@ Say your pull request adds `tools/my_tool.py` and `docs/MY_TOOL.md`.
    `upstream-third-party` for a byte-identical import) with `--upstream`, `--upstream-revision` and
    `--upstream-license`, and follow the import conditions in [Importing compatible source](../CONTRIBUTING.md#importing-compatible-source):
    a GPL-3.0-or-later compatible licence, a `PROVENANCE.md` row, notices kept, a `CREDITS.md` entry.
-2. **Admit the paths** from the pull request's worktree, with the same tool the upstream uses:
+2. **Admit the path** from the pull request's worktree, with the same tool the upstream uses:
 
    ```powershell
-   python tools/admit_paths.py . tools/my_tool.py docs/MY_TOOL.md `
+   python tools/admit_paths.py . tools/my_tool.py `
      --approval-basis "My decision of 2026-11-08: admit my_tool" `
      --origin-kind authored_from_scratch --origin "written for this fork" --license GPL-3.0-or-later `
      --private-repo ..\my-fork-authority
@@ -210,9 +210,10 @@ Say your pull request adds `tools/my_tool.py` and `docs/MY_TOOL.md`.
 
    It writes the admission and its policy delta into your authority, commits them there, builds the
    candidate controls on a local `admit/...` branch, and prints what is left.
-3. **Finish** with the steps it prints: merge the `admit/...` branch, run
-   `python tools/provenance_refresh.py --base <admission commit> --trusted-ledger ..\my-fork-authority\docs\provenance\IMPLEMENTATION_PROVENANCE.json`,
-   commit, and push.
+3. **Refresh on the pull request's own branch.** Leave the `admit/...` branch separate. If your
+   authority has a remote, push its commit there. Run
+   `python tools/provenance_refresh.py --trusted-ledger ..\my-fork-authority\docs\provenance\IMPLEMENTATION_PROVENANCE.json`,
+   commit what it stages and push your branch.
 4. **Check it as the upstream would.** The full trusted verifier runs locally against your authority:
 
    ```powershell
@@ -260,8 +261,8 @@ the pull request, and never contacts any authority. It:
 - lists the paths the pull request adds to or removes from the publication profile, and names each
   path the pull request admits itself or whose claim in the public ledger it changes
   (`SELF_ADMITTED`): the first ten in the check's title line; as warnings on the check, all of them
-  when there are ten or fewer, otherwise the first nine and a count of the rest; and all of them in
-  a list at the top of its summary. An added path must name a file of the pull
+  when there are ten or fewer, otherwise the first nine and a count of the rest. Its summary lists
+  up to 50, with the rest in the log. An added path must name a file of the pull
   request (`PROFILE_PATH_MISSING`), and a pull request may admit at most 50 paths, with 20,000
   characters of names in all, itself (`SELF_ADMITTED_LIMIT`), so that every one stays in view;
   admit more by your own push.
@@ -299,8 +300,8 @@ tree that was judged. In every other case the pass does not cover what lands:
 - **People the check does not bind.** You, everyone on your ruleset's bypass list, and everyone with
   write access, who can set a commit status.
 
-After each merge, the `CI` run on your default branch (it runs on a branch named `main`) audits the
-tree that landed, with that tree's own tools. It reports; it cannot undo.
+After a merge to `main`, the push run of `CI` audits the tree that landed with that tree's
+own tools. It reports the result and cannot undo the merge.
 
 #### Settings that narrow the gap
 
@@ -422,13 +423,12 @@ The check needs a public repository. It fetches the pull request's head without 
 private repository refuses, so on a private copy the check fails at that fetch and never passes.
 GitHub Free also offers rulesets only in public repositories.
 
-`tools/provenance_mode.py` decides which job runs. A repository is the upstream when its numeric ID
-is the upstream's or its name is `Jstar269/Nakagawa-Recomp`, so renaming or transferring the upstream
-cannot switch it to the fork check, and no variable, secret or pull request takes part in the
-decision. `tools/test_provenance_mode.py` holds the workflow's conditions to the same rule. A
-repository that takes over from the upstream by any other road (a fork promoted to be the main one,
-or a repository created again under another name) has another ID and name, so it is a fork until both
-constants in `tools/provenance_mode.py` are changed to its own.
+The workflow selects a job and `tools/provenance_mode.py` checks that choice. The tool uses
+upstream mode if the ID or name matches the upstream, or if the ID is missing or malformed.
+Renaming or transferring the upstream keeps its ID. `tools/test_provenance_mode.py` checks the
+workflow's conditions. A repository that takes over by another route (a fork promoted to be the main one,
+or a repository created again under another name) has another ID and name. To switch it to upstream
+mode, update both the constants and the matching conditions in `provenance-attestation.yml`.
 
 ## Where Enhanced, Ace and per-title work lives
 
@@ -459,16 +459,17 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 
 1. **Add the disc and read its checklist.** Add the `.iso` in the player, or run
    `python tools/nk_cli.py bringup <game.iso> --work-dir <private folder> --report <report.json>`.
-   The player shows a valid disc with no profile yet as **Not tested yet**, and its library card
-   reads **Untested** until its package is ready; the disc's checklist names whatever is missing
+   The disc screen shows **Not tested yet** for an untested disc. Its library card starts at
+   **Untested**. A recorded boot changes that to **Experimental** and a ready package takes
+   precedence with **Ready**. The checklist names what is missing
    ([`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md#when-something-is-not-supported-yet)).
 2. **Read the report.** The bring-up builds a package, launches it under a time limit and writes a
    public-safe report. Its `failure_class` names the stage and reason it stopped
    ([`FAILURE_CODES.md`](FAILURE_CODES.md)). When the game installs code at run time, `--capture-rounds`
    rebuilds with the captured code each round.
-3. **Read the `HLE` lines on stderr.** They appear in every run
+3. **Read the `HLE` lines on stderr** when they appear
    ([`DEBUGGING.md`](DEBUGGING.md#the-hle-lines-on-stderr)):
-   - `HLE: unimplemented nid 0x<nid> (<name>)` means the game called an import with no handler; the
+   - `HLE: unimplemented nid 0x<nid> (<name>) (thread uid 0x<uid>)` means a call had no handler. The
      next line names where to add one: the subsystem's own `src/rt/hle_<subsystem>.c`.
    - `UNSUPPORTED_IMPORT: <name> <detail>; the run stops here` is an unmodelled stop: a handler
      met a case the runtime does not model. An issue number can follow. The run exits with code 7 and the player shows an
@@ -478,7 +479,8 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 4. **Turn on tracing for the area that stops.** Set the `SR_DEBUG` bitmask
    ([`DEBUGGING.md`](DEBUGGING.md#debug-categories-sr_debug-bitmask)): `0x02` for HLE calls, `0x04`
    for scheduling, `0x08` for the GE, `0x20` for files, `0x40` for display, `0xFF` for all of them.
-   `SR_HLELOG=1` logs every syscall and `SR_NIDLOG=1` writes the call sequence to `nidseq_mine.txt`.
+   `SR_HLELOG=1` logs calls, suppressing repeats for the first 2,048 thread and NID pairs.
+   `SR_NIDLOG=1` writes the call sequence to `nidseq_mine.txt`.
    The manager's `-GuestProfile` shows where guest time goes, and `--instruction-trace` on `bringup`
    writes a guest instruction trace into the work folder. Clear a presence-based switch with
    `Remove-Item Env:NAME`, not `NAME=0`.
@@ -489,7 +491,7 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
    lists the usual fixes.
 6. **Record the result.** Update the title's row in [`COMPATIBILITY.md`](COMPATIBILITY.md), with the
    build and the evidence class, and keep the details in an issue. A title manifest for
-   `assets/titles/` is a new path: admit it in your fork as above.
+   `assets/titles/` can qualify for the [title rule](../CONTRIBUTING.md#new-forms-titles-and-ace-packages).
 
 ## Send fixes back upstream
 
@@ -498,11 +500,8 @@ public issue ([`AGENTS.md`](../AGENTS.md#5-private-and-public-boundaries)).
 2. Open the pull request against `Jstar269/Nakagawa-Recomp` from your fork, with **Allow edits by
    maintainers** on, and follow [`CONTRIBUTING.md`](../CONTRIBUTING.md): a test, the commands you ran,
    and an `Assisted-by:` line for any AI help.
-3. For each new file, say where it came from in the pull request. Your fork's admission does not carry
-   over: the upstream maintainer admits paths in the upstream's own authority, and **Trusted provenance
-   attestation** stays red until then. That is expected. Do not include your fork's
-   `assets/public_source_profile.json`, `assets/public_provenance_ledger.json` or `PUBLIC_EXPORT.json`
-   changes for new paths; for edits to existing files, `make contrib-refresh` is enough. A new test
-   that the [test-file class rule](../CONTRIBUTING.md#new-test-files) covers is the exception: run
-   `make contrib-refresh` on the branch, which adds it to those files, and the attestation passes
-   with no admission.
+3. For each new file, say where it came from. Your fork's admission does not carry over.
+   On the upstream branch, run `make contrib-refresh` for existing files and for additions the
+   [class rules](#become-your-forks-provenance-authority) cover. Leave your fork's controls out.
+   Other new paths need the upstream maintainer's admission. **Trusted provenance attestation**
+   stays red until then.

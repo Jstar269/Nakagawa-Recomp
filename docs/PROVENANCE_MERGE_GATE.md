@@ -19,10 +19,10 @@ agreed to.
 
 | Existing control | What it proves | Why it is not merge-path authority |
 | --- | --- | --- |
-| `provenance_ledger.py --check` | the checked-in ledger is structurally valid: coverage, resolution, claims (hashes too, on a ledger still in the older hashed form) | it says so itself — without the detailed ledger it "cannot authenticate attestation claims" |
+| `provenance_ledger.py --check` | entries have distinct paths, resolved classes and evidence, with the required hash fields for a hashed ledger | it checks structure alone and says so itself: without the detailed ledger it "cannot authenticate attestation claims". The publication audit checks coverage and the verifier checks authority |
 | `publish_audit.py --provenance-self-consistency` | the candidate agrees with the candidate | explicitly non-attesting; a developer tripwire |
-| `publish_audit.py --provenance-ledger <trusted>` | the candidate byte-matches a release-controlled snapshot | that snapshot only exists for a tree the release process already blessed, so it cannot run on an arbitrary pull request |
-| `provenance_ledger.py refresh-reviewed` (#138) | a maintainer can refresh hashes using only external trusted inputs | it is a *generator* run by a maintainer, not a check on the merge path |
+| `publish_audit.py --provenance-ledger <trusted>` | the ledger matches a trusted hashed snapshot or its claims form, and the content hashes match | the release process supplies the snapshot, for a tree it already blessed, so this cannot judge an arbitrary pull request |
+| `provenance_ledger.py refresh-reviewed` (#138) | a maintainer can regenerate controls for a candidate using external authority | it is a generator run by a maintainer, not a check on the merge path |
 
 Every one of those either consumes candidate-controlled bytes as its anchor, or
 cannot run on an ordinary pull request at all. The merge path therefore
@@ -42,41 +42,41 @@ it agree with every other artifact.
 | T4 | Relabel an implementation path as `reviewed_configuration` / `reviewed_documentation` / `synthetic_fixture` so no record is needed | `CLAIM_UNBACKED` — the deterministic class must actually fit the path |
 | T5 | Upgrade an existing path from `upstream_derived` to `project_authored_attested` | `CLAIM_UNBACKED` — the claim changed, so it must match authority |
 | T6 | Commit a forged `docs/provenance/IMPLEMENTATION_PROVENANCE.json` into the candidate tree | the verifier reads authority from outside the repository and refuses a trusted input inside it |
-| T7 | Replace the in-tree verifier with a rubber stamp | the verifier that runs comes from the trusted base ref, never from the candidate |
+| T7 | Replace the in-tree verifier with a rubber stamp | the hosted job runs the default branch's verifier |
 | T8 | Neuter the gate's workflow, or delete it | `TRUSTED_WORKFLOW_WEAKENED` |
 | T9 | Declare a second job under the required check's context name so a green candidate-controlled result answers for the gate | `CI_CONTEXT_COLLISION` — the context string is reserved |
 | T10 | Change file content without updating the ledger hash | the committed ledger carries claims only (#1673), so there is no hash to forget: the gate regenerates every hash from the candidate's blobs and requires the committed claims to equal that generation's claims form byte for byte (`LEGACY_CONTROL_MISMATCH`); a ledger still in the hashed schema-1 form gets `CONTENT_MISMATCH` |
 | T11 | Publish a file with no ledger entry, or keep an entry for a deleted file | `LEDGER_COVERAGE` |
-| T12 | Remove an exclusion from the publication policy | `POLICY_SUBSTITUTION` unless an external policy-delta authority (V3, or V1/V2 with its blessed policy) authorizes that precise `exclude_removed` entry; scope may otherwise tighten, never loosen |
+| T12 | Remove an exclusion from the publication policy | `POLICY_SUBSTITUTION` unless an external policy-delta authority (V4, V3, or V1/V2 with its blessed policy) authorizes that precise `exclude_removed` entry; scope may otherwise tighten, never loosen |
 | T13 | Edit the ledger without regenerating the export | `EXPORT_FIELD_MISMATCH` |
 | T14 | Replay a green result from an earlier head | the verdict is bound to the candidate commit and tree, and the run fails closed if the fetched head is not the head the event named |
 | T15 | Merge on a stale base | the `main-minimal` ruleset's `strict_required_status_checks_policy` is `true` (live value read from the ruleset, 2026-10-10), so GitHub requires the head to be up to date at merge time, and the head that then merges is attested against the default branch's tip (see Merge-tree identity). This is enforced by live ruleset configuration, not by code in this repository, so re-read the ruleset before relying on it. The hosted pull-request attestation judges a head against its merge base with the default branch, so a head that is only behind gets a verdict for its own change; the verifier still refuses `MERGE_BASE_STALE` for any caller that names a base the head is behind |
 | T16 | Add a symlink whose "content" is a path string | `TREE_INVALID` — provenance is only defined over regular file content |
-| T17 | Replace an existing file's implementation bytes, update the public hash coherently, and inherit the claim already recorded for that path | `CONTENT_UNATTESTED` — grandfathering requires the bytes to be frozen too |
+| T17 | Replace an unbacked file's implementation bytes, and inherit the claim already recorded for that path | `CONTENT_UNATTESTED` — grandfathering requires the bytes to be frozen too |
 | T18 | Rename or copy an attested file so the new path inherits the old path's record | `TRUSTED_RECORD_UNRESOLVED` + `CLAIM_UNBACKED` — records name paths, and a new path is new |
 | T19 | Open a pull request whose **base** is an attacker-controlled branch, so the "trusted" checkout is the attacker's tree and the job runs their verifier with the authority token | the workflow checks out `github.event.repository.default_branch`, never `base.ref`, and declines to run on any other base |
-| T20 | Put shell metacharacters or newlines in a path, branch name, PR title or body to break out of the trusted job's scripts | no PR title/body/branch name is referenced at all; the two event values used are validated as numeric / 40-hex and passed through `env:`, never interpolated into a script body |
+| T20 | Put shell metacharacters or newlines in a path, branch name, PR title or body to break out of the trusted job's scripts | no PR title/body/branch name is referenced at all; the pull request number and head SHA go through `env:` and are validated before use |
 | T21 | Add `.gitattributes` filters, submodules or gitlinks so a checkout executes something | the candidate is never checked out; `git cat-file` returns raw object bytes, non-blob entries are refused, and the fetch is `--no-recurse-submodules` |
 | T22 | Commit enough content to exhaust the runner | `TREE_TOO_LARGE` — explicit path-count and byte ceilings |
 | T23 | Ship a candidate action definition under `.github/actions/` for the trusted job to run | the trusted workflow references only SHA-pinned `actions/*`; nothing resolves from the candidate tree |
-| T24 | Replace every byte of an **authority-backed** file, keeping its record and classification, and update the public hash/export coherently | allowed by the normal path-authorized policy; automated content binding, export recomputation, CI, and ordinary security gates still apply |
-| T25 | Write an "approved" digest into the candidate's own public ledger evidence | a claims ledger that carries any digest is refused as half-converted (`LEDGER_SCHEMA`); in a hashed ledger, `CONTENT_MISMATCH` if it does not match the Git object; a candidate digest is never authority, and no `reviewed_blobs` field is consulted in normal mode |
+| T24 | Replace the bytes of an **authority-backed** file while keeping its record and classification | ordinary edits are allowed under path authority, subject to content checks, export recomputation, CI, ordinary security gates and the import rules below (T50b) |
+| T25 | Write an "approved" digest into the candidate's own public ledger evidence | `LEDGER_SCHEMA` for a digest in a claims ledger, `CONTENT_MISMATCH` for a wrong content hash in a hashed ledger. A candidate digest is never authority: only external authority can approve bytes |
 | T26 | Add a new implementation path without an exact trusted record | `TRUSTED_PATH_MISSING` / `CLAIM_UNBACKED` — the one-time path decision remains external |
 | T27 | Use a wildcard record to authorize a new implementation path | `CLAIM_UNBACKED` — wildcard records remain inert for classification |
-| T27b | Supply malformed or ambiguous legacy `reviewed_blobs` metadata | ignored by normal mode; `--require-reviewed-blobs` remains available when strict legacy validation is deliberately requested |
+| T27b | Supply malformed or ambiguous legacy `reviewed_blobs` metadata | checked when a landed import needs approval (T50b); `--require-reviewed-blobs` remains available when strict legacy validation is deliberately requested |
 | T28 | Claim a different classification from the trusted path authority | `CLAIM_UNBACKED` or `CLASSIFICATION_DOWNGRADE` |
 | T29 | Have the gate judge a mutable branch name so two resolutions name different trees | `MUTABLE_REVISION_REFUSED` — CI passes exact 40-hex SHAs: the head the run was started for, and as the base its merge base with the default branch, which is on the default branch by construction |
-| T30 | Swap the authority between "what revision is main" and "read main" | the workflow resolves the authority commit once and reads the ledger **at that SHA**; the revision and the ledger's own SHA-256 are both reported |
+| T30 | Swap the authority between "what revision is main" and "read main" | the workflow resolves the authority commit once and reads the ledger **at that SHA**; the public report names the revision and the JSON verdict also records the ledger digest |
 | T31 | Change an implementation file, drop it from `include_paths`, delete its ledger entry and regenerate the export, so the gate stops seeing the path | `TRUSTED_SCOPE_VIOLATION` — scope is anchored to the trusted base policy over the trusted base tree and may only widen |
 | T32 | Add an exclusion covering a changed implementation path | `TRUSTED_SCOPE_VIOLATION` — the same rule; removing a path from coverage is removing a path from coverage |
-| T33 | Add a new implementation file and leave it out of the policy | `TRUSTED_SCOPE_VIOLATION` — a new implementation path must enter the universe unless the **trusted** policy excludes it |
+| T33 | Add a new implementation file and leave it out of the policy | `TRUSTED_SCOPE_VIOLATION` — a new implementation path must enter the universe unless both the trusted and candidate policies exclude it |
 | T34 | Relabel an implementation path as documentation, configuration or a fixture to escape content gating | `CLASSIFICATION_DOWNGRADE` — measured against trusted derivation, so correcting a genuine over-claim is still allowed |
 | T35 | Forge `policy_sha256`, `included_content_sha256`, counts or exclusion lists while keeping `provenance_ledger_sha256` correct, or commit a control generated against a different policy | `EXPORT_FIELD_MISMATCH` — the whole export is recomputed from the candidate's own policy and compared field by field; an omitted tree-derived field (including `policy_sha256`) is recomputed, a declared one must match |
 | T36 | Repeat a JSON object key so the verifier and a downstream reader disagree about which value wins | the strict parser refuses any duplicate key in the ledger, policy, export or authority before semantics run |
 | T37 | Spell a path in NFD, or with a backslash, control character or dot component, so two Git paths collapse to one identity | `TREE_INVALID` — paths must be canonical NFC POSIX relative, and ambiguity is refused rather than normalized |
 | T38 | Probe which private record ids exist by watching whether the gate says "absent" or "does not cover" | one `TRUSTED_RECORD_UNRESOLVED` code with one wording, and the claimed id is not echoed |
 | T39 | Exhaust the runner with a huge tree, a huge blob or huge path text | `TREE_TOO_LARGE` — ceilings are enforced as the bytes stream in, not after buffering |
-| T40 | Merge a pull request whose head is behind base so conflict-resolution bytes appear after verification | a head that is behind the default branch cannot merge under the ruleset's strict policy (T15); bringing it up to date makes a new head, attested with the default branch's tip as its base, and that head tree is the merge result for all three allowed methods. The verifier refuses `MERGE_BASE_STALE` whenever the base it is given is not an ancestor of the head |
+| T40 | Merge a pull request whose head is behind base so conflict-resolution bytes appear after verification | a head that is behind the default branch cannot merge under the ruleset's strict policy (T15); bringing it up to date makes a new head, attested with the default branch's tip as its base, and that head tree is the merge result on `main`. The verifier refuses `MERGE_BASE_STALE` whenever the base it is given is not an ancestor of the head |
 | T41 | Stop tracking a file the profile still publishes, so it leaves the ledger (tracked files intersect `include_paths`) and the inherited universe (candidate tree) at once, with no finding | `INCLUDED_PATH_UNTRACKED` — a declared path must resolve to a tracked file, or be removed from the profile in the same change; a declaration the trusted base already could not resolve is reported, not blamed on the change |
 | T42 | Edit a newly admitted byte-identical import after its admission, keeping the approved profile change | `POLICY_DELTA_ADDED_BYTES_MISMATCH` — a V4 delta binds a byte-bound path to the SHA-256 its admission approved, as a V3 delta binds every added path (#1673); new admissions write no V1/V2 record, which binds no claim or bytes, and a legacy one that adds a path is refused (`POLICY_DELTA_LEGACY_ADDS_PATHS`), so a missed lookup has nothing to fall back to. An edit to a claim-bound path is allowed while its claim holds, like an edit to a landed authority-backed file (T24) |
 | T43 | Reuse an approved V3 or V4 delta on a base where its change no longer holds: the added path is already published or present, a removed or excluded path moved, a rule's earlier value changed | `POLICY_DELTA_PATH_EXISTS`, `POLICY_DELTA_BASE_MISMATCH`, `POLICY_DELTA_RULE_VALUE_MISMATCH` — the verifier derives the document from this base and candidate and requires the approved bytes to equal it |
@@ -95,15 +95,14 @@ it agree with every other artifact.
 
 ## Trust boundary
 
-**Trusted.** The verifier `tools/provenance_attest_verify.py`, the workflow
-`.github/workflows/provenance-attestation.yml`, the publication policy, and the
-previous public ledger — all taken from the base branch, not the pull request.
-The detailed implementation ledger, fetched at run time from the private
-authority repository into `$RUNNER_TEMP`, outside the workspace. When a
-candidate changes the publication policy, the workflow also fetches an
-independently blessed copy of the candidate policy and an exact policy-delta
-authority from that repository; both are keyed by the candidate policy's
-SHA-256 and are checked again by the verifier.
+**Trusted.** The hosted job takes `tools/provenance_attest_verify.py` and
+`.github/workflows/provenance-attestation.yml` from the default branch. It uses
+the merge base's policy and generates the baseline from the private authority's
+detailed ledger, fetched into `$RUNNER_TEMP` outside the workspace. The base
+ledger identifies tests admitted by rule. For profile changes beyond the
+[class rules](PUBLICATION_READINESS.md#the-test-file-class-rule), the job looks
+up a V4 delta for the whole change or the remainder, then V3. Only legacy
+V1/V2 records also need a blessed copy of the candidate policy.
 
 **Untrusted.** Every blob in the candidate tree, without exception: its source,
 its policy, its ledger, its export, its workflows, and its own copy of the
@@ -136,18 +135,17 @@ The boundary is enforced structurally, not by convention:
 unapproved `POLICY_SUBSTITUTION`, `EXPORT_FIELD_MISMATCH`, `MERGE_BASE_STALE`,
 `TRUSTED_WORKFLOW_WEAKENED`, `CI_CONTEXT_COLLISION`.
 
-An externally blessed candidate policy may remove only the exact path-list
-entries named by its separately bound `policy-delta-authority` document. Those
-authorized removals are not grandfathering: the authority binds both policy
-digests and the complete semantic delta, and the resulting protected universe
-still receives the normal ledger, export, and content checks.
+The trusted rules can cover removal of a test admitted by rule. Other
+removals need a policy delta. V3 and V4 bind the change itself. V1 and V2
+also bind both policy digests and cannot admit new paths. The protected
+universe still receives the normal ledger, export and content checks.
 
 **Tier B — the grandfathering predicate.** The trusted authority derives
 exactly one claim for a path. A candidate claim that disagrees with it survives
 **only while both halves of the inherited state are frozen**:
 
 > A path's attestation claim may deviate from trusted authority **only if** the
-> claim is byte-for-byte what the trusted **base ledger** recorded **and** the
+> class and record ID match the trusted **baseline** **and** the
 > file's content is byte-for-byte what the trusted **base tree** recorded.
 > Break either half and the claim must match what authority derives, exactly.
 
@@ -161,40 +159,32 @@ classification and record id untouched, and inherit an attestation that was
 never made about those bytes. Content identity is part of the tuple, not a
 side note.
 
-An implementation path whose claim **agrees** with authority may change freely
-under the normal policy. Records deliberately carry paths, not a revision
-history of digests. The candidate must still update the public hash/export and
-must pass the trusted scope, policy, export, CI, dependency, and security
-checks. A path that is in grandfathered debt remains frozen until its claim is
-corrected or an exact trusted record is added.
+For an ordinary edit whose claim agrees with authority, CI regenerates
+the hashes from the candidate blobs. No committed hash changes. A path in
+grandfathered debt stays frozen until its claim is corrected or an exact
+trusted record is added.
 
-A record-less executable or security-sensitive path may retain its inherited
-deterministic classification only while its claim and bytes stay frozen to the
-trusted base; a name such as `tools/test_*` never authorizes changed or new
-executable bytes. Every added or changed path under `src/` or `tools/`, with a
-`.c`, `.h`, `.cpp`, `.hpp`, `.cc`, `.cxx`, `.py`, `.ps1`, `.sh`, `.ts`, `.tsx`,
-`.mjs`, `.mts`, `.js`, or `.css` suffix, under `.github/workflows/`,
-`.github/actions/`, or `.pre-commit/`, or named `Makefile`, `CMakeLists.txt`,
-`meson.build`, `.pre-commit-config.yaml`, `.pre-commit-config.yml`, or using a
-`.cmd`, `.bat`, `.cmake`, or `.mk` suffix requires an exact trusted path record
-before refresh or attestation. Pure documentation, configuration, public factual
-metadata, and non-executable fixture data keep deterministic path-based
-handling.
+Added or changed executable and security-sensitive paths need an exact
+trusted record. The [classifier](../tools/provenance_ledger.py)
+(`_admission_requires_implementation`) includes everything under `src/` and
+`tools/`, source files anywhere, assembly, shaders, build and installer scripts,
+CI workflows and actions, and hooks. The [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule)
+can cover a Python test without a record. The verifier checks it at every
+head. Other record-less executable paths can retain an inherited deterministic
+claim only while both the claim and bytes stay frozen.
 
 ### Optional strict legacy mode
 
-The former `reviewed_blobs` array is retained as optional, private audit
-history. Normal merge/readiness verification does not require or consult those
-entries, so a routine edit does not wait for a second human approval after the
-path authority already exists. A higher-assurance caller may pass
+Normal verification reads `reviewed_blobs` when a change to a landed
+[byte-identical import](PUBLICATION_READINESS.md#byte-identical-manifest-rows)
+needs approval. Ordinary edits need no second approval. A caller may pass
 `--require-reviewed-blobs` to `tools/provenance_attest_verify.py`; that opt-in
 restores exact path/digest/classification validation and the legacy
 `BLOB_*` findings for the run. The default workflow does not pass that flag.
 
-The one-time admission command still binds a genuinely new path to an exact
-candidate SHA-256 in an external admission-authority document. That is the
-initial content decision; duplicating it in `reviewed_blobs` would add a second
-manual record without changing the path decision.
+An admission records the reviewed SHA-256. The
+[V4 delta](PUBLICATION_READINESS.md#v4-policy-deltas) binds the path to
+its origin claim and, for a byte-bound path, its exact bytes.
 
 ### The trusted protected universe
 
@@ -213,9 +203,9 @@ Scope is now anchored outside the candidate:
   one rule covers `include_paths` removal, exclusion addition, wildcard
   narrowing and parent-directory games alike, because all of them end in the
   same place: the path left coverage;
-* a **new** implementation-bearing path must enter the universe unless the
-  **trusted** policy's own exclusions cover it. The candidate cannot except
-  itself;
+* a **new** implementation-bearing path must enter the universe unless
+  **both** the trusted and candidate policies exclude it. The candidate cannot
+  except itself;
 * **deletion is allowed** — a path genuinely removed from the tree leaves the
   universe honestly. What it may not do is make changed bytes disappear;
 * a path declared in `include_paths` must still resolve to a file in the candidate
@@ -301,10 +291,10 @@ and checks each `cat-file` blob size from the header before reading the blob.
 
 ### Merge-tree identity
 
-The repository allows **merge, squash and rebase**. All three produce a final
-tree equal to the pull request head tree — but only when the base is already an
-ancestor of the head, because then there is nothing to reconcile and no
-conflict-resolution bytes can appear after verification. The verifier therefore
+The repository enables merge, squash and rebase, but `main-minimal`
+requires linear history on `main`, ruling out merge commits. For the
+head tree to describe the landing, the base must already be an
+ancestor of the head so there is nothing to reconcile. The verifier therefore
 refuses `MERGE_BASE_STALE` when the base it is given is not an ancestor of the head.
 
 The hosted pull-request attestation gives it the merge base of the head with the
@@ -332,7 +322,7 @@ what authority actually says about the path, because that decides the remedy:
 | `backing` | meaning | remedy |
 | --- | --- | --- |
 | `exact` | a trusted record names the path verbatim | correct the public entry to what authority derives |
-| `deterministic` | no record for unchanged pure documentation/configuration/non-executable fixture/metadata; changed executable paths require an exact record | correct the public entry or obtain exact authority |
+| `deterministic` | a class derived without a record, including tests admitted by rule | correct the public entry or obtain exact authority |
 | `blanket` | only a wildcard record covers it, and wildcards are inert | a trusted record must exist first |
 | `none` | authority says nothing about the path | a trusted record must exist first |
 
@@ -369,7 +359,7 @@ without a large metadata diff on top of it. It remains useful hygiene: these
 entries otherwise carry claims that disagree with the generator's own class
 derivation and can become frozen debt when edited. The normal path-authorized
 policy does not demand a separate blob approval for an exactly recorded test
-edit; a record-less executable test now needs exact path authority first.
+edit. A test without a record must satisfy the test-file rule to change.
 
 Each is rewritten to exactly the classification and evidence
 `provenance_ledger.py` derives for it — 101 test files to `synthetic_fixture`,
@@ -396,8 +386,8 @@ external authority — the verifier reports:
 No public path was frozen in that run. The per-area table below is the
 older measurement against the prior snapshot. Under the Tier B
 predicate a pull request that modified a path still in debt would have failed
-with `CONTENT_UNATTESTED`. Whatever the debt count is, executable paths still
-require exact authority under the changed-path rule above:
+with `CONTENT_UNATTESTED`. The current changed-path rule above includes
+the test-file exception.
 
 | area | frozen | of total |
 | --- | --- | --- |
@@ -429,9 +419,9 @@ paths, classification names, finding codes, and record ids **that the public
 ledger already names**. A trusted record id the public ledger does not carry is
 reported as `<withheld: private record id>`; redaction is display-only and can
 never change a verdict. The machine-readable verdict retains the trusted-ledger
-digest for local binding, but the human/public report emits only public tree
-identity and the authority repository's commit SHA; trusted record and approval
-counts are withheld.
+digest for local binding. The public report identifies the trees and
+authority revision. In ephemeral mode it also prints the baseline and
+generated control digests. Trusted record and approval counts are withheld.
 `--show-debt` keeps the path/backing summary and withholds detailed record
 fields. Nothing else about the private ledger crosses the public-log boundary.
 
@@ -448,8 +438,8 @@ python tools/provenance_attest_verify.py --repo . --candidate HEAD --base origin
 
 The ephemeral route, which the hosted workflow uses, takes a public baseline
 for the exact base. Generate it from the trusted authority. The base branch's
-committed ledger is not an input, so a stale or edited copy on `main` cannot
-become the baseline:
+committed claims do not supply the baseline. The verifier uses the base
+ledger separately to identify tests to check again.
 
 ```bash
 python tools/provenance_attest_verify.py --repo . --base <exact BASE sha> \
@@ -458,54 +448,46 @@ python tools/provenance_attest_verify.py --repo . --base <exact BASE sha> \
 ```
 
 The envelope binds the base commit, tree and publication policy. Every published
-path gets the same safe public claim a newly admitted path receives, so a path
-without a qualifying trusted record makes the baseline invalid
-(`TRUSTED_BASELINE_INVALID`) rather than grandfathering it.
+path gets a claim from the trusted records or the deterministic classifier.
+An unresolved claim makes the baseline invalid (`TRUSTED_BASELINE_INVALID`).
 `tools/provenance_refresh.py` uses the same baseline.
 
-For a candidate whose policy bytes differ from the exact trusted base, the
-maintainer must additionally supply both external policy files:
+For a profile change outside the class rules, pass the approved delta.
+For V4, use the file named by the [selector](PUBLICATION_READINESS.md#v4-policy-deltas).
 
 ```bash
 python tools/provenance_attest_verify.py --repo . --candidate <exact HEAD sha> --base <exact BASE sha> \
   --trusted-ledger "$TRUSTED_DIR/ledger.json" --ephemeral \
   --trusted-baseline "$TRUSTED_DIR/public-provenance-baseline.json" \
-  --trusted-candidate-policy "$TRUSTED_DIR/candidate-policy.json" \
   --policy-delta-authority "$TRUSTED_DIR/policy-delta-authority.json"
 ```
 
-The blessed policy must byte-match the candidate. The authority binds both
-policy digests and the complete semantic delta; version 1 permits only exact
-include/exclude path-list changes and refuses rule changes, and version 2 also
-permits rule changes, each bound to the digests of its field's exact baseline
-and candidate values ([format](PUBLICATION_READINESS.md)). Unpaired inputs,
-candidate-controlled inputs, empty deltas, digest mismatches, and any computed
-delta other than the approved one fail closed. The workflow supplies these
-files only when the candidate policy digest differs from the base digest, so
-ordinary policy-stable pull requests use the original two-input route.
+V3 also takes just the delta. For legacy V1/V2 records, add
+`--trusted-candidate-policy "$TRUSTED_DIR/candidate-policy.json"`.
+The policy must byte-match the candidate. V1 permits path-list changes
+and V2 also permits rule changes. Neither may add a public path. For an
+unchanged profile or a change covered entirely by class rules, omit the
+delta and the blessed policy.
 
 Exit status: `0` pass, `1` fatal findings, `2` the verifier's own inputs are
-unusable. All three are fail-closed.
+unusable or verification raises a `VerifyError`.
 
-CI additionally passes `--require-immutable-revisions` with the event's exact
-head and base SHAs, and `--authority-revision <sha>` recording the commit the
+CI additionally passes `--require-immutable-revisions` with the exact
+head and merge-base SHAs, and `--authority-revision <sha>` recording the commit the
 authority was read at. A branch name is a moving target; resolving one twice
 can name two different trees, so strict mode refuses anything but a 40-hex
 commit SHA.
 
 For a deliberately higher-assurance run, pass `--require-reviewed-blobs` and
 add an entry to `reviewed_blobs` in the private authority. The digest is the
-plain SHA-256 of the file's bytes — the same value the public ledger already
-carries for that path, and the same one the gate computes from the Git object:
+plain SHA-256 of the candidate Git blob. For a committed file, run
 
 ```bash
-sha256sum src/rt/example.c
+git show HEAD:src/rt/hle.c | sha256sum
 ```
 
-`tools/test_provenance_attest_verify.py` needs no private input. Every case
-builds a real Git repository and commits a *self-consistent* attack — well
-formed entry, correct hash, policy updated — and asserts the finding code that
-stops it.
+[The verifier tests](../tools/test_provenance_attest_verify.py) use synthetic
+inputs and need no private authority.
 
 ## Maintainer configuration
 
@@ -528,7 +510,7 @@ that does not execute a single byte of candidate code.
 **3. Required status check — do not add it.**
 
 The gate's context is deliberately **not** a required status check. It runs on
-every pull request, fails closed, and publishes its findings. A failed
+pull requests into the default branch, fails closed, and publishes its findings. A failed
 attestation still blocks the merge: the ruleset requires the Trusted CI verdict,
 which passes only when this job succeeded at the exact head (below). Against an
 author who attacks the check itself that is not yet tamper-proof
@@ -561,7 +543,7 @@ chosen for #364. It does not make this context required. It requires a
 `provenance-attestation.yml` that used a trusted definition: a `pull_request_target` run at
 the exact head, or a `workflow_run` or dispatched run of the default branch's current copy
 of the workflow whose run name carries the head
-([the attestation's two routes](CI.md#trusted-ci-verdict)). It refuses the context at the
+([attestation routes](CI.md#trusted-ci-verdict)). It refuses the context at the
 head from any other workflow, event or app (`FOREIGN_PRODUCER`). Since 2026-10-29 the
 ruleset requires `Trusted CI verdict` and `CodeQL` only.
 
@@ -648,7 +630,8 @@ their producer, not their name:
 
 * a candidate job named like an intended context is refused unless it belongs to a run
   of the intended workflow path and event at the exact head (`FOREIGN_PRODUCER`), and any
-  workflow or CI tool change needs a maintainer label bound to that head;
+  change to a protected file needs both the approval label and a matching
+  [approval record](CI.md#trusted-ci-verdict);
 * a candidate job named `Trusted CI verdict` is a check run, not a status. GitHub requires
   both when a check run and a status share a required name, so it cannot replace the
   verdict, and the verifier also fails on it (`CI_CONTEXT_COLLISION`). The live canary in
@@ -664,7 +647,7 @@ for `Trusted CI verdict`, would close that too.
 | | Status |
 | --- | --- |
 | The verifier, its tests, the trusted workflow, this documentation | complete and safe to merge; they add a real control and remove none |
-| The gate as a **signal** — it runs on every pull request, fails closed, and puts findings in the PR | complete once the secret exists |
+| The gate as a **signal** — it runs on pull requests into the upstream default branch, fails closed, and puts findings in the PR | complete once the secret exists |
 | The gate as **tamper-proof merge enforcement** against a hostile author who can add workflow files | **NOT complete.** Requires the `workflows` rule or the GitHub App above |
 | The gate as an input to `Trusted CI verdict` | built (#373); enforcing since the ruleset requires `Trusted CI verdict` (2026-10-29). Against fork authors that is enforcement; against same-repository writers it still needs the App |
 
@@ -679,11 +662,10 @@ claim is backed by `private/main`; it does not and cannot verify that the path
 record is *true*. That remains a human attestation. The default policy
 intentionally treats that path decision as sufficient for future revisions.
 
-**Exact-digest review is optional.** A `reviewed_blobs` entry can still record
-that a maintainer inspected one digest, and `--require-reviewed-blobs` can
-enforce those entries for a deliberately high-assurance run. It is not a
-normal merge prerequisite, so ordinary edits do not accumulate a second manual
-approval queue.
+**Routine edits need no digest review.** A caller can require exact approvals
+with `--require-reviewed-blobs`. Repinning a landed byte-identical import
+or moving its row to LOCAL DELTA needs exact approval even in normal mode
+(T50b).
 
 **Automated checks are not legal or hardware clearance.** Path-authorized
 content still passes the public ledger/export, policy/scope, CI, dependency,
