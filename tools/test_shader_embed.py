@@ -137,6 +137,21 @@ class ShaderEmbedTests(unittest.TestCase):
                 shader_embed.format_embedding(bytes.fromhex("03022307")),
             )
 
+    def test_regenerate_names_the_compiler_the_same_on_every_system(self) -> None:
+        names = set()
+        for glslc in ("glslc", "/opt/sdk/bin/glslc", "glslc.exe", "C:/VulkanSDK/Bin/glslc.EXE"):
+            with self.subTest(glslc=glslc), tempfile.TemporaryDirectory(prefix="nakagawa-regenerate-") as temp:
+                gpu = Path(temp)
+                for _, source, _embedded in shader_embed.SHADERS:
+                    (gpu / source).parent.mkdir(parents=True, exist_ok=True)
+                    (gpu / source).write_text("// project-authored synthetic source\n", encoding="utf-8")
+                with mock.patch.object(shader_embed, "glslc_version", return_value="shaderc test"), \
+                        mock.patch.object(shader_embed, "compile_shader", return_value=bytes.fromhex("03022307")):
+                    shader_embed.regenerate(gpu, gpu / "shader_manifest.json", glslc)
+                manifest = json.loads((gpu / "shader_manifest.json").read_text(encoding="utf-8"))
+                names.add(manifest["compiler"]["name"])
+        self.assertEqual(names, {"glslc"})
+
     def test_gl_source_leaves_no_vulkan_declaration(self) -> None:
         """Outside the interlock variant's blocks, nothing GLSL 3.30 and ES 3.00 lack remains."""
         for stage in shader_embed.GL_REWRITES:

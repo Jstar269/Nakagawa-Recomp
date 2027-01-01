@@ -219,7 +219,7 @@ def regenerate(
     manifest = {
         "schema_version": 1,
         "compiler": {
-            "name": Path(glslc).name,
+            "name": "glslc",
             "version": compiler_version,
             "target_environment": TARGET_ENV,
             "options": [f"--target-env={TARGET_ENV}"],
