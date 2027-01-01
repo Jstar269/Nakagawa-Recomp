@@ -7167,6 +7167,7 @@ class RuntimeModuleTranslation:
     # Non-empty: the check covers these (start, end) link ranges, in order, instead of
     # leading bytes; a fixed-address ELF overlay, whose check is its translated words.
     overlay_check_spans: tuple = ()
+    is_capture: bool = False
     # A fixed-address ELF overlay: the addresses its code materializes with no evidence that
     # they are code, left outside the spans (analyze._seed_materialized_code).
     code_candidates: tuple = ()
@@ -7590,6 +7591,7 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
                                       entry_hints=image.calls, options=options)
     if isinstance(module, int):
         return module
+    module.is_capture = True
     identity = [tuple(span) for span in module.overlay_check_spans]
     kept = [(fn, text) for fn, text in zip(module.functions, module.texts, strict=True)
             if in_ranges(fn[0], identity)]
@@ -8213,7 +8215,8 @@ def runtime_module_descriptor_lines(module):
         f"    {funcs}, {len(module.functions)}u, {spans}, {len(module.spans)}u,",
         f"    0x{module.overlay_check_len:08x}u, 0x{module.overlay_check_fnv1a64:016x}ull,",
         f"    {var_imports}, {len(module.var_imports)}u, "
-        f"{check_spans}, {len(module.overlay_check_spans)}u",
+        f"{check_spans}, {len(module.overlay_check_spans)}u"
+        + (", .is_capture = 1u" if module.is_capture else ""),
         "};",
         "",
     ] + records

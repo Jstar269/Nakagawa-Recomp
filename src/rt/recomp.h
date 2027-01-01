@@ -1864,6 +1864,7 @@ typedef struct SrModuleCode {
      * and only that, identifies it (tools/codegen.py translate_runtime_module). */
     const SrModuleSpan *overlay_check_spans;
     uint32_t noverlay_check_spans;
+    uint32_t is_capture;              /* A recording owns only its translated spans. */
 } SrModuleCode;
 
 typedef enum SrModuleBindResult {

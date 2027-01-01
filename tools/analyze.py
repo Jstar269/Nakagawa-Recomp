@@ -3061,7 +3061,9 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, trans
     if translates is None:
         from codegen import capture_instruction as translates
 
-    def valid_words(addr, profile):
+    def valid_words(addr, profile, body_words=None):
+        if profile.unknown_sp or (profile.frame is not None and profile.frame % 8):
+            return False
         # A save in the straight-line prologue precedes every path out of it.
         # A conditional save or an ambiguous stack depth proves nothing.
         saved = {}
@@ -3070,24 +3072,64 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, trans
             word = word_at(pc)
             if word is None or _cfg_control_transfer(word):
                 break
-            if word >> 16 == 0xAFBF and profile.depth_at(pc) == profile.frame:
-                saved.setdefault(word & 0xFFFF, pc)
+            if word >> 16 == 0xAFBF:
+                offset = word & 0xFFFF
+                if (profile.frame is None or profile.depth_at(pc) != profile.frame
+                        or offset % 4 or offset + 4 > profile.frame):
+                    return False
+                saved.setdefault(offset, pc)
             pc += 4
 
-        def valid(pc, branch=None):
+        def valid(pc, live, branch=None):
             word = word_at(pc)
             if word is None or not translates(pc, word, branch):
                 return False
+            depth = profile.depth_at(pc if branch is None else branch)
             if word >> 16 == 0x8FBF:
-                offset = word & 0xFFFF
-                depth = profile.depth_at(pc if branch is None else branch)
-                return (depth == profile.frame and depth is not None and offset % 4 == 0
-                        and offset + 4 <= depth and saved.get(offset, pc) < pc)
+                return depth == profile.frame and (word & 0xFFFF) in live
             writes = _gpr_writes(word)
-            return writes is None or writes == "unknown" or 31 not in writes
+            if writes == "unknown" or (writes is not None and 31 in writes):
+                return False
+            for offset in live.copy():
+                if entry_frame_balance.store_overlaps_slot(word, depth, offset - profile.frame):
+                    live.remove(offset)
+            if saved.get(word & 0xFFFF) == pc:
+                live.add(word & 0xFFFF)
+            return True
 
-        return all(valid(pc) and (not _cfg_control_transfer(word_at(pc)) or valid(pc + 4, pc))
-                   for pc in profile.depths)
+        # A reload needs the save on every path, including back edges and delay slots.
+        incoming: dict[int, set[int]] = {}
+        work: list[tuple[int, set[int]]] = [(addr, set())]
+        while work:
+            pc, live = work.pop()
+            if pc not in profile.depths:
+                # An extra body must include every successor, even at the capture edge.
+                if body_words is not None:
+                    return False
+                continue
+            if pc in incoming:
+                live = live & incoming[pc]
+                if live == incoming[pc]:
+                    continue
+            incoming[pc] = live.copy()
+            if not valid(pc, live):
+                return False
+            word = word_at(pc)
+            if _cfg_control_transfer(word):
+                if body_words is not None:
+                    body_words.add(pc + 4)
+                fallthrough = live.copy() if entry_frame_balance.branch_likely(word) else live
+                if not valid(pc + 4, live, pc):
+                    return False
+                target = jump_target(pc, word) if word >> 26 == 2 else branch_target(pc, word)
+                if target is not None:
+                    work.append((target, live.copy()))
+                if _is_hard_terminator(word):
+                    continue
+                live = fallthrough
+                pc += 4
+            work.append((pc + 4, live))
+        return len(incoming) == len(profile.depths)
 
     def body(addr):
         if addr in d.functions or addr & 3 or _in_traced_delay_slot(d, addr):
@@ -3102,26 +3144,9 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, trans
         if word_at(addr) is None or not entry_frame_balance.frame_size(d.elf, addr):
             return None
         profile = entry_frame_balance.profile_entry(d.elf, addr, d.ranges)
-        if not profile.balanced or profile.tail_deltas or not valid_words(addr, profile):
-            return None
-        # The frame walk can end a path at the edge of the capture. Require
-        # every successor and every delay slot to be here too. Only a call or a
-        # load from the frame may write $ra, or the return would go elsewhere.
         words = set(profile.depths)
-        for pc in profile.depths:
-            word = word_at(pc)
-            if _cfg_control_transfer(word):
-                words.add(pc + 4)
-                if word == 0x03E00008:
-                    continue
-                target = jump_target(pc, word) if word >> 26 == 2 else branch_target(pc, word)
-                if target is not None and target not in profile.depths:
-                    return None
-                if _is_hard_terminator(word):
-                    continue
-                pc += 4
-            if pc + 4 not in profile.depths:
-                return None
+        if not profile.balanced or profile.tail_deltas or not valid_words(addr, profile, words):
+            return None
         if words.isdisjoint(d.covered) and words.isdisjoint(code_candidates):
             return words
         return None

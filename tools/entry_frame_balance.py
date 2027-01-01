@@ -115,6 +115,30 @@ def frame_size(elf, addr):
     return 0x10000 - (word & 0xFFFF)
 
 
+def store_overlaps_slot(word, depth, slot):
+    """Does this stack store touch the word at entry SP + slot? An unknown depth might.
+
+    A store through another register counts as elsewhere. Nearly every routine writes through a
+    pointer, and refusing them lost about half of the real ones in games' own recordings."""
+    op = word >> 26
+    if op not in (0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x38, 0x39, 0x3A, 0x3D, 0x3E):
+        return False
+    if (word >> 21) & 31 != SP:
+        return False
+    if depth is None:
+        return True
+    displacement = word & (0xFFFC if op in (0x3A, 0x3D, 0x3E) else 0xFFFF)
+    first = displacement - (0x10000 if word & 0x8000 else 0) - depth
+    width = 1 if op == 0x28 else 2 if op == 0x29 else 4
+    if op in (0x2A, 0x2E):  # swl / swr touch part of the containing word.
+        first &= ~3
+    if op in (0x3D, 0x3E):
+        width = 16
+        if op == 0x3D and not word & 2:  # svl.q can reach three words back.
+            first -= 12
+    return first < slot + 4 and slot < first + width
+
+
 def sp_effect(word):
     """``(delta, unknown)`` contribution of one instruction to ``$sp``.
 

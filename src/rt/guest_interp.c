@@ -465,7 +465,12 @@ int sr_exec_span_owns_static_fetch(uint32_t pc) {
  * contract src/rt/dispatch_table.h uses for its own lock-free readers; binding
  * and unbinding themselves happen one at a time from the module loader. */
 
-static const SrModuleCode **s_module_codes;
+typedef struct SrModuleRegistration {
+    const SrModuleCode *code;
+    const struct SrModuleBinding *overlap;
+} SrModuleRegistration;
+
+static SrModuleRegistration *s_module_codes;
 static size_t s_module_code_count;
 static size_t s_module_code_capacity;
 
@@ -502,8 +507,8 @@ void sr_module_code_register(const SrModuleCode *code) {
         }
     }
     for (size_t i = 0; i < s_module_code_count; i++) {
-        if (s_module_codes[i] == code) return;
-        if (module_name_equal(s_module_codes[i]->name, code->name)) {
+        if (s_module_codes[i].code == code) return;
+        if (module_name_equal(s_module_codes[i].code->name, code->name)) {
             fprintf(stderr, "sr_module_code_register: two translated modules are named %s\n",
                     code->name);
             abort();
@@ -511,7 +516,7 @@ void sr_module_code_register(const SrModuleCode *code) {
     }
     if (s_module_code_count == s_module_code_capacity) {
         size_t next = s_module_code_capacity ? s_module_code_capacity * 2u : 8u;
-        const SrModuleCode **grown = realloc((void *)s_module_codes, next * sizeof(*grown));
+        SrModuleRegistration *grown = realloc(s_module_codes, next * sizeof(*grown));
         if (!grown) {
             fprintf(stderr, "sr_module_code_register: out of memory\n");
             abort();
@@ -519,13 +524,13 @@ void sr_module_code_register(const SrModuleCode *code) {
         s_module_codes = grown;
         s_module_code_capacity = next;
     }
-    s_module_codes[s_module_code_count++] = code;
+    s_module_codes[s_module_code_count++] = (SrModuleRegistration){code, NULL};
 }
 
 const SrModuleCode *sr_module_code_find(const char *name) {
     if (!name) return NULL;
     for (size_t i = 0; i < s_module_code_count; i++) {
-        if (module_name_equal(s_module_codes[i]->name, name)) return s_module_codes[i];
+        if (module_name_equal(s_module_codes[i].code->name, name)) return s_module_codes[i].code;
     }
     return NULL;
 }
@@ -533,7 +538,7 @@ const SrModuleCode *sr_module_code_find(const char *name) {
 unsigned sr_module_code_count(void) { return (unsigned)s_module_code_count; }
 
 const SrModuleCode *sr_module_code_at(unsigned index) {
-    return index < s_module_code_count ? s_module_codes[index] : NULL;
+    return index < s_module_code_count ? s_module_codes[index].code : NULL;
 }
 
 #define MODULE_FNV1A64_BASIS 0xcbf29ce484222325ull
@@ -603,10 +608,6 @@ static uint32_t module_live_word(uint32_t address) {
     return sr_r32(address);
 }
 
-static int module_code_is_capture(const SrModuleCode *code) {
-    return code->name != NULL && strncmp(code->name, "code_capture_", 13u) == 0;
-}
-
 static void unbind_overlay(const SrModuleCode *code) {
     sr_module_code_unbind(code);
     fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
@@ -647,7 +648,8 @@ static int captures_disjoint(const SrModuleCode *a, const SrModuleCode *b) {
 }
 
 static SrModuleBindResult module_bind(const SrModuleCode *code, uint32_t base,
-                                      SrModuleBindDetail *detail, uint32_t *changed) {
+                                      SrModuleBindDetail *detail, uint32_t *changed,
+                                      const SrModuleBinding **overlap) {
     SrModuleBindDetail scratch;
     if (!detail) detail = &scratch;
     memset(detail, 0, sizeof(*detail));
@@ -678,7 +680,7 @@ static SrModuleBindResult module_bind(const SrModuleCode *code, uint32_t base,
         }
         const SrModuleBinding *other = &s_module_bindings[i];
         if (start < other->end && other->start < end) {
-            if (module_code_is_capture(code) && module_code_is_capture(other->code)) {
+            if (code->is_capture && other->code->is_capture) {
                 if (captures_disjoint(code, other->code)) continue;
                 if (changed && capture_covers(other->code, code)) return SR_MODULE_BIND_ALREADY_BOUND;
                 if (changed && capture_covers(code, other->code)) {
@@ -688,6 +690,7 @@ static SrModuleBindResult module_bind(const SrModuleCode *code, uint32_t base,
                 }
             }
             detail->address = other->start;
+            if (overlap) *overlap = other;
             return SR_MODULE_BIND_OVERLAP;
         }
     }
@@ -739,7 +742,7 @@ static SrModuleBindResult module_bind(const SrModuleCode *code, uint32_t base,
 
 SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
                                        SrModuleBindDetail *detail) {
-    return module_bind(code, base, detail, NULL);
+    return module_bind(code, base, detail, NULL, NULL);
 }
 
 static void module_unbind_slot(int slot) {
@@ -747,7 +750,11 @@ static void module_unbind_slot(int slot) {
     atomic_store_explicit(&s_module_binding_live[slot], 0u, memory_order_release);
     atomic_fetch_sub_explicit(&s_module_bound_count, 1u, memory_order_release);
     sr_code_tables_changed();
-    if (module_code_is_capture(binding.code)) {
+    /* A new image in this slot starts a new conflict, even at the same address. */
+    for (size_t i = 0; i < s_module_code_count; i++) {
+        if (s_module_codes[i].overlap == &s_module_bindings[slot]) s_module_codes[i].overlap = NULL;
+    }
+    if (binding.code->is_capture) {
         for (uint32_t i = 0; i < binding.code->nspans; i++) {
             const SrModuleSpan *span = &binding.code->spans[i];
             sr_stale_forget_range(span->start, span->end - span->start);
@@ -789,7 +796,7 @@ static const SrModuleBinding *module_binding_for(uint32_t pc) {
         if (!atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire)) continue;
         const SrModuleBinding *binding = &s_module_bindings[i];
         if (pc < binding->start || pc >= binding->end) continue;
-        if (!module_code_is_capture(binding->code) || module_span_owns(binding->code, pc)) return binding;
+        if (!binding->code->is_capture || module_span_owns(binding->code, pc)) return binding;
         gap = binding;
     }
     return gap;  /* Still a named miss when no other capture owns this word. */
@@ -887,7 +894,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
     uint32_t changed = 0;
     /* Unbind first, so the overlay now in memory can take the range the old one held. */
     for (size_t i = 0; i < s_module_code_count; i++) {
-        const SrModuleCode *code = s_module_codes[i];
+        const SrModuleCode *code = s_module_codes[i].code;
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
         if (module_binding_slot(code) >= 0 && !overlay_resident(code)) {
             unbind_overlay(code);
@@ -895,11 +902,15 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
         }
     }
     for (size_t i = 0; i < s_module_code_count; i++) {
-        const SrModuleCode *code = s_module_codes[i];
+        SrModuleRegistration *entry = &s_module_codes[i];
+        const SrModuleCode *code = entry->code;
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
+        const SrModuleBinding *previous = entry->overlap;
+        entry->overlap = NULL;
         if (module_binding_slot(code) >= 0 || !overlay_resident(code)) continue;
         SrModuleBindDetail detail;
-        SrModuleBindResult result = module_bind(code, 0u, &detail, &changed);
+        SrModuleBindResult result = module_bind(code, 0u, &detail, &changed, &entry->overlap);
+        if (result == SR_MODULE_BIND_OVERLAP && entry->overlap == previous) continue;
         if (result == SR_MODULE_BIND_ALREADY_BOUND) continue;
         if (result == SR_MODULE_BIND_OK) {
             fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
@@ -917,7 +928,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
 
 int sr_module_code_capture_covers(uint32_t pc) {
     const SrModuleBinding *binding = module_binding_for(pc);
-    return binding != NULL && module_code_is_capture(binding->code);
+    return binding != NULL && binding->code->is_capture;
 }
 
 int sr_module_code_fetch_authority(uint32_t pc) {
@@ -1056,7 +1067,7 @@ void sr_module_code_reset(void) {
     memset(s_module_shared, 0, sizeof(s_module_shared));
     sr_module_shared_count = 0;
     sr_code_tables_changed();
-    free((void *)s_module_codes);
+    free(s_module_codes);
     s_module_codes = NULL;
     s_module_code_count = 0;
     s_module_code_capacity = 0;

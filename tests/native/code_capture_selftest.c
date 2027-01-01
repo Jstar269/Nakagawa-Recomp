@@ -330,9 +330,11 @@ static int run_bound(const char *folder) {
     const SrModuleCode *capture = sr_module_code_at(0);
     if (capture && sr_module_code_is_bound(capture, NULL)) {
         SrModuleCode program = *capture;
-        program.name = "program.elf";
+        program.name = "code_capture_program.elf";
+        program.is_capture = 0u;
         sr_module_code_unbind(capture);
         CHECK(sr_module_code_bind(&program, 0u, NULL) == SR_MODULE_BIND_OK, "bind the program");
+        CHECK(!sr_module_code_capture_covers(CAPTURE_TARGET), "a file name cannot mark a capture");
         CHECK(sr_module_code_bind(capture, 0u, NULL) == SR_MODULE_BIND_OVERLAP,
               "a capture cannot bind over the program");
         Call miss = call_at(CAPTURE_GAP);
@@ -342,7 +344,7 @@ static int run_bound(const char *folder) {
 
         /* Equal spans do not prove an entry. Keep the leaf callable. */
         SrModuleCode part = *capture;
-        part.name = "code_capture_part";
+        part.name = "part";
         part.nfuncs = 1u;
         sr_module_code_reset();
         sr_module_code_register(&part);

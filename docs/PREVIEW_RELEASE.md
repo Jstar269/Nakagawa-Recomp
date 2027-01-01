@@ -443,9 +443,11 @@ Inputs with much uncompressed simple data take longer: 64 MB of masks against 64
 Programs built with the same library share its tables and texts. `_public_tables` in `tools/stage_install.py`
 lists those that a public source defines byte for byte. In a shared run of at least 64 bytes the scan sets aside
 every whole value of that list and every 32 bytes in a row from one of its tables, and joins what is left.
-From 32 bytes in a row outside filler the package is refused, so a table between two pieces hides neither.
+The scan refuses a match if 32 bytes in a row remain outside filler.
 Fewer are no finding: two files often share the next number or a few bytes of padding beside a table. Add a
 value only when the scan has reported it and a public source defines every byte.
+At some positions in a package, the scan can miss a shared piece that is mostly filler or public text with
+a few bytes beside it.
 
 Depending on alignment, up to 13 leading bytes of dtoa's powers of ten used to disappear, because the first
 block looked like filler. The scan now looks up such blocks too.
