@@ -20285,7 +20285,7 @@ int main(int argc, char **argv) {
     def test_movie_times_only_held_units_and_counts_the_weaker_thread(self) -> None:
         # The actual worker on a library that answers at once. These times are synthetic: one tick a reading.
         with tempfile.TemporaryDirectory() as tmp:
-            program = self._pending_program(Path(tmp), 310)
+            program, lines = self._pending_program(Path(tmp), 310), []
             for mode, count in (("early", "0"), ("late", "0"), ("", "64")):
                 with self.subTest(mode=mode):
                     lines = self._pending_lines(program, mode)
