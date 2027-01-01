@@ -29651,10 +29651,11 @@ static const PlayerPendingCopy *player_copies_place(PlayerCopiesLock *copies, co
     (void)nk_platform_sync_dir(directory);
     for (PlayerPendingCopy *item = copies->first; item; item = item->next) {
         char note[sizeof(item->staged) + 8], from[65], as_written[65];
+        const PlayerCopyNote there = player_read_copy_note(item->note, from, as_written);
         if (!item->staged[0]) {
             item->placed = true;
-            (void)nk_remove_utf8(item->note);
-        } else if (player_read_copy_note(item->note, from, as_written) == PLAYER_NOTE_OTHER ||
+            if (there == PLAYER_NOTE_OURS) (void)nk_remove_utf8(item->note);
+        } else if (there == PLAYER_NOTE_OTHER ||
                    !player_decrypted_source_path(item->staged, note, sizeof(note)) ||
                    player_saves_replace_within(note, item->note, &wait) != 0) {
             return item;

@@ -43505,14 +43505,16 @@ static void test_a_set_of_copies_takes_its_place_whole(void) {
 }
 
 /* The player puts a module of their own in the folder while the set is being exchanged, before the
-   old copies go (step 1) or before the new ones come (step 5): it stays and is used. */
+   old copies go (step 1) or before the new ones come (step 5): it stays and is used. So does a
+   text under the name of the module's note, when the second dump needs no copy of the module. */
 static CopySet *s_copy_own_set;
 static unsigned s_copy_own_steps, s_copy_own_at;
 static unsigned char s_copy_own_module[88];
 static void copy_set_own_module_comes(const char *from) {
     (void)from;
     if (++s_copy_own_steps != s_copy_own_at) return;
-    write_binary_file(s_copy_own_set->dumps.prx, s_copy_own_module, sizeof(s_copy_own_module));
+    if (s_copy_own_set->plain) write_text_file(s_copy_own_set->note[1], "mine");
+    else write_binary_file(s_copy_own_set->dumps.prx, s_copy_own_module, sizeof(s_copy_own_module));
 }
 
 static void test_a_players_file_survives_the_exchange(void) {
@@ -43537,6 +43539,18 @@ static void test_a_players_file_survives_the_exchange(void) {
         }
         copy_set_own_files(&set, false);
     }
+    copy_set_free(&set);
+    copy_set_start(&set, "copy-set-own-note", "TEST00024", true, true);
+    copy_set_earlier(&set);
+    s_copy_own_steps = 0u;
+    s_copy_own_at = 1u;
+    g_player_saves_test_before_move = copy_set_own_module_comes;
+    assert(copy_set_build(&set, COPY_STEP_FAILS, 0u) && nk_platform_path_missing(set.dumps.prx));
+    g_player_saves_test_before_move = NULL;
+    assert(copy_set_build(&set, COPY_STEP_FAILS, 0u));
+    char *text = read_text_file(set.note[1]);
+    assert(strcmp(text, "mine") == 0);
+    free(text);
     copy_set_free(&set);
     printf("[PLAYER_STATE_TEST] a player's file survives the exchange PASS\n");
 }
