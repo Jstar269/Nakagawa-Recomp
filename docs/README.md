@@ -54,6 +54,7 @@ Each row is something you are about to do. Find yours and read what it points to
 | Work with an AI agent (yours or the maintainer's) | [`AGENTS.md`](../AGENTS.md) (the policy authority; its "Where to start" is the quick start), then [`REVIEW.md`](../.github/REVIEW.md) when reviewing |
 | Contribute, sign off, or report a vulnerability | [`SECURITY.md`](../SECURITY.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`DCO_POLICY.md`](DCO_POLICY.md) |
 | Fork the project and maintain the fork | [`FORKING.md`](FORKING.md) |
+| Make your own port of one game, with its own name and your own code | [`PORTING.md`](PORTING.md#try-it-first-without-a-game) (the first section needs no game) |
 
 ## Maintained engineering guides
 

@@ -842,6 +842,7 @@ int sr_runtime_run(const SrRuntimeArgs *args) {
     int argc = args->argc;
     char **argv = args->argv;
     uint32_t entry;
+    uint32_t image_base = 0u;      /* where --image loads, for the message about a wrong entry */
     const char *ref_trace, *out;
     DriverExpectedU32 expectations[DRIVER_MAX_EXPECT_U32];
     memset(expectations, 0, sizeof(expectations));
@@ -1019,6 +1020,7 @@ int sr_runtime_run(const SrRuntimeArgs *args) {
         }
         sr_mem_init();
         sr_load_segment(base, img, (uint32_t)len);
+        image_base = base;
 #ifdef SR_LITE_COMPACT_MEMORY
         free(img);
 #endif
@@ -1026,7 +1028,9 @@ int sr_runtime_run(const SrRuntimeArgs *args) {
     }
     if (argc < 4) {
         fprintf(stderr, "usage: driver <elf> <ref-trace> <out-trace> [--sched] [--expect-u32=ADDR:VALUE]\n"
-                        "       driver --image <image.bin> <base-hex> <entry-hex> <ref-trace> <out-trace> [--sched] [--expect-u32=ADDR:VALUE]\n");
+                        "       driver --image <image.bin> <base-hex> <entry-hex> <ref-trace> <out-trace> [--sched] [--expect-u32=ADDR:VALUE]\n"
+                        "To play a built game in a window: --image build/<name>/<name>_image.bin <base-hex> <entry-hex> none none --gui\n"
+                        "(--sched in place of --gui runs it without one)\n");
         return 2;
     }
     {
@@ -1098,6 +1102,12 @@ have_image:;
         if (!fallback) {
             fprintf(stderr, "no recompiled function at entry 0x%08x "
                             "(no title fallback entry is configured)\n", entry);
+            /* A PRX's ELF header counts its entry from the load base, and that number is the one
+             * readelf prints. */
+            if (image_base != 0u && entry < image_base && sr_lookup(image_base + entry)) {
+                fprintf(stderr, "ENTRY_IS_AN_OFFSET: 0x%08x counts from the load base 0x%08x; "
+                                "start the program at 0x%08x\n", entry, image_base, image_base + entry);
+            }
             return 2;
         }
         fprintf(stderr, "entry 0x%08x not compiled, trying configured fallback 0x%08x\n", entry, fallback);

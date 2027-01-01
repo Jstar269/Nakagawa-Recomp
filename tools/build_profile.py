@@ -519,9 +519,12 @@ def resolve_path(
 
     if use_env:
         if env_value is None:
+            # `make` without a game arrives here, so the message says what make wants.
+            advice = (" To build a game, name its decrypted program: GAME_ELF=<file> (docs/PORTING.md)."
+                      " `make player` builds the launcher, which needs none.") if env_var == "GAME_ELF" else ""
             raise BuildInputError(
                 f"{_flag(env_var, flag)} was requested but {env_var}"
-                f" is not set in the environment."
+                f" is not set in the environment.{advice}"
             )
         value = env_value
     elif cli_value is not None:

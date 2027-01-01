@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import contextlib
+import io
 from pathlib import Path
 import struct
 import sys
@@ -9,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import codegen
 import prxload
 
 
@@ -132,6 +135,31 @@ class PspHeaderImageExtentTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "smaller than the minimum ~PSP header size"):
                 prxload.Prx(elf, 0, psp_header=header)
+
+
+class WrongInputTests(unittest.TestCase):
+    def test_a_file_that_is_no_elf_is_refused_in_words(self):
+        """make hands GAME_ELF to this command and to the code generator, and with -j either may come first.
+
+        Failing before: a Python traceback here, and no advice from either."""
+        with tempfile.TemporaryDirectory() as td:
+            given = Path(td) / "given.bin"
+            for magic, advice in ((b"\0PBP", "give the .elf or .prx it was packed from"),
+                                  (b"~PSP", "This program is encrypted"), (b"~SCE", "This program is encrypted"),
+                                  (b"MZ\0\0", "not an ELF")):
+                with self.subTest(magic=magic):
+                    given.write_bytes(magic + bytes(60))
+                    said = io.StringIO()
+                    with contextlib.redirect_stderr(said):
+                        status = prxload.main(["prxload.py", str(given), "08804000"])
+                    self.assertEqual(status, 1)
+                    self.assertEqual(said.getvalue().count("\n"), 1, said.getvalue())
+                    self.assertTrue(said.getvalue().startswith(f"prxload: {given}: not an ELF"), said.getvalue())
+                    self.assertIn(advice, said.getvalue())
+                    self.assertEqual("docs/PORTING.md" in said.getvalue(), magic != b"MZ\0\0")
+                    with self.assertRaises(codegen._Refusal) as refused:
+                        codegen._refuse_offset0_pointers([(str(given), 0x08804000)])
+                    self.assertIn(advice, refused.exception.message)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,13 @@
 #   mingw32-make GAME_NAME=mygame GAME_ELF=eboot.elf GAME_BASE=0x08804000 GAME_ENTRY=0x08804128
 #
 
+# Without a goal, build the game (`all`). The first rule make reads is a profile stamp in
+# mk/title_config.mk, so without this line the command above only wrote that file and reported
+# success. mk/lite_3ds.mk includes this file and has named its own goal by then.
+ifeq ($(.DEFAULT_GOAL),)
+.DEFAULT_GOAL := all
+endif
+
 # Override these on the command line for your game (see README).
 # NOTE: HST (flat-PRX image) requires GAME_BASE=0 GAME_ENTRY=0. The defaults below
 # are for a generic rebased ELF. Using the wrong base → cascading label errors at link.

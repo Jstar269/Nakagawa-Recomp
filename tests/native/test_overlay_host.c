@@ -37,12 +37,21 @@ int main(void) {
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #define test_chdir _chdir
 #define test_getcwd _getcwd
+#define test_dup _dup
+#define test_dup2 _dup2
+#define test_close _close
+#define test_fileno _fileno
 #else
 #include <unistd.h>
 #define test_chdir chdir
 #define test_getcwd getcwd
+#define test_dup dup
+#define test_dup2 dup2
+#define test_close close
+#define test_fileno fileno
 #endif
 
 static int failures;
@@ -1732,6 +1741,34 @@ static void test_second_japanese_font_is_used(const char *root) {
     }
 }
 
+/* Whether a host made from `ui_root` with no font to be found writes advice about SR_UI_ROOT to the
+   log (stderr). */
+static bool missing_fonts_give_advice(const char *ui_root) {
+    char error[256];
+    char log[2048];
+    size_t length = 0u;
+    FILE *file = tmpfile();
+    int saved;
+    fflush(stderr);
+    saved = file != NULL ? test_dup(test_fileno(stderr)) : -1;
+    CHECK(saved >= 0, "advice: the log can be captured");
+    if (saved < 0) {
+        if (file != NULL) fclose(file);
+        return false;
+    }
+    (void)test_dup2(test_fileno(file), test_fileno(stderr));
+    nk_overlay_host_destroy(nk_overlay_host_create(ui_root, error, sizeof(error)));
+    fflush(stderr);
+    (void)test_dup2(saved, test_fileno(stderr));
+    test_close(saved);
+    rewind(file);
+    length = fread(log, 1u, sizeof(log) - 1u, file);
+    log[length] = '\0';
+    fclose(file);
+    CHECK(strstr(error, "SR_UI_ROOT") == NULL, "advice: the reason, which a pause can draw, has none");
+    return strstr(log, "UI_FONTS_NOT_FOUND: SR_UI_ROOT names no folder") != NULL;
+}
+
 /* Audit 2026-11-17 (F-2621b1f6): a release runtime never reads a UI font from its working
    folder, which a shortcut or file association may set to any folder; only a test build does,
    and SR_UI_TEST_NO_WORKING_FOLDER shows what a release build does. The working directory
@@ -1753,6 +1790,11 @@ static void test_release_build_skips_the_working_folder(void) {
     set_test_env("SR_UI_TEST_NO_WORKING_FOLDER", "1");
     error[0] = '\0';
     host = nk_overlay_host_create("does-not-exist", error, sizeof(error));
+    /* A game started by hand has no player's folder, and its log said only that a font is missing. */
+    CHECK(missing_fonts_give_advice(NULL) && missing_fonts_give_advice(""),
+          "release build: without a player's folder the log names SR_UI_ROOT");
+    CHECK(!missing_fonts_give_advice("does-not-exist"),
+          "release build: with one named, the log gives no such advice");
     set_test_env("SR_UI_TEST_NO_WORKING_FOLDER", NULL);
     CHECK(host == NULL, "release build: a font only in the working folder is not loaded");
     if (host == NULL && strstr(error, "was not found") == NULL) {
