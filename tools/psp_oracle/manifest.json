@@ -5252,6 +5252,27 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-MIP-003",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 342 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_mip_chains.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak",
+          "sceKernelDcacheWritebackAll", "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-mip-chains"],
+        "case_ids": [
+          "ctl-*", "lv-*", "nz-*", "mx-*", "fc-*", "au-*", "ab-*", "sl-*", "ov-*", "wr-*", "vram-restore", "ge-mip-chains-done"
+        ],
+        "invariant": "#6074. Record which level and texel a PSP shows when mip levels do not halve, how it mixes two levels that are smoothed themselves, and which TEXFILTER field it uses as the level, the bias and the texels a pixel change. Six cells of PSP-GE-MIP-001 are the control.",
+        "issues": [6074],
+        "risk": "Game context only. No scanout, bounded lists, 16 KiB of VRAM saved and restored. Textures are in main memory. After a list that does not end nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

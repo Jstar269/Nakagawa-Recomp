@@ -5482,6 +5482,50 @@ _register_campaign_probe(
 )
 
 
+# ge-mip-chains (342, the same file, PSP-GE-MIP-003, #6074): 64 raw pixels for each cell. A chain and its number of levels:
+GE_MIP_CHAINS: dict[str, int] = {"half": 8, "sq": 5, "grow": 3, "eight": 8, "turn": 2, "one": 8, "long": 8, "wide": 4}
+GE_MIP_CHAIN_FILTERS = ("005", "104", "007", "106", "001", "100")
+
+
+def _ge_mip_chain_cells() -> tuple[str, ...]:
+    """The cells in the order the program draws them: mc_cells in probe_ge_sample.c."""
+    def signed(bias: int) -> str:
+        return f"{'m' if bias < 0 else 'p'}{abs(bias)}"
+
+    rates = (8, 12, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 28, 32, 48, 64)
+    constant = (-16, -1, 0, 1, 7, 8, 9, 16, 24)
+    biased = (
+        ("b", 16, (-16, -8, -1, 1, 7, 8, 9, 16)), ("b", 32, (-32, -17, -16, -15, -9, -8, -7)),
+        ("b", 8, (8, 15, 16, 17, 24, 25, 32)), *(("c", rate, constant) for rate in (8, 16, 32)),
+        *(("s", rate, (-1, 0, 1, 8, 16)) for rate in (8, 32)), ("m", 8, (0, 32)), ("m", 32, (-32, 0, 16)),
+    )
+    cells = [f"ctl-{cell}" for cell in ("c-b3", "cl-b0f4", "al-1x5", "al-6x", "s-s1-w3", "a-quad-w1to4")]
+    for chain, levels in GE_MIP_CHAINS.items():
+        cells += [f"lv-{chain}-{kind}{smooth}{part}-{level}" for kind in "tq" for smooth in "ns" for part in "fd"
+                  for level in range(levels)]
+        cells += [f"nz-{chain}-{kind}-{level}" for kind in "tq" for level in range(levels)]
+    for chain, levels in GE_MIP_CHAINS.items():
+        if chain != "one":
+            cells += [f"mx-{chain}-{kind}{smooth}-{level}-{weight}" for kind in "tq" for smooth in "ns"
+                      for level in range(min(2, levels - 1)) for weight in (1, 5, 8, 11, 15)]
+    for field in GE_MIP_CHAIN_FILTERS:
+        cells += [f"fc-{field}-{kind}-{rate}" for kind in "tq" for rate in rates]
+        cells += [f"fc-{field}-{kind}{rate}-{signed(bias)}" for kind, rate, biases in biased for bias in biases]
+        cells += [f"fc-{field}-{rest}" for rest in ("u32v8", "u8v32", "u16v32", "u32v16", "w0", "w1", "w2")]
+        cells += [f"fc-{field}-{chain}-{rate}" for chain in ("sq", "eight") for rate in (8, 16, 17, 24, 25, 32)]
+    for chain, levels in GE_MIP_CHAINS.items():
+        cells += [f"au-{chain}-{kind}-{rate}" for kind in "tq" for rate in (8, 16, 24, 32, 48, 64, 96, 128)]
+        cells += [f"ab-{chain}-{signed(bias)}" for bias in (-8, 8, 16)]
+        cells += [f"sl-{chain}-{w}-{signed(bias)}" for w in (1, 3) for bias in (0, 8)]
+        cells += [f"ov-{chain}-m128", f"ov-{chain}-p127"]
+        cells += [f"wr-{chain}-{level}" for level in range(levels)]
+    return tuple(cells)
+
+
+_register_campaign_probe(
+    "ge-mip-chains", "PSP-GE-MIP-003", {**{cell: 64 for cell in _ge_mip_chain_cells()}, "vram-restore": 2})
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

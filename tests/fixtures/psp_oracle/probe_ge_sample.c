@@ -150,6 +150,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_REGION 304
 #define GE_CASE_TALL 311
+#define GE_CASE_MIP_CHAINS 342
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -161,7 +162,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
 /* The cases that share the exact cases' lists and draw pictures of their own. */
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
-                PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS)
+                PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -261,6 +262,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-region"
 #define HLE_TEST_ID "PSP-GE-REGION-001"
 #define HLE_LOG "host0:/ge_region_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
+#define HLE_CAMPAIGN_ID "ge-mip-chains"
+#define HLE_TEST_ID "PSP-GE-MIP-003"
+#define HLE_LOG "host0:/ge_mip_chains_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -378,7 +383,7 @@ int module_stop(SceSize args, void *argp)
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
-    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
+    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8508,6 +8513,7 @@ static int hle_run(void)
  *   ge-region (304)         PSP-GE-REGION-001: where a drawing region that does not start at 0 puts its pixels (see its
  *                           section). It writes all of VRAM.
  *   ge-tall (311)           PSP-GE-TALL-001: rows below the screen. See its section for the VRAM layout and deadline.
+ *   ge-mip-chains (342)     PSP-GE-MIP-003, raw: texels, mixing and filters of mip levels that do not halve (see its section).
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8530,7 +8536,10 @@ static int hle_run(void)
 #define GQ_FB 0x00100000u
 #define GQ_N 256u
 #define GQ_TEXW 512u
-#if GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
+#if PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
+#define GQ_STRIDE 256u
+#define GQ_TEX_WORDS 65536u         /* two textures of eight levels, 64x64 texels each */
+#elif GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 4096u
 #else
@@ -10584,6 +10593,399 @@ static int tall_run(void)
 }
 #endif /* GE_CASE_TALL */
 
+#if PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
+/* ---- Mip levels that do not halve (PSP-GE-MIP-003, #6074) ----
+ * PSP-GE-MIP-001 has the level of detail and the choice of a level, for a 64x64 texture that halves and levels of one
+ * colour. These cells ask which texel a level shows when the levels have any sizes, how two levels are mixed when each
+ * is smoothed, and what picks TEXFILTER's shrinking or its enlarging filter.
+ *
+ * Every level is stored 64x64 with a buffer width of 64, whatever size the list gives it, so a read outside a level's
+ * own size shows too. In the named texture the texel in column x and row y of level L is R = 32 L, G = 4 x, B = 4 y;
+ * the noise texture has mc_noise of its number, for the rounding. A cell draws the 16x4 pixels x 16..31, y 8..11, with
+ * REPLACE, over MC_BG, which no named texel has. Level of detail, bias and weight are in sixteenths.
+ *
+ *   ctl-<cell>             six cells of PSP-GE-MIP-001 with its flat levels. Five have one colour, which that run
+ *                          measured: a window that differs is a FAIL. ctl-a-quad-w1to4 is for its digest there
+ *   lv-<chain>-<t|q><n|s><f|d>-<L>   constant level L: t a through-mode sprite, q a 3D strip; n nearest, s smooth;
+ *                          f the whole texture on 16x4 pixels, d a quarter of its width and a sixteenth of its height
+ *   nz-<chain>-<t|q>-<L>   the smooth d cell with noise
+ *   mx-<chain>-<t|q><n|s>-<L>-<w>    noise, levels L and L + 1 mixed by w
+ *   fc-<filter>-...        the filter: TEXFILTER in hex, one field nearest and the other smooth, on `half`, repeated.
+ *                          <t|q>-<r>: r texels a pixel, automatic level; b<r>-<bias>: the same with a bias, t only;
+ *                          c<r>-<bias>: constant level; s<r>-<bias>: slope mode, slope 1/2, w = 1, q only; u<r>v<r>: two
+ *                          rates; w<n>: a w that changes; m<r>-<bias>: TEXMODE's highest level 0; sq-, eight-<r>: on those chains
+ *   au-<chain>-<t|q>-<r>   automatic level, two levels mixed, r level-0 texels a pixel
+ *   ab-<chain>-<bias>      the same at two texels a pixel with a bias
+ *   sl-<chain>-<w>-<bias>  slope mode, slope 1, clip w
+ *   ov-<chain>-<bias>      constant levels far outside the chain
+ *   wr-<chain>-<L>         constant level, repeated, from half a texture before its start to half a one after its end
+ *
+ * A record is the 64 raw pixels, row by row; its result is how the wait ended << 28 | sceGeDrawSync(1) << 24 | the
+ * microseconds of the list. PASS means that the list ran. `vram-restore`: words that are not back, pixels changed
+ * outside the window. VRAM 0x100000 to 0x103fff is written, saved before and put back after. */
+#define MC_BG 0x00ffffffu
+#define MC_SAVE_WORDS 4096u         /* rows 0 to 15 of the 256-wide picture */
+#define MC_X 16u
+#define MC_Y 8u
+#define MC_W 16u
+#define MC_H 4u
+#define MC_LEVEL_WORDS 4096u        /* 64 x 64 texels */
+#define MC_CHAINS 8u
+
+enum { MC_NAMES, MC_NOISE };
+enum { MC_AUTO, MC_CONST, MC_SLOPE };
+
+/* A level's size as log2(height) << 4 | log2(width), as TSIZE has it with eight bits for each. */
+static const struct mc_chain { const char *name; uint8_t levels, size[8]; } mc_chains[MC_CHAINS] = {
+    {"half", 8, {0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x00}},
+    {"sq", 5, {0x66, 0x66, 0x55, 0x55, 0x44}},
+    {"grow", 3, {0x66, 0x44, 0x66}},
+    {"eight", 8, {0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33}},
+    {"turn", 2, {0x65, 0x46}},
+    {"one", 8, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+    {"long", 8, {0x44, 0x33, 0x22, 0x11, 0x00, 0x00, 0x00, 0x00}},
+    {"wide", 4, {0x56, 0x55, 0x54, 0x53}},
+};
+enum { MC_HALF, MC_SQ, MC_EIGHT = 3, MC_TURN, MC_ONE };
+
+struct mc_cell {
+    uint8_t chain, pattern, quad, mode, max, repeat;
+    int bias;
+    uint32_t filter;
+    float slope, u0, v0, u1, v1, w0, w1;    /* texels of level 0; clip w at the left and right edge */
+};
+
+static uint32_t s_mc_save[MC_SAVE_WORDS];
+static char s_mc_name[40];
+static int s_mc_controls_ok = 1;
+
+static uint32_t mc_noise(uint32_t i)
+{
+    uint32_t x = i * 0x9e3779b9u + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    return (x ^ (x >> 15)) | 0xff000000u;
+}
+
+/* PSP-GE-MIP-001's colour of a level. */
+static uint32_t mc_flat(uint32_t level)
+{
+    return gq_rgba(level * 32u, level & 1u ? 0u : 255u, 0x80u, 255u);
+}
+
+static void mc_textures(int flat)
+{
+    for (uint32_t i = 0; i < 8u * MC_LEVEL_WORDS; i++) {
+        const uint32_t level = i / MC_LEVEL_WORDS, x = i & 63u, y = i >> 6 & 63u;
+        s_gq.tex[MC_NAMES * 8u * MC_LEVEL_WORDS + i] = flat ? mc_flat(level) : gq_rgba(32u * level, 4u * x, 4u * y, 255u);
+        s_gq.tex[MC_NOISE * 8u * MC_LEVEL_WORDS + i] = mc_noise(i);
+    }
+}
+
+static void mc_list(const struct mc_cell *c)
+{
+    const struct mc_chain *const chain = &mc_chains[c->chain];
+    const uint32_t white = 0xffffffffu;
+    gq_begin(3u, 3u, 64u, 6u, c->filter, 3u | 8u, 0u);
+    for (uint32_t l = 0; l < 8u; l++) {     /* a level past the chain's last: as the last, and never picked */
+        const uint32_t size = chain->size[l < chain->levels ? l : chain->levels - 1u];
+        const uint32_t at = GQ_PHYS(&s_gq.tex[(c->pattern * 8u + l) * MC_LEVEL_WORDS]);
+        gq_w(0xa0u + l, at); gq_w(0xa8u + l, (at >> 8 & 0x000f0000u) | 64u);
+        gq_w(0xb8u + l, (size >> 4) << 8 | (size & 15u));
+    }
+    gq_w(0xc2u, (uint32_t)c->max << 16); gq_w(0xc7u, c->repeat ? 0u : 0x101u);
+    gq_w(0xc8u, ((uint32_t)c->bias & 255u) << 16 | c->mode); gq_wf(0xd0u, c->slope);
+    gq_w(0xcbu, 0);
+    if (!c->quad) {
+        gq_vert(c->u0, c->v0, white, MC_X, MC_Y, 0);
+        gq_vert(c->u1, c->v1, white, MC_X + MC_W, MC_Y + MC_H, 0);
+        gq_prim(6u, 0);
+        return;
+    }
+    const float w = (float)(1u << (chain->size[0] & 15u)), h = (float)(1u << (chain->size[0] >> 4));
+    const float xl = ((float)MC_X - 128.0f) / 128.0f, xr = ((float)(MC_X + MC_W) - 128.0f) / 128.0f;
+    const float yt = ((float)MC_Y - 128.0f) / 128.0f, yb = ((float)(MC_Y + MC_H) - 128.0f) / 128.0f;
+    gq_transform(1);
+    gq_vert(c->u0 / w, c->v0 / h, white, xl * c->w0, yt * c->w0, c->w0);
+    gq_vert(c->u1 / w, c->v0 / h, white, xr * c->w1, yt * c->w1, c->w1);
+    gq_vert(c->u0 / w, c->v1 / h, white, xl * c->w0, yb * c->w0, c->w0);
+    gq_vert(c->u1 / w, c->v1 / h, white, xr * c->w1, yb * c->w1, c->w1);
+    gq_prim(4u, 0);
+}
+
+/* Draws the cell s_mc_name and writes its record. `want`: a control's colour, NULL for none. 0: nothing more may
+ * be queued. */
+static int mc_draw(const struct mc_cell *c, const uint32_t *want)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    if (gq_late() || s_hle_stop_requested || sceGeDrawSync(1) != PSP_GE_LIST_DONE) return 0;
+    for (uint32_t i = 0; i < MC_W * MC_H; i++) fb[(MC_Y + i / MC_W) * GQ_STRIDE + MC_X + i % MC_W] = MC_BG;
+    __asm__ volatile("sync" ::: "memory");
+    mc_list(c);
+    const int ran = gq_submit(s_mc_name) && !s_gq_pending && s_gq_out[4] != GQ_WAIT_REJECTED;
+    uint32_t wrong = 0;
+    for (uint32_t i = 0; i < MC_W * MC_H; i++) {
+        s_gq_row[i] = fb[(MC_Y + i / MC_W) * GQ_STRIDE + MC_X + i % MC_W];
+        wrong += want != NULL && s_gq_row[i] != *want;
+    }
+    if (wrong != 0u) s_mc_controls_ok = 0;
+    const uint32_t us = s_gq_out[3] < 0x00ffffffu ? s_gq_out[3] : 0x00ffffffu;
+    hle_record(s_mc_name, wrong != 0u ? "FAIL" : gq_status(), s_gq_out[4] << 28 | (s_gq_out[2] & 15u) << 24 | us,
+               s_gq_row, MC_W * MC_H);
+    return ran;
+}
+
+static struct mc_cell mc_base(uint32_t chain, uint32_t pattern, uint32_t quad, uint32_t mode, int bias, uint32_t filter)
+{
+    const struct mc_cell c = {
+        .chain = (uint8_t)chain, .pattern = (uint8_t)pattern, .quad = (uint8_t)quad, .mode = (uint8_t)mode,
+        .max = (uint8_t)(mc_chains[chain].levels - 1u), .bias = bias, .filter = filter,
+        .slope = 1.0f, .w0 = 1.0f, .w1 = 1.0f,
+    };
+    return c;
+}
+
+/* The whole texture, or its part `d`, a little beside the texels' edges so that no pixel falls on one. */
+static void mc_part(struct mc_cell *c, int detail)
+{
+    const uint32_t size = mc_chains[c->chain].size[0];
+    const float w = (float)(1u << (size & 15u)), h = (float)(1u << (size >> 4));
+    c->u0 = detail ? w * 81.0f / 256.0f : w * 3.0f / 512.0f;
+    c->v0 = detail ? h * 37.0f / 256.0f : h * 5.0f / 512.0f;
+    c->u1 = c->u0 + (detail ? w / 4.0f : w);
+    c->v1 = c->v0 + (detail ? h / 16.0f : h);
+}
+
+/* ru and rv sixteenths of a level-0 texel a pixel, repeated, from a place where nearest and smooth differ. */
+static void mc_rate(struct mc_cell *c, uint32_t ru, uint32_t rv)
+{
+    c->repeat = 1;
+    c->u0 = 20.25f; c->v0 = 9.25f;
+    c->u1 = c->u0 + (float)ru; c->v1 = c->v0 + (float)rv / 4.0f;
+}
+
+static char mc_sign(int bias)
+{
+    return bias < 0 ? 'm' : 'p';
+}
+
+static unsigned int mc_size(int bias)
+{
+    return (unsigned int)(bias < 0 ? -bias : bias);
+}
+
+#define MC_NAME(...) snprintf(s_mc_name, sizeof(s_mc_name), __VA_ARGS__)
+#define MC_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static int mc_run_controls(void)
+{
+    /* level, weight: what PSP-GE-MIP-001 measured; 255: it has no single colour */
+    static const struct { const char *name; uint8_t quad, mode; int8_t bias; uint8_t filter, u, v, w0, w1, level, weight; } ctl[] = {
+        {"c-b3", 0, MC_CONST, 48, 4, 16, 4, 1, 1, 3, 0}, {"cl-b0f4", 0, MC_CONST, 4, 6, 16, 4, 1, 1, 0, 4},
+        {"al-1x5", 0, MC_AUTO, 0, 6, 24, 6, 1, 1, 0, 8}, {"al-6x", 0, MC_AUTO, 0, 6, 96, 24, 1, 1, 2, 8},
+        {"s-s1-w3", 1, MC_SLOPE, 0, 6, 16, 4, 3, 3, 2, 11}, {"a-quad-w1to4", 1, MC_AUTO, 0, 6, 32, 8, 1, 4, 255, 0},
+    };
+    mc_textures(1);
+    for (uint32_t i = 0; i < MC_COUNT(ctl); i++) {
+        struct mc_cell c = mc_base(MC_HALF, MC_NAMES, ctl[i].quad, ctl[i].mode, ctl[i].bias, ctl[i].filter);
+        uint32_t want = 0;
+        c.u1 = ctl[i].u; c.v1 = ctl[i].v; c.w0 = ctl[i].w0; c.w1 = ctl[i].w1;
+        for (uint32_t k = 0; k < 24u && ctl[i].level != 255u; k += 8u) {
+            const uint32_t a = mc_flat(ctl[i].level) >> k & 255u, b = mc_flat(ctl[i].level + 1u) >> k & 255u;
+            want |= (a * (16u - ctl[i].weight) + b * ctl[i].weight) >> 4 << k;
+        }
+        MC_NAME("ctl-%s", ctl[i].name);
+        if (!mc_draw(&c, ctl[i].level != 255u ? &want : NULL)) return 0;
+    }
+    mc_textures(0);
+    return 1;
+}
+
+static int mc_run_levels(void)
+{
+    for (uint32_t n = 0; n < MC_CHAINS; n++) {
+        for (uint32_t k = 0; k < 8u; k++) {
+            for (uint32_t l = 0; l < mc_chains[n].levels; l++) {
+                struct mc_cell c = mc_base(n, MC_NAMES, k >> 2, MC_CONST, (int)l * 16, k & 2u ? 0x105u : 0x004u);
+                mc_part(&c, k & 1u);
+                MC_NAME("lv-%s-%c%c%c-%u", mc_chains[n].name, k & 4u ? 'q' : 't', k & 2u ? 's' : 'n', k & 1u ? 'd' : 'f',
+                        (unsigned int)l);
+                if (!mc_draw(&c, NULL)) return 0;
+            }
+        }
+        for (uint32_t k = 0; k < 2u; k++) {
+            for (uint32_t l = 0; l < mc_chains[n].levels; l++) {
+                struct mc_cell c = mc_base(n, MC_NOISE, k, MC_CONST, (int)l * 16, 0x105u);
+                mc_part(&c, 1);
+                MC_NAME("nz-%s-%c-%u", mc_chains[n].name, k ? 'q' : 't', (unsigned int)l);
+                if (!mc_draw(&c, NULL)) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int mc_run_mix(void)
+{
+    static const uint8_t weight[] = {1, 5, 8, 11, 15};
+    for (uint32_t n = 0; n < MC_CHAINS; n++) {
+        for (uint32_t k = 0; k < 4u && n != MC_ONE; k++) {
+            for (uint32_t l = 0; l < 2u && l + 1u < mc_chains[n].levels; l++) {
+                for (uint32_t i = 0; i < MC_COUNT(weight); i++) {
+                    struct mc_cell c = mc_base(n, MC_NOISE, k >> 1, MC_CONST, (int)(16u * l + weight[i]), k & 1u ? 0x107u : 0x006u);
+                    mc_part(&c, 1);
+                    MC_NAME("mx-%s-%c%c-%u-%u", mc_chains[n].name, k & 2u ? 'q' : 't', k & 1u ? 's' : 'n', (unsigned int)l, weight[i]);
+                    if (!mc_draw(&c, NULL)) return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int mc_run_filter(uint32_t filter)
+{
+    static const uint8_t rate[] = {8, 12, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 28, 32, 48, 64};
+    static const uint8_t rates[][2] = {{32, 8}, {8, 32}, {16, 32}, {32, 16}};
+    static const float ends[][2] = {{1, 4}, {4, 1}, {0.5f, 2}};
+    static const struct { char kind; uint8_t rate; int8_t bias; } biased[] = {
+        {'b', 16, -16}, {'b', 16, -8}, {'b', 16, -1}, {'b', 16, 1}, {'b', 16, 7}, {'b', 16, 8}, {'b', 16, 9}, {'b', 16, 16},
+        {'b', 32, -32}, {'b', 32, -17}, {'b', 32, -16}, {'b', 32, -15}, {'b', 32, -9}, {'b', 32, -8}, {'b', 32, -7},
+        {'b', 8, 8}, {'b', 8, 15}, {'b', 8, 16}, {'b', 8, 17}, {'b', 8, 24}, {'b', 8, 25}, {'b', 8, 32},
+        {'c', 8, -16}, {'c', 8, -1}, {'c', 8, 0}, {'c', 8, 1}, {'c', 8, 7}, {'c', 8, 8}, {'c', 8, 9}, {'c', 8, 16}, {'c', 8, 24},
+        {'c', 16, -16}, {'c', 16, -1}, {'c', 16, 0}, {'c', 16, 1}, {'c', 16, 7}, {'c', 16, 8}, {'c', 16, 9}, {'c', 16, 16}, {'c', 16, 24},
+        {'c', 32, -16}, {'c', 32, -1}, {'c', 32, 0}, {'c', 32, 1}, {'c', 32, 7}, {'c', 32, 8}, {'c', 32, 9}, {'c', 32, 16}, {'c', 32, 24},
+        {'s', 8, -1}, {'s', 8, 0}, {'s', 8, 1}, {'s', 8, 8}, {'s', 8, 16},
+        {'s', 32, -1}, {'s', 32, 0}, {'s', 32, 1}, {'s', 32, 8}, {'s', 32, 16},
+        {'m', 8, 0}, {'m', 8, 32}, {'m', 32, -32}, {'m', 32, 0}, {'m', 32, 16},
+    };
+    const unsigned int f = (unsigned int)filter;
+    for (uint32_t i = 0; i < 2u * MC_COUNT(rate); i++) {
+        const uint32_t quad = i / MC_COUNT(rate), r = rate[i % MC_COUNT(rate)];
+        struct mc_cell c = mc_base(MC_HALF, MC_NAMES, quad, MC_AUTO, 0, filter);
+        mc_rate(&c, r, r);
+        MC_NAME("fc-%03x-%c-%u", f, quad ? 'q' : 't', (unsigned int)r);
+        if (!mc_draw(&c, NULL)) return 0;
+    }
+    for (uint32_t i = 0; i < MC_COUNT(biased); i++) {
+        const char kind = biased[i].kind;
+        struct mc_cell c = mc_base(MC_HALF, MC_NAMES, kind == 's', kind == 'c' ? MC_CONST : kind == 's' ? MC_SLOPE : MC_AUTO,
+                                   biased[i].bias, filter);
+        mc_rate(&c, biased[i].rate, biased[i].rate);
+        c.slope = 0.5f;
+        if (kind == 'm') c.max = 0;
+        MC_NAME("fc-%03x-%c%u-%c%u", f, kind, biased[i].rate, mc_sign(biased[i].bias), mc_size(biased[i].bias));
+        if (!mc_draw(&c, NULL)) return 0;
+    }
+    for (uint32_t i = 0; i < MC_COUNT(rates); i++) {
+        struct mc_cell c = mc_base(MC_HALF, MC_NAMES, 0, MC_AUTO, 0, filter);
+        mc_rate(&c, rates[i][0], rates[i][1]);
+        MC_NAME("fc-%03x-u%uv%u", f, rates[i][0], rates[i][1]);
+        if (!mc_draw(&c, NULL)) return 0;
+    }
+    for (uint32_t i = 0; i < MC_COUNT(ends); i++) {
+        struct mc_cell c = mc_base(MC_HALF, MC_NAMES, 1, MC_AUTO, 0, filter);
+        mc_rate(&c, 16, 16);
+        c.w0 = ends[i][0]; c.w1 = ends[i][1];
+        MC_NAME("fc-%03x-w%u", f, (unsigned int)i);
+        if (!mc_draw(&c, NULL)) return 0;
+    }
+    for (uint32_t i = 0; i < 12u; i++) {
+        static const uint8_t few[6] = {8, 16, 17, 24, 25, 32};
+        const uint32_t chain = i < 6u ? MC_SQ : MC_EIGHT;
+        struct mc_cell c = mc_base(chain, MC_NAMES, 0, MC_AUTO, 0, filter);
+        mc_rate(&c, few[i % 6u], few[i % 6u]);
+        MC_NAME("fc-%03x-%s-%u", f, mc_chains[chain].name, few[i % 6u]);
+        if (!mc_draw(&c, NULL)) return 0;
+    }
+    return 1;
+}
+
+static int mc_run_detail(void)
+{
+    static const uint8_t rate[] = {8, 16, 24, 32, 48, 64, 96, 128};
+    static const int8_t bias[] = {-8, 8, 16};
+    for (uint32_t n = 0; n < MC_CHAINS; n++) {
+        for (uint32_t i = 0; i < 2u * MC_COUNT(rate); i++) {
+            const uint32_t quad = i / MC_COUNT(rate), r = rate[i % MC_COUNT(rate)];
+            struct mc_cell c = mc_base(n, MC_NAMES, quad, MC_AUTO, 0, 0x006u);
+            mc_rate(&c, r, r);
+            MC_NAME("au-%s-%c-%u", mc_chains[n].name, quad ? 'q' : 't', (unsigned int)r);
+            if (!mc_draw(&c, NULL)) return 0;
+        }
+        for (uint32_t i = 0; i < MC_COUNT(bias); i++) {
+            struct mc_cell c = mc_base(n, MC_NAMES, 0, MC_AUTO, bias[i], 0x006u);
+            mc_rate(&c, 32, 32);
+            MC_NAME("ab-%s-%c%u", mc_chains[n].name, mc_sign(bias[i]), mc_size(bias[i]));
+            if (!mc_draw(&c, NULL)) return 0;
+        }
+        for (uint32_t i = 0; i < 4u; i++) {
+            const uint32_t w = i & 2u ? 3u : 1u, b = i & 1u ? 8u : 0u;
+            struct mc_cell c = mc_base(n, MC_NAMES, 1, MC_SLOPE, (int)b, 0x006u);
+            mc_rate(&c, 16, 16);
+            c.w0 = c.w1 = (float)w;
+            MC_NAME("sl-%s-%u-p%u", mc_chains[n].name, (unsigned int)w, (unsigned int)b);
+            if (!mc_draw(&c, NULL)) return 0;
+        }
+        for (uint32_t i = 0; i < 2u; i++) {
+            const int b = i ? 127 : -128;
+            struct mc_cell c = mc_base(n, MC_NAMES, 0, MC_CONST, b, 0x006u);
+            mc_part(&c, 0);
+            MC_NAME("ov-%s-%c%u", mc_chains[n].name, mc_sign(b), mc_size(b));
+            if (!mc_draw(&c, NULL)) return 0;
+        }
+        for (uint32_t l = 0; l < mc_chains[n].levels; l++) {
+            struct mc_cell c = mc_base(n, MC_NAMES, 0, MC_CONST, (int)l * 16, 0x004u);
+            mc_part(&c, 0);
+            const float w = c.u1 - c.u0, h = c.v1 - c.v0;
+            c.repeat = 1;
+            c.u0 -= w / 2.0f; c.u1 += w / 2.0f; c.v0 -= h / 2.0f; c.v1 += h / 2.0f;
+            MC_NAME("wr-%s-%u", mc_chains[n].name, (unsigned int)l);
+            if (!mc_draw(&c, NULL)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int mc_cells(void)
+{
+    static const uint16_t filter[] = {0x005, 0x104, 0x007, 0x106, 0x001, 0x100};
+    if (!mc_run_controls() || !mc_run_levels() || !mc_run_mix()) return 0;
+    for (uint32_t i = 0; i < MC_COUNT(filter); i++) {
+        if (!mc_run_filter(filter[i])) return 0;
+    }
+    return mc_run_detail();
+}
+
+static int mc_run(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    hle_step("vram-save");
+    if (sceGeDrawSync(1) != PSP_GE_LIST_DONE) return 0;
+    for (uint32_t i = 0; i < MC_SAVE_WORDS; i++) s_mc_save[i] = fb[i];
+    for (uint32_t i = 0; i < MC_SAVE_WORDS; i++) fb[i] = MC_BG;
+    const int go_on = mc_cells();
+    uint32_t back[2] = {UINT32_MAX, UINT32_MAX};
+    if (s_gq_pending || sceGeDrawSync(1) != PSP_GE_LIST_DONE) {
+        hle_need_restart(HLE_STEP_LINE("restart-needed"));      /* the GE may still draw: nothing is touched */
+    } else {
+        back[0] = back[1] = 0;
+        for (uint32_t i = 0; i < MC_SAVE_WORDS; i++) {
+            const uint32_t x = i % GQ_STRIDE, y = i / GQ_STRIDE;
+            const int inside = x >= MC_X && x < MC_X + MC_W && y >= MC_Y && y < MC_Y + MC_H;
+            back[1] += !inside && fb[i] != MC_BG;
+            fb[i] = s_mc_save[i];
+        }
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < MC_SAVE_WORDS; i++) back[0] += fb[i] != s_mc_save[i];
+    }
+    hle_record("vram-restore", back[0] == 0u ? "PASS" : "FAIL", (uint32_t)s_mc_controls_ok, back, 2);
+    return go_on;
+}
+#endif /* GE_CASE_MIP_CHAINS */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -10617,6 +11019,8 @@ static int gq_run(void)
     return rg_run();
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
     return tall_run();
+#elif PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS
+    return mc_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND

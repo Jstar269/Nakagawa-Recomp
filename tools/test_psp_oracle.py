@@ -4188,7 +4188,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303, 309}
-                         | {260, 261, 262, 263, 301, 304, 305, 311}
+                         | {260, 261, 262, 263, 301, 304, 305, 311, 342}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
@@ -17133,13 +17133,13 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, the ge-exact, ge-region, ge-tall and ge-time cases, under their own guard.
+        # cases, the ge-exact, ge-region, ge-tall, ge-mip-chains and ge-time cases, under their own guard.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -18319,6 +18319,128 @@ static void hle_record(const char *name, const char *status, uint32_t result, co
         self.assertEqual(out, ["shrink", "PASS", "0", "39", *(str(2 * row + side) for row in rows for side in (0, 1))])
 
 
+class GeMipChainsProbeTests(unittest.TestCase):
+    """CASE=ge-mip-chains (342, PSP-GE-MIP-003, #6074): mip levels that do not halve."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS\n/* ---- Mip levels")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_MIP_CHAINS */", start)]
+
+    def test_registry_and_timeout(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-mip-chains"]
+        self.assertEqual(spec.test_id, "PSP-GE-MIP-003")
+        self.assertEqual(set(counts.values()), {64, 2, 1})
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-mip-chains"), "ge-mip-chains").complete)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-mip-chains"], 300)
+
+    def test_it_restores_only_what_an_idle_ge_left(self) -> None:
+        run = _c_function_bodies(_c_code(self.section))["mc_run"]
+        self.assertLess(run.index("s_mc_save[i] = fb[i]"), run.index("mc_cells()"))
+        self.assertLess(run.index("mc_cells()"), run.index("s_gq_pending || sceGeDrawSync(1)"))
+        self.assertLess(run.index("hle_need_restart("), run.index("fb[i] = s_mc_save[i]"))
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_draws_the_registered_cells(self) -> None:
+        """The program's own lists for a stand-in GE that reads each one back: every level has an address in the texture and
+        the size of its chain, every draw is in the window, and the controls' window is what PSP-GE-MIP-001 measured."""
+        start = self.probe.index("static void gq_w(uint32_t cmd, uint32_t data)\n")
+        helpers = self.probe[start:self.probe.index("static uint32_t s_gq_out[20];", start)]
+        source = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define GE_CASE_MIP_CHAINS 342
+#define GE_CASE_DEPTH_VIEWS 294
+#define GE_CASE_REGION 304
+#define PSP_ORACLE_CASE GE_CASE_MIP_CHAINS
+#define GQ_LIST_WORDS 4096u
+#define GQ_VTX_WORDS 8192u
+#define GQ_STRIDE 256u
+#define GQ_FB 0x100000u
+#define GQ_N 256u
+#define GQ_WAIT_REJECTED 3u
+#define PSP_GE_LIST_DONE 0
+#define HLE_STEP_LINE(s) s
+static struct { uint32_t tex[65536], vtx[GQ_VTX_WORDS], list[GQ_LIST_WORDS]; } s_gq;
+static uint32_t s_gq_n, s_gq_v, s_gq_row[80], s_gq_out[20], s_vram[4096];
+static int s_gq_pending, s_hle_stop_requested, s_bad;
+#define GQ_PHYS(p) ((uint32_t)((uintptr_t)(p) - (uintptr_t)&s_gq) + 0x08800000u)
+#define GQ_VRAM(off) ((uintptr_t)s_vram + (off) - GQ_FB)
+static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
+}
+static int gq_late(void) { return 0; }
+static int sceGeDrawSync(int mode) { return !mode; }
+static void hle_step(const char *s) { (void)s; }
+static void hle_need_restart(const char *s) { printf("RESTART %s\n", s); }
+static const char *gq_status(void) { return "PASS"; }
+static void hle_record(const char *name, const char *status, uint32_t result, const uint32_t *out, uint32_t n) {
+    uint64_t digest = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < 4u * n; i++) digest = (digest ^ (out[i / 4u] >> 8u * (i & 3u) & 255u)) * 0x100000001b3ull;
+    printf("%s %s %u %u %016llx\n", name, status, result, n, (unsigned long long)digest);
+}
+static int gq_submit(const char *name);
+""" + helpers + self.section.split("\n", 1)[1].replace('__asm__ volatile("sync" ::: "memory");', "") + r"""
+static float number(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
+#define WRONG(x) do { if (x) { s_bad++; printf("WRONG %s: %s\n", name, #x); } } while (0)
+static int gq_submit(const char *name) {
+    uint32_t r[256] = {0};
+    for (uint32_t i = 0; i < s_gq_n; i++) r[s_gq.list[i] >> 24] = s_gq.list[i] & 0xffffffu;
+    const int quad = !(r[0x12] >> 23);
+    WRONG(s_gq_n >= GQ_LIST_WORDS);
+    for (uint32_t l = 0; l <= r[0xc2] >> 16; l++) {
+        const uint32_t at = r[0xa0 + l] | (r[0xa8 + l] & 0xf0000u) << 8;
+        WRONG(at < 0x08800000u || at + 16384u > 0x08800000u + sizeof(s_gq.tex) || (at & 63u));
+        WRONG(at / 16384u % 8u != l || (r[0xa8 + l] & 0xffffu) != 64u);
+        WRONG((r[0xb8 + l] & 255u) > 6u || r[0xb8 + l] >> 8 > 6u);
+    }
+    WRONG(r[0x04] != (quad ? 4u << 16 | 4u : 6u << 16 | 2u));
+    for (uint32_t i = 0; i < s_gq_v; i += 6u) {
+        const float w = quad ? number(s_gq.vtx[i + 5]) : 1;
+        const float x = quad ? 128 + 128 * number(s_gq.vtx[i + 3]) / w : number(s_gq.vtx[i + 3]);
+        const float y = quad ? 128 + 128 * number(s_gq.vtx[i + 4]) / w : number(s_gq.vtx[i + 4]);
+        WRONG((x != 16 && x != 32) || (y != 8 && y != 12));
+    }
+    if (!strncmp(name, "ctl-", 4)) {        /* the level of PSP-GE-MIP-001's rule, from the list; the texels are flat */
+        int rate = (int)(number(s_gq.vtx[6]) - number(s_gq.vtx[0])), lod = (int8_t)(r[0xc8] >> 16);
+        for (uint32_t i = 0; i < 6u && (r[0xc8] & 3u) == 0u; i++) if (rate >> i >= 32) lod = 16 * (int)i + 16;
+        if ((r[0xc8] & 3u) == 0u) lod += (rate * 16 >> lod / 16) / 16 - 16;
+        if ((r[0xc8] & 3u) == 2u) lod = 16 + 27;
+        for (uint32_t i = 0; i < 64u; i++) {
+            uint32_t p = 0;
+            for (uint32_t k = 0; k < 24u; k += 8u) {
+                const uint32_t a = s_gq.tex[lod / 16 * 4096] >> k & 255u, b = s_gq.tex[(lod / 16 + 1) * 4096] >> k & 255u;
+                p |= (a * (16u - lod % 16) + b * (lod % 16)) >> 4 << k;
+            }
+            s_vram[(8u + i / 16u) * 256u + 16u + i % 16u] = p;
+        }
+    }
+    return 1;
+}
+int main(void) { const int ok = mc_run(); return !ok || s_bad; }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "chains.exe"
+            subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", exe], input=source,
+                           text=True, check=True)
+            done = subprocess.run([exe], capture_output=True, text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stdout[-1500:])
+        rows = [line.split() for line in done.stdout.splitlines()]
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-mip-chains"]
+        self.assertEqual([(row[0], int(row[3])) for row in rows], [(name, counts[name]) for name in spec.semantic_cases])
+        self.assertEqual({row[1] for row in rows}, {"PASS"})
+        # The digests the PSP gave for these windows (s_gm_psp in tests/native/hle_thread_selftest.c).
+        selftest = (Path(__file__).resolve().parents[1] / "tests/native/hle_thread_selftest.c").read_text(encoding="utf-8")
+        for row in rows[:5]:
+            self.assertIn(f'{{"{row[0][4:]}", 0x{row[4]}ull}}', selftest)
+        self.assertIn('{"a-quad-w1to4", 0x', selftest)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -18382,7 +18504,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -27664,6 +27786,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-depth-views", "PSP-GE-DEPTHMAP-001", "MEASURED"),
             ("ge-region", "PSP-GE-REGION-001", "MEASURED"),
             ("ge-tall", "PSP-GE-TALL-001", "NOT_RUN"),
+            ("ge-mip-chains", "PSP-GE-MIP-003", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),
