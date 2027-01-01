@@ -1024,7 +1024,7 @@ static int gamedata_install_decline(void) {
 #define INSTALL_ACCESS_UNMEASURED 0x80110385u
 #define INSTALL_FULL_UNMEASURED   0x80110383u
 uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
-                                   char game[17], int (*read_disc)(uint32_t, uint32_t, void *, uint32_t));
+                                   char game[17], IsoReadFn read_disc);
 uint32_t sr_savedata_install_write(const uint8_t *bytes, uint32_t n);
 
 static struct {

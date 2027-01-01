@@ -3317,7 +3317,7 @@ static int savedata_free_space(SavedataFree *f) {
 typedef struct {
     SavedataDir dir;
     const IsoDirEntry *files;
-    int (*read_disc)(uint32_t, uint32_t, void *, uint32_t);
+    IsoReadFn read_disc;
     unsigned count, index;
     uint32_t offset, sfo_size;
     uint8_t *sfo;
@@ -3442,7 +3442,7 @@ void sr_savedata_install_cancel(void) {
 }
 
 uint32_t sr_savedata_install_begin(uint32_t param, const IsoDirEntry *files, unsigned count,
-                                   char game[17], int (*read_disc)(uint32_t, uint32_t, void *, uint32_t)) {
+                                   char game[17], IsoReadFn read_disc) {
     SdInstall *in = &s_install;
     char save[21], title[128], subtitle[128], detail[1024], stage[PATH_MAX];
     if (s_sd_flight.active || !count || count > SAVEDATA_MAX_FILE_ENTRIES)
