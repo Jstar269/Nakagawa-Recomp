@@ -228,8 +228,8 @@ We aim to respond promptly and will remove material where appropriate.
   libc++abi and libc++ from the LLVM 23.1.8 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
   `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
-  GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
-  and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
+  GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files,
+  `android/log.h` and libnativehelper's `jni.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
   MIT). The host compiler builds from the same LLVM source by default. On Linux x64,
   `--host-prebuilt` can use LLVM's official 23.1.8 host tools and headers under the
   same licence. The build checks LLVM's signed attestation. The host tools stay on the

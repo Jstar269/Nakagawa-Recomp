@@ -556,6 +556,13 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 
 /* The host the flow cases are drawn for: the device cases set their own over it. */
 static NkHostKind g_flow_host = NK_HOST_WINDOWS;
+
+/* The pages are drawn without the platform and the builder, so this file answers their two
+   questions: the host the player runs on, and whether its build tools were found (#4900). */
+static NkHostKind g_actual_host = NK_HOST_WINDOWS;
+static bool g_device_tools;
+NkHostKind nk_platform_host_kind(void) { return g_actual_host; }
+bool package_builder_build_available_here(void) { return g_device_tools; }
 /* Android's Problem report page: nothing logged yet, and after Copy details. */
 static bool g_flow_log_empty;
 static bool g_flow_report_copied;
@@ -26043,7 +26050,7 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     CHECK(ui != NULL, "create the launch reminder UI");
     if (ui == NULL) return;
     set_test_viewport(ui, 1280, 800);
-    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_PRIMARY);
+    nk_ui_focus(ui, PLAYER_UI_ID_REBUILD_SECOND);
     for (int frame = 0; frame < 2; ++frame) {
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_rebuild(ui, &reminder);
@@ -26056,7 +26063,9 @@ static void test_rebuild_prompt_reminder_and_banner(void) {
     (void)snprintf(expect, sizeof(expect), "\"REBUILD NOW\"");
     CHECK(strstr(dump, expect) != NULL && strstr(dump, "\"PLAY ANYWAY\"") != NULL,
           "the reminder offers Rebuild now and Play anyway");
-    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_PRIMARY, "Rebuild now is the main action");
+    /* The owner, 2026-12-17: the reminder opens on Play anyway (the player sets it,
+       test_player_ui.py pins that); the screen keeps it. */
+    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_REBUILD_SECOND, "Play anyway keeps the first focus");
     nk_ui_destroy(ui);
     {
         NkUiRouter *router = nk_ui_router_create();
@@ -27316,6 +27325,15 @@ static void test_android_inbox_page(void) {
     model.inbox_folder_shown = true;
     CHECK(!title_page_can_build_here(model.host) && title_page_can_build_here(NK_HOST_WINDOWS),
           "only the desktop offers a build for a missing package");
+    /* A device that carries the build tools offers one too (#4900); a computer that shows an
+       Android page never does. */
+    g_device_tools = true;
+    CHECK(!title_page_can_build_here(NK_HOST_ANDROID), "a computer's Android page offers no build");
+    g_actual_host = NK_HOST_ANDROID;
+    CHECK(title_page_can_build_here(NK_HOST_ANDROID), "a device with its build tools offers a build");
+    g_device_tools = false;
+    CHECK(!title_page_can_build_here(NK_HOST_ANDROID), "a device without them offers none");
+    g_actual_host = NK_HOST_WINDOWS;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         PlayerUiTitle game = k_titles[3];
         model.title = &game;

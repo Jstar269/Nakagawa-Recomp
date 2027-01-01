@@ -1174,6 +1174,24 @@ def _compiler_executable(
 OBJECT_COMPILER_PROGRAMS: tuple[str, ...] = ("cc1", "as")
 COMPILER_PROGRAMS: tuple[str, ...] = (*OBJECT_COMPILER_PROGRAMS, "ld")
 
+# A driver that is a launcher, by its file name, and the programs it starts from its own
+# folder. The on-device C compiler (#4900) is android/toolchain/nk_ld_launcher.c shipped as
+# libnk_cc.so: it starts libnk_clang.so, which links through libnk_ld.so and libnk_lld.so,
+# so the launcher's own bytes say nothing about the compiler or the linker. An APK update
+# that replaces either must recompile the native package, so each is named by its hash.
+LAUNCHED_PROGRAMS: dict[str, tuple[str, ...]] = {
+    "libnk_cc.so": ("libnk_clang.so", "libnk_ld.so", "libnk_lld.so"),
+}
+
+
+def _launched_programs(driver: Path) -> list[str]:
+    """``name:sha256`` of each program the launcher *driver* starts (none for a compiler)."""
+    parts = []
+    for name in LAUNCHED_PROGRAMS.get(driver.name, ()):
+        program = driver.parent / name
+        parts.append(f"{name}:{sha256_file(program)}" if program.is_file() else f"{name}:unavailable")
+    return parts
+
 
 def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> str | None:
     try:
@@ -1290,7 +1308,7 @@ def compiler_identity(
     path = Path(executable)
     if not path.is_file():
         return f"{selected}:unavailable"
-    driver = f"{path.name}:{sha256_file(path)}"
+    driver = "|".join([f"{path.name}:{sha256_file(path)}", *_launched_programs(path)])
     programs = {program: _compiler_program(executable, program, env) for program in COMPILER_PROGRAMS}
     if programs["cc1"] is None:
         clang = _clang_identity(executable, env)
@@ -3156,7 +3174,8 @@ def object_compiler_identity(
         return None
     if completed.returncode != 0:
         return None
-    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
+    parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip(),
+             *_launched_programs(Path(executable))]
     if _CLANG_VERSION_RE.search(completed.stderr):
         programs = _clang_programs(executable, env, "-c")
         if programs is None:

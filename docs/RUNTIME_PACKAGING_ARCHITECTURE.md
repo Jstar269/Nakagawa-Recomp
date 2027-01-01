@@ -637,7 +637,8 @@ What the player does (it suggests a rebuild and never forces one):
 
 * At start it scans the library on a worker. With outdated games and a
   `settings.json` whose `rebuild_prompt_version` is not this player's version,
-  it shows one prompt naming the count, with Rebuild all and Later. Either
+  it shows one prompt naming the count, with Rebuild all and Later. Later
+  holds the first focus, so a bare confirm rebuilds nothing. Either
   answer records the version, so the prompt shows once per update.
   `rebuild_prompt_version` is an optional key: a file without it has never
   shown the prompt.
@@ -653,8 +654,9 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before. PLAY pressed
-  before the first scan has ended starts the game without asking.
+  session (Rebuild now or Play anyway). Play anyway holds the first focus and
+  launches as before. PLAY pressed before the first scan has ended starts the game
+  without asking.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD GAME. On Windows, after the tools finish installing, a queued build stays in the background.
@@ -1142,7 +1144,11 @@ round-trip them, and cover the newer-file refusal for the versions they use.
 the package (`cc1`, `as`, `ld`, as `-print-prog-name` resolves them), with no
 paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
-unchanged toolchain at another path keeps the key. Clang has no `cc1`, so it is named
+unchanged toolchain at another path keeps the key. A driver that is a launcher also
+names, by content hash, the programs it starts beside it: on a device, `libnk_cc.so`
+starts `libnk_clang.so`, which links through `libnk_ld.so` and `libnk_lld.so`
+(`LAUNCHED_PROGRAMS` in `tools/nk_core/package_cache.py`), so an app update that
+replaces the compiler or the linker recompiles the native package too. Clang has no `cc1`, so it is named
 by its version line and by each program that `-###` says it runs; that also tells two
 NDKs apart, whose drivers are the same script. `compile_flags` ends in `SDL3_TTF=1`
 when Make finds SDL3_ttf, so a package built before it was installed is recompiled;

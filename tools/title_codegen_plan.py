@@ -3072,7 +3072,9 @@ def build_package(
             )
 
         make_root = _plain_name(ROOT)
-        make_executable = _plain_program(find_make(make_command))
+        # NK_MAKE names the make an Android app ships as a library in its native library
+        # folder (libnk_make.so), the one place there that may hold a program (#4900).
+        make_executable = _plain_program(find_make(make_command or os.environ.get("NK_MAKE")))
         default_cc = (
             ("gcc" if shutil.which("gcc") else "clang")
             if target == "host" and sys.platform == "darwin"

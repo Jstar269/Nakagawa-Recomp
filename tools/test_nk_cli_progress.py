@@ -341,6 +341,21 @@ class NkCliProgressTests(unittest.TestCase):
             for alarm in ("!", "warning", "WARNING", "danger", "overheat", "crash"):
                 self.assertNotIn(alarm, text)
 
+    def test_notes_on_an_android_device_claim_no_duration(self) -> None:
+        """A build on the device itself (#4900) claims no time it takes there, which nobody has
+        measured. A PC's notes keep theirs, and the default follows sys.platform. Failing
+        before: every note said "for a few minutes" on a phone."""
+        import nk_cli
+
+        notices = [nk_cli.compile_load_notice(8, 8, device=True), nk_cli.compile_load_notice(3, 24, device=True)]
+        self.assertEqual(notices, [
+            "Building uses most of your device's power, so other apps may feel slower until it finishes.",
+            "Building uses some of your device's power, so other apps may feel a little slower until it finishes."])
+        self.assertIn(" for a few minutes, ", str(nk_cli.compile_load_notice(8, 8, device=False)))
+        for platform, device in (("android", True), ("win32", False)):
+            with patch.object(nk_cli.sys, "platform", platform):
+                self.assertEqual(nk_cli.compile_load_notice(8, 8), nk_cli.compile_load_notice(8, 8, device=device))
+
     def test_compile_progress_relay_passes_the_one_job_reason(self) -> None:
         import nk_cli
 

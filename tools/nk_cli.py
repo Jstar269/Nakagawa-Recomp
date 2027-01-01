@@ -3460,6 +3460,12 @@ def build_speed_log_line(speed: str, override: str | None, *, first_build: bool 
     return line + "\n"
 
 
+def _on_android() -> bool:
+    """True when this build runs on an Android device itself (#4900): the notes then claim no
+    duration, which nobody measured there."""
+    return sys.platform == "android"
+
+
 def compile_speed_line(speed: str | None, jobs: int | None, limit: str | None = None,
                        free_gb: float | None = None) -> str | None:
     """The build card's line naming the build speed, the job count and what bound it.
@@ -3495,7 +3501,7 @@ def compile_progress_message(completed: int, total: int) -> str:
 
 def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = None,
                         free_gb: float | None = None,
-                        speed: str | None = None) -> str | None:
+                        speed: str | None = None, *, device: bool | None = None) -> str | None:
     """A calm note about how the build uses the PC.
 
     A Background build (``speed``) runs below normal priority, so its note says games and
@@ -3506,9 +3512,13 @@ def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = 
     with the planner's real reason: ``limit`` is what bound the job count (``"memory"``,
     ``"cpu"`` or ``"override"``) and ``free_gb`` the free memory then. A one-job row from
     an older planner has no ``limit`` and gets no note.
+
+    On an Android device (``device``, default: whether this runs on Android) the notes give
+    no duration: how long a build takes there is not measured.
     """
     if not jobs:
         return None
+    while_running = "" if (_on_android() if device is None else device) else " for a few minutes"
     if speed == "background" and not (jobs <= 1 and limit == "memory"):
         return ("The build runs at low priority, so games and other apps come first. "
                 "It takes longer while they are busy.")
@@ -3526,9 +3536,9 @@ def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = 
                     "to 1 (NK_PACKAGE_JOBS), so it will take longer.")
         return None
     if not cpus or jobs * 2 >= cpus:
-        return ("Building uses most of your device's power for a few minutes, "
+        return (f"Building uses most of your device's power{while_running}, "
                 "so other apps may feel slower until it finishes.")
-    return ("Building uses some of your device's power for a few minutes, "
+    return (f"Building uses some of your device's power{while_running}, "
             "so other apps may feel a little slower until it finishes.")
 
 
