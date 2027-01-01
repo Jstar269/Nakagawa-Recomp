@@ -4046,11 +4046,20 @@ int io_host_seek(FILE *host, uint32_t offset) {
 static int io_fd_on_memory_stick(const Fd *f) {
     return f->host && sr_ms0_device_path(f->guest_path);
 }
-uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence,
+
+/* Other handles can grow or cut the file. PGD and patched files have their own lengths.
+ * Each host read and write seeks to the guest position (f->off) itself. */
+int io_refresh_file_size(Fd *f) {
+    return !io_fd_on_memory_stick(f) || f->pgd || f->enhancement_data ||
+           sr_stream_size_u32(f->host, &f->size);
+}
+
+uint32_t io_seek_destination(Fd *f, int64_t offset, uint32_t whence,
                                     const char *api, uint32_t *position, uint32_t *error_high) {
     static atomic_flag reported = ATOMIC_FLAG_INIT;
-    int64_t base = whence == 1u ? (int64_t)f->off : whence == 2u ? (int64_t)f->size : 0;
     if (error_high) *error_high = 0xffffffffu;
+    if (whence == 2u && !io_refresh_file_size(f)) return 0x80010005u;
+    int64_t base = whence == 1u ? (int64_t)f->off : whence == 2u ? (int64_t)f->size : 0;
     if (f->flash0) {
         /* A flash0: file (read-only) refuses a destination before the start or past the end with
          * 0x80010016 and keeps its position, from any whence and through sceIoLseek, sceIoLseek32

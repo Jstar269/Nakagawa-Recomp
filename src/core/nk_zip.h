@@ -315,6 +315,11 @@ NkZipStatus nk_zip_paths_digest(const char *folder, const char *const *paths, si
                                 uint8_t out[32], NkZipError *err);
 NkZipStatus nk_zip_reader_digest(NkZipReader *reader, uint8_t out[32], NkZipError *err);
 
+/* Compare a moved file or folder with its entry and children in writer order.
+   NULL name compares a whole folder. Start *next at zero for the first path. */
+bool nk_zip_reader_matches_path(NkZipReader *reader, size_t *next, const char *name,
+                                const char *path);
+
 /* What a folder holds, by nk_zip_write_folder's rules: EMPTY only when it
    lists whole with nothing in it, not even an entry the archive would leave
    out; UNREADABLE when it cannot be listed whole. Only EMPTY is safe to

@@ -62,6 +62,14 @@ int64_t nk_ftell64(FILE *f) {
 }
 
 char nk_platform_path_separator(void) { return '/'; }
+bool nk_platform_is_path_separator(char c) { return c == '/'; }
+
+bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
+    struct stat st;
+    if (!file || !out || fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    *out = (NkFileWriteTime){st.st_mtime, 0u};
+    return true;
+}
 
 bool nk_platform_file_exists(const char *path) {
     struct stat info;

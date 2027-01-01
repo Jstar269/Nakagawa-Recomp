@@ -1453,7 +1453,7 @@ typedef struct {
 /* A file the player turns into a private ISO once, on its conversion worker,
  * and then imports exactly as a picked disc image:
  *  - a PSN release of a UMD game (an EBOOT.PBP whose DATA.PSAR is an NPUMDIMG
- *    image, #295 phase 2), converted into <data>/discs/<DISC_ID>/<DISC_ID>.iso;
+ *    image, #295 phase 2), converted into <data>/discs/<DISC_ID>/<sha256>.<n>.iso;
  *  - a compressed disc image (.cso, .zso, .chd; disc_format names which),
  *    expanded into <data>/discs/<DISC_ID>/<DISC_ID>.<fingerprint>.<ext>.iso by
  *    nk_disc_import (src/core/nk_disc_expand.h). */
@@ -2107,6 +2107,7 @@ struct PlayerApp {
     /* An imported copy may have lost its last user while it could not be deleted (another disc is
        being copied, a game runs): player_app_clean_imports tries again. */
     bool imports_cleanup_due;
+    bool imports_cleanup_blocked;  /* The library may still name imports at their old paths. */
     /* The running copy of a picked file, on every page the picker opens from (#4917):
        "Copying the picked file (42%)...", empty while none runs. The line's Cancel sets
        content_import_cancel_requested, which main.c's job takes. */
@@ -2580,6 +2581,8 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
+/* Set up command-line options before opening the profile. */
+void player_app_init_defaults(PlayerApp *app);
 /* Android draws the start mark between these two parts of player_app_init. */
 void player_app_init_profile(PlayerApp *app);
 void player_app_init_data(PlayerApp *app);
@@ -4987,7 +4990,8 @@ void player_app_wizard_begin_extraction(PlayerApp *app);
 /* PSN releases of UMD games (#295 phase 2). */
 /* True when the file starts with the PBP package magic. */
 bool player_path_is_pbp_package(const char *path);
-/* Identify a picked package with no key lookup and name its private ISO.
+/* Identify a picked package with no key lookup. For PSN, iso_path starts
+ * with the older name. The conversion worker sets it to the image to use.
  * True for a PSN release of a UMD game; otherwise false with the named code
  * (PSONE_CLASSIC_UNSUPPORTED, FIRMWARE_OUT_OF_SCOPE, PBP_PACKAGE_UNSUPPORTED or
  * IO_FAILURE) and a plain sentence. A PSN release is never iso_ready here: that
@@ -5003,7 +5007,7 @@ bool player_psn_package_inspect(const char *pbp_path, PlayerPsnPackage *package,
  * that identity is used as it is, nothing written. On failure code is the
  * boundary's named result (CANCELLED for a cancel, DISC_IMAGE_READ_FAILED when
  * the package could not be read to its end). */
-bool player_psn_package_convert(const PlayerPsnPackage *package,
+bool player_psn_package_convert(PlayerPsnPackage *package,
                                 const PlayerPsnConvertCallbacks *callbacks,
                                 char *code, size_t code_size,
                                 char *message, size_t message_size);
@@ -6036,10 +6040,9 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
    new. 2 (v0.1.0): Nakagawa's mark on the name and the player count (#5842). 3: the game's build ID
-   (the room tag, #4952). 4: the separate player-count status host. An answer to a card from
-   before OLDEST no longer counts; one to a later card
-   still does for what that card named, and nothing else is sent. */
-#define PLAYER_ONLINE_PLAY_CARD 4
+   (the room tag, #4952). 4: the separate player-count status host. 5: the list host even
+   without HTTPS. Cards before OLDEST no longer count. Later cards permit only what they named. */
+#define PLAYER_ONLINE_PLAY_CARD 5
 #define PLAYER_ONLINE_PLAY_CARD_BUILD_ID 3
 #define PLAYER_ONLINE_PLAY_CARD_OLDEST 2
 /* The same for the Local play card. 2: the game's build ID; v0.1.0 and before wrote no version. */

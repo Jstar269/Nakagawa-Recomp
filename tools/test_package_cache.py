@@ -21,6 +21,7 @@ import time
 import threading
 import types
 import unittest
+import zlib
 from typing import Any, Callable, Iterator, cast
 from unittest import mock
 
@@ -165,6 +166,54 @@ def _build_both_tools(root: Path) -> None:
                     time.sleep(0.05)
             if data != TOOL_BYTES:
                 raise AssertionError(f"{tool.name} is not whole")
+
+
+def _stop_package_build(root: Path, target: Path, stop: str, cached: bool) -> None:
+    """Exit without unwinding the real swap or its caller's cleanup (#6399)."""
+    disc = target.name
+    cache = root / "cache"
+    build = root / "new"
+    package = package_cache.read_bounded_json(build / "package.json")
+    identity = package["title_input_identity"]
+    key = package["cache"]["key"]
+    record = package_cache.local_title_input_identity_path(target.parents[1], disc)
+    flushed = False
+
+    def observe(frame, event, function):
+        nonlocal flushed
+        if event == "c_return" and function is os.fsync:
+            flushed = True
+
+    def interrupt(event, args):
+        if event == "os.rename":
+            source, destination = map(Path, args[:2])
+            if source == target and stop == "before backup":
+                os._exit(71 if flushed else 72)
+            if destination == target and stop in ("after backup", "restore folder"):
+                os._exit(71)
+            if destination == record and stop in ("before record", "restore record"):
+                os._exit(71)
+        if (event == "os.remove" and Path(args[0]).parent == cache
+                and stop in ("after record", "restore done")):
+            os._exit(71)
+        if (event == "shutil.rmtree" and Path(args[0]).parent == cache
+                and stop in ("after record", "after note")):
+            os._exit(71)
+
+    sys.setprofile(observe)
+    sys.addaudithook(interrupt)
+    if stop.startswith("restore"):
+        nk_cli._restore_interrupted_swap(target, cache)
+    elif cached:
+        nk_cli._promote_cache_entry(
+            build, target, cache, key, root, disc,
+            record=lambda: nk_cli._write_title_input_identity(root, identity, target))
+    else:
+        nk_cli._package_promote(types.SimpleNamespace(
+            args=types.SimpleNamespace(target="host"), build_dir=build, cache_dir=cache,
+            cache_key=key, disc_id=disc, entry_root=None, native_only=False, package_started=0.0,
+            reporter=mock.Mock(is_json_stdout=True), stage_observer=None, target_dir=target,
+            title_input_identity=identity, user_root=root))
 
 
 class PackageCacheTests(unittest.TestCase):
@@ -1156,7 +1205,7 @@ class PackageCacheTests(unittest.TestCase):
         self.assertFalse(valid)
         self.assertIn("unreadable", reason)
 
-    def _completed_package(self, name: str) -> tuple[Path, dict]:
+    def _completed_package(self, name: str, *, enhanced: bool = False) -> tuple[Path, dict]:
         """A complete synthetic AOT package: executable, runtime image, one generated object, one nested asset."""
         package_dir = self.root / name
         package_dir.mkdir()
@@ -1168,10 +1217,11 @@ class PackageCacheTests(unittest.TestCase):
         generated.write_bytes(b"object")
         (package_dir / "assets").mkdir()
         (package_dir / "assets" / "nested.bin").write_bytes(b"nested")
-        key = self.key()
-        cache = package_cache.cache_metadata(
-            key, {"profile": "none", "funcs_per_chunk": 2000}
-        )
+        options = {"profile": "none", "funcs_per_chunk": 2000}
+        if enhanced:
+            options["enhancement_package_id"] = "hd"
+        key = self.key(codegen_options=options)
+        cache = package_cache.cache_metadata(key, options)
         package = {
             "format": "nakagawa-aot-package",
             "schema_version": 2,
@@ -1199,6 +1249,16 @@ class PackageCacheTests(unittest.TestCase):
         )
         package_cache.write_completion_manifest(package_dir, key)
         return package_dir, key
+
+    def installed_package(self, root: Path, folder: Path, marker: str, *,
+                          disc="ABCD12345", enhanced=False) -> None:
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(self.identity["disc"], id=disc), \
+                mock.patch.dict(self.identity["param_sfo"], DISC_ID=disc):
+            package_cache.write_local_title_input_identity(root, self.identity)
+            _, key = self._completed_package(str(folder), enhanced=enhanced)
+            (folder / "marker").write_text(marker, encoding="ascii")
+            package_cache.write_completion_manifest(folder, key)
 
     def test_package_and_completion_manifest_must_name_the_same_cache_key(self) -> None:
         # #3659: the completion manifest's key was checked only against an optional caller key,
@@ -2346,14 +2406,17 @@ class PackageCacheTests(unittest.TestCase):
                 [p.name for p in target_dir.parent.iterdir()], ["ABCD12345"]
             )
 
-    def _promotion_fixture(self, root: Path) -> tuple[Path, Path, Path]:
+    def _promotion_fixture(self, root: Path, *, whole=False) -> tuple[Path, Path, Path]:
         cache_dir = root / "cache"
         entry_package = cache_dir / "entries" / ("a" * 16) / "package"
         entry_package.mkdir(parents=True)
         (entry_package / "package.json").write_text('{"new": true}', encoding="utf-8")
         target_dir = root / "packages" / "ABCD12345"
-        target_dir.mkdir(parents=True)
-        (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
+        if whole:
+            self.installed_package(root, target_dir, "previous")
+        else:
+            target_dir.mkdir(parents=True)
+            (target_dir / "package.json").write_text('{"previous": true}', encoding="utf-8")
         return cache_dir, entry_package, target_dir
 
     def _promote_with_record(self, root: Path, cache_dir: Path, entry_package: Path,
@@ -2426,7 +2489,7 @@ class PackageCacheTests(unittest.TestCase):
 
     def test_interrupted_rollback_recovers_only_the_committed_package(self) -> None:
         root = self.root.resolve()
-        cache, entry, target = self._promotion_fixture(root)
+        cache, entry, target = self._promotion_fixture(root, whole=True)
         move = nk_cli._replace_package_folder
 
         def interrupt(source: Path, destination: Path) -> None:
@@ -2441,14 +2504,14 @@ class PackageCacheTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(len(list(cache.glob("previous-*"))), 1)
         self.assertIsNotNone(nk_cli._restore_interrupted_swap(target, cache))
-        self.assertEqual((target / "package.json").read_text(), '{"previous": true}')
+        self.assertEqual((target / "marker").read_text(), "previous")
 
     def test_a_record_failure_with_no_way_back_keeps_the_backup(self) -> None:
         """#4660: if putting the previous package back fails as well, the first error
         is the one reported and the backup stays for _restore_interrupted_swap."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            cache_dir, entry_package, target_dir = self._promotion_fixture(root)
+            cache_dir, entry_package, target_dir = self._promotion_fixture(root, whole=True)
             move = nk_cli._replace_package_folder
 
             def refuse_restore(source: Path, destination: Path) -> None:
@@ -2466,12 +2529,12 @@ class PackageCacheTests(unittest.TestCase):
             backups = list(cache_dir.glob("previous-ABCD12345-*"))
             self.assertEqual(len(backups), 1)
             self.assertEqual(
-                (backups[0] / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+                (backups[0] / "marker").read_text(encoding="utf-8"), "previous"
             )
             self.assertFalse(target_dir.exists())
             self.assertIsNotNone(nk_cli._restore_interrupted_swap(target_dir, cache_dir))
             self.assertEqual(
-                (target_dir / "package.json").read_text(encoding="utf-8"), '{"previous": true}'
+                (target_dir / "marker").read_text(encoding="utf-8"), "previous"
             )
 
     def test_a_failed_swap_never_reaches_the_record_and_keeps_the_previous_package(self) -> None:
@@ -3008,6 +3071,171 @@ class PackageCacheTests(unittest.TestCase):
                 f"PACKAGE_FOLDER_LOCKED: {raised.exception}",
             )
 
+    def _stop_swap(self, root: Path, stop: str, *, cached=False, export=False) -> tuple[Path, Path]:
+        cache = root / "cache"
+        cache.mkdir(parents=True)
+        disc = "TEST00001"
+        base = nk_cli.android_export_root(root, disc) if export else root
+        target = base / "packages" / disc
+        target.parent.mkdir(parents=True)
+        package_cache.write_local_title_input_identity(base, self.identity)
+        self._completed_package(str(target))
+        with mock.patch.dict(self.identity["main_executable"], sha256="6" * 64), \
+                mock.patch.dict(self.inputs["executable"], sha256="6" * 64):
+            self._completed_package(str(root / "new"))
+        self._interrupt(root, target, stop, cached)
+        return target, cache
+
+    def _interrupt(self, root: Path, target: Path, stop: str, cached=False) -> None:
+        child = multiprocessing.get_context("spawn").Process(
+            target=_stop_package_build, args=(root, target, stop, cached))
+        child.start()
+        child.join()
+        self.assertEqual(child.exitcode, 71)
+
+    def _assert_pair(self, target: Path, expected: str) -> None:
+        # nk_title_manifest.c, package_validate_current_identity: the full record must agree.
+        record = package_cache.read_local_title_input_identity(target.parents[1], target.name)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["main_executable"]["sha256"], expected * 64)
+        valid, reason = package_cache.validate_package_cache(target, expected_title_identity=record)
+        self.assertTrue(valid, reason)
+
+    def test_interrupted_rebuild(self) -> None:
+        for cached in (False, True):
+            for stop in ("before backup", "after backup", "before record", "after record", "after note"):
+                with self.subTest(stop=stop, cached=cached):
+                    root = self.root / f"{cached}-{stop}"
+                    target, cache = self._stop_swap(root, stop, cached=cached, export=cached)
+                    pending = list(cache.glob("pending-*"))
+                    nk_cli._restore_interrupted_swap(target, cache)
+                    self._assert_pair(target, "6" if stop in ("after record", "after note") else "2")
+                    self.assertEqual(len(pending), int(stop != "after note"))
+                    self.assertFalse(list(cache.glob("pending-*")))
+                    self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
+
+    def test_interrupted_rebuild_after_the_record_was_replaced(self) -> None:
+        target, cache = self._stop_swap(self.root, "before backup")
+        nk_cli._restore_interrupted_swap(target, cache)
+        build = self.root / "new"
+        package = package_cache.read_bounded_json(build / "package.json")
+
+        def cancel():
+            package_cache.write_local_title_input_identity(self.root, package["title_input_identity"])
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            nk_cli._promote_cache_entry(build, target, cache, package["cache"]["key"],
+                                        self.root, target.name, record=cancel)
+        self._assert_pair(target, "6")
+        nk_cli._restore_interrupted_swap(target, cache)
+        self._assert_pair(target, "6")
+
+    def test_interrupted_rebuild_ignores_a_later_clock(self) -> None:
+        target, cache = self._stop_swap(self.root, "after backup")
+        decoy = cache / "previous-TEST00001-9999999999999999999"
+        shutil.copytree(next(cache.glob("previous-*")), decoy)
+        nk_cli._restore_interrupted_swap(target, cache)
+        self._assert_pair(target, "2")
+        self.assertTrue(decoy.is_dir())
+
+    def test_interrupted_rebuild_with_a_damaged_new_image(self) -> None:
+        target, cache = self._stop_swap(self.root, "after record")
+        (target / "synthetic_image.bin").unlink()
+        for stop in ("restore record", "restore folder", "restore done"):
+            self._interrupt(self.root, target, stop)
+        nk_cli._restore_interrupted_swap(target, cache)
+        self.assertFalse(list(cache.glob("pending-*")))
+        self._assert_pair(target, "2")
+
+    def test_an_unclear_interrupted_rebuild_never_stops_the_next_one(self) -> None:
+        def snapshot(folder):
+            return {p: p.read_bytes() if p.is_file() else None for p in folder.rglob("*")}
+
+        for fault in ("foreign package", "foreign record", "bad note", "broken backup", "occupied"):
+            with self.subTest(fault=fault):
+                root = self.root / fault
+                target, cache = self._stop_swap(root, "before record")
+                backup = next(cache.glob("previous-*"))
+                note = next(cache.glob("pending-*"))
+                if fault == "foreign package":
+                    target.rename(root / "elsewhere")
+                    shutil.copytree(root / "elsewhere", target)
+                elif fault == "foreign record":
+                    with mock.patch.dict(self.identity["disc"], disc_version="3.00"):
+                        package_cache.write_local_title_input_identity(root, self.identity)
+                elif fault == "bad note":
+                    swap = package_cache.read_bounded_json(note)
+                    swap["backup"] = "../" + backup.name
+                    note.write_text(json.dumps(swap), encoding="utf-8")
+                elif fault == "broken backup":
+                    (backup / "synthetic.exe").write_bytes(b"broken")
+                else:
+                    backup.with_name(backup.name.replace("previous-", "uncommitted-")).mkdir()
+
+                before = snapshot(root)
+                self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
+                del before[note]
+                self.assertEqual(snapshot(root), before)
+
+    def test_a_linked_note_is_refused_and_not_followed(self) -> None:
+        target, cache = self._stop_swap(self.root, "after backup")
+        note = next(cache.glob("pending-*"))
+        real = nk_cli._is_link
+        with mock.patch.object(nk_cli, "_is_link", lambda path: Path(path) == note or real(path)):
+            with self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._restore_interrupted_swap(target, cache)
+        self.assertTrue(note.is_file())
+        self.assertEqual(len(list(cache.glob("previous-*"))), 1)
+        nk_cli._restore_interrupted_swap(target, cache)
+        self._assert_pair(target, "2")
+
+    def test_a_damaged_record_is_replaced_by_the_next_build(self) -> None:
+        cache, entry, target = self._promotion_fixture(self.root, whole=True)
+        disc = target.name
+        package_cache.local_title_input_identity_path(self.root, disc).write_text("{", encoding="utf-8")
+        recorded = []
+        self._promote_with_record(self.root, cache, entry, target, lambda: recorded.append(disc))
+        self.assertEqual(recorded, [disc])
+        self.assertFalse(list(cache.glob("pending-*")))
+
+    def test_a_drive_that_renumbers_moved_folders_still_gets_its_package(self) -> None:
+        """FAT: the file ID is the place of the folder's entry, so each move changes it."""
+        def by_place(folder):
+            return f"1:{zlib.crc32(os.fsencode(folder))}" if Path(folder).is_dir() else None
+
+        cache, entry, target = self._promotion_fixture(self.root, whole=True)
+        recorded = []
+        with mock.patch.object(nk_cli, "_swap_folder_id", by_place):
+            self.assertFalse(nk_cli._renames_keep_folder_ids(cache))
+            self._promote_with_record(self.root, cache, entry, target,
+                                      lambda: recorded.append(target.name))
+        self.assertEqual(recorded, [target.name])
+        self.assertEqual((target / "package.json").read_text(encoding="utf-8"), '{"new": true}')
+        self.assertFalse(list(cache.glob("pending-*")) + list(cache.glob("probe-*")))
+        self.assertTrue(nk_cli._renames_keep_folder_ids(cache))
+
+    def test_legacy_restore_skips_a_damaged_newer_backup(self) -> None:
+        cache = self.root / "cache"
+        cache.mkdir()
+        target = self.root / "packages" / "TEST00001"
+        package_cache.write_local_title_input_identity(self.root, self.identity)
+        good, _ = self._completed_package("cache/previous-TEST00001-100")
+        bad = cache / "previous-TEST00001-200"
+        shutil.copytree(good, bad)
+        (bad / "synthetic_image.bin").unlink()
+        with mock.patch.dict(self.identity["disc"], disc_version="2.00"):
+            other, _ = self._completed_package("cache/previous-TEST00001-300")
+        restored = nk_cli._restore_interrupted_swap(target, cache)
+        self.assertEqual(Path(os.fspath(restored)), good)
+        self.assertTrue(other.is_dir())
+        self._assert_pair(target, "2")
+        self.assertTrue(bad.is_dir())
+        target.rename(self.root / "kept")
+        self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache))
+        self.assertFalse(target.exists())
+        self.assertTrue(bad.is_dir())
+
     def test_next_build_restores_a_package_an_interrupted_swap_left_aside(self) -> None:
         """A build stopped between the swap's two renames leaves the old package in the
         cache folder; the next build puts the newest one back before anything else, so
@@ -3020,18 +3248,17 @@ class PackageCacheTests(unittest.TestCase):
             target.parent.mkdir(parents=True)
             for stamp, marker in ((100, "older"), (200, "newest")):
                 backup = cache_dir / f"previous-ABCD12345-{stamp}"
-                backup.mkdir()
-                (backup / "package.json").write_text(marker, encoding="utf-8")
+                self.installed_package(root, backup, marker)
             (cache_dir / "previous-ABCD12345-notes").mkdir()
             restored = nk_cli._restore_interrupted_swap(target, cache_dir)
             # Path(os.fspath(..)) re-parses the text: MSYS2's Python joins iterdir() children with
             # a backslash under a forward-slash parent, and two such Paths of one folder compare unequal.
             self.assertEqual(Path(os.fspath(restored)), cache_dir / "previous-ABCD12345-200")
-            self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "newest")
+            self.assertEqual((target / "marker").read_text(encoding="utf-8"), "newest")
             self.assertFalse((cache_dir / "previous-ABCD12345-200").exists())
             # A package in place is never replaced by a backup.
             self.assertIsNone(nk_cli._restore_interrupted_swap(target, cache_dir))
-            self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "newest")
+            self.assertEqual((target / "marker").read_text(encoding="utf-8"), "newest")
             self.assertTrue((cache_dir / "previous-ABCD12345-100").is_dir())
 
     def test_an_interrupted_swap_is_restored_only_into_its_own_variant(self) -> None:
@@ -3044,8 +3271,7 @@ class PackageCacheTests(unittest.TestCase):
             cache_dir.mkdir(parents=True)
             authentic = root / "packages" / "ABCD12345"
             enhanced = root / "packages" / "ABCD12345-enhanced-hd"
-            enhanced.mkdir(parents=True)
-            (enhanced / "package.json").write_text("enhanced", encoding="utf-8")
+            self.installed_package(root, enhanced, "enhanced", enhanced=True)
             staging = root / "staging"
             staging.mkdir()
             (staging / "package.json").write_text("enhanced, rebuilt", encoding="utf-8")
@@ -3066,22 +3292,20 @@ class PackageCacheTests(unittest.TestCase):
             self.assertFalse(authentic.exists(), "another variant's package was moved in")
             restored = nk_cli._restore_interrupted_swap(enhanced, cache_dir)
             self.assertIsNotNone(restored)
-            self.assertEqual((enhanced / "package.json").read_text(encoding="utf-8"),
+            self.assertEqual((enhanced / "marker").read_text(encoding="utf-8"),
                              "enhanced")
 
     def test_restore_recreates_a_removed_packages_folder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cache_dir = root / "cache"
-            (cache_dir / "previous-ABCD12345-300").mkdir(parents=True)
-            (cache_dir / "previous-ABCD12345-300" / "package.json").write_text(
-                "kept", encoding="utf-8")
+            self.installed_package(root, cache_dir / "previous-ABCD12345-300", "kept")
             target = root / "packages" / "ABCD12345"
             self.assertFalse(target.parent.exists())
             restored = nk_cli._restore_interrupted_swap(target, cache_dir)
             # Re-parsed as above: MSYS2's Python gives iterdir() children a backslash join.
             self.assertEqual(Path(os.fspath(restored)), cache_dir / "previous-ABCD12345-300")
-            self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "kept")
+            self.assertEqual((target / "marker").read_text(encoding="utf-8"), "kept")
 
     def test_restore_passes_over_a_linked_or_unreadable_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3090,9 +3314,9 @@ class PackageCacheTests(unittest.TestCase):
             good = cache_dir / "previous-ABCD12345-100"
             unreadable = cache_dir / "previous-ABCD12345-200"
             outside = root / "outside"
-            for folder in (good, unreadable, outside):
+            for folder in (unreadable, outside):
                 folder.mkdir(parents=True)
-            (good / "package.json").write_text("good", encoding="utf-8")
+            self.installed_package(root, good, "good")
             _link_folder(cache_dir / "previous-ABCD12345-300", outside)
             lstat = Path.lstat
 
@@ -3104,7 +3328,7 @@ class PackageCacheTests(unittest.TestCase):
             target = root / "packages" / "ABCD12345"
             with mock.patch.object(Path, "lstat", deny):
                 self.assertIsNotNone(nk_cli._restore_interrupted_swap(target, cache_dir))
-            self.assertEqual((target / "package.json").read_text(encoding="utf-8"), "good")
+            self.assertEqual((target / "marker").read_text(encoding="utf-8"), "good")
 
     def test_an_unreadable_cache_folder_stops_the_restore_by_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

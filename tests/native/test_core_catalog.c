@@ -556,6 +556,154 @@ static long library_read_text(const char *path, char *out, size_t out_size) {
     return (long)got;
 }
 
+/* #6398: a path is a key. Cutting it can name a different disc. */
+static void test_library_long_paths(void) {
+    static NkLibrary lib;
+    const char *fields[] = {"iso_path", "source_image_path", "prepared_root", "selected_executable"};
+    char path[NATIVE_TEST_PATH_MAX], bak[NATIVE_TEST_PATH_MAX + 8];
+    char json[NK_MAX_PATH + 256], after[sizeof(json)];
+    library_test_path(path, sizeof(path), "long-path.json");
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    library_write_text(bak, "{\"schema_version\":1,\"games\":[]}");
+    NkGameEntry added;
+    seed_game_entry(&added, "TEST06398", "New");
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+        snprintf(json, sizeof(json), "{\"schema_version\":1,\"games\":[{\"disc_id\":\"OLD00001\","
+                 "\"%s\":\"%0*d\\u30cax\"}]}", fields[i], NK_MAX_PATH - 3, 0);
+        library_write_text(path, json);
+        nk_library_init(&lib);
+        NkResult result = nk_library_commit_entry(&lib, &added, path);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, json));
+        assert(result == NK_ERROR_PATH_TOO_LONG);
+        assert(nk_library_load(&lib, path) == NK_ERROR_PATH_TOO_LONG);
+        assert(nk_library_save(&lib, path) != NK_OK);
+    }
+    /* Only that game is left out. The others are shown, and the file stays as it is until its
+     * path is short enough. Failing before: no game was shown. */
+    snprintf(json, sizeof(json), "{\"schema_version\":1,\"games\":[{\"disc_id\":\"OLD00001\"},{\"disc_id\":"
+             "\"OLD00002\",\"iso_path\":\"%0*d\"},{\"disc_id\":\"OLD00003\"}]}", NK_MAX_PATH, 0);
+    library_write_text(path, json);
+    assert(nk_library_load(&lib, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(lib.count == 2 && lib.left_out == 1);
+    assert(!strcmp(lib.entries[0].disc_id, "OLD00001") && !strcmp(lib.entries[1].disc_id, "OLD00003"));
+    assert(nk_library_commit_entry(&lib, &added, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(nk_library_commit_remove(&lib, "OLD00001", path) == NK_ERROR_PATH_TOO_LONG);
+    assert(nk_library_save(&lib, path) == NK_ERROR_PATH_TOO_LONG);
+    assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, json));
+    char *shorter = strstr(json, "000000");
+    memmove(shorter, strchr(shorter, '"'), strlen(strchr(shorter, '"')) + 1u);
+    library_write_text(path, json);
+    assert(nk_library_commit_entry(&lib, &added, path) == NK_OK);
+    assert(lib.count == 4 && lib.left_out == 0 && nk_library_save(&lib, path) == NK_OK);
+    remove(path);
+    remove(bak);
+}
+
+#ifdef NK_LIBRARY_TEST_SEAMS
+static const char *library_fault;
+
+bool nk_library_test_fail(const char *step) {
+    if (!library_fault || strcmp(library_fault, step)) return false;
+    library_fault = NULL;
+    return true;
+}
+
+static const char primary[] = "{\"schema_version\":1,\"games\":[{\"disc_id\":\"NEW00001\"}]}\n";
+static const char previous[] = "{\"schema_version\":1,\"games\":[{\"disc_id\":\"OLD00001\"}]}";
+
+static void test_library_failed_save(void) {
+    static NkLibrary lib;
+    char path[NATIVE_TEST_PATH_MAX], bak[NATIVE_TEST_PATH_MAX + 8], after[256];
+    const char *steps[] = {"replace", "open", "write", "sync", "close", "backup open",
+                           "backup write", "backup sync", "backup close", "backup replace",
+                           "read open", "seek end", "tell", "rewind", "memory", "short",
+                           "read error", "read close"};
+    library_test_path(path, sizeof(path), "failed-save.json");
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        for (int damaged = 0; damaged <= 1; ++damaged) {
+            /* Only a good primary reaches the backup writer. */
+            if (damaged && !strncmp(steps[i], "backup ", 7u)) continue;
+            const char *original = damaged ? "{\"schema_version\":1,\"games\":[{\"iso_path\":42}]}" : primary;
+            library_write_text(path, original);
+            library_write_text(bak, previous);
+            assert(nk_library_load(&lib, path) == NK_OK);
+            lib.count = 0;
+            library_fault = steps[i];
+            NkResult result = nk_library_save(&lib, path);
+            NkResult expected = !strcmp(steps[i], "memory") ? NK_ERROR_OUT_OF_MEMORY : NK_ERROR_IO;
+            if (!strncmp(steps[i], "backup ", 7u)) {
+                /* A locked or read-only backup never stops the library from being saved. */
+                assert(!library_fault && result == NK_OK);
+                assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+                assert(nk_library_load(&lib, path) == NK_OK && lib.count == 0);
+                continue;
+            }
+            assert(!library_fault && result == expected);
+            assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, original));
+            assert(library_read_text(bak, after, sizeof(after)) > 0);
+            bool rotated = !damaged && !strcmp(steps[i], "replace");
+            assert(!strcmp(after, rotated ? primary : previous));
+            assert(nk_library_load(&lib, path) == NK_OK && lib.count == 1);
+            assert(!strcmp(lib.entries[0].disc_id, damaged ? "OLD00001" : "NEW00001"));
+        }
+    }
+    /* Invalid JSON must leave the backup alone on a successful save too. */
+    library_write_text(path, "{\"schema_version\":1,\"games\":[{");
+    assert(nk_library_load(&lib, path) == NK_OK && lib.count == 1);
+    assert(nk_library_save(&lib, path) == NK_OK);
+    assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+    remove(path);
+    remove(bak);
+}
+
+static void test_library_incomplete_read(void) {
+    static NkLibrary lib;
+    char path[NATIVE_TEST_PATH_MAX], bak[NATIVE_TEST_PATH_MAX + 8], after[256];
+    const char *steps[] = {"short", "seek end", "tell", "rewind", "read error", "memory",
+                           "read open", "read close"};
+    library_test_path(path, sizeof(path), "read-error.json");
+    snprintf(bak, sizeof(bak), "%s.bak", path);
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+        bool read = true;
+        library_write_text(path, primary);
+        library_write_text(bak, previous);
+        library_fault = steps[i];
+        NkResult result = nk_library_load_read(&lib, path, &read);
+        assert(!library_fault && result != NK_OK && !read && !lib.count);
+        assert(nk_library_save(&lib, path) != NK_OK);
+        NkGameEntry entry;
+        seed_game_entry(&entry, "TEST06398", "New");
+        library_fault = steps[i];
+        assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK && !library_fault);
+        assert(nk_library_save(&lib, path) != NK_OK);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
+        assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, previous));
+        /* A commit that read the file but could not save it leaves lib without its games. */
+        library_fault = "replace";
+        assert(nk_library_commit_entry(&lib, &entry, path) != NK_OK && !library_fault);
+        assert(nk_library_save(&lib, path) != NK_OK);
+        assert(library_read_text(path, after, sizeof(after)) > 0 && !strcmp(after, primary));
+        /* A commit reads the file again, so nothing is lost once it can be read.
+         * Failing before: every change was refused until the next start. */
+        assert(nk_library_commit_entry(&lib, &entry, path) == NK_OK && lib.count == 2);
+        assert(library_read_text(bak, after, sizeof(after)) > 0 && !strcmp(after, primary));
+        assert(nk_library_save(&lib, path) == NK_OK);
+        assert(nk_library_load(&lib, path) == NK_OK && lib.count == 2);
+        assert(nk_library_find_by_disc_id(&lib, "NEW00001") &&
+               nk_library_find_by_disc_id(&lib, "TEST06398"));
+        /* The same when only a change in the middle of a session met the held file. */
+        library_fault = steps[i];
+        assert(nk_library_commit_remove(&lib, "TEST06398", path) != NK_OK && !library_fault);
+        assert(lib.count == 2);
+        assert(nk_library_commit_remove(&lib, "TEST06398", path) == NK_OK && lib.count == 1);
+        assert(!strcmp(lib.entries[0].disc_id, "NEW00001"));
+    }
+    remove(path);
+    remove(bak);
+}
+#endif
+
 /* A string value longer than its field ends at the last code point that fits:
  * a code point that did not fit used to be dropped while a later, shorter one
  * was still appended, leaving a hole in the middle of a title or path. A value
@@ -1443,6 +1591,11 @@ int main(void) {
     native_test_assert_cache_root_isolated();
     native_test_assert_config_root_isolated();
 
+#ifdef NK_LIBRARY_TEST_SEAMS
+    test_library_failed_save();
+    test_library_incomplete_read();
+#endif
+    test_library_long_paths();
     test_nk_library_init_and_null_guards();
     test_nk_library_add_update_remove_bounds();
     test_nk_library_save_load_escaping_and_samples();

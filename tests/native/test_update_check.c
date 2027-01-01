@@ -1318,6 +1318,14 @@ static void assert_nothing_left(const char *zip_path) {
     assert(!nk_platform_file_exists(partial));
 }
 
+static void assert_finished_download(const char *path) {
+    char saved[8] = { 0 };
+    FILE *file = nk_fopen_utf8(path, "rb");
+    assert(file && fread(saved, 1, sizeof(saved), file) == 5);
+    fclose(file);
+    assert(memcmp(saved, "hello", 5) == 0);
+}
+
 static void test_download(void) {
     static const char wrong[] = "0000000000000000000000000000000000000000000000000000000000000000"
                                 "  nakagawa-recomp-0.0.2-windows-x64.zip\r\n";
@@ -1394,13 +1402,25 @@ static void test_download(void) {
         /* On every host (#5102): the download's SHA-256 is the project's own, so a given
            transport's download is verified and kept off Windows too. */
         assert(ok && strcmp(zip, expected_zip) == 0);
-        {
-            char saved[8] = { 0 };
-            FILE *file = nk_fopen_utf8(zip, "rb");
-            assert(file && fread(saved, 1, sizeof(saved), file) == 5);
-            fclose(file);
-            assert(memcmp(saved, "hello", 5) == 0);
-        }
+        assert_finished_download(zip);
+
+        /* #6397: cancel a second download after it has written to the partial file. */
+        int calls = 0;
+        net.request_count = 0;
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads,
+                                   stop_download, &calls, zip, sizeof(zip), &identity, &error));
+        assert(calls == 1 && strcmp(error.code, "UPDATE_DOWNLOAD_CANCELLED") == 0);
+        assert(!zip[0] && !identity.size_bytes && !identity.sha256[0]);
+        assert_finished_download(expected_zip);
+        char partial[NATIVE_TEST_PATH_MAX + 200];
+        snprintf(partial, sizeof(partial), "%s.part", expected_zip);
+        assert(nk_platform_path_missing(partial));
+
+        net.request_count = 0;
+        assert(nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
+                                  NULL, zip, sizeof(zip), &identity, &error));
+        assert(net.request_count == 4 && strcmp(zip, expected_zip) == 0);
+        assert_finished_download(zip);
     }
 
     /* A tampered checksum file under a good signature: stop before the ZIP. */
@@ -1500,8 +1520,7 @@ static void test_download(void) {
         free(huge);
     }
 
-    /* Bad: a validly signed checksum the body doesn't match. The earlier download
-       of the same version is replaced, never trusted, and nothing is left. */
+    /* A bad replacement also leaves the earlier download intact, never trusted. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, release.checksum_url, wrong, strlen(wrong));
     add_answer(&net, release.signature_url, wrong_sig, strlen(wrong_sig));
@@ -1510,7 +1529,9 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
-    assert(zip[0] == '\0' && !nk_platform_file_exists(expected_zip));
+    assert(zip[0] == '\0');
+    assert_finished_download(expected_zip);
+    assert(nk_remove_utf8(expected_zip) == 0);
     {
         char partial[NATIVE_TEST_PATH_MAX + 200];
         snprintf(partial, sizeof(partial), "%s.part", expected_zip);

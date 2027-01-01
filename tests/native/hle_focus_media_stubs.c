@@ -227,6 +227,9 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     focus_fail("io_memstick_card_admits", "hle_io.c"); return 0;
 }
 void io_memstick_changed(void) { focus_fail("io_memstick_changed", "hle_io.c"); }
+int io_memstick_has_writer(const char *folder) {
+    (void)folder; focus_fail("io_memstick_has_writer", "hle_io.c"); return 0;
+}
 void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");

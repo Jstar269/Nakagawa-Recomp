@@ -250,10 +250,11 @@ A plain copy you put in the folder yourself is always used and never replaced.
 A PSN release of a UMD game (an `EBOOT.PBP` from the PlayStation Store whose
 game is a disc image inside the package) can be added like a disc: pick the
 `EBOOT.PBP`. The player turns it back into its disc image once, on this device, in
-`<user data>/discs/<DISC_ID>/<DISC_ID>.iso`, checks that the result is a valid
+`<user data>/discs/<DISC_ID>/<package SHA-256>.<number>.iso`, checks that the result is a valid
 disc image whose disc ID matches the package, and then adds that image exactly as
 if you had picked it. The conversion shows progress and can be cancelled. Reusing
-a converted image requires a matching source record. Your `EBOOT.PBP` is only read,
+a converted image requires a matching source record, including for the older
+`<DISC_ID>.iso` name. A new conversion uses a free name. Your `EBOOT.PBP` is only read,
 never changed. **Remove from library** keeps the converted image in
 `<user data>/discs/<DISC_ID>/`, and the decrypted files in
 `<user data>/titles/<DISC_ID>/decrypted/`, so adding the game again is quick.

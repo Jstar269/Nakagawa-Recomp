@@ -12037,19 +12037,20 @@ static void test_fd_append_progress(void) {
     uint32_t refused = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
     sr_hle_test_io_write_fault(UINT32_MAX, 0u, 0);
     uint32_t cursor = fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 1u);
+    /* #6407. As in the public sceIoLseek description, SEEK_END measures the whole file. */
     uint32_t size = fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u);
-    expect(refused == APPEND_PROGRESS_IO_ERROR && cursor == 1u && size == 5u &&
+    expect(refused == APPEND_PROGRESS_IO_ERROR && cursor == 1u && size == 6u &&
            fd_host_bytes_equal(host, (const uint8_t *)"abcde?", 6u),
-           "refused append seek must preserve the earlier guest cursor and cached size");
+           "a failed append seek keeps the cursor and sees the other handle's byte");
     expect(fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 1u, 0u) == 1u, "reset the position before a no-progress append");
     sr_hle_test_io_write_fault(fd, 0u, 0);
     uint32_t refused_write = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
     sr_hle_test_io_write_fault(UINT32_MAX, 0u, 0);
     expect(refused_write == APPEND_PROGRESS_IO_ERROR &&
            fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 1u) == 1u &&
-           fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u) == 5u &&
+           fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u) == 6u &&
            fd_host_bytes_equal(host, (const uint8_t *)"abcde?", 6u),
-           "zero accepted bytes preserve the earlier append cursor and cached size");
+           "zero accepted bytes leave the cursor and the six bytes intact");
     expect(fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 1u, 0u) == 1u, "reset the position before short append");
     sr_hle_test_io_write_fault(fd, 2u, 0);
     uint32_t short_write = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
@@ -31644,6 +31645,220 @@ static void sd_ui_choose_yes(CpuState *cpu) {
 static int sd_ui_finished_cancelled(CpuState *cpu) {
     return !sr_savelist_overlay_active() && sd_ui_frame(cpu, 0u) == 3u &&
            MEM_R32(SDT_PARAM + 0x1cu) == 1u;
+}
+
+/* #6407. The end is the file's current length, derived from the public PSPSDK
+ * sceIoLseek description (pspiofilemgr.h). No PSP measurement of two handles. */
+static void test_ms0_shared_length(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_ms0_shared_length";
+    static const char file[] = "ms0:/LOG.BIN";
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    const uint32_t flags[] = {3u, 2u, 0x102u}; /* read/write, write only, append */
+    for (int wide = 0; wide <= 1; wide++) {
+        for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+            expect(names_write(file, "A"), "#6407 start with A");
+            uint32_t first = names_call(NAMES_OPEN, file, 3u, 0u);
+            uint32_t second = names_call(NAMES_OPEN, file, flags[i], 0u);
+            uint32_t reader = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
+            char why[256];
+            expect(!hle_io_state_quiet(why, sizeof(why)) && strstr(why, "a file of the host"),
+                   "#6407 a direct state refuses open Memory Stick files");
+            MEM_W8(NAMES_DATA, 'B');
+            expect(names_fd_call(MS_CELL_LSEEK32, first, 0u, 2u) == 1u &&
+                       names_fd_call(NAMES_WRITE, first, NAMES_DATA, 1u) == 1u &&
+                       names_fd_call(NAMES_CLOSE, first, 0u, 0u) == 0u, "#6407 append B");
+            expect(names_fd_call(NAMES_READ, reader, NAMES_DATA, 3u) == 2u &&
+                       !memcmp(SR_HOST_LINEAR(NAMES_DATA), "AB", 2u), "#6407 reader sees AB");
+            uint32_t high = 0u;
+            uint32_t end = wide ? ms_cell_seek64(second, 0, 2u, &high)
+                                : names_fd_call(MS_CELL_LSEEK32, second, 0u, 2u);
+            expect(end == 2u && !high, wide ? "#6407 sceIoLseek sees AB" : "#6407 sceIoLseek32 sees AB");
+            MEM_W8(NAMES_DATA, 'C');
+            expect(names_fd_call(NAMES_WRITE, second, NAMES_DATA, 1u) == 1u &&
+                       names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u && names_read_is(file, "ABC"),
+                   "#6407 both writes survive as ABC");
+            expect(names_write(file, "D") && names_fd_call(MS_CELL_LSEEK32, reader, 0u, 2u) == 1u,
+                   "#6407 a reader sees a shorter file too");
+            (void)names_fd_call(NAMES_CLOSE, reader, 0u, 0u);
+        }
+    }
+    sdt_root_end(root, old);
+}
+
+/* Project save policy, docs/COMPATIBILITY.md and #6407. */
+static void test_savedata_unattended_copy(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_unattended";
+    static const char *const empty[] = {NULL};
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_test_dialog_host = 0;
+    for (int i = 0; i < 2; i++) {
+        char *old = sdt_root_begin(root);
+        char dir[512], kept[600], text[256], original[256];
+        snprintf(dir, sizeof(dir), "%s/PSP/SAVEDATA/NKLISTSLOT1", root);
+        snprintf(kept, sizeof(kept), "%s/PARAM.SFO", dir);
+        expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000) &&
+                   sdt_read(kept, original, sizeof(original)), "#6407 plant the original save");
+        sr_hle_test_osk_slot_reset();
+        sdt_list(5u, 0u, "SLOT1", i ? empty : NULL);
+        sd_ui_save_text("AUTO");
+        expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, 0u) == 3u &&
+                   MEM_R32(SDT_PARAM + 0x1cu) == 0u &&
+                   names_read_is("ms0:/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", "AUTO"),
+               "#6407 unattended LISTSAVE writes AUTO");
+        snprintf(kept, sizeof(kept), "%s/.nakagawa-kept-replaced-PARAM.SFO", dir);
+        expect(sdt_copy_holds(dir, "OLD") && nk_platform_get_file_size(kept) == 180 &&
+                   sdt_read(kept, text, sizeof(text)) && !memcmp(text, original, 180u),
+               i ? "#6407 empty list keeps data and metadata" : "#6407 null list keeps data and metadata");
+        sdt_root_end(root, old);
+    }
+    sr_hle_test_osk_slot_reset();
+}
+
+static void test_savedata_changed_confirmation(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_changed";
+    static const char sfo[] = HLE_BUILD_ROOT "/hle_savedata_changed/PSP/SAVEDATA/NKLISTSLOT1/PARAM.SFO";
+    static const char data[] = HLE_BUILD_ROOT "/hle_savedata_changed/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN";
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_test_dialog_host = 1;
+    s_osk_test_pulse = 0u;
+    for (uint32_t mode = 5u; mode <= 6u; mode++) {
+        enum { SIZE, METADATA, NAME, TIME };
+        for (int change = SIZE; change <= TIME; change++) {
+            char *old = sdt_root_begin(root);
+            static const char renamed[] = HLE_BUILD_ROOT "/hle_savedata_changed/PSP/SAVEDATA/NKLISTSLOT1/OTHER.BIN";
+            char before[256], after[256];
+            expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000) &&
+                       sdt_set_times(data, 1100000000, 1100000000) &&
+                       sdt_read(sfo, before, sizeof(before)), "#6407 plant OLD");
+            sr_hle_test_osk_slot_reset();
+            sdt_list(mode, 0u, "SLOT1", NULL);
+            if (mode == 5u) sd_ui_save_text("MINE");
+            expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+                       sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM,
+                   "#6407 the question opens on OLD");
+            if (change == METADATA) {
+                before[179] = 1;
+                expect(sdt_write(sfo, before, 180u) && sdt_set_times(sfo, 1100000000, 1100000000),
+                       "#6407 change only PARAM.SFO bytes at the same time and size");
+            } else if (change == NAME) {
+                expect(nk_rename_utf8(data, renamed) == 0, "#6407 change just the name");
+            } else if (change == TIME) {
+                expect(sdt_set_times(data, 1100000000, 1100000010), "#6407 change just the time");
+            } else {
+                expect(sdt_write(data, "NEWER", 5u) && sdt_set_times(data, 1100000000, 1100000000),
+                       "#6407 replace OLD during confirmation");
+            }
+            (void)sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT);
+            (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+            expect(sd_ui_finished_cancelled(&cpu) && sdt_read(sfo, after, sizeof(after)) &&
+                       !memcmp(before, after, 180u) &&
+                       sdt_read(change == NAME ? renamed : data, after, sizeof(after)) &&
+                       !strcmp(after, change == SIZE ? "NEWER" : "OLD"),
+                   mode == 5u ? "#6407 cancel a stale overwrite" : "#6407 cancel a stale delete");
+            sdt_root_end(root, old);
+        }
+    }
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
+/* A save folder that also holds a folder of its own is no changed save: the person can still replace it. */
+static void test_savedata_confirm_with_subfolder(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_subfolder";
+    static const char inner[] = HLE_BUILD_ROOT "/hle_savedata_subfolder/PSP/SAVEDATA/NKLISTSLOT1/EXTRA";
+    CpuState cpu;
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_test_dialog_host = 1;
+    s_osk_test_pulse = 0u;
+    for (int arrives = 0; arrives <= 1; arrives++) {
+        char *old = sdt_root_begin(root);
+        expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000) && (arrives || nk_platform_mkdir_p(inner)),
+               "#6407 plant a save with a folder in it");
+        sr_hle_test_osk_slot_reset();
+        sdt_list(5u, 0u, "SLOT1", NULL);
+        sd_ui_save_text("MINE");
+        expect(sd_ui_open(&cpu) == 2u && sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT) == 2u &&
+                   sr_savelist_overlay_view()->status == SAVELIST_OVERLAY_CONFIRM,
+               "#6407 the question opens on a save with a folder in it");
+        if (arrives) expect(nk_platform_mkdir_p(inner), "#6407 a folder arrives during the question");
+        (void)sd_ui_frame(&cpu, NK_PSP_BTN_LEFT_BIT);
+        (void)sd_ui_frame(&cpu, NK_PSP_BTN_CROSS_BIT);
+        if (arrives) {
+            expect(sd_ui_finished_cancelled(&cpu) &&
+                       names_read_is("ms0:/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", "OLD"),
+                   "#6407 a folder that arrives counts as a change");
+        } else {
+            expect(sd_ui_frame(&cpu, 0u) == 3u && MEM_R32(SDT_PARAM + 0x1cu) == 0u &&
+                       names_read_is("ms0:/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN", "MINE"),
+                   "#6407 a save with a folder in it can still be replaced");
+        }
+        expect(nk_platform_remove_empty_dir(inner), "#6407 the folder itself stays");
+        sdt_root_end(root, old);
+    }
+    s_test_dialog_host = 0;
+    sr_hle_test_osk_slot_reset();
+}
+
+static void test_savedata_open_writer(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_writer";
+    static const char file[] = "ms0:/PSP/SAVEDATA/NKLISTSLOT1/DATA.BIN";
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    for (int writing = 0; writing <= 1; writing++) {
+        char *old = sdt_root_begin(root);
+        expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000), "#6407 plant a save to open");
+        uint32_t fd = names_call(NAMES_OPEN, file, writing ? 2u : NAMES_RDONLY, 0u);
+        expect(fd >= 3u && fd < 64u, "#6407 the slot file opens");
+        sdt_list(1u /* AUTOSAVE */, 0u, "SLOT1", NULL);
+        sd_ui_save_text("AUTO");
+        uint32_t result = sr_savedata_execute(SDT_PARAM);
+        if (writing) {
+            expect(result == 0x80110385u && names_read_is(file, "OLD") &&
+                       nk_platform_get_file_size(HLE_BUILD_ROOT "/hle_savedata_writer/PSP/SAVEDATA/"
+                                                 "NKLISTSLOT1/PARAM.SFO") == 180,
+                   "#6407 AUTOSAVE refuses an open writer with SAVE_ACCESS_ERROR");
+            fd_guest_copy(NAMES_DATA, "LAST", 4u);
+            expect(names_fd_call(NAMES_WRITE, fd, NAMES_DATA, 4u) == 4u, "#6407 write LAST");
+        } else {
+            expect(result == 0u, "#6407 a reader allows AUTOSAVE");
+        }
+        expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && names_read_is(file, writing ? "LAST" : "AUTO"),
+               "#6407 the last successful write survives close");
+        sdt_root_end(root, old);
+    }
+    /* A file that the save doesn't replace may stay open, but not while an unfinished save is put right:
+     * that can move any file in the folder. */
+    for (int unfinished = 0; unfinished <= 1; unfinished++) {
+        static const char other[] = "ms0:/PSP/SAVEDATA/NKLISTSLOT1/NOTES.TXT";
+        static const char stage[] = HLE_BUILD_ROOT "/hle_savedata_writer/PSP/SAVEDATA/NKLISTSLOT1/.nakagawa-stage-0";
+        char *old = sdt_root_begin(root);
+        expect(sdt_plant_list(root, "SLOT1", "OLD", 1100000000) && names_write(other, "NOTE") &&
+                   (!unfinished || sdt_write(stage, "HALF", 4u)), "#6407 plant a save with another file");
+        uint32_t fd = names_call(NAMES_OPEN, other, 2u, 0u);
+        expect(fd >= 3u && fd < 64u, "#6407 the other file opens");
+        sdt_list(1u /* AUTOSAVE */, 0u, "SLOT1", NULL);
+        sd_ui_save_text("AUTO");
+        uint32_t result = sr_savedata_execute(SDT_PARAM);
+        expect(result == (unfinished ? 0x80110385u : 0u) && names_read_is(file, unfinished ? "OLD" : "AUTO"),
+               unfinished ? "#6407 an unfinished save waits for an open file"
+                          : "#6407 a file that the save doesn't replace may stay open");
+        fd_guest_copy(NAMES_DATA, "LAST", 4u);
+        expect(names_fd_call(NAMES_WRITE, fd, NAMES_DATA, 4u) == 4u &&
+                   names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && names_read_is(other, "LAST"),
+               "#6407 the other file keeps its last write");
+        sdt_list(1u /* AUTOSAVE */, 0u, "SLOT1", NULL);
+        sd_ui_save_text("AUTO");
+        expect(sr_savedata_execute(SDT_PARAM) == 0u && names_read_is(file, "AUTO"),
+               "#6407 the save works once the file is closed");
+        sdt_root_end(root, old);
+    }
 }
 
 static void test_savedata_list_acts_on_what_it_showed(void) {
@@ -117063,6 +117278,11 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_played_recording_dialogs_and_date();
     test_dialog_draw_failure_releases_pad_and_pause();
+    test_ms0_shared_length();
+    test_savedata_unattended_copy();
+    test_savedata_changed_confirmation();
+    test_savedata_confirm_with_subfolder();
+    test_savedata_open_writer();
     test_savedata_list_acts_on_what_it_showed();
     test_savedata_list_unavailable_row_keeps_the_save();
     test_savedata_kept_copies_stay();

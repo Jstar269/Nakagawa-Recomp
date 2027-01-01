@@ -599,6 +599,8 @@ static uint32_t io_read_payload(CpuState *s) {
         if (perf_started) sr_perf_storage_read(SR_PERF_STORAGE_VFS, done, perf_started, done == count);
         return done;
     }
+    /* Only a read that reaches the end needs to know whether another handle moved it. */
+    if ((f->off >= f->size || count > f->size - f->off) && !io_refresh_file_size(f)) return 0x80010005u;
     if (f->off >= f->size) return 0u;
     if (count > f->size - f->off) count = f->size - f->off;
     if (!sr_guest_span_writable_any_view(dst, count)) return 0x80010016u;
@@ -3102,6 +3104,15 @@ static int io_memstick_one_object(const char *a, const char *b) {
     return 1;
 }
 #endif
+
+int io_memstick_has_writer(const char *folder) {
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        const Fd *f = &s_fds[fd];
+        if (f->writable && io_fd_on_memstick(f) && io_memstick_below(f->guest_path, folder))
+            return 1;
+    }
+    return 0;
+}
 
 /* Whether the game itself has the file open. The descriptor table decides, never the host: POSIX
  * deletes an open file, and Windows refuses one that any program holds. */
