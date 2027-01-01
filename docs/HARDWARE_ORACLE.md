@@ -6699,8 +6699,11 @@ The gap counts nops between the write and the ordinary branch on bit 0. `mtvc` f
 | `mtv-bvf-3`, `mtv-bvf-4`, `mtv-bvf-5` | 1, 0 | Unchanged bit |
 
 There is no single delay for both branches. Only the consistent pairs above justify reading the old bit at the new gaps.
-Other selectors, likely branches and other intervening instructions still stop at gaps three through five.
+Other selectors, likely branches and other intervening instructions weren't measured at gaps three through five.
+They still stop there, and both paths call every such stop `Unknown branch timing after mtvc`.
 Generated code runs the `mtv` controls. The guest interpreter still stops at `mtv` itself.
+These rows are one straight line of write, nops and branch. They don't cover a write in a delay slot or right after
+a `vcmp`, where both paths read the new bit.
 
 The next 52 records give the first opcode as result. Each of their 683 cells gives four words starting at the
 destination column base (the last column for `vmscl.p`), including untouched lanes, then one checksum.
@@ -6732,8 +6735,9 @@ The `sceKernelPrintf("nk\n")` control returned 0. The answer result was 0 (out1)
 `3 0 0 0 0 0 0 0`. `hle-callback-nids-done` reported 2. Out0 through out2 are lookup masks for `0xe81caf8f`
 (CreateCallback), `0x9f9b46b9` and `0x0ed48fe2`. Bits 0 through 3 stand for ThreadManForUser and
 ThreadManForKernel in sceThreadManager, SysMemUserForUser in sceSystemMemoryManager, and LoadExecForUser in
-sceLoadExec. Only the control matched, in both ThreadMan libraries. Neither target was called. Their identities,
-signatures and presence elsewhere remain open. Both named stops stay.
+sceLoadExec. Only the control matched, in both ThreadMan libraries. The other two libraries had no name that was
+known to be there, so their zeros don't show that the lookup reaches them. Neither target was called. Their
+identities, signatures and presence elsewhere remain open. Both named stops stay.
 
 `PSP-HLE-314` (`hle-printf`, case 314, boot 523, `e20d332368cc`) has 3 records, all PASS.
 The same `sceKernelPrintf` control returned 0. The answer result was 3 (out1), with outputs
@@ -7003,14 +7007,19 @@ Each starts with the known zero of `misc-printf`. A missing answer, timeout or f
 | `hle-loadexec-size` | `PSP-HLE-335` | `PLANNED` | Crash-prone. Short parameter size and a missing file. |
 
 310 adds the project's synthetic stereo frames to the RAM movie. Each row gives the last return,
-count, minimum, twice the median, maximum (microseconds), calls in which the weaker thread ran,
-FNV-1a of the sorted times, an output checksum and the first return. Halve out2 to keep half microseconds.
-Only a complete set of 100 counts. `empty` is GetAtracAu before any put. No decode uses an empty unit.
+count, minimum, twice the median, maximum (microseconds), calls in which the weaker thread ran between the two
+time stamps, FNV-1a of the sorted times, an output checksum and the first return. Halve out2 to keep half
+microseconds. Only a complete set of 100 counts. `empty` is GetAtracAu before any put. The run fails if a getter
+gives a unit of size 0, if an output still holds what the program had filled it with, or if the copy differs.
+
+A case whose worker isn't done after 50 seconds, or whose `sceMpegFinish` doesn't give 0, has failed. Its log says
+`restart-needed`, nothing more is taken down, and the program refuses to unload until the PSP starts again.
 
 314 uses the same bridge as case 106 for valid text. PSPSDK lists printf in StdioForKernel.
 325 and 326 require a user export. If absent, those inputs cannot safely be tested through the bridge.
-315 tests four libraries. A miss says nothing about other exports. 321 and 335 use the same missing path,
-so `0x80020149` from 335 too cannot establish whether the parameter size was checked. 322 needs case 197 on host0.
+315 tests four libraries, two of them without a control. A miss says nothing about other exports. 321 and 335
+use the same missing path, so `0x80020149` from 335 too cannot establish whether the parameter size was checked.
+322 needs case 197 on host0.
 324 uses a released stream whose storage still belongs to the live handle.
 
 The original questions follow.

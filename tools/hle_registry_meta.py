@@ -7015,8 +7015,8 @@ WAIVERS: tuple[FindingWaiver, ...] = ()
 UNREVIEWED_REASONS: dict[str, str] = {
     "h_AtracEndEntry": "counts the call and answers 0; what the PSP frees, and its result while an id is in use, need a PSP measurement",
     "h_CacheInvalidateAllOther": "serves sceKernelIcacheInvalidateAll and sceKernelIcacheClearAll; the result of each needs a PSP measurement",
-    "h_CreateNotifyCallback": "PSP-HLE-315 found no export in four libraries. The NID does not derive from this name. Its identity and signature remain unknown.",
-    "h_DeleteNotifyCallback": "PSP-HLE-315 found no export in four libraries. The NID does not derive from this name. Its identity and signature remain unknown.",
+    "h_CreateNotifyCallback": "PSP-HLE-315 looked in four libraries, two of them with a control that worked, and didn't find it. The NID does not derive from this name. Its identity and signature remain unknown.",
+    "h_DeleteNotifyCallback": "PSP-HLE-315 looked in four libraries, two of them with a control that worked, and didn't find it. The NID does not derive from this name. Its identity and signature remain unknown.",
     "h_LoadExec": "PSP-HLE-321 (boot 526) recorded 0x80020149, a permission error, for a missing file asked by a program that PSPLink had started; what a game booted from its disc gets, and what the next program receives, still need a PSP measurement",
     "h_LoadModuleByID": "the descriptor load has a synthetic NID test in test_runtime_placed_modules but still needs a PSP recording",
     "h_ModuleLogPrint": "one game's own log call, not a PSP function; #5787 checked it against that game, and its status as a stand-in for one title is still to be decided",

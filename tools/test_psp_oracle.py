@@ -14584,6 +14584,47 @@ class VfpuPrefixFormsProbeTests(unittest.TestCase):
             for code in codes:
                 codegen.vfpu_effect(0x08804000, code)
         self.assertEqual(names, list(spec.semantic_cases))
+        # The S, T and D prefix of each cell, here, in the replay and in the words that the probe itself installs.
+        prefixes = [(0xe4, 0xe4, 0), (0xe7, 0xe4, 0), (0x100e7, 0xe4, 0), (0x100e4, 0xe4, 0), (0x1e4, 0xe4, 0),
+                    (0x10e7, 0xe4, 0), (0xe4, 0xe4, 0x55), (0xe4, 0xe4, 0xff), (0xe4, 0xe4, 0x100),
+                    (0xe4, 0xe4, 0x800), (0xe1, 0xe4, 0), (0xe4, 0xe7, 0), (0xe4, 0x100e7, 0), (0xe4, 0x100e4, 0),
+                    (0xe4, 0x1e4, 0), (0xe4, 0x10e7, 0), (0xe4, 0xe1, 0)]
+        table = replay[replay.index("prefix[][3] = {"):]
+        self.assertEqual([tuple(int(n, 0) for n in row) for row in re.findall(
+            r"\{(0x\w+), (0x\w+), (\w+)\}", table[:table.index("};")])], prefixes)
+        if shutil.which("gcc") is None:
+            self.skipTest("needs gcc for the installed prefixes")
+        cells = section[section.index("static const struct {"):]
+        source = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define TN_IMAGE_WORDS 128
+#define TN_SENTINEL 0
+#define PF_CTL 12
+#define OV_BRANCH(...)
+#define hle_step(...)
+#define hle_record(...)
+static uint32_t pf_slot[4], s_pf_in[128], s_pf_out[1][128], s_pf_ctl[1][12];
+static void sceKernelDcacheWritebackAll(void) {}
+static void sceKernelIcacheInvalidateAll(void) {}
+static void pf_cell(const uint32_t *in, uint32_t *out, uint32_t *ctl) {
+    (void)in; (void)out; (void)ctl;
+    printf("%x %x %x %x\n", pf_slot[0], pf_slot[1], pf_slot[2], pf_slot[3]);
+}
+""" + cells + "int main(void) { return !hle_run(); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "cell.exe"
+            subprocess.run(["gcc", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+            lines = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.splitlines()
+        expected = []
+        for name, count, words in measured:
+            codes = re.findall(r"0x([0-9a-f]{8})u", words)
+            for i in range(int(count)):
+                a, b, c = prefixes[i + 1 if name.startswith("pfx-") else 0]
+                expected.append(f"{0xdc000000 | a:x} {0xdd000000 | b:x} {0xde000000 | c:x} "
+                                f"{codes[0 if name.startswith('pfx-') else i]}")
+        self.assertEqual((len(lines), lines), (683, expected))
 
     def test_every_form_is_one_the_runtime_runs_without_a_prefix(self) -> None:
         self.assertEqual([name for name, *_rest in self.forms], list(parse_golden.VFPU_PREFIX_FORMS))
@@ -18235,6 +18276,44 @@ class GeTallProbeTests(unittest.TestCase):
         self.assertLess(run.index("tall_cells()"), run.index("vram[i] = s_tall_save[i]"))
         self.assertIn("sceGeRestoreContext", run)
 
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_shrink_samples_two_columns_of_sixteen_rows(self) -> None:
+        # The function itself, on a picture whose pixels at x = 120 and 360 name their row and column.
+        probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = probe.index("static int tall_shrink(void)\n")
+        source = r"""
+#include <stdint.h>
+#include <stdio.h>
+#define TALL_SMALL 0
+#define TALL_FB 0
+#define TALL_Z 0
+static uint16_t s_picture[480 * 272];
+#define GQ_VRAM(offset) ((uintptr_t)s_picture + (offset))
+static uint32_t s_gq_row[64];
+static int gq_late(void) { return 0; }
+static int tall_idle(void) { return 1; }
+#define gq_begin(...)
+#define gq_w(...)
+#define gq_vert(...)
+#define gq_prim(...)
+static int tall_submit(const char *name) {
+    (void)name;
+    for (int i = 0; i < 480 * 272; i++)
+        s_picture[i] = i % 480 == 120 ? 2 * (i / 480) : i % 480 == 360 ? 2 * (i / 480) + 1 : 0xffff;
+    return 1;
+}
+static void hle_record(const char *name, const char *status, uint32_t result, const uint32_t *out, uint32_t count) {
+    printf("%s %s %u %u", name, status, result, count);
+    for (uint32_t i = 7; i < count; i++) printf(" %u", out[i]);
+}
+""" + probe[start:probe.index("\n}\n", start) + 3] + "int main(void) { return !tall_shrink(); }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "shrink.exe"
+            subprocess.run(["gcc", "-x", "c", "-", "-o", exe], input=source, text=True, check=True)
+            out = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.split()
+        rows = (0, 1, 32, 64, 96, 128, 152, 153, 154, 155, 192, 229, 230, 231, 270, 271)
+        self.assertEqual(out, ["shrink", "PASS", "0", "39", *(str(2 * row + side) for row in rows for side in (0, 1))])
+
 
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
@@ -20065,64 +20144,203 @@ class HleHprmKeysProbeTests(unittest.TestCase):
 
 
 class PendingHleTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
-    def test_movie_times_only_held_units_and_counts_the_weaker_thread(self) -> None:
-        # Exercise the actual worker with case 263's host library. These times are synthetic.
-        c = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_hle_measure.c")
-        shared = c[c.index("#ifdef HLE_PENDING"):c.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n")]
-        worker = c[c.index("#if PENDING_MOVIE\n"):c.index("static int observe(uint32_t *w)")]
-        source = HleMovieProbeTests.FEED_LIBRARY.replace("#define PSP_ORACLE_CASE 263", "#define PSP_ORACLE_CASE 310")
-        source = source.replace("*size = 4 * 2048", "*size = __builtin_bswap32(((uint32_t *)header)[3])")
-        # The first pack is audio. Then each 13 packs hold 15 pictures, unlike case 263.
-        source = source.replace("s_held--;", "static int pic; if (pic++ % 15 < 13) s_held--;")
-        source += "#define HLE_PENDING\nint s_hle_main_thread;\n"
-        source += re.sub(r"#include <psputility_\w+\.h>\n", "", shared)
-        source += r"""
+    # The kernel a pending case runs on here: the worker runs when it starts, the witness of case 310 (a weaker
+    # thread) when the next library call lets it. The mode moves that, hangs the worker in its last library
+    # call, or leaves a fault for the case to find.
+    KERNEL = r"""
+#include <setjmp.h>
+#define HLE_PENDING
+#define HLE_MAIN_STOP_TIMEOUT_US 1000000u
+#define HLE_SENTINEL 0xA5A5A5A5u
+enum { MAIN = 99, WITNESS = 0x50 };
+static volatile SceUID s_hle_main_thread = MAIN;
+static volatile int s_hle_stop_requested;
+static struct { int (*entry)(SceSize, void *); int priority, status; } s_threads[4];
+static int s_threads_made, s_ready, s_hung;
+static jmp_buf s_back;
+static void run_witness(void) { if (s_ready) { s_ready = 0; s_threads[2].entry(0, NULL); } }
+static uint32_t library(void) { if (s_hung) exit(9); if (!mode("late")) run_witness(); return 0; }
+static void last_call(void) {
+    if (mode("hang") || mode("stuck")) { s_hung = 1; longjmp(s_back, 1); }
+}
+static SceUID sceKernelCreateThread(const char *name, int (*entry)(SceSize, void *), int priority, int stack,
+                                    int attributes, void *option) {
+    (void)name; (void)stack; (void)attributes; (void)option;
+    s_threads[++s_threads_made].entry = entry;
+    s_threads[s_threads_made].priority = priority;
+    return s_threads_made;
+}
+static int sceKernelStartThread(SceUID id, SceSize size, void *args) {
+    if (s_threads[id].priority == WITNESS) {
+        s_ready = 1;
+        if (mode("early")) run_witness();
+    } else if (!setjmp(s_back)) s_threads[id].status = s_threads[id].entry(size, args);
+    return 0;
+}
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *limit) {
+    if (id == MAIN) return 0;
+    if (s_threads[id].priority == WITNESS) { run_witness(); return 0; }
+    if (*limit != 50000000u) exit(5);    /* 50 seconds for the whole worker */
+    return s_hung ? (int)0x800201a8u : 0;
+}
+static int sceKernelGetThreadExitStatus(SceUID id) { return s_threads[id].status; }
+static int sceKernelWakeupThread(SceUID id) { (void)id; return 0; }
+static int sceKernelDeleteThread(SceUID id) { if (id != MAIN) printf("delete %d\n", id); return 0; }
+static int sceKernelTerminateThread(SceUID id) { printf("end %d\n", id); return mode("stuck") ? -1 : 0; }
+static int sceKernelTerminateDeleteThread(SceUID id) { printf("end and delete %d\n", id); return 0; }
+int kernel_print(const char *format, ...) { (void)format; return 0; }
+"""
+    # What the movie library answers for the calls that only these cases make.
+    MOVIE = r"""
+enum { PSP_AV_MODULE_SASCORE = 2, PSP_AV_MODULE_ATRAC3PLUS, PSP_ATRAC_AT3PLUS };
 static unsigned tick;
 static int audio_ready;
 static unsigned sceKernelGetSystemTimeLow(void) { return tick++; }
-uint32_t nkMpegQueryAtracEsSize(void **m, int *in, int *out) { *in = 2112; *out = 8192; return 0; }
+uint32_t nkMpegQueryAtracEsSize(void **m, int *in, int *out) { *in = 2112; *out = 8192; return library(); }
 uint32_t nkMpegGetAtracAu(void **m, void *s, uint32_t *a, int *p) {
+    (void)library();
     if (!s_held) return 0x80618001;
     if (audio_ready++) exit(2);
+    a[5] = mode("empty sound unit") ? 0 : mode("long sound unit") ? 4097 : 376;
     return 0;
 }
 uint32_t nkMpegAtracDecode(void **m, uint32_t *a, void *p, int init) {
+    (void)library();
     if (!audio_ready--) exit(3);
+    if (!mode("no sound")) memset(p, 1, 8192);
     return mode("reject") ? 1 : 0;
 }
-uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *n) { *n = 256; return 0; }
-uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *p) { return 0; }
-uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *a, void **p, int *n) { *n = 1; return 0; }
-uint32_t nkMpegAvcDecodeStopYCbCr(void **m, void **p, int *n) { return 0; }
-uint32_t nkMpegAvcCsc(void **m, void *p, const int *r, int w, void *d) { return 0; }
-uint32_t nkMpegAvcCopyYCbCr(void **m, void *d, void *s) { return 0; }
-#define mv_linked(fn, nid) 1
-"""
-        source += worker + r"""
-int main(int argc, char **argv) {
-    s_mode = argv[1];
-    uint32_t w[8];
-    return !movie_cells(w);
+uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *n) { *n = 256; return library(); }
+uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *p) { return library(); }
+uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *a, void **p, int *n) {
+    if (!mode("no planes")) memset((uint8_t *)*p + 128, 2, 128);
+    *n = 1;
+    return library();
 }
+uint32_t nkMpegAvcDecodeStopYCbCr(void **m, void **p, int *n) { return library(); }
+uint32_t nkMpegAvcCsc(void **m, void *p, const int *r, int w, void *d) {
+    if (!mode("no conversion")) memset(d, 3, 2048);
+    return library();
+}
+uint32_t nkMpegAvcCopyYCbCr(void **m, void *d, void *s) {
+    if (!mode("no copy")) memcpy((uint8_t *)d + 128, (uint8_t *)s + 128, 128);
+    return library();
+}
+uint32_t nkMpegAvcDecodeFlush(void **m) { return library(); }
+int sceAtracGetAtracID(int kind) { (void)kind; return 1; }
+int sceAtracReleaseAtracID(int id) { (void)id; return 0; }
+int end_entry(void) { last_call(); return 0; }
 """
+
+    def _pending_program(self, folder: Path, case: int) -> Path:
+        """The whole of one pending case on this computer: its thread, its worker and module_stop."""
+        c = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_hle_measure.c")
+        library = HleMovieProbeTests.FEED_LIBRARY
+        for old, new in (
+                ("#define PSP_ORACLE_CASE 263\n", ""),
+                ("static int s_hung, s_held", "static int s_held"),
+                ("static void hle_step(const char *id) { s_step = id; }",
+                 'static void hle_step(const char *id) { printf("step %s\\n", id); }'),
+                ("static uint32_t library(void) { if (s_hung) exit(9); return 0; }\n", ""),
+                ("{ (void)id; return (int)library(); }\nuint32_t nkMpegInit",
+                 '{ printf("unload %d\\n", id); return (int)library(); }\nuint32_t nkMpegInit'),
+                ("uint32_t nkMpegFinish(void) { return", "uint32_t nkMpegFinish(void) { last_call(); return"),
+                ("*size = 4 * 2048", "*size = __builtin_bswap32(((uint32_t *)header)[3])"),
+                # The first pack is audio. Then each 13 packs hold 15 pictures, unlike case 263.
+                ("    s_held--;", "    static int pic; if (pic++ % 15 < 13) s_held--;")):
+            self.assertEqual(library.count(old), 1, old)
+            library = library.replace(old, new)
+        threads = library.index("static SceUID sceKernelCreateThread(")
+        library = library[:threads] + self.KERNEL + library[library.index("static void sceKernelDcache", threads):]
+        stop = c[c.index("int module_stop("):]
+        pending = c[c.rindex("#ifdef HLE_PENDING\n"):c.index("#endif /* HLE_PENDING */")] + "#endif\n"
+        source = "".join((
+            library, self.MOVIE, stop[:stop.index("\n}\n") + 3],
+            c[c.index("#ifdef HLE_PENDING\n"):c.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n")],
+            "#define mv_linked(fn, nid) 1\n", pending, r"""
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    const int ok = hle_run();
+#if PSP_ORACLE_CASE == 310
+    for (int i = MV_PACK; !*s_mode && i < 2 * MV_PACK; i++) printf("%02x%s", s_mv_movie[i], i % 16 == 15 ? "\n" : "");
+#endif
+    printf("run %d\n", ok);
+    printf("stop %d\n", module_stop(0, NULL));
+    return 0;
+}
+"""))
+        source = re.sub(r"#include <psp\w+\.h>\n", "", source)
+        program = folder / f"case{case}"
+        subprocess.run(["gcc", "-std=c11", "-O1", "-w", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o",
+                        str(program)], input=source.encode(), check=True)
+        return program
+
+    def _pending_lines(self, program: Path, mode: str) -> list[str]:
+        """The lines of one run, without the cache calls and pictures."""
+        done = subprocess.run([program, mode], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, f"{program.name} {mode}: {done.stdout[-400:]}")
+        return [line for line in done.stdout.splitlines() if not line.startswith(("flush", "picture", "put"))]
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_movie_times_only_held_units_and_counts_the_weaker_thread(self) -> None:
+        # The actual worker on a library that answers at once. These times are synthetic: one tick a reading.
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp, "times")
-            subprocess.run(["gcc", "-std=c11", "-x", "c", "-", "-o", str(exe)], input=source.encode(), check=True)
-            result = subprocess.run([exe, "ok"], capture_output=True, text=True, timeout=10, check=True)
-            rows = [line.split() for line in result.stdout.splitlines() if " PASS " in line]
-            self.assertEqual([r[0] for r in rows], list(CAMPAIGN_PROBE_CASES["hle-mpeg-atrac"][0].semantic_cases[1:]))
-            for row in rows:
-                self.assertEqual(row[3:8], ["64", "1", "2", "1", "64"])
-            bad = subprocess.run([exe, "reject"], capture_output=True, text=True, timeout=10)
-            self.assertEqual(bad.returncode, 1)
-            self.assertIn("audio FAIL 1", bad.stdout)
+            program = self._pending_program(Path(tmp), 310)
+            for mode, count in (("early", "0"), ("late", "0"), ("", "64")):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    rows = [line.split() for line in lines if " PASS " in line]
+                    self.assertEqual([r[0] for r in rows], ["control", "empty", "avc-au", "atrac-au", "rgb", "yuv",
+                                                            "audio", "csc", "copy"])
+                    for row in rows[1:]:
+                        # 100 calls of one tick each, and how often the weaker thread ran between the two readings.
+                        self.assertEqual((len(row), row[3:8]), (3 + 8, ["64", "1", "2", "1", count]))
+                    self.assertIn("run 1", lines)
+            pack = bytes.fromhex("".join(line for line in lines if re.fullmatch("[0-9a-f]{32}", line)))
+            # Private stream 1, then 102 units of a header and the one payload byte that is not 0.
+            self.assertEqual(pack[14:18].hex(), "000001bd")
+            self.assertEqual([pack[i:i + 16].hex() for i in range(32, 32 + 102 * 16, 16)],
+                             ["0fd02800" "00000000" "60000000" "00000000"] * 102)
+            self.assertEqual(pack[32 + 102 * 16:][:4].hex(), "000001be")
+            self.assertIn("audio FAIL 1", " ".join(self._pending_lines(program, "reject")))
+            # An empty unit, one that does not fit, and each output that nobody wrote.
+            for mode in ("reject", "empty picture unit", "empty sound unit", "long sound unit", "no sound", "no rgb",
+                         "no planes", "no conversion", "no copy"):
+                with self.subTest(mode=mode):
+                    lines = self._pending_lines(program, mode)
+                    self.assertEqual(lines[-2:], ["run 0", "stop 0"])
+                    self.assertNotIn("step restart-needed", lines)
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_worker_or_a_library_that_does_not_finish_needs_a_restart(self) -> None:
+        # 318 stands for the cases without a movie. Its last library call is the one that hangs.
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in (310, 317, 318, 323, 324):
+                program = self._pending_program(Path(tmp), case)
+                with self.subTest(case=case, mode="ok"):
+                    lines = self._pending_lines(program, "")
+                    self.assertEqual(lines[-2:], ["run 1", "stop 0"])
+                    self.assertEqual([line for line in lines if line.startswith(("unload", "delete"))],
+                                     [f"unload {3 if case == 318 else 1}", "unload 0",
+                                      *(["delete 2"] if case == 310 else []), "delete 1"])
+                    for row in (line.split() for line in lines if re.match(r"[\w-]+ PASS ", line)):
+                        self.assertEqual(len(row), 3 if row[0] == "control" else 3 + 8, row)
+                for mode in ("busy", "hang", "stuck"):
+                    if (case, mode) == (318, "busy"):
+                        continue    # no movie library there
+                    with self.subTest(case=case, mode=mode):
+                        lines = self._pending_lines(program, mode)
+                        ended = [] if mode == "busy" else ["end 1", "step worker-timeout"]
+                        self.assertEqual(lines[-3 - len(ended):], [*ended, "step restart-needed", "run 0", "stop 1"])
+                        self.assertFalse([line for line in lines if line.startswith(("unload", "delete", "end and"))])
+                        self.assertFalse([line for line in lines if line.startswith("answer PASS")])
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_lookup_masks_and_cache_imports(self) -> None:
         # Run the probe's observe() with the three lookup results of boot 522,
-        # then with each SDK stub absent, unresolved and linked. Host checks
-        # establish the bookkeeping and call boundaries only.
+        # then with each SDK stub absent, unresolved and linked. The LoadExec cases
+        # differ in the path and the block they hand over, and ask nothing when the
+        # file is there. Host checks establish the bookkeeping and call boundaries only.
         root = Path(__file__).resolve().parents[1]
         probe = probe_source(root / "tests/fixtures/psp_oracle/probe_hle_measure.c")
         pending = probe.split("#ifdef HLE_PENDING\n/* #6301", 1)[1]
@@ -20161,8 +20379,29 @@ static int sctrlHENFindFunction(const char *module, const char *lib, uint32_t ni
     assert(nid == ids[lookups / 4]);
     return hits & (1 << lookups++);
 }
+typedef struct { int st_mode; } SceIoStat;
+struct SceKernelLoadExecParam { uint32_t size, args, argp, key; };
+static int present;
+static int sceIoGetstat(const char *path, SceIoStat *st) {
+    (void)st;
+    assert(!strcmp(path, "ms0:/nk-6301-absent.prx"));
+    return present ? 0 : (int)0x80010002u;
+}
+static int sceKernelLoadExec(const char *path, struct SceKernelLoadExecParam *param) {
+    calls++;
+    assert(PSP_ORACLE_CASE == 334 ? !path : !strcmp(path, "ms0:/nk-6301-absent.prx"));
+    assert(param->size == (PSP_ORACLE_CASE == 335 ? 1 : 16) && !param->args && !param->argp && !param->key);
+    return (int)0x80020149u;
+}
 """ + observe + r"""
 int main(void) {
+    if (PSP_ORACLE_CASE == 321 || PSP_ORACLE_CASE >= 334) {
+        uint32_t w[8] = {0};
+        assert(observe(w) && calls == 1 && w[1] == 0x80020149u);
+        present = 1;
+        assert(!observe(w) && calls == 1);
+        return 0;
+    }
     if (PSP_ORACLE_CASE == 315) {
         const uint32_t measured[8] = {3,0,0,0,0,0,0,0};
         uint32_t answer[8] = {0};
@@ -20192,11 +20431,16 @@ int main(void) {
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "observe.exe"
-            for case in (315, 319, 320):
+            for case in (315, 319, 320, 321, 334, 335):
                 with self.subTest(case=case):
                     subprocess.run(["gcc", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o", exe],
                                    input=source, text=True, check=True)
                     subprocess.run([exe], check=True)
+
+    @staticmethod
+    def _row(test_id: str, name: str, words: list[int]) -> str:
+        return (f"NAKAGAWA_PSP_TEST schema=1 test_id={test_id} case_id={name} status=PASS result=0x00000000"
+                + "".join(f" out{i}=0x{word:08x}" for i, word in enumerate(words)) + "\n")
 
     def test_single_launch_contracts(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -20228,12 +20472,17 @@ int main(void) {
                 if number >= 324:
                     self.assertEqual(spec.semantic_cases, ("control", "answer"))
                 meta = META.format(source="psp", model="synthetic", firmware="test", binary="0" * 64, commit="0" * 40)
-                lines = [f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={name} status=PASS result=0x00000000"
-                         + "".join(f" out{i}=0x{len(spec.semantic_cases) if name == spec.terminal_case else 0:08x}"
-                                   for i in range(counts[name])) + "\n" for name in spec.ordered_cases]
-                parse_campaign_probe_output(meta + "".join(lines), case)
-                with self.assertRaises(ProtocolError):
-                    parse_campaign_probe_output(meta + "".join(lines[:-1]), case)
+                # The probe writes no word with the control, eight with an answer and one at the end.
+                control, *answers = spec.semantic_cases
+                self.assertEqual([counts[name] for name in spec.ordered_cases], [0, *[8] * len(answers), 1])
+                lines = [meta, self._row(row["id"], control, []),
+                         *(self._row(row["id"], name, [0] * 8) for name in answers),
+                         self._row(row["id"], spec.terminal_case, [1 + len(answers)])]
+                parse_campaign_probe_output("".join(lines), case)
+                for broken in (lines[:-1],
+                               *([*lines[:2], self._row(row["id"], answers[0], [0] * n), *lines[3:]] for n in (7, 9))):
+                    with self.assertRaises(ProtocolError):
+                        parse_campaign_probe_output("".join(broken), case)
 
 
 class HleMovieProbeTests(unittest.TestCase):
@@ -20463,7 +20712,8 @@ static uint32_t library(void) { if (s_hung) exit(9); return 0; }
 static int sceUtilityLoadAvModule(int id) { (void)id; return (int)library(); }
 static int sceUtilityUnloadAvModule(int id) { (void)id; return (int)library(); }
 uint32_t nkMpegInit(void) { return library(); }
-uint32_t nkMpegFinish(void) { return library(); }
+static int s_live;
+uint32_t nkMpegFinish(void) { return s_live || mode("busy") ? 0x80618009u : library(); } /* PSP-HLE-MPEG-LIFECYCLE-001 */
 uint32_t nkMpegRingbufferQueryMemSize(int packets) { (void)packets; return library() + 64; }
 uint32_t nkMpegQueryMemSize(int mode) { (void)mode; return library() + 64; }
 uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg) {
@@ -20475,9 +20725,10 @@ uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size
 uint32_t nkMpegRingbufferDestruct(void *ring) { (void)ring; return library(); }
 uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int width, int mode, int top) {
     (void)mpeg; (void)data; (void)size; (void)ring; (void)width; (void)mode; (void)top;
+    s_live++;
     return library();
 }
-uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; return library(); }
+uint32_t nkMpegDelete(void **mpeg) { (void)mpeg; s_live--; return library(); }
 uint32_t nkMpegRingbufferAvailableSize(void *ring) { (void)ring; return library() + 32u - (uint32_t)s_held; }
 uint32_t nkMpegRingbufferPut(void *ring, int packets, int available) {
     static uint8_t data[32 * 2048];
@@ -20503,15 +20754,16 @@ uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer) { (void)mpeg; (void)buffe
 uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au) { (void)mpeg; (void)buffer; (void)au; return library(); }
 uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode) { (void)mpeg; (void)mode; return library(); }
 uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute) {
-    (void)mpeg; (void)stream; (void)au; (void)attribute; (void)library();
+    (void)mpeg; (void)stream; (void)attribute; (void)library();
     if (!s_held) return 0x80618001u;
     s_held--;
+    if (!mode("empty picture unit")) au[5] = 2000u;
     return 0;
 }
 static uint32_t picture(void **buffer, int *count) {
     uint32_t *to = *buffer, sum = 2166136261u;
     s_pictures++;
-    for (uint32_t i = 0; i < 512u * 272u; i++) {
+    for (uint32_t i = mode("no rgb") ? 512u * 272u : 0u; i < 512u * 272u; i++) {
         to[i] = 0xff000000u | (i * 7919u + (uint32_t)s_pictures);
         for (uint32_t bit = 0; bit < 32u; bit += 8u) sum = (sum ^ (to[i] >> bit & 255u)) * 16777619u;
     }
