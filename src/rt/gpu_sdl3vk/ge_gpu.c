@@ -13149,7 +13149,7 @@ static int spill_pixel(int x, int y, int first) {
 /* How many pixel centres from column `first` to `right` lie left of an edge that runs down from (x0, y0) to (x1, y1),
  * in its rows from `start` to `end`. The corners are in sixteenths. A centre on the edge is not left of it, and the
  * edge has the row of a centre level with its upper end, not with its lower one: raster_tri's top-left rule. The sum
- * over the rows is exact and takes Euclid's few steps, at most about twelve, not a look at each row. */
+ * over the rows is exact and takes Euclid's few steps, not a look at each row. */
 static int64_t edge_centres(int64_t x0, int64_t y0, int64_t x1, int64_t y1, int first, int right, int start, int end) {
     int64_t row = ge_line_floordiv(y0 + 7, 16), past = ge_line_floordiv(y1 + 7, 16);
     if (row < start) row = start;

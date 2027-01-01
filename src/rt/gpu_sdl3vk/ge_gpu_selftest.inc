@@ -1672,21 +1672,22 @@ static int coherence_stride_hooks(void) {
     /* As tall as the picture, and no covered centre past the stride: an edge on the first centre, a tip just
      * past it, a triangle right of the scissor, a sliver between two columns, one that draws inside the stride
      * and goes on between the centres past it, and three more such whose tallest edge has a slope just off 2, of
-     * 1.5 and of 2. None may take a look at each row: a few steps an edge are enough. The last one's slopes are the
-     * slowest ones known, close to the golden ratio. */
-    static const float clear[9][6] = {
+     * 1.5 and of 2. None may take a look at each row: a few steps an edge are enough. The last two have slopes close
+     * to the golden ratio, which take many steps: 34 and 44. */
+    static const float clear[10][6] = {
         { 200, 0, 256.5f, 0, 256.5f, FB_H }, { 200, 0, 256.5625f, 0, 200, FB_H }, { 600, 0, 700, 0, 600, FB_H },
         { 256.5625f, 0, 257.4375f, 0, 257, FB_H }, { 0, 0, 1, 0, 512, 256 },
         { 0.4375f, 0, 350.25f, 174.375f, 512.5625f, 256 }, { 0, 0, 0.5f, 0, 408, 272 },
-        { 0, 0, 400.5f, 200, 544, 272 }, { 63.25f, 0.125f, 422.75f, 222.3125f, 493.75f, 266.1875f } };
-    for (int i = 0; i < 9; i++) {
+        { 0, 0, 400.5f, 200, 544, 272 }, { 63.25f, 0.125f, 422.75f, 222.3125f, 493.75f, 266.1875f },
+        { 244.8125f, 5.375f, 344.625f, 166.875f, 398.125f, 253.4375f } };
+    for (int i = 0; i < 10; i++) {
         GeVtx v[3] = { a, a, a };
         for (int k = 0; k < 3; k++) {
             v[k].x = clear[i][2 * k];
             v[k].y = clear[i][2 * k + 1];
         }
         s_spill_steps = 0;
-        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_steps > (i < 8 ? 12u : 36u)) {
+        if (tri_spills(&v[0], &v[1], &v[2], 256) || s_spill_steps > (i < 8 ? 12u : 48u)) {
             fprintf(stderr, "wide-raster: took %u steps for triangle %d, which covers nothing past the stride\n",
                     s_spill_steps, i);
             ok = 0;
