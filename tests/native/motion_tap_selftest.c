@@ -124,22 +124,19 @@ static float corner_ref(double from_centre, double centre) {
     return (float)(floor((cut + centre) * 16.0) / 16.0);
 }
 
-/* 1/w as a corner takes it (ge_shared.h ge_corner_rw): the nearest of 17 significant bits. */
-static double corner_rw_ref(double w) {
-    int e;
-    const double m = frexp(1.0 / w, &e);
-    return ldexp(floor(m * 131072.0 + 0.5), e - 17);
-}
-
-/* The same depth worked out a second way (pspautotests gpu/depth/transformprecision). */
+/* PSP-GE-EXACT-009. The GE selftest checks the table. Check both cuts here with frexp. */
 static double depth_cut(double x) {
     int e;
     const double m = frexp(x, &e);
     return ldexp(trunc(m * 65536), e - 16);
 }
 
+static double axis_ref(double x, double rw, double scale) {
+    return depth_cut(depth_cut(x * rw) * scale);
+}
+
 static double depth_ref(const MotionTapPrim *p, double z, double w) {
-    const double ndc = depth_cut(depth_cut(z) * depth_cut(1 / depth_cut(w)));
+    const double ndc = depth_cut(depth_cut(z) * ge_corner_rw((float)w));
     const double a = depth_cut(ndc * p->viewport[2]), b = p->viewport[5];
     int e;
     frexp(fmax(fabs(a), fabs(b)), &e);
@@ -161,8 +158,8 @@ static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
         o->fog = 1.0f;
     } else {
         float inv_w = 1.0f / r->clip[3];
-        float corner = (float)corner_rw_ref(r->clip[3]);
-        const float from_x = r->clip[0] * corner * p->viewport[0], from_y = r->clip[1] * corner * p->viewport[1];
+        const double corner = ge_corner_rw(r->clip[3]);
+        const double from_x = axis_ref(r->clip[0], corner, p->viewport[0]), from_y = axis_ref(r->clip[1], corner, p->viewport[1]);
         o->x = corner_ref(from_x, p->viewport[3]) - p->offset[0];
         o->y = corner_ref(from_y, p->viewport[4]) - p->offset[1];
         float sz = (float)depth_ref(p, r->clip[2], r->clip[3]);
@@ -444,8 +441,8 @@ static void expect_screen(const char *cell, const MotionTapPrim *p, const double
     double x = c[0], y = c[1], z = c[2], rw = 1.0, to_x = floor(x * 16.0) / 16.0, to_y = floor(y * 16.0) / 16.0;
     if (!p->through) {
         rw = 1.0 / c[3];
-        const double corner = corner_rw_ref(c[3]);
-        const double from_x = c[0] * corner * (double)p->viewport[0], from_y = c[1] * corner * (double)p->viewport[1];
+        const double corner = ge_corner_rw((float)c[3]);
+        const double from_x = axis_ref(c[0], corner, p->viewport[0]), from_y = axis_ref(c[1], corner, p->viewport[1]);
         x = from_x + (double)p->viewport[3] - (double)p->offset[0];
         y = from_y + (double)p->viewport[4] - (double)p->offset[1];
         to_x = (double)corner_ref(from_x, p->viewport[3]) - (double)p->offset[0];
@@ -703,6 +700,30 @@ static void cell_tie(void) {
  * cut towards the centre, so those left of and above it go to the sixteenth above, the others to the one below. */
 static void w1_clip(GeMotionVtx *v, float x, float y) {
     set_clip(v, (x - 240.0f) / 240.0f, (136.0f - y) / 136.0f, 0.0f, 1.0f);
+}
+
+/* PSP-GE-EXACT-007 pc, square 4. Its first pixel lights at w = 11 (#5832). */
+static void cell_odd_w(void) {
+    Draw d = draw_any(3, 3, 6, 0);
+    d.p.viewport[0] = d.p.viewport[1] = 128.0f;
+    d.p.offset[0] = d.p.offset[1] = 1920.0f;
+    for (int i = 0; i < 3; i++)
+        set_clip(&d.v[i], ((i == 1 ? 37.75f : 34.5f) / 128 - 1) * 11,
+                 ((i == 2 ? 5.75f : 2.5f) / 128 - 1) * 11, 0, 11);
+    /* A stationary triangle is copied. Move it across the recorded square. */
+    Draw start = d;
+    for (int i = 0; i < 3; i++) {
+        start.v[i].clip[0] -= 0.125f;
+        d.v[i].clip[0] += 0.125f;
+    }
+    MotionTapFrame *a = frame(&start, 1), *b = frame(&d, 1);
+    MotionBuild *build = builder();
+    MotionBuiltVert out[3];
+    CHECK(plan(build, a, b) && motion_build_prim(build, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT &&
+          out[0].x == 34.5f && out[0].y == 2.5f, "w=11: first pixel lost");
+    motion_build_free(build);
+    motion_tap_frame_free(a);
+    motion_tap_frame_free(b);
 }
 
 static void cell_w1(void) {
@@ -1602,8 +1623,8 @@ static void cell_bridge(void) {
     CHECK(q->bbox[0] == 100.0f && q->bbox[1] == 50.0f && q->bbox[2] == 164.0f && q->bbox[3] == 82.0f,
           "bridge: a sprite's box (%g %g %g %g)", (double)q->bbox[0], (double)q->bbox[1], (double)q->bbox[2],
           (double)q->bbox[3]);
-    /* d[0] draws positions 0..2 only: clip x -0.6, -0.4, -0.2 over w = 2 are x 168, 192, 216. */
-    CHECK(fabsf(m.prims[0].bbox[0] - 168.0f) < 0.01f && fabsf(m.prims[0].bbox[2] - 216.0f) < 0.01f &&
+    /* The cuts move the two ends of d[0]'s first triangle a sixteenth towards the centre. */
+    CHECK(m.prims[0].bbox[0] == 168.0625f && m.prims[0].bbox[2] == 216.0625f &&
           m.prims[0].bbox[1] < m.prims[0].bbox[3],
           "bridge: a box is of the triangle drawn, not the dropped one (%g %g)", (double)m.prims[0].bbox[0],
           (double)m.prims[0].bbox[2]);
@@ -1756,6 +1777,7 @@ int main(void) {
     cell_morph();
     cell_tie();
     cell_w1();
+    cell_odd_w();
     cell_index_gate();
     cell_sprite();
     cell_fog();
