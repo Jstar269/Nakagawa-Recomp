@@ -15961,6 +15961,11 @@ static void pcache_drop_pipelines(void) {
     for (int i = 0; i < s_pipe_n; i++)
         if (s_pipes[i].pipe) vkDestroyPipeline(s_dev, s_pipes[i].pipe, NULL);
     s_pipe_n = 0;
+    for (int m = 0; m < 2; m++) {   /* the exact blend's own pipelines */
+        for (int i = 0; i < s_rmw_pipe_n[m]; i++)
+            if (s_rmw_pipes[m][i].pipe) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
+        s_rmw_pipe_n[m] = 0;
+    }
 }
 
 /* One reopen of the cache over `file` (NULL: no file) with SR_GPU_PIPELINE_CACHE=`mode`. */
@@ -23646,10 +23651,6 @@ static int prewarm_reopen(const uint8_t *file, size_t n) {
     const char *why = NULL;
     prewarm_close(0);
     pcache_drop_pipelines();
-    for (int m = 0; m < 2; m++) {
-        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
-        s_rmw_pipe_n[m] = 0;
-    }
     if (file && !nk_pcache_write_file(s_prewarm_path, file, n, &why)) return 0;
     prewarm_open();
     return 1;
@@ -24157,10 +24158,6 @@ static int special_first_at_general(const char *name) {
     SDL_SignalSemaphore(s_special_wake);
     ok = ok && special_wait(2);   /* the worker stands, and holds nothing */
     pcache_drop_pipelines();
-    for (int m = 0; m < 2; m++) {
-        for (int i = 0; i < s_rmw_pipe_n[m]; i++) vkDestroyPipeline(s_dev, s_rmw_pipes[m][i].pipe, NULL);
-        s_rmw_pipe_n[m] = 0;
-    }
     special_drop();
     uint64_t other = 0, one = 0, two = 0, want_one = 0, want_two = 0;
     const unsigned long waits = s_special_waits;
@@ -34225,8 +34222,9 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "startup-check") == 0) return coherence_run_startup_check();
         if (strcmp(only, "pipeline-prewarm-cold") == 0) return coherence_run_prewarm(0);
         if (strcmp(only, "pipeline-prewarm-warm") == 0) return coherence_run_prewarm(1);
-        if (strcmp(only, "pipeline-prewarm-reject") == 0) return coherence_run_prewarm_reject();
-        if (strcmp(only, "pipeline-prewarm-exit") == 0) return coherence_run_prewarm_exit();
+        /* These two fill the list from the table of pipelines that blend by themselves. */
+        if (strcmp(only, "pipeline-prewarm-reject") == 0) { s_exact_blend = 0; return coherence_run_prewarm_reject(); }
+        if (strcmp(only, "pipeline-prewarm-exit") == 0) { s_exact_blend = 0; return coherence_run_prewarm_exit(); }
         if (strcmp(only, "pipeline-clear-prewarm-cold") == 0) return coherence_run_pipeline_clear_prewarm(0, 0);
         if (strcmp(only, "pipeline-clear-prewarm-warm") == 0) return coherence_run_pipeline_clear_prewarm(1, 0);
         if (strcmp(only, "pipeline-clear-prewarm-retry") == 0) return coherence_run_pipeline_clear_prewarm(0, 1);
