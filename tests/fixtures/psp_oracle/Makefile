@@ -750,6 +750,10 @@ CASE_ID = 313
 # (probe_hle_measure.c, PSP-HLE-FIRST-CALLS-001).
 else ifeq ($(CASE),hle-first-calls)
 CASE_ID = 348
+# 349: #5679, #4323: how sceNet, sceNetInet, sceNetResolver and sceNetApctl end, in the right and the wrong order, and
+# the unload of their modules while they run (probe_hle_measure.c, PSP-HLE-NET-TEARDOWN-001).
+else ifeq ($(CASE),hle-net-teardown)
+CASE_ID = 349
 else ifeq ($(CASE),hle-mpeg-atrac)
 CASE_ID = 310
 else ifeq ($(CASE),hle-printf)
@@ -1037,6 +1041,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 CFLAGS += -DHLE_PENDING -DHLE_TEST_ID=\"PSP-HLE-$(CASE_ID)\" -DHLE_CAMPAIGN_ID=\"$(CASE)\" -DHLE_LOG=\"host0:/$(STEM)_log.txt\"
 else ifeq ($(CASE),hle-first-calls)
 TARGET = $(BUILD_DIR)/hle_first_calls
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-net-teardown)
+TARGET = $(BUILD_DIR)/hle_net_teardown
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
@@ -1743,6 +1750,22 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNpAuth --forbid-library sceNpMatching2 --forbid-library sceNpCommerce2
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocctl --forbid-library sceNetResolver
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
+endif
+# hle-net-teardown (349): Init and Term of the four offline libraries, Apctl's state, the local address (recorded only as
+# zero or not), the net module pair and the WLAN switch pair. No connect, scan, create or resolver object can be linked;
+# the four other sceNetInet calls are the C library's.
+ifeq ($(CASE),hle-net-teardown)
+LIBS += -lpspwlan -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D61D02,0x9D9A5BA1,0xA291F107,0xF919F628,0xFC114573,0x358CA1BB
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x1579A159,0x64D50C56
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceWlanDrv=0xD7763699,0x93440B11
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9,0x0BF0A3AE
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411,0x17943399,0xA9ED66B9
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetResolver=0xF3370E61,0x6138194A
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetApctl=0xE2F91F9B,0xB3EDD0EC,0x5DEAC81B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhoc --forbid-library sceNetAdhocctl --forbid-library sceNetAdhocMatching
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl --forbid-library sceNp
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
 # hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own

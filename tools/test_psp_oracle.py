@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8479,6 +8479,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #6328, #1986: HleFirstCallsProbeTests checks its rows.
         ("hle-first-calls", 348, "hle_first_calls", None,
          "HLE_CASE_FIRST_CALLS", "PSP-HLE-FIRST-CALLS-001"),
+        # #5679, #4323: HleNetTeardownProbeTests checks its rows.
+        ("hle-net-teardown", 349, "hle_net_teardown", None,
+         "HLE_CASE_NET_TEARDOWN", "PSP-HLE-NET-TEARDOWN-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -8789,6 +8792,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceNetAdhocPdpSend", "sceNetAdhocPdpRecv", "sceNetAdhocGetPdpStat",
         # hle-net-args: sceNet's address text pair, pinned by the Makefile's --exact-library sceNet gate.
         "sceNetEtherStrton", "sceNetEtherNtostr",
+        # hle-net-teardown: the free user memory, pinned by its Makefile gate.
+        "sceKernelTotalFreeMemSize",
         # hle-user-misc: the console ID call (no byte of it is recorded), the libc clocks and the kernel's
         # printf. Its rename in the probe's own folder is hle-io-names' above.
         "sceOpenPSIDGetOpenPSID", "sceKernelPrintf", "sceKernelLibcTime", "sceKernelLibcClock",
@@ -22926,6 +22931,283 @@ int main(int argc, char **argv) {
 
     def test_the_runner_waits_longer_than_the_program(self) -> None:
         limit = int(re.search(r"#define FC_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+
+
+class HleNetTeardownProbeTests(unittest.TestCase):
+    """CASE=hle-net-teardown (349, PSP-HLE-NET-TEARDOWN-001): #5679's and #4323's network teardown. Its parts run here
+    against small stand-ins. They show which calls are made, in which order, what reaches a row and when the program
+    stays loaded. What a PSP answers is the run's business alone."""
+
+    CASE = "hle-net-teardown"
+    HOST = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize;
+typedef struct { SceSize size; char name[32]; unsigned attr; int initPriority, stackSize; } SceKernelThreadInfo;
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define HLE_MAX_WORDS 24u
+#define HLE_STEP_LINE(step) step " "
+#define THREAD_ATTR_USER 0x80000000u
+enum { SCE_KERNEL_TMID_Thread = 1 };
+static const char *s_mode;
+static int s_hle_restart_needed, s_gone;
+static jmp_buf s_worker;
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+typedef struct HleArgRow { const char *case_id; uint32_t words; } HleArgRow;
+static uint32_t s_arg_next;
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("row %s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts("");
+}
+static void hle_arg_row(const HleArgRow *rows, uint32_t rc, const uint32_t *w) {
+    const HleArgRow *row = &rows[s_arg_next++];
+    hle_record(row->case_id, "PASS", rc, w, row->words);
+}
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end) {
+    for (; s_arg_next < end; s_arg_next++) printf("row %s SKIP\n", rows[s_arg_next].case_id);
+}
+static void hle_arg_fill(uint32_t *w, uint32_t n) { while (n--) *w++ = HLE_SENTINEL; }
+/* "hang STEP": the call after that step never comes back. */
+static void hle_step(const char *step) {
+    if (s_gone) exit(9);
+    printf("step %s\n", step);
+    if (!strncmp(s_mode, "hang ", 5) && !strcmp(s_mode + 5, step)) { s_gone = 1; longjmp(s_worker, 1); }
+}
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; printf("restart %s\n", line); }
+static int sceKernelSleepThread(void) { exit(8); }
+/* Threads: 1 is main, 2 the worker, 3 the control's. The libraries' own follow from their state. */
+static int (*s_entry)(SceSize, void *);
+static int s_counted, s_common, s_inet, s_up, s_orphan, s_memory = 0x1000000;
+static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), int p, int s, unsigned a, void *o) {
+    (void)a; (void)o;
+    if (p <= 0x20 || s_gone) exit(7);    /* weaker than main, and nothing new after a hang */
+    if (!strcmp(n, "nk-counted")) { s_counted = 1; s_memory -= s; return 3; }
+    s_entry = e;
+    return 2;
+}
+static int sceKernelStartThread(SceUID id, SceSize n, void *a) { (void)id; if (!setjmp(s_worker)) s_entry(n, a); return 0; }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { (void)id; (void)left; return s_gone ? (int)0x800201a8 : 0; }
+static int sceKernelDeleteThread(SceUID id) { if (id == 3) { s_counted = 0; s_memory += 0x10000; } return 0; }
+static int sceKernelGetThreadId(void) { return 2; }
+static int sceKernelDelayThread(unsigned us) { (void)us; return 0; }
+static int sceKernelGetThreadmanIdList(int type, SceUID *ids, int n, int *count) {
+    int k = 0;
+    (void)type; (void)n;
+    ids[k++] = 1; ids[k++] = 2;
+    if (s_counted && !mode("blind")) ids[k++] = 3;
+    if ((s_up & 1) || s_orphan) { ids[k++] = 10; ids[k++] = 11; }
+    if (s_up & 8) ids[k++] = 12;
+    return *count = k;
+}
+static int sceKernelReferThreadStatus(SceUID id, SceKernelThreadInfo *info) {
+    if (info->size != sizeof(*info)) exit(6);
+    snprintf(info->name, sizeof(info->name), "thread-%d", id);
+    info->attr = id == 11 ? 0 : THREAD_ATTR_USER;
+    info->initPriority = id + 0x20; info->stackSize = 0x1000;
+    return 0;
+}
+static int sceKernelTotalFreeMemSize(void) { return s_memory - (s_common ? 0x100 : 0) - (s_inet ? 0x200 : 0); }
+int sceUtilityLoadNetModule(int m) {
+    int *slot = m == 1 ? &s_common : m == 3 ? &s_inet : NULL;
+    if (!slot) return -1;
+    if (*slot) return -2;
+    if (m == 3 && !s_common) return -3;
+    *slot = 1;
+    return 0;
+}
+/* "refuses": an unload under a live library fails. Otherwise the module goes, and its library with it. */
+int sceUtilityUnloadNetModule(int m) {
+    int *slot = m == 1 ? &s_common : &s_inet;
+    if (!*slot) return -4;
+    if (m == 1 && s_inet) return -5;
+    if (s_up & (m == 1 ? 1 : 14)) {
+        if (mode("refuses")) return -6;
+        if (mode("orphan")) s_orphan = 1;
+    }
+    if (mode("stays") && m == 3) return -7;
+    *slot = 0;
+    s_up &= m == 1 ? ~1 : 1;
+    return 0;
+}
+static uint32_t mv_linked(const void *f, uint32_t nid) {
+    (void)f;
+    if (mode("unlinked")) return 2;
+    return (nid == 0x39AF39A6u || nid == 0x281928A9u || nid == 0x0BF0A3AEu ? s_common : s_inet) ? 1 : 2;
+}
+int sceWlanGetSwitchState(void) { return 1; }
+int sceWlanDevIsPowerOn(void) { return 0; }
+static int s_sdk;
+int nkSdkVersion(void) { return s_sdk; }
+int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
+static void need(int module) { if (!module) exit(5); }    /* a call into a library that is not loaded */
+int nkNetInit(int pool, int cp, int cs, int np, int ns) {
+    need(s_common); printf("net-init %x %d %x %d %x\n", (unsigned)pool, cp, (unsigned)cs, np, (unsigned)ns);
+    if (s_up & 1) exit(4);    /* never again while it runs */
+    if (pool <= 0 || pool > 0x1000000) return -10;
+    if (cp < 8 || cp > 0x77 || np < 8 || np > 0x77) return -11;
+    if (cs <= 0 || ns <= 0) return -12;
+    s_up |= 1;
+    return 0;
+}
+int nkNetTerm(void) { need(s_common); if (mode("term refused")) return -13; s_up &= ~1; return 0; }
+int nkNetAddress(void *a) { need(s_common); if (!(s_up & 1)) return -14; memset(a, 0x42, 6); return 0; }
+int nkInetInit(void) { need(s_inet); s_up |= 2; return 0; }
+int nkInetTerm(void) { need(s_inet); if (s_up & 12) return -15; s_up &= ~2; return 0; }
+int nkResolverInit(void) { need(s_inet); s_up |= 4; return 0; }
+int nkResolverTerm(void) { need(s_inet); s_up &= ~4; return 0; }
+int nkApctlInit(int stack, int priority) { need(s_inet); if (stack != 0x1600 || priority != 0x30) exit(3); s_up |= 8; return 0; }
+int nkApctlTerm(void) { need(s_inet); s_up &= ~8; return 0; }
+int nkApctlState(int *state) { need(s_inet); *state = 7; return s_up & 8 ? 0 : -16; }
+"""
+    HOST_MAIN = r"""
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    const int ok = hle_run();
+    printf("run %d restart %d loaded %d up %d\n", ok, s_hle_restart_needed, s_common + s_inet, s_up);
+    return 0;
+}
+"""
+    NOT_MADE = "a5a5a5a5"
+
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+    scripts: ClassVar[dict[str, str]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_NET_TEARDOWN */", start)]
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        table = cls.section.split("k_nt_scripts[] = {", 1)[1].split("};", 1)[0]
+        cls.scripts = dict(re.findall(r'\{"([a-z0-9-]+)", "(\w+)"\}', table))
+
+    def _runs(self, *modes: str) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the net-teardown probe")
+        code = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1], flags=re.MULTILINE)
+        code = re.sub(r"^__asm__\(.*?\);\n", "", code, flags=re.MULTILINE | re.DOTALL)
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "net_teardown"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for mode in modes:
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+                out[mode] = done.stdout.splitlines()
+        return out
+
+    @staticmethod
+    def _rows(lines: list[str]) -> dict[str, list[str]]:
+        return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
+
+    def _word(self, rows: dict[str, list[str]], name: str, op: str, which: int = 0) -> str:
+        places = [i for i, letter in enumerate(self.scripts[name]) if letter == op]
+        return rows[name][2 + places[which]]
+
+    def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
+        names = [name for name, _ in parse_golden.HLE_NET_TEARDOWN_ROWS]
+        body = self.section.split("k_nt_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_NET_TEARDOWN_ROWS)
+        words = dict(parse_golden.HLE_NET_TEARDOWN_ROWS)
+        for name, script in self.scripts.items():
+            self.assertEqual(len(script), words[name], name)
+            self.assertLessEqual(len(script), 24, name)
+        for mode, lines in self._runs("good", "refuses", "blind").items():
+            with self.subTest(mode=mode):
+                rows = self._rows(lines)
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                for name, count in parse_golden.HLE_NET_TEARDOWN_ROWS:
+                    self.assertIn(len(rows[name]), (1,) if rows[name][0] == "SKIP" else (count + 2,), name)
+        self.assertEqual(self._rows(self._runs("blind")["blind"])["control"][0], "FAIL")
+        self.assertEqual(self._rows(self._runs("blind")["blind"])["refused-pools"], ["SKIP"])
+
+    def test_each_word_is_its_own_step(self) -> None:
+        runs = self._runs("good", "refuses")
+        rows = self._rows(runs["good"])
+        self.assertEqual(rows["control"], ["PASS", "ffffffff", "1", "1", "1", "0", "10000", "0", "ffffffff", "ffffffff",
+                                           "fffffffc", "fffffffc", "2"])
+        self.assertEqual(rows["sdk"][2:], ["0", "0", "6060010"])
+        self.assertEqual(rows["refused-pools"][1:], ["0", "0"] + ["fffffff6"] * 6 + ["0", "0", "0", "0"])
+        self.assertEqual(rows["callout-priority"], rows["netintr-priority"])
+        self.assertEqual(rows["callout-priority"][3:16], ["fffffff5"] * 4 + ["0"] * 6 + ["fffffff5"] * 3)
+        self.assertEqual(rows["small-pools"][1:], ["0"] * 16)
+        # The chain's words, in its script's order; 0x42 is the stand-in's address, and only "not zero" is kept.
+        self.assertEqual(rows["chain"][2:], ["0"] * 6 + ["0", "1", "0", "7", "102", "300"] + ["0"] * 12)
+        self.assertNotIn("42424242", " ".join(" ".join(row) for row in rows.values()))
+        self.assertEqual(rows["threads-1"][1], "3")
+        self.assertEqual(rows["threads-1"][2:8], ["65726874", "312d6461", "30", "0", "2a", "1000"])
+        self.assertEqual(rows["threads-2"][2:], ["0"] * 24)
+        self.assertEqual(self._word(rows, "before-init", "d"), "fffffff2")
+        self.assertEqual(self._word(rows, "before-init", "D"), "0")
+        self.assertEqual(self._word(rows, "inet-under-resolver", "e"), "fffffff1")
+        self.assertEqual(self._word(rows, "inet-under-resolver", "e", 1), "0")
+        # A module that is gone is not called, and a library that still runs is not initialised again.
+        self.assertEqual([self._word(rows, "unload-both", op) for op in "ICLaren"], ["0"] * 3 + [self.NOT_MADE] * 4)
+        self.assertEqual(rows["unload-both"][1], "4")
+        self.assertEqual(self._word(rows, "unload-inet-full", "L"), "1")
+        self.assertEqual(self._word(rows, "unload-inet-full", "E", 1), "0")
+        refused = self._rows(runs["refuses"])
+        self.assertEqual(self._word(refused, "unload-inet-full", "I"), "fffffffa")
+        self.assertEqual(self._word(refused, "unload-inet-full", "E", 1), self.NOT_MADE)
+        self.assertEqual(self._word(refused, "unload-inet-full", "I", 1), "0")
+        for lines in runs.values():
+            self.assertEqual(lines[-1], "run 1 restart 0 loaded 0 up 0")
+
+    def test_what_may_still_run_keeps_the_program_loaded(self) -> None:
+        for mode, last in (("hang unload-both-6-unload-inet", "step unload-both-6-unload-inet"),
+                           ("hang before-init-10-term-net", "step before-init-10-term-net"),
+                           ("orphan", "step clean"), ("stays", "row load-order PASS")):
+            lines = self._runs(mode)[mode]
+            with self.subTest(mode=mode):
+                self.assertTrue(lines[-3].startswith(last), lines[-3])
+                self.assertRegex(lines[-2], r"^restart (worker-timeout|library-may-run) restart-needed $")
+                self.assertTrue(lines[-1].startswith("run 0 restart 1 "))
+                self.assertNotIn("switch-end", " ".join(lines))
+        # A refused sceNetTerm ends the questions of its own row; the unload then ends the library.
+        row = self._rows(self._runs("term refused")["term refused"])["callout-priority"]
+        self.assertEqual(row[1], "8")
+        self.assertEqual(row[6:9], ["fffffff5", "0", self.NOT_MADE])
+        self.assertEqual(row[16:18], ["1", "0"])
+
+    def test_the_risky_unloads_come_last_and_nothing_connects(self) -> None:
+        names = list(self.scripts)
+        # Before game-cancel no script unloads a module while a library that it initialised has had no Term of its own.
+        for name in names[:names.index("game-cancel")]:
+            live: set[str] = set()
+            for op in self.scripts[name]:
+                live = live | {op} if op in "NERA" else live - {op.upper()} if op in "nera" else live
+                self.assertFalse(op in "CI" and live, name)
+        for name, script in self.scripts.items():
+            self.assertRegex(script, r"IC(L)?tm$|ICLtm$", name)
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-net-teardown)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+        nids = dict((int(nid, 16), name) for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
+            (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8")))
+        stubs: dict[str, list[str]] = {}
+        for tag, nid in re.findall(r'MV_STUB\("(\w+)", (0x[0-9A-F]{8}), ', self.section):
+            stubs.setdefault(tag, []).append(nid)
+        for tag, library in re.findall(r'MV_LIBRARY(?:_AS)?\("(\w+)", "(\w+)"', self.section):
+            self.assertTrue(pins[library].endswith(",".join(stubs[tag])), library)
+        self.assertEqual({nids[int(nid, 16)] for library in ("sceNet", "sceNetResolver", "sceNetApctl")
+                          for nid in pins[library].split(",")},
+                         {"sceNetInit", "sceNetTerm", "sceNetGetLocalEtherAddr", "sceNetResolverInit", "sceNetResolverTerm",
+                          "sceNetApctlInit", "sceNetApctlTerm", "sceNetApctlGetState"})
+        for library in ("sceNetAdhoc", "sceNetAdhocctl", "sceHttp", "sceSsl", "sceNp", "sceReg"):
+            self.assertIn(f"--forbid-library {library}", gate)
+
+    def test_the_runner_waits_longer_than_the_program(self) -> None:
+        limit = int(re.search(r"#define NT_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
         self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 

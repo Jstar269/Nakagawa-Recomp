@@ -12725,6 +12725,15 @@
       "reset": "one launch per boot"
     },
     {
+      "id": "PSP-HLE-NET-TEARDOWN-001", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Ask how sceNet, sceNetInet, sceNetResolver and sceNetApctl end: Term before Init, twice and in the wrong order, a second Init chain, the module unload while they run, and what sceNetInit refuses. It declares SDK 6.06 first. Nothing connects, scans or opens a socket; the address is recorded only as zero or not. Not run on a PSP yet.",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_net_teardown.prx",
+      "apis": ["sceUtilityLoadNetModule", "sceUtilityUnloadNetModule", "sceNetInit", "sceNetTerm", "sceNetGetLocalEtherAddr", "sceNetInetInit", "sceNetInetTerm", "sceNetResolverInit", "sceNetResolverTerm", "sceNetApctlInit", "sceNetApctlTerm", "sceNetApctlGetState", "sceWlanGetSwitchState", "sceWlanDevIsPowerOn"], "issues": [5679, 4323],
+      "diagnostic_case_ids": ["hle-net-teardown"], "case_ids": ["control", "sdk", "switch-begin", "refused-pools", "callout-priority", "netintr-priority", "two-wrong", "load-order", "before-init", "chain", "threads-1", "threads-2", "second-chain", "small-pools", "inet-under-resolver", "inet-under-apctl", "net-under-inet", "net-under-resolver", "net-under-apctl", "net-first", "game-cancel", "game-again", "unload-inet", "unload-inet-full", "unload-both", "unload-both-again", "unload-common", "unload-common-again", "switch-end", "hle-net-teardown-done"],
+      "risk": "Game context. The last rows unload the net modules while their libraries run. A call that does not return, or a library thread that stays, needs a restart.",
+      "reset": "one launch per boot"
+    },
+    {
       "id": "PSP-HLE-310", "status": "PLANNED", "hardware_evidence": "NOT_RUN",
       "evidence_note": "Time both AU getters, both video decoders, ATRAC decode, CSC and copy.",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c", "prx": "hle_mpeg_atrac.prx",

@@ -2286,6 +2286,19 @@ HLE_FIRST_CALLS_ROWS = (
 )
 _register_campaign_probe("hle-first-calls", "PSP-HLE-FIRST-CALLS-001", HLE_FIRST_CALLS_ROWS)
 
+# hle-net-teardown (349, probe_hle_measure.c): #5679's and #4323's network teardown. Each word of a script row is one step
+# of its script; a row's result counts the steps that were not made.
+HLE_NET_TEARDOWN_ROWS = (
+    ("control", 11), ("sdk", 3), ("switch-begin", 2), ("refused-pools", 11), ("callout-priority", 18),
+    ("netintr-priority", 18), ("two-wrong", 14), ("load-order", 14), ("before-init", 23), ("chain", 24),
+    ("threads-1", 24), ("threads-2", 24), ("second-chain", 24), ("small-pools", 15), ("inet-under-resolver", 21),
+    ("inet-under-apctl", 23), ("net-under-inet", 19), ("net-under-resolver", 21), ("net-under-apctl", 23),
+    ("net-first", 24), ("game-cancel", 20), ("game-again", 16), ("unload-inet", 17), ("unload-inet-full", 23),
+    ("unload-both", 19), ("unload-both-again", 16), ("unload-common", 20), ("unload-common-again", 16),
+    ("switch-end", 2),
+)
+_register_campaign_probe("hle-net-teardown", "PSP-HLE-NET-TEARDOWN-001", HLE_NET_TEARDOWN_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),

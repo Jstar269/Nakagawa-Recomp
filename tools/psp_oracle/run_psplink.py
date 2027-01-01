@@ -367,6 +367,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-libc-pointers": 60,
     "hle-async-pools": 90,              # its watchdog allows 60 s
     "hle-first-calls": 240,             # its groups share 170 s
+    "hle-net-teardown": 260,            # its parts share 200 s
     "vfpu-prefix-forms": 120,           # 489 records
     "vfpu-prefix-widths": 120,          # 468 records
     "vfpu-prefix-rest": 120,            # 380 records

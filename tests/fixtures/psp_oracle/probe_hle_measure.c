@@ -130,6 +130,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
 #define HLE_CASE_FIRST_CALLS 348
+#define HLE_CASE_NET_TEARDOWN 349
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -339,6 +340,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-first-calls"
 #define HLE_TEST_ID "PSP-HLE-FIRST-CALLS-001"
 #define HLE_LOG "host0:/hle_first_calls_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN
+#define HLE_CAMPAIGN_ID "hle-net-teardown"
+#define HLE_TEST_ID "PSP-HLE-NET-TEARDOWN-001"
+#define HLE_LOG "host0:/hle_net_teardown_log.txt"
 #elif defined(HLE_PENDING)
 /* The Makefile supplies the case, test and host0 log names. */
 #else
@@ -9769,7 +9774,7 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
-    PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
+    PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9921,7 +9926,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-#if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && (!defined(HLE_PENDING) || PENDING_MOVIE)
+#if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && PSP_ORACLE_CASE != HLE_CASE_NET_TEARDOWN && \
+    (!defined(HLE_PENDING) || PENDING_MOVIE)
 #if PSP_ORACLE_CASE == 310
 #define MV_REST_STUBS \
         MV_STUB("mv_sceMpeg", 0xF8DCB679, nkMpegQueryAtracEsSize) \
@@ -12302,7 +12308,8 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
-    PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
+    PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || \
+    PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -15327,6 +15334,551 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_FIRST_CALLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN
+
+/* #5679, #4323: how the offline network libraries end. LittleBigPlanet (UCUS98744) leaves its online part without
+   sceNetInetTerm and unloads the modules; the runtime stops there by name. Nothing connects, scans, creates or opens a
+   socket: the build can't link such a call (Makefile gate). It works with the WLAN switch in either position.
+
+   Most rows are scripts: one letter is one step and one word, in k_nt_scripts. Each script starts with both modules
+   unloaded and ends by unloading them, so no row inherits the libraries of the one before. All parts share one deadline.
+   A worker that is late is never ended: main says that a restart is needed, and the worker sleeps for good before its
+   next call (nt_at). The same when a module stays loaded or a library's thread is still there after a row.
+
+   Letters (the step names are in k_nt_ops):
+     c i  sceUtilityLoadNetModule of COMMON, of INET           C I  sceUtilityUnloadNetModule of COMMON, of INET
+     N    sceNetInit(0x20000, 42, 0x1000, 42, 0x1000)          n    sceNetTerm
+     E    sceNetInetInit                                       e    sceNetInetTerm
+     R    sceNetResolverInit                                   r    sceNetResolverTerm
+     A    sceNetApctlInit(0x1600, 0x30)                        a    sceNetApctlTerm
+     s S  sceNetApctlGetState: its answer, then the state it wrote
+     d D  sceNetGetLocalEtherAddr: its answer, then 1 when the address isn't all zero. The address itself is cleared.
+     L    linked stubs of sceNetInit 1, sceNetInetInit 2, sceNetResolverInit 4, sceNetApctlInit 8
+     t    200 ms later: threads that were not there before the first load, user mode in bits 0-7, others from bit 8
+     m    bytes of user memory that are missing since the row began
+   A word is HLE_SENTINEL when its call was not made: its module is not loaded, its stub is not linked, or, for an Init,
+   the library is still initialised (no Term and no unload has answered 0 since). A row's result is the number of them.
+
+   Rows:
+   - control (11): this worker is in the thread list; a thread made with a stack of 0x10000; new threads with it, and after
+     its deletion; memory missing with it, and after it; LoadNetModule of 0 and 99, UnloadNetModule of COMMON and INET, which
+     aren't loaded: all four must be refused; the stub of sceNetInit before any load. FAIL, and nothing after it, when
+     the counters don't count or one of the four answers 0.
+   - sdk (3): the SDK version before, the answer to declaring 6.06 (0x06060010), the version after. It ends with the program.
+   - switch-begin, switch-end (2): sceWlanGetSwitchState, sceWlanDevIsPowerOn.
+   - refused-pools (11), callout-priority (18), netintr-priority (18), two-wrong (14), small-pools (15): the load of
+     COMMON; sceNetInit for each entry of the table, each that answers 0 ended again at once; how many of those Terms
+     were refused; the unload; t; m.
+   - threads-1, threads-2 (24): the new threads at the first t of row chain, four in each row: 16 bytes of the name, the
+     first priority, the stack size. The result is how many there are.
+   - the scripts.
+
+   Two runs have to agree in every word. No word is a time, a handle or an address: m is a difference, and the
+   sizes of the modules and pools are the same on every boot. switch-begin and switch-end say where the switch was, so
+   two runs count as a pair only with the same position. The modules are loaded under ARK, which hooks sceUtility. */
+
+#include <pspwlan.h>
+
+__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
+        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
+__asm__(MV_LIBRARY("nk_net", "sceNet")
+        MV_STUB("nk_net", 0x39AF39A6, nkNetInit)
+        MV_STUB("nk_net", 0x281928A9, nkNetTerm)
+        MV_STUB("nk_net", 0x0BF0A3AE, nkNetAddress) ".text\n");
+__asm__(MV_LIBRARY("nk_inet", "sceNetInet")
+        MV_STUB("nk_inet", 0x17943399, nkInetInit)
+        MV_STUB("nk_inet", 0xA9ED66B9, nkInetTerm) ".text\n");
+__asm__(MV_LIBRARY("nk_resolver", "sceNetResolver")
+        MV_STUB("nk_resolver", 0xF3370E61, nkResolverInit)
+        MV_STUB("nk_resolver", 0x6138194A, nkResolverTerm) ".text\n");
+__asm__(MV_LIBRARY("nk_apctl", "sceNetApctl")
+        MV_STUB("nk_apctl", 0xE2F91F9B, nkApctlInit)
+        MV_STUB("nk_apctl", 0xB3EDD0EC, nkApctlTerm)
+        MV_STUB("nk_apctl", 0x5DEAC81B, nkApctlState) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare606(int version);
+int nkNetInit(int pool, int callout_priority, int callout_stack, int netintr_priority, int netintr_stack);
+int nkNetTerm(void);
+int nkNetAddress(void *address);
+int nkInetInit(void);
+int nkInetTerm(void);
+int nkResolverInit(void);
+int nkResolverTerm(void);
+int nkApctlInit(int stack, int priority);
+int nkApctlTerm(void);
+int nkApctlState(int *state);
+/* psputility_netmodules.h. */
+int sceUtilityLoadNetModule(int module);
+int sceUtilityUnloadNetModule(int module);
+
+#define NT_LIMIT_US 200000000u    /* for all parts together */
+#define NT_THREADS 64
+#define NT_COMMON 1               /* sceUtility's numbers */
+#define NT_INET 3
+#define NT_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+static const HleArgRow k_nt_rows[] = {
+    {"control", 11u}, {"sdk", 3u}, {"switch-begin", 2u},
+    {"refused-pools", 11u}, {"callout-priority", 18u}, {"netintr-priority", 18u}, {"two-wrong", 14u},
+    {"load-order", 14u}, {"before-init", 23u}, {"chain", 24u}, {"threads-1", 24u}, {"threads-2", 24u},
+    {"second-chain", 24u}, {"small-pools", 15u},
+    {"inet-under-resolver", 21u}, {"inet-under-apctl", 23u}, {"net-under-inet", 19u}, {"net-under-resolver", 21u},
+    {"net-under-apctl", 23u}, {"net-first", 24u},
+    {"game-cancel", 20u}, {"game-again", 16u}, {"unload-inet", 17u}, {"unload-inet-full", 23u}, {"unload-both", 19u},
+    {"unload-both-again", 16u}, {"unload-common", 20u}, {"unload-common-again", 16u},
+    {"switch-end", 2u},
+};
+
+/* game-cancel is LittleBigPlanet's way out: no sceNetInetTerm, and sceNetTerm and both unloads while it still runs. */
+static const struct {
+    const char *name, *script;
+} k_nt_scripts[] = {
+    {"load-order", "iciciLCLICICtm"},
+    {"before-init", "cidDsSarennNERAarenICtm"},
+    {"chain", "ciNERAdDsStmaarreennICtm"},
+    {"second-chain", "ciNERAarenNERAsSarenICtm"},
+    {"inet-under-resolver", "ciNERerenNERAarenICtm"},
+    {"inet-under-apctl", "ciNEAesSaenNERAarenICtm"},
+    {"net-under-inet", "ciNEnenNERAarenICtm"},
+    {"net-under-resolver", "ciNERnrenNERAarenICtm"},
+    {"net-under-apctl", "ciNEAnsSaenNERAarenICtm"},
+    {"net-first", "ciNERAnerasSNERAarenICtm"},
+    {"game-cancel", "ciNERAarntICLteICLtm"},
+    {"game-again", "ciNERAsSarenICtm"},
+    {"unload-inet", "ciNEILtiEsSenICtm"},
+    {"unload-inet-full", "ciNERAILtiERAsSarenICtm"},
+    {"unload-both", "ciNERAICLtarenICLtm"},
+    {"unload-both-again", "ciNERAsSarenICtm"},
+    {"unload-common", "ciNERACLtcsSarenICtm"},
+    {"unload-common-again", "ciNERAsSarenICtm"},
+};
+
+static uint32_t nt_link(const void *function, uint32_t nid) { return mv_linked(function, nid) == 1u; }
+
+/* Letter, step name, the module its library is in, its stub, and the library's bit in s_nt_up. */
+static const struct {
+    char op;
+    const char *name;
+    int module;
+    const void *stub;
+    uint32_t nid, up;
+} k_nt_ops[] = {
+    {'c', "load-common", 0, NULL, 0u, 0u}, {'i', "load-inet", 0, NULL, 0u, 0u},
+    {'C', "unload-common", 0, NULL, 0u, 0u}, {'I', "unload-inet", 0, NULL, 0u, 0u},
+    {'N', "init-net", NT_COMMON, (const void *)nkNetInit, 0x39AF39A6u, 1u},
+    {'E', "init-inet", NT_INET, (const void *)nkInetInit, 0x17943399u, 2u},
+    {'R', "init-resolver", NT_INET, (const void *)nkResolverInit, 0xF3370E61u, 4u},
+    {'A', "init-apctl", NT_INET, (const void *)nkApctlInit, 0xE2F91F9Bu, 8u},
+    {'n', "term-net", NT_COMMON, (const void *)nkNetTerm, 0x281928A9u, 1u},
+    {'e', "term-inet", NT_INET, (const void *)nkInetTerm, 0xA9ED66B9u, 2u},
+    {'r', "term-resolver", NT_INET, (const void *)nkResolverTerm, 0x6138194Au, 4u},
+    {'a', "term-apctl", NT_INET, (const void *)nkApctlTerm, 0xB3EDD0ECu, 8u},
+    {'s', "state", NT_INET, (const void *)nkApctlState, 0x5DEAC81Bu, 0u},
+    {'S', NULL, 0, NULL, 0u, 0u},
+    {'d', "address", NT_COMMON, (const void *)nkNetAddress, 0x0BF0A3AEu, 0u},
+    {'D', NULL, 0, NULL, 0u, 0u},
+    {'L', "linked", 0, NULL, 0u, 0u}, {'t', "threads", 0, NULL, 0u, 0u}, {'m', "memory", 0, NULL, 0u, 0u},
+};
+
+static uint32_t s_nt_loaded;              /* a bit for each module number that is loaded */
+static uint32_t s_nt_up;                  /* the libraries that are initialised, as far as their answers tell */
+static uint32_t s_nt_memory;              /* free user memory when the row began */
+static SceUID s_nt_before[NT_THREADS];    /* the threads before the first load */
+static int s_nt_before_count;
+static uint32_t s_nt_threads[8][6];       /* of row chain */
+static uint32_t s_nt_threads_seen;
+static int s_nt_keep_threads;
+
+/* Every call and every row of a worker passes here. A late worker starts nothing new. */
+static const char *nt_at(const char *step)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+    return step;
+}
+
+static void nt_row(uint32_t result, const uint32_t *w)
+{
+    (void)nt_at("");
+    hle_arg_row(k_nt_rows, result, w);
+}
+
+static uint32_t nt_missing(void) { return s_nt_memory - (uint32_t)sceKernelTotalFreeMemSize(); }
+
+static int nt_list(SceUID *ids)
+{
+    int count = -1;
+    const int rc = sceKernelGetThreadmanIdList(SCE_KERNEL_TMID_Thread, ids, NT_THREADS, &count);
+    return rc < 0 || count < 0 || count > NT_THREADS ? -1 : count;
+}
+
+/* The threads that are new since s_nt_before, without the caller. HLE_SENTINEL without a list. */
+static uint32_t nt_new_threads(void)
+{
+    static SceUID ids[NT_THREADS];
+    static SceKernelThreadInfo info;
+    uint32_t user = 0, other = 0;
+    const int count = nt_list(ids);
+    if (count < 0) {
+        return HLE_SENTINEL;
+    }
+    for (int i = 0; i < count; i++) {
+        int known = ids[i] == sceKernelGetThreadId();
+        for (int j = 0; j < s_nt_before_count; j++) {
+            known |= ids[i] == s_nt_before[j];
+        }
+        if (known) {
+            continue;
+        }
+        memset(&info, 0, sizeof(info));
+        info.size = sizeof(info);
+        if (sceKernelReferThreadStatus(ids[i], &info) < 0) {
+            other++;    /* still listed, so still counted */
+            continue;
+        }
+        if (s_nt_keep_threads && user + other < 8u) {
+            uint32_t *out = s_nt_threads[user + other];
+            memcpy(out, info.name, 16u);
+            out[4] = (uint32_t)info.initPriority;
+            out[5] = (uint32_t)info.stackSize;
+        }
+        if (info.attr & THREAD_ATTR_USER) {
+            user++;
+        } else {
+            other++;
+        }
+    }
+    if (s_nt_keep_threads) {
+        s_nt_keep_threads = 0;
+        s_nt_threads_seen = user + other;
+    }
+    return user | other << 8;
+}
+
+static uint32_t nt_threads(const char *step)
+{
+    hle_step(nt_at(step));
+    (void)sceKernelDelayThread(200000);    /* a library's own thread may still be ending */
+    return nt_new_threads();
+}
+
+static uint32_t nt_load(const char *step, int module)
+{
+    hle_step(nt_at(step));
+    const uint32_t rc = (uint32_t)sceUtilityLoadNetModule(module);
+    if (rc == 0u) {
+        s_nt_loaded |= 1u << module;
+    }
+    return rc;
+}
+
+static uint32_t nt_unload(const char *step, int module)
+{
+    hle_step(nt_at(step));
+    const uint32_t rc = (uint32_t)sceUtilityUnloadNetModule(module);
+    if (rc == 0u) {
+        s_nt_loaded &= ~(1u << module);
+        s_nt_up &= module == NT_COMMON ? ~1u : 1u;
+    }
+    return rc;
+}
+
+/* 1 when both modules are gone and no thread of theirs is left. Otherwise a library may still run. */
+static int nt_clean(void)
+{
+    if (s_nt_loaded) {
+        return 0;
+    }
+    for (int i = 0; i < 10; i++) {
+        const uint32_t threads = nt_threads("clean");
+        if (threads != HLE_SENTINEL && (threads & 0xFFu) == 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t nt_call(char op, const char *step)
+{
+    static int state;
+    static uint32_t given;
+    static uint8_t address[16] __attribute__((aligned(16)));
+    uint32_t rc;
+    switch (op) {
+    case 'c': return nt_load(step, NT_COMMON);
+    case 'i': return nt_load(step, NT_INET);
+    case 'C': return nt_unload(step, NT_COMMON);
+    case 'I': return nt_unload(step, NT_INET);
+    case 'N': return (uint32_t)nkNetInit(0x20000, 42, 0x1000, 42, 0x1000);
+    case 'E': return (uint32_t)nkInetInit();
+    case 'R': return (uint32_t)nkResolverInit();
+    case 'A': return (uint32_t)nkApctlInit(0x1600, 0x30);
+    case 'n': return (uint32_t)nkNetTerm();
+    case 'e': return (uint32_t)nkInetTerm();
+    case 'r': return (uint32_t)nkResolverTerm();
+    case 'a': return (uint32_t)nkApctlTerm();
+    case 's':
+        state = (int)HLE_SENTINEL;
+        return (uint32_t)nkApctlState(&state);
+    case 'S': return (uint32_t)state;
+    case 'd':
+        memset(address, 0, sizeof(address));
+        rc = (uint32_t)nkNetAddress(address);
+        given = 0;
+        for (uint32_t i = 0; i < sizeof(address); i++) {
+            given |= address[i] != 0u;
+        }
+        memset(address, 0, sizeof(address));
+        return rc;
+    case 'D': return given;
+    case 'L':
+        return nt_link((const void *)nkNetInit, 0x39AF39A6u) | nt_link((const void *)nkInetInit, 0x17943399u) << 1 |
+               nt_link((const void *)nkResolverInit, 0xF3370E61u) << 2 |
+               nt_link((const void *)nkApctlInit, 0xE2F91F9Bu) << 3;
+    case 't': return nt_threads(step);
+    default: return nt_missing();
+    }
+}
+
+static int nt_script(int index)
+{
+    static char step[64];
+    const char *name = k_nt_scripts[index].name, *script = k_nt_scripts[index].script;
+    uint32_t w[HLE_MAX_WORDS], not_made = 0;
+    int made = 1;
+    hle_arg_fill(w, HLE_MAX_WORDS);
+    s_nt_memory = (uint32_t)sceKernelTotalFreeMemSize();
+    s_nt_keep_threads = !strcmp(name, "chain");
+    for (uint32_t i = 0; script[i] && i < HLE_MAX_WORDS; i++) {
+        uint32_t k = 0;
+        for (; k + 1u < NT_COUNT(k_nt_ops) && k_nt_ops[k].op != script[i]; k++) {
+        }
+        if (k_nt_ops[k].name) {    /* S and D belong to the call before them */
+            const int init = k_nt_ops[k].up && script[i] < 'a';
+            made = (!k_nt_ops[k].module || ((s_nt_loaded >> k_nt_ops[k].module & 1u) &&
+                                             nt_link(k_nt_ops[k].stub, k_nt_ops[k].nid))) &&
+                   !(init && (s_nt_up & k_nt_ops[k].up));
+        }
+        if (!made) {
+            not_made++;
+            continue;
+        }
+        if (k_nt_ops[k].name) {
+            snprintf(step, sizeof(step), "%s-%u-%s", name, (unsigned)i, k_nt_ops[k].name);
+        }
+        if (k_nt_ops[k].module) {    /* the loads, unloads and t write their step themselves */
+            hle_step(nt_at(step));
+        }
+        w[i] = nt_call(script[i], step);
+        if (k_nt_ops[k].up && w[i] == 0u) {
+            s_nt_up = script[i] < 'a' ? s_nt_up | k_nt_ops[k].up : s_nt_up & ~k_nt_ops[k].up;
+        }
+    }
+    nt_row(not_made, w);
+    if (!strcmp(name, "chain")) {
+        for (uint32_t i = 0; i < 2u; i++) {
+            nt_row(s_nt_threads_seen, &s_nt_threads[0][0] + i * 24u);
+        }
+    }
+    return nt_clean();
+}
+
+/* ---- the arguments of sceNetInit ---- */
+
+typedef struct NtArgs {
+    int pool, callout_priority, callout_stack, netintr_priority, netintr_stack;
+} NtArgs;
+
+static const int k_nt_big[] = {0, -1, 0x7FFFFFFF, 0x10000000, 0x04000000, 0x02000000};
+static const int k_nt_small[] = {0x10000, 0x8000, 0x4000, 0x2000, 0x1000, 0x800, 0x400, 0x100, 0x40, 1};
+static const int k_nt_priorities[] = {-1, 0, 1, 7, 8, 0x0F, 0x10, 0x6F, 0x70, 0x77, 0x78, 0x7F, 0x80};
+/* Two wrong at once show which is checked first; then a stack of 0 and of -1 for each thread. */
+static const NtArgs k_nt_wrong[] = {
+    {0, 0, 0x1000, 42, 0x1000}, {0, 42, 0x1000, 0, 0x1000}, {-1, 0, 0x1000, 42, 0x1000}, {-1, 42, 0x1000, 0, 0x1000},
+    {0x20000, 0, -1, 42, 0x1000}, {0x20000, 42, 0, 42, 0x1000}, {0x20000, 42, 0x1000, 42, 0},
+    {0x20000, 42, -1, 42, 0x1000}, {0x20000, 42, 0x1000, 42, -1},
+};
+
+static int nt_arguments(int kind)
+{
+    static const char *const names[] = {"refused-pools", "callout-priority", "netintr-priority", "two-wrong", "small-pools"};
+    static const uint32_t counts[] = {NT_COUNT(k_nt_big), NT_COUNT(k_nt_priorities), NT_COUNT(k_nt_priorities),
+                                      NT_COUNT(k_nt_wrong), NT_COUNT(k_nt_small)};
+    static char step[64];
+    const uint32_t count = counts[kind];
+    uint32_t w[HLE_MAX_WORDS], not_made = count;
+    hle_arg_fill(w, HLE_MAX_WORDS);
+    s_nt_memory = (uint32_t)sceKernelTotalFreeMemSize();
+    w[0] = nt_load("arguments-load-common", NT_COMMON);
+    w[count + 1u] = 0;
+    if (w[0] == 0u && nt_link((const void *)nkNetInit, 0x39AF39A6u) && nt_link((const void *)nkNetTerm, 0x281928A9u)) {
+        /* After a refused Term the next Init would not find an ended library: the rest stays unasked. */
+        for (uint32_t i = 0; i < count && w[count + 1u] == 0u; i++) {
+            NtArgs a = {0x20000, 42, 0x1000, 42, 0x1000};
+            if (kind == 0) a.pool = k_nt_big[i];
+            if (kind == 1) a.callout_priority = k_nt_priorities[i];
+            if (kind == 2) a.netintr_priority = k_nt_priorities[i];
+            if (kind == 3) a = k_nt_wrong[i];
+            if (kind == 4) a.pool = k_nt_small[i];
+            snprintf(step, sizeof(step), "%s-%u", names[kind], (unsigned)i);
+            hle_step(nt_at(step));
+            w[i + 1u] = (uint32_t)nkNetInit(a.pool, a.callout_priority, a.callout_stack, a.netintr_priority, a.netintr_stack);
+            not_made--;
+            if (w[i + 1u] == 0u) {
+                hle_step(nt_at("arguments-term"));
+                w[count + 1u] += nkNetTerm() != 0;
+            }
+        }
+    }
+    if (w[0] == 0u) {
+        w[count + 2u] = nt_unload("arguments-unload-common", NT_COMMON);
+    }
+    w[count + 3u] = nt_threads("arguments-threads");
+    w[count + 4u] = nt_missing();
+    nt_row(not_made, w);
+    return nt_clean();
+}
+
+/* ---- control, SDK version and WLAN switch ---- */
+
+static int nt_idle(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    return 0;
+}
+
+static int nt_control(int unused)
+{
+    uint32_t w[11] = {0};
+    (void)unused;
+    hle_step(nt_at("control-list"));
+    s_nt_before_count = nt_list(s_nt_before);
+    for (int i = 0; i < s_nt_before_count; i++) {
+        w[0] |= s_nt_before[i] == sceKernelGetThreadId();
+    }
+    s_nt_memory = (uint32_t)sceKernelTotalFreeMemSize();
+    hle_step(nt_at("control-thread"));
+    const SceUID thread = sceKernelCreateThread("nk-counted", nt_idle, 0x28, 0x10000, THREAD_ATTR_USER, NULL);
+    w[1] = thread >= 0;
+    w[2] = nt_new_threads();
+    w[4] = nt_missing();
+    if (thread >= 0) {
+        (void)sceKernelDeleteThread(thread);
+    }
+    w[3] = nt_new_threads();
+    w[5] = nt_missing();
+    hle_step(nt_at("control-load-0"));
+    w[6] = (uint32_t)sceUtilityLoadNetModule(0);
+    hle_step(nt_at("control-load-99"));
+    w[7] = (uint32_t)sceUtilityLoadNetModule(99);
+    hle_step(nt_at("control-unload-common"));
+    w[8] = (uint32_t)sceUtilityUnloadNetModule(NT_COMMON);
+    hle_step(nt_at("control-unload-inet"));
+    w[9] = (uint32_t)sceUtilityUnloadNetModule(NT_INET);
+    w[10] = mv_linked((const void *)nkNetInit, 0x39AF39A6u);
+    const int ok = w[0] == 1u && w[1] == 1u && w[2] == 1u && w[3] == 0u && w[4] >= 0x10000u && w[5] == 0u &&
+                   w[6] != 0u && w[7] != 0u && w[8] != 0u && w[9] != 0u && w[10] != 1u;
+    (void)nt_at("");
+    s_arg_next++;
+    hle_record("control", ok ? "PASS" : "FAIL", w[7], w, 11u);
+
+    hle_step(nt_at("sdk-declare"));
+    w[0] = (uint32_t)nkSdkVersion();
+    w[1] = (uint32_t)nkSdkDeclare606(0x06060010);
+    w[2] = (uint32_t)nkSdkVersion();
+    nt_row(w[1], w);
+    return ok;
+}
+
+static int nt_switch(int unused)
+{
+    uint32_t w[2];
+    (void)unused;
+    hle_step(nt_at("switch"));
+    w[0] = (uint32_t)sceWlanGetSwitchState();
+    w[1] = (uint32_t)sceWlanDevIsPowerOn();
+    nt_row(w[0], w);
+    return 1;
+}
+
+/* ---- the run ---- */
+
+static struct {
+    int (*part)(int);
+    int arg;
+    volatile int answer;
+} s_nt_part;
+
+static int nt_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_nt_part.answer = s_nt_part.part(s_nt_part.arg);
+    return 0;
+}
+
+/* A part's answer, or 0 when its thread could not be made. The wait leaves the rest of its time in s_left. */
+static int nt_within_time(int (*part)(int), int arg)
+{
+    static SceUInt s_left = NT_LIMIT_US;
+    const SceUID worker = sceKernelCreateThread("nk-net-teardown", nt_worker, 0x28, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    s_nt_part.part = part;
+    s_nt_part.arg = arg;
+    s_nt_part.answer = 0;
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    if (sceKernelWaitThreadEnd(worker, &s_left) < 0) {
+        hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+        return 0;
+    }
+    return sceKernelDeleteThread(worker) < 0 ? 0 : s_nt_part.answer;
+}
+
+/* Refusals before any Init, the right order, the whole chain twice, Term in the wrong order, and last the unloads
+   under a live library. The first part that leaves something behind ends the run, and the program stays loaded. */
+static int hle_run(void)
+{
+    static const struct {
+        int (*part)(int);
+        int arg;
+    } parts[] = {
+        {nt_arguments, 0}, {nt_arguments, 1}, {nt_arguments, 2}, {nt_arguments, 3},
+        {nt_script, 0}, {nt_script, 1}, {nt_script, 2}, {nt_script, 3}, {nt_arguments, 4},
+        {nt_script, 4}, {nt_script, 5}, {nt_script, 6}, {nt_script, 7}, {nt_script, 8}, {nt_script, 9},
+        {nt_script, 10}, {nt_script, 11}, {nt_script, 12}, {nt_script, 13}, {nt_script, 14}, {nt_script, 15},
+        {nt_script, 16}, {nt_script, 17},
+    };
+    int ok = nt_within_time(nt_control, 0);
+    if (ok) {
+        ok = nt_within_time(nt_switch, 0);
+    }
+    for (uint32_t i = 0; ok && i < NT_COUNT(parts); i++) {
+        ok = nt_within_time(parts[i].part, parts[i].arg);
+        if (!ok && !s_hle_restart_needed) {
+            hle_need_restart(HLE_STEP_LINE("library-may-run") HLE_STEP_LINE("restart-needed"));
+        }
+    }
+    if (ok) {
+        ok = nt_within_time(nt_switch, 0);
+    }
+    if (s_hle_restart_needed) {
+        return 0;    /* no row after it: the run has failed */
+    }
+    hle_arg_skip_to(k_nt_rows, NT_COUNT(k_nt_rows));
+    return ok;
+}
+
+#endif /* HLE_CASE_NET_TEARDOWN */
 
 #ifdef HLE_PENDING
 /* #6301. PSPSDK declares the print and cache calls void. Read $v0 as
