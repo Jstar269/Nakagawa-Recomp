@@ -3058,14 +3058,11 @@ def _seed_overlay_methods(d, shadow, code_candidates):
     """Find short return methods in a fixed overlay's own tables (#6318).
 
     Look between and after the traced functions for consecutive pointers or {pointer, zero} pairs.
-    A run of them names methods when it also names two known frame entries, or when three of its
-    entries agree: a frame entry, and short methods that each lie where a function can start
-    (placed). Only use the final discovery, so withdrawn entries cannot vouch for a table or
-    reappear through it. A file without any known frame entry stays untranslated: bound for a few
-    short methods it would own its whole range, and a run could capture nothing else of it.
+    Two distinct known frame entries must identify the run. Only use the final
+    discovery, so withdrawn entries cannot vouch for a table or reappear through it.
     """
     frames = d.noisy & d.functions  # _keep_prologue_seeds
-    if not frames:
+    if len(frames) < 2:
         return
     lo, hi = d.ranges[0]
     blocked = shadow | d.non_code
@@ -3078,46 +3075,20 @@ def _seed_overlay_methods(d, shadow, code_candidates):
         return None
 
     def result(w):
-        # Set v0 with a move (addu, or), a constant (addiu, ori), an offset from a0 (addiu) or a
-        # field load (lw).
+        # Set v0 with a move (addu, or), a constant (addiu, ori) or a field load (lw).
         return w is not None and (w in (0x00001021, 0x00001025, 0x00801021, 0x00801025)
-                                  or w >> 16 in (0x2402, 0x3402, 0x2482, 0x8C82))
-
-    def method_word(pc):
-        # Any word addressed elsewhere may be data, even if subtracting an offset would call the method.
-        if pc not in code_candidates and pc not in d.functions:
-            return word_at(pc)
-        return None
+                                  or w >> 16 in (0x2402, 0x3402, 0x8C82))
 
     def method_size(addr):
-        # The bytes of a complete method of at most eight words, its delay slots included, or 0.
-        # Forward beq/bne are followed on both arms, in address order: after a return only the
-        # target of an earlier branch goes on. A target behind, in a slot or too far away is never
-        # passed, so its branch belongs to no method.
-        targets = set()
-        pc, limit = addr, addr + 8 * 4
-        while pc < limit:
-            targets.discard(pc)
-            w = method_word(pc)
-            if result(w):
-                pc += 4
-                continue
-            if w is None or pc + 4 >= limit:
-                return 0
-            if w != 0x03E00008:
-                rs, rt = (w >> 21) & 31, (w >> 16) & 31
-                if w >> 26 not in (4, 5) or rs == rt:
-                    return 0
-                targets.add(branch_target(pc, w))
-            slot = method_word(pc + 4)
-            if slot != 0 and not result(slot):
-                return 0
-            pc += 8
-            if w == 0x03E00008:
-                if not targets:
-                    return pc - addr
-                if pc not in targets:
-                    return 0
+        # Any word addressed elsewhere may be data, even if subtracting an offset would call the method.
+        if addr in code_candidates or addr + 4 in code_candidates or addr + 4 in d.functions:
+            return 0
+        first, second = word_at(addr), word_at(addr + 4)
+        if first == 0x03E00008 and (second == 0 or result(second)):
+            return 8
+        if (result(first) and second == 0x03E00008 and word_at(addr + 8) == 0
+                and addr + 8 not in code_candidates and addr + 8 not in d.functions):
+            return 12
         return 0
 
     pointers = {}
@@ -3141,30 +3112,6 @@ def _seed_overlay_methods(d, shadow, code_candidates):
             return stride == 8
         return target & 3 == 0 and 0x08800000 <= target < 0x0C000000 and not lo <= target < hi
 
-    first_frame, last_frame = min(frames), max(frames)
-
-    def placed(methods, adjacent):
-        # Those of `methods` that lie where a function can start, in code order. A method ends where
-        # a known frame begins, or it follows a traced return and its slot or another method, possibly
-        # after an alignment nop. Two consecutive bodies of one table (`adjacent`) can also start
-        # the section or a gap between frames, where the code before them was never traced.
-        # trace_function folds adjacent returns, so even a covered one needs an entry.
-        end = None
-        for addr in sorted(methods):
-            if end is not None and addr < end:
-                continue  # Another pointer into the same body.
-            start = addr
-            if addr != end and addr - 4 not in d.covered and word_at(addr - 4) == 0:
-                start -= 4
-            prev = start - 8
-            after_return = (prev in d.covered and prev + 4 in d.covered
-                            and word_at(prev) == 0x03E00008 and not _in_traced_delay_slot(d, prev))
-            stop = addr + sizes[addr]
-            pair = addr in adjacent and (addr == lo or first_frame < addr < last_frame)
-            if after_return or start == end or stop in frames or pair:
-                yield addr
-                end = stop
-
     # Visit each run once per layout. Newly named methods never count as frames.
     # Up to two empty or foreign entries in a row do not end a run.
     named, adjacent = set(), set()
@@ -3182,21 +3129,28 @@ def _seed_overlay_methods(d, shadow, code_candidates):
                     run.add(records[site])
                     seen.add(site)
                 site += stride
-            methods = run - d.functions
-            pairs = {a for a in methods if a + sizes[a] in methods
-                     and a not in d.covered and a + sizes[a] not in d.covered}
-            # Without two frames every short method needs a place of its own, by this run alone.
-            anchors = len(run & frames)
-            if anchors < 2:
-                methods = set(placed(methods, pairs))
-                if anchors + len(methods) < 3:
-                    continue
-            named.update(methods)
-            adjacent.update(pairs & methods)
+            if len(run & frames) >= 2:
+                methods = run - d.functions
+                named.update(methods)
+                adjacent.update(a for a in methods if a + sizes[a] in methods
+                                and a + sizes[a] not in d.covered)
 
-    for addr in placed(named, adjacent):
-        d.functions.add(addr)
-        d.covered.update(range(addr, addr + sizes[addr], 4))
+    # A method ends where a known frame begins, or it follows a traced return and its slot, possibly
+    # after an alignment nop. Work in code order so consecutive methods can follow one another.
+    # Inside a gap between frames, two consecutive bodies named by the same
+    # table can start a sequence even if the preceding code was never traced.
+    # trace_function folds adjacent returns, so even a covered one needs an entry.
+    first_frame, last_frame = min(frames), max(frames)
+    for addr in sorted(named):
+        prev = addr - 8
+        if word_at(addr - 4) == 0 and addr - 4 not in d.covered:
+            prev -= 4
+        after_return = (prev in d.covered and prev + 4 in d.covered
+                        and word_at(prev) == 0x03E00008 and not _in_traced_delay_slot(d, prev))
+        if after_return or addr + sizes[addr] in frames or (addr in adjacent and first_frame < addr < last_frame
+                            and addr not in d.covered):
+            d.functions.add(addr)
+            d.covered.update(range(addr, addr + sizes[addr], 4))
 
 
 def _seed_only_entries(d, entries):

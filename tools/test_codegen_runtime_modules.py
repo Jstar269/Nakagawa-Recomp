@@ -1033,65 +1033,6 @@ class RuntimeModuleBoundaries(unittest.TestCase):
                                     entries={first, second})
                 self.assertEqual(starts, {first, second})
 
-    def test_fixed_overlay_tables_with_fewer_than_two_frames(self):
-        # #6318. Synthetic program files whose tables name short methods beside one frame entry
-        # or none. The bodies: a bare return, a return of a0 + 1, and a choice of two returns
-        # (the slots: docs/ARCHITECTURE.md, PR #126).
-        base, ret = OVERLAY_LINK, 0x03E00008
-        frame = [0x27BDFFF0, ret, 0x27BD0010]
-        leaves = [ret, 0, 0x24820001, ret, 0]
-        choice = [0x10800003, 0, ret, 0x34020001, ret, 0x00001025]
-        data = 0x41544144
-        for case, body, offsets, expected, spans in (
-            ("no frame in the table, methods first", leaves + choice + [data] + frame, [20, 0, 8],
-             {0: 2, 8: 3, 20: 6, 48: 3}, [(0, 44), (48, 60)]),
-            ("no three in a row", frame + [0] + leaves, [0, 16, 16, 12, 24], {0: 3}, [(0, 12)]),
-            ("one frame, a method after data", frame + [0] + leaves + [data, ret, 0] + frame,
-             [24, 0, 16, 36, 40, 48], {0: 3, 16: 2, 24: 3, 48: 3}, [(0, 12), (16, 36), (48, 60)]),
-        ):
-            for stride in (4, 8):
-                with self.subTest(case=case, stride=stride):
-                    table = b"".join(struct.pack("<I", base + off).ljust(stride, b"\0") for off in offsets)
-                    module, err = self.fixed_overlay_module(struct.pack(f"<{len(body)}I", *body) + table)
-                    self.assertIsNone(module.unsupported_reason, err)
-                    self.assertFalse(module.stubbed, err)
-                    self.assertEqual({a - base: n for a, n in module.functions}, expected)
-                    self.assertEqual([(a - base, b - base) for a, b in module.spans], spans)
-                    self.assertEqual(module.overlay_check_spans, tuple(module.spans))
-
-    def test_fixed_overlay_of_short_methods_alone_stays_capturable(self):
-        # A bound program file owns its whole range, and a run captures no code inside it. So a
-        # file in which nothing else is known is not bound for three short methods.
-        words = [0x03E00008, 0, 0x24820001, 0x03E00008, 0, 0x03E00008, 0x34020001]
-        words += [OVERLAY_LINK + off for off in (0, 8, 20)]
-        module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
-        self.assertEqual(module.functions, [])
-        self.assertEqual(module.unsupported_reason, "code overlay has no translated code to identify it")
-
-    def test_fixed_overlay_short_methods_need_distinct_complete_bodies(self):
-        # #6318. Each table names one frame entry, one short method that lies after it, and a third
-        # address that is no method of its own. Two entries are no evidence, so neither is taken.
-        base, ret = OVERLAY_LINK, 0x03E00008
-        frame = [0x27BDFFF0, ret, 0x27BD0010]
-        prefix = [*frame, 0, 0x24820001, ret, 0]
-        for case, body, offsets in (
-            ("same body", [], [0, 16, 20]),
-            ("return in data", [0x41544144, ret, 0, 0x41544144], [0, 16, 32]),
-            ("back edge", [0x1480FFFF, 0, ret, 0], [0, 16, 28]),
-            ("into slot", [0x10800002, 0, ret, 0], [0, 16, 28]),
-            ("escapes", [0x10800010, 0, ret, 0], [0, 16, 28]),
-            ("gap", [0x10800004, 0, ret, 0, 0x24020001, ret, 0], [0, 16, 28]),
-            ("bad path", [0x10800003, 0, ret, 0, ret, 0x68000000], [0, 16, 28]),
-            ("call", [0x0320F809, 0, ret, 0], [0, 16, 28]),
-            ("too long", [0x24820001] * 7 + [ret, 0], [0, 16, 28]),
-        ):
-            with self.subTest(case=case):
-                second = base + 4 * (len(prefix) + len(body))
-                words = prefix + body + frame + [base + off for off in offsets]
-                module, _ = self.fixed_overlay_module(struct.pack(f"<{len(words)}I", *words))
-                self.assertEqual(module.functions, [(base, 3), (second, 3)])
-                self.assertEqual(module.spans, [(base, base + 12), (second, second + 12)])
-
     def test_fixed_overlay_method_cannot_cover_a_store_target(self):
         base, ret = OVERLAY_LINK, 0x03E00008
         for method in ([ret, 0], [0x34020001, ret, 0]):
@@ -1118,7 +1059,7 @@ class RuntimeModuleBoundaries(unittest.TestCase):
         self.assertFalse(in_ranges(base + 48, module.spans))
 
     def test_fixed_overlay_called_non_method_connects_table_entries(self):
-        # #6318. The called body adds one to a0 and opens no frame.
+        # #6318. The called body adds one to a0, outside the short return shapes.
         base, ret = OVERLAY_LINK, 0x03E00008
         words = [0x27BDFFF0, 0xAFBF000C, 0x0E300008, 0, 0x8FBF000C, ret, 0x27BD0010,
                  0x41544144, 0x24820001, ret, 0, 0x41544144, ret, 0, 0x27BDFFF0, ret, 0x27BD0010,
