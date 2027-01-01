@@ -746,6 +746,10 @@ else ifeq ($(CASE),safe-scalar)
 CASE_ID = 141
 else ifeq ($(CASE),rtc-zero)
 CASE_ID = 313
+# 348: #6328, #1986: sceVaudio, sceNp, scePauth and sceUsb, the calls at which four games stop
+# (probe_hle_measure.c, PSP-HLE-FIRST-CALLS-001).
+else ifeq ($(CASE),hle-first-calls)
+CASE_ID = 348
 else ifeq ($(CASE),hle-mpeg-atrac)
 CASE_ID = 310
 else ifeq ($(CASE),hle-printf)
@@ -1031,6 +1035,9 @@ STEM = $(subst -,_,$(CASE))
 TARGET = $(BUILD_DIR)/$(STEM)
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 CFLAGS += -DHLE_PENDING -DHLE_TEST_ID=\"PSP-HLE-$(CASE_ID)\" -DHLE_CAMPAIGN_ID=\"$(CASE)\" -DHLE_LOG=\"host0:/$(STEM)_log.txt\"
+else ifeq ($(CASE),hle-first-calls)
+TARGET = $(BUILD_DIR)/hle_first_calls
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1718,6 +1725,24 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
 endif
 ifeq ($(CASE),hle-savedata-nodata)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
+endif
+# hle-first-calls (348): five weak libraries and the calls of sceUtility that load them, each pinned. No sceNpAuth,
+# sign-in, lookup or connection call can be linked, and of sceUsb neither Activate nor Deactivate.
+ifeq ($(CASE),hle-first-calls)
+LIBS += -lpsputility -lpspkubridge -lpspsystemctrl_user
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D --exact-library SystemCtrlForUser=0x159AF5CC
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceVaudio=0x03B6807D,0x67585DFD,0x8986295E,0xCBD4AC51,0x346FBE94
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNet=0x39AF39A6,0x281928A9
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNp=0x857B47D3,0x37E1E274,0xBB069A87,0x1D60AE4B,0x4B5C71C8,0x633B5F71,0x7E0864DF,0xA0BE3C4B,0xCDCC21D3
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNpService=0x0F8F5821,0x00ACFAC3,0x250488F9
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePauth=0x98B83B5D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUsb=0xAE5DE6AF,0xC2464FA0,0xC21645A4,0x112CC951
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x2A2B3DE0,0xE49BFE92,0x0D5BC6D2,0xF64910F0
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNpAuth --forbid-library sceNpMatching2 --forbid-library sceNpCommerce2
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceNetAdhocctl --forbid-library sceNetResolver
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
 # hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own
 # weak import blocks); no registry and no UMD call.

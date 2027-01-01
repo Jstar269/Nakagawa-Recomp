@@ -2268,6 +2268,24 @@ _register_campaign_probe(
     "hle-adhoc-pdp", "PSP-HLE-ADHOC-PDP-001", HLE_ADHOC_PDP_ROWS,
 )
 
+# hle-first-calls (348, probe_hle_measure.c): #6328's and #1986's sceVaudio, sceNp, scePauth and sceUsb. A row is SKIP
+# when its library was not linked or its Init was refused; control is FAIL when the lookups it needs are missing.
+HLE_FIRST_CALLS_ROWS = (
+    ("control", 5), ("va-load", 24), ("va-link", 5), ("va-idle", 4), ("va-alc-before", 5), ("va-alc-held", 6),
+    ("va-alc-playing", 6), ("va-alc-after", 6), ("va-effect", 10), ("va-samples", 20), ("va-rates", 16),
+    ("va-formats", 9), ("va-order", 5), ("va-output", 10), ("va-volume", 8), ("va-playing", 5), ("va-held", 10),
+    ("va-src-held", 6), ("va-out2-held", 7), ("va-unload", 6), ("np-load-net", 6), ("np-load-common", 24),
+    ("np-load-service", 24), ("np-link", 4), ("np-init", 1), ("np-get", 8), ("np-service", 3), ("np-get-service", 8),
+    ("np-service-term", 1), ("np-term", 1), ("np-net", 1), ("np-net-init", 1), ("np-net-get", 8),
+    ("np-net-service", 3), ("np-net-get-service", 8), ("np-net-service-term", 1), ("np-net-term", 2),
+    ("np-unload", 8), ("pauth-find", 7), ("pauth-modules", 24), ("pauth-file", 24), ("pauth-start", 3),
+    ("pauth-call", 19), ("pauth-unload", 2), ("usb-state", 7), ("usb-invented", 5), ("usb-mod-1", 24),
+    ("usb-mod-2", 24), ("usb-mod-3", 24), ("usb-mod-4", 24), ("usb-mod-5", 24), ("usb-drivers", 5),
+    ("usb-refused", 4), ("usb-unload", 6), ("usb-after", 2), ("late-load", 8), ("late-get", 8), ("late-service", 3),
+    ("late-init", 5), ("late-get-after", 8), ("late-unload", 8),
+)
+_register_campaign_probe("hle-first-calls", "PSP-HLE-FIRST-CALLS-001", HLE_FIRST_CALLS_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),

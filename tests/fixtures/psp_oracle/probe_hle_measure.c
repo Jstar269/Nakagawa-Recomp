@@ -129,6 +129,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_LIBC_POINTERS 236
 #define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
+#define HLE_CASE_FIRST_CALLS 348
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -334,6 +335,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-async-pools"
 #define HLE_TEST_ID "PSP-HLE-ASYNC-POOLS-001"
 #define HLE_LOG "host0:/hle_async_pools_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
+#define HLE_CAMPAIGN_ID "hle-first-calls"
+#define HLE_TEST_ID "PSP-HLE-FIRST-CALLS-001"
+#define HLE_LOG "host0:/hle_first_calls_log.txt"
 #elif defined(HLE_PENDING)
 /* The Makefile supplies the case, test and host0 log names. */
 #else
@@ -9763,7 +9768,8 @@ static int hle_run(void)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING)
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
+    PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9838,6 +9844,7 @@ static int mv_thread(SceSize args, void *argp)
 
 /* One call after its durable step marker, bounded. MV_WAIT_TIMEOUT with s_mv_blocked set when it does
    not return; MV_NOT_CALLED once an earlier call has not. */
+__attribute__((unused))
 static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1,
                         uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
 {
@@ -9887,6 +9894,7 @@ static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uin
 }
 
 /* The row of a call: SKIP when it was not made, TIMEOUT when it did not return. */
+__attribute__((unused))
 static void mv_row(const char *case_id, int made, uint32_t rc, const uint32_t *out, uint32_t count)
 {
     const char *status = !made || rc == MV_NOT_CALLED ? "SKIP"
@@ -9913,7 +9921,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-#if !defined(HLE_PENDING) || PENDING_MOVIE
+#if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && (!defined(HLE_PENDING) || PENDING_MOVIE)
 #if PSP_ORACLE_CASE == 310
 #define MV_REST_STUBS \
         MV_STUB("mv_sceMpeg", 0xF8DCB679, nkMpegQueryAtracEsSize) \
@@ -12294,7 +12302,7 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
-    PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS
+    PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -12343,6 +12351,7 @@ __attribute__((unused)) static void hle_arg_fill(uint32_t *out, uint32_t words)
 /* 1 when the worker ended by itself within `wait_us`, 0 when it did not (s_arg_cut: it ran and is gone now),
    -1 when it could not be ended. It is weaker than the main thread (0x20): a PSP does not switch between
    equal priorities, so a call that loops without waiting would keep the main thread's timeout from running. */
+__attribute__((unused))
 static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us)
 {
     const SceUID worker = sceKernelCreateThread(name, entry, 0x30, 0x8000, THREAD_ATTR_USER, NULL);
@@ -14204,6 +14213,1030 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_ASYNC_POOLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS
+
+/* #6328, #1986: the calls at which four games stop before their first picture, and their neighbours. Five groups, each
+   on a worker of its own and each with its own unload: sceVaudio with silence only, sceNp, scePauth, sceUsb, and last the
+   sceNp calls in the wrong order. All share one deadline. A worker that is late is never ended: main says that a
+   restart is needed, and the worker sleeps for good before its next call (fc_at). So no unload begins after that.
+
+   No row compares an answer with an expected one. A row is SKIP when its library was not linked. Words that were not
+   asked hold HLE_SENTINEL. The libraries are imported weakly, and only a linked stub is called (mv_linked).
+
+   What the program leaves alone: no sign-in, ticket, lookup or connection call is linked, and no sceUsbActivate or
+   sceUsbDeactivate. sceUsbStart and sceUsbStop get only a name that no driver has: PSPLink runs on the bus. Of what a
+   sceNp getter writes, the record holds only whether the buffer changed, and the buffer is cleared at once. scePauth
+   gets this program's own zero bytes and no key.
+
+   Kernel mode is entered only through kuKernelCall, for two calls that read: sceKernelGetModuleIdList and
+   sceKernelQueryModuleInfo, both with this program's own buffers. They name the modules a load brought.
+
+   Rows:
+   - control (5): CreateCallback found by sctrlHENFindFunction, the two kernel calls found, the modules listed, this
+     program's own name among them. FAIL when one is missing: then no module name and no "not exported" counts.
+   - va-load, np-load-common, np-load-service, pauth-file, usb-mod-<n> (24): the load's answer; mv_linked of
+     scePauth_98B83B5D after it; how many modules are new; the names of the first three, 7 words each.
+   - va-link (5): mv_linked of ChReserve, ChRelease, OutputBlocking, SetAlcMode, SetEffectType.
+   - va-idle (4): with nothing reserved: ChRelease, OutputBlocking, SRC's release, Output2's release.
+   - va-alc-before (5): SetAlcMode of 0, 1, 2, 0x100 and -1; va-alc-held (6): a reserve, then the same five;
+     va-alc-playing (6): an output, then the five; va-alc-after (6): the release, then the five. 0 is set last.
+   - va-effect (10): SetEffectType of -1 to 6 at volume 0x8000, then of 1 at -1 and 0x8001, with a reservation.
+   - va-samples (20), va-rates (16), va-formats (9), va-order (5): one ChReserve for each entry of k_fc_samples,
+     k_fc_rates, k_fc_formats and k_fc_order, each followed by a release. Last word: accepted ones whose release failed.
+   - va-output (10): one output for each of five sample counts in format 2, then in format 1.
+   - va-volume (8): one output for each volume of k_fc_volumes.
+   - va-playing (5): an output and its microseconds, the release right after it and its microseconds, the next release.
+   - va-held (10): with Vaudio reserved: the reserve, Vaudio again, SRC, Output2, an SRC output, an Output2 output,
+     Output2's rest, SRC's release, Output2's release, Vaudio's release.
+   - va-src-held (6): SRC reserved, Vaudio's reserve, output and release, SRC's release, Vaudio's release.
+   - va-out2-held (7): Output2 reserved, Vaudio's reserve, output and release, Output2's release, Vaudio's reserve and
+     release.
+   - va-unload (6): the three releases, a reserve and its release, which show that the channel is free, and the unload.
+   - np-load-net (6): the net modules 0x100, 0x102, 0x103, 0x104, 0x106 and 0x105, loaded and not initialised.
+   - np-link (4): mv_linked of sceNpInit, sceNpServiceInit and sceNetInit; a bit for each linked getter.
+   - np-init (1), np-term (1). np-get, np-get-service (8): the seven getters of k_fc_getters, then a bit for each that
+     changed its buffer. np-service (3): sceNpServiceInit, sceNpServiceGetMemoryStat, whether that changed its buffer.
+     np-service-term (1).
+   - np-net (1): sceNetInit. Then the same with the prefix np-net-. np-net-term (2): sceNpTerm, sceNetTerm.
+   - np-unload (8): 0x401, 0x400, 0x105, 0x106, 0x104, 0x103, 0x102 and 0x100.
+   - pauth-find (7): modules looked through, those that export scePauth 0x98B83B5D and 0xF7AA47F6, mv_linked, then
+     sceIoGetstat of flash0:/kd/pauth.prx and its size, and of a font that is there.
+   - pauth-modules (24): for each utility module of k_fc_modules its load's answer, mv_linked and the new modules that
+     export it.
+   - pauth-start (3): sceKernelStartModule of the file's module, mv_linked, modules that export it.
+   - pauth-call (19): how many calls were made, 0 when no module exported the name. Then for each length of
+     k_fc_lengths: the answer, the length word, and what changed: 1 the data, 2 behind it, 4 the work area.
+   - pauth-unload (2): the file's module stopped and unloaded.
+   - usb-state (7): mv_linked of sceUsbGetState, its answer, sceUsbGetDrvState of k_fc_drivers. The cable is in and
+     PSPLink's driver runs.
+   - usb-invented (5): Start, Stop and GetDrvState of a name that no driver has, then GetState and PSPLink's driver.
+   - usb-mod-1 to usb-mod-5: sceUtilityLoadUsbModule. 1 alone, then 2, and 3, 4 and 5 with 2 loaded.
+   - usb-drivers (5): sceUsbGetDrvState of k_fc_accessories, each asked while its module is loaded.
+   - usb-refused (4): number 2 again, 0, 6 and -1. usb-unload (6): 1, 3, 4, 5, 2 and 2 again.
+   - usb-after (2): GetState, PSPLink's driver.
+   - late-load (8): the net modules, 0x400 and 0x401 again. late-get (8): the getters before sceNpInit.
+     late-service (3): sceNpServiceInit before it, two sceNpServiceTerm. late-init (5): sceNpTerm before the Init, Init
+     twice, Term twice. late-get-after (8): the getters after it. late-unload (8). */
+
+#include <kubridge.h>
+#include <pspmodulemgr.h>
+#include <systemctrl.h>
+
+__asm__(MV_LIBRARY("nk_vaudio", "sceVaudio")
+        MV_STUB("nk_vaudio", 0x03B6807D, nkVaudioReserve)
+        MV_STUB("nk_vaudio", 0x67585DFD, nkVaudioRelease)
+        MV_STUB("nk_vaudio", 0x8986295E, nkVaudioOutput)
+        MV_STUB("nk_vaudio", 0xCBD4AC51, nkVaudioAlc)
+        MV_STUB("nk_vaudio", 0x346FBE94, nkVaudioEffect) ".text\n");
+__asm__(MV_LIBRARY("nk_net", "sceNet")
+        MV_STUB("nk_net", 0x39AF39A6, nkNetInit)
+        MV_STUB("nk_net", 0x281928A9, nkNetTerm) ".text\n");
+__asm__(MV_LIBRARY("nk_np", "sceNp")
+        MV_STUB("nk_np", 0x857B47D3, nkNpInit)
+        MV_STUB("nk_np", 0x37E1E274, nkNpTerm)
+        MV_STUB("nk_np", 0xBB069A87, nkNpRating)
+        MV_STUB("nk_np", 0x1D60AE4B, nkNpChat)
+        MV_STUB("nk_np", 0x4B5C71C8, nkNpOnlineId)
+        MV_STUB("nk_np", 0x633B5F71, nkNpId)
+        MV_STUB("nk_np", 0x7E0864DF, nkNpProfile)
+        MV_STUB("nk_np", 0xA0BE3C4B, nkNpRegion)
+        MV_STUB("nk_np", 0xCDCC21D3, nkNpLanguages) ".text\n");
+__asm__(MV_LIBRARY("nk_npservice", "sceNpService")
+        MV_STUB("nk_npservice", 0x0F8F5821, nkNpServiceInit)
+        MV_STUB("nk_npservice", 0x00ACFAC3, nkNpServiceTerm)
+        MV_STUB("nk_npservice", 0x250488F9, nkNpServiceMemory) ".text\n");
+__asm__(MV_LIBRARY("nk_pauth", "scePauth")
+        MV_STUB("nk_pauth", 0x98B83B5D, nkPauth) ".text\n");
+__asm__(MV_LIBRARY("nk_usb", "sceUsb")
+        MV_STUB("nk_usb", 0xAE5DE6AF, nkUsbStart)
+        MV_STUB("nk_usb", 0xC2464FA0, nkUsbStop)
+        MV_STUB("nk_usb", 0xC21645A4, nkUsbState)
+        MV_STUB("nk_usb", 0x112CC951, nkUsbDriverState) ".text\n");
+int nkVaudioReserve(int samples, int rate, int format);
+int nkVaudioRelease(void);
+int nkVaudioOutput(int volume, void *samples);
+int nkVaudioAlc(int mode);
+int nkVaudioEffect(int effect, int volume);
+int nkNetInit(int pool, int callout_priority, int callout_stack, int netintr_priority, int netintr_stack);
+int nkNetTerm(void);
+int nkNpInit(void);
+int nkNpTerm(void);
+int nkNpRating(void *first, void *second);
+int nkNpChat(void *first, void *second);
+int nkNpOnlineId(void *first, void *second);
+int nkNpId(void *first, void *second);
+int nkNpProfile(void *first, void *second);
+int nkNpRegion(void *first, void *second);
+int nkNpLanguages(void *first, void *second);
+int nkNpServiceInit(int pool, int stack, int priority);
+int nkNpServiceTerm(void);
+int nkNpServiceMemory(void *stat);
+int nkPauth(void *data, int length, uint32_t *result_length, void *work);
+int nkUsbStart(const char *name, int size, void *args);
+int nkUsbStop(const char *name, int size, void *args);
+int nkUsbState(void);
+int nkUsbDriverState(const char *name);
+/* psputility_usbmodules.h. */
+int sceUtilityLoadUsbModule(int module);
+int sceUtilityUnloadUsbModule(int module);
+
+#define FC_LIMIT_US 170000000u    /* for all groups together */
+#define FC_MODULES 160u
+#define FC_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+static const HleArgRow k_fc_rows[] = {
+    {"control", 5u},
+    {"va-load", 24u}, {"va-link", 5u}, {"va-idle", 4u}, {"va-alc-before", 5u}, {"va-alc-held", 6u},
+    {"va-alc-playing", 6u}, {"va-alc-after", 6u}, {"va-effect", 10u}, {"va-samples", 20u}, {"va-rates", 16u},
+    {"va-formats", 9u}, {"va-order", 5u}, {"va-output", 10u}, {"va-volume", 8u}, {"va-playing", 5u}, {"va-held", 10u},
+    {"va-src-held", 6u}, {"va-out2-held", 7u}, {"va-unload", 6u},
+    {"np-load-net", 6u}, {"np-load-common", 24u}, {"np-load-service", 24u}, {"np-link", 4u},
+    {"np-init", 1u}, {"np-get", 8u}, {"np-service", 3u}, {"np-get-service", 8u}, {"np-service-term", 1u},
+    {"np-term", 1u}, {"np-net", 1u}, {"np-net-init", 1u}, {"np-net-get", 8u}, {"np-net-service", 3u},
+    {"np-net-get-service", 8u}, {"np-net-service-term", 1u}, {"np-net-term", 2u}, {"np-unload", 8u},
+    {"pauth-find", 7u}, {"pauth-modules", 24u}, {"pauth-file", 24u}, {"pauth-start", 3u}, {"pauth-call", 19u},
+    {"pauth-unload", 2u},
+    {"usb-state", 7u}, {"usb-invented", 5u}, {"usb-mod-1", 24u}, {"usb-mod-2", 24u}, {"usb-mod-3", 24u},
+    {"usb-mod-4", 24u}, {"usb-mod-5", 24u}, {"usb-drivers", 5u}, {"usb-refused", 4u}, {"usb-unload", 6u},
+    {"usb-after", 2u},
+    {"late-load", 8u}, {"late-get", 8u}, {"late-service", 3u}, {"late-init", 5u}, {"late-get-after", 8u},
+    {"late-unload", 8u},
+};
+
+/* Every call and every row of a worker passes here. A late worker starts nothing new. */
+static const char *fc_at(const char *step)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+    return step;
+}
+
+static const char *fc_n(const char *step, uint32_t n)
+{
+    static char text[40];
+    snprintf(text, sizeof(text), "%s-%u", step, (unsigned)n);
+    return fc_at(text);
+}
+
+static void fc_row(uint32_t result, const uint32_t *w)
+{
+    (void)fc_at("");
+    hle_arg_row(k_fc_rows, result, w);
+}
+
+/* SKIP for the rows before `name`. */
+static void fc_skip_to(const char *name)
+{
+    uint32_t end = s_arg_next;
+    for (; end < FC_COUNT(k_fc_rows) && strcmp(k_fc_rows[end].case_id, name); end++) {
+    }
+    (void)fc_at("");
+    hle_arg_skip_to(k_fc_rows, end);
+}
+
+/* ---- the modules that are loaded ---- */
+
+static uint32_t s_fc_list, s_fc_query;      /* kernel addresses, 0 when not found */
+static SceUID s_fc_seen[FC_MODULES], s_fc_now[FC_MODULES];
+static int s_fc_seen_count;
+static uint32_t s_fc_hits[2];               /* loaded modules that export scePauth 0x98B83B5D and 0xF7AA47F6 */
+
+static uint32_t fc_kernel(uint32_t function, uint32_t a, uint32_t b, uint32_t c)
+{
+    KernelCallArg arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.arg1 = a;
+    arg.arg2 = b;
+    arg.arg3 = c;
+    arg.ret1 = HLE_SENTINEL;
+    return kuKernelCall((void *)(uintptr_t)function, &arg) ? HLE_SENTINEL : arg.ret1;
+}
+
+static int fc_modules(SceUID *ids)
+{
+    static int count;
+    count = -1;
+    if (!s_fc_list || !s_fc_query ||
+        (int)fc_kernel(s_fc_list, (uint32_t)(uintptr_t)ids, FC_MODULES * sizeof(ids[0]), (uint32_t)(uintptr_t)&count) < 0) {
+        return -1;
+    }
+    return count > (int)FC_MODULES ? (int)FC_MODULES : count;
+}
+
+static const char *fc_module_name(SceUID id)
+{
+    static SceKernelModuleInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    if ((int)fc_kernel(s_fc_query, (uint32_t)id, (uint32_t)(uintptr_t)&info, 0u) < 0) {
+        memset(info.name, 0, sizeof(info.name));
+    }
+    info.name[sizeof(info.name) - 1u] = 0;
+    return info.name;
+}
+
+static void fc_remember(void)
+{
+    hle_step(fc_at("modules-before"));
+    s_fc_seen_count = fc_modules(s_fc_seen);
+}
+
+/* How many modules are new since fc_remember, and the first three names. HLE_SENTINEL without a list. */
+static uint32_t fc_new(uint32_t *names)
+{
+    uint32_t found = 0;
+    hle_step(fc_at("modules-after"));
+    const int count = fc_modules(s_fc_now);
+    if (count < 0 || s_fc_seen_count < 0) {
+        return HLE_SENTINEL;
+    }
+    for (int i = 0; i < count; i++) {
+        int seen = 0;
+        for (int j = 0; j < s_fc_seen_count; j++) {
+            seen |= s_fc_seen[j] == s_fc_now[i];
+        }
+        if (seen) {
+            continue;
+        }
+        const char *name = fc_module_name(s_fc_now[i]);
+        if (names && found < 3u) {
+            memcpy(&names[found * 7u], name, 28u);
+        }
+        s_fc_hits[0] += sctrlHENFindFunction(name, "scePauth", 0x98B83B5D) != 0u;
+        s_fc_hits[1] += sctrlHENFindFunction(name, "scePauth", 0xF7AA47F6) != 0u;
+        found++;
+    }
+    return found;
+}
+
+static uint32_t fc_pauth_linked(void) { return mv_linked((const void *)nkPauth, 0x98B83B5Du); }
+
+static void fc_load_row(uint32_t rc)
+{
+    uint32_t w[24];
+    memset(w, 0, sizeof(w));
+    w[0] = rc;
+    w[1] = fc_pauth_linked();
+    w[2] = fc_new(&w[3]);
+    fc_row(rc, w);
+}
+
+static uint32_t fc_load(uint32_t module)
+{
+    fc_remember();
+    hle_step(fc_n("load", module));
+    return (uint32_t)sceUtilityLoadModule((int)module);
+}
+
+static uint32_t fc_unload(uint32_t module)
+{
+    hle_step(fc_n("unload", module));
+    return (uint32_t)sceUtilityUnloadModule((int)module);
+}
+
+static int fc_control(void)
+{
+    uint32_t w[5] = {0};
+    hle_step(fc_at("lookups"));
+    w[0] = sctrlHENFindFunction("sceThreadManager", "ThreadManForUser", 0xE81CAF8F) != 0u;
+    s_fc_list = sctrlHENFindFunction("sceModuleManager", "ModuleMgrForKernel", 0x644395E2);
+    s_fc_query = sctrlHENFindFunction("sceModuleManager", "ModuleMgrForKernel", 0x748CBED9);
+    if (s_fc_list < 0x88000000u || s_fc_list >= 0x8C000000u) s_fc_list = 0;
+    if (s_fc_query < 0x88000000u || s_fc_query >= 0x8C000000u) s_fc_query = 0;
+    w[1] = s_fc_list != 0u;
+    w[2] = s_fc_query != 0u;
+    hle_step(fc_at("control"));
+    const int count = fc_modules(s_fc_now);
+    w[3] = (uint32_t)count;
+    for (int i = 0; i < count; i++) {
+        w[4] |= !strcmp(fc_module_name(s_fc_now[i]), "PSP_HLE_MEASURE");
+    }
+    const int ok = w[0] && w[1] && w[2] && w[4];
+    (void)fc_at("");
+    s_arg_next++;
+    hle_record("control", ok ? "PASS" : "FAIL", (uint32_t)count, w, 5u);
+    return ok;
+}
+
+/* ---- sceVaudio ---- */
+
+static int16_t s_fc_silence[2048u * 2u] __attribute__((aligned(64)));
+static const int k_fc_modes[] = {1, 2, 0x100, -1, 0};    /* 0 last, so that it stays; the row has it first */
+static const int k_fc_samples[] = {256, 576, 1024, 1152, 2048, 0, 64, 128, 192, 255, 257, 512, 768, 1025, 2047, 2049, 2112,
+                                   4096, -1};
+static const int k_fc_rates[] = {48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 11050, 8000, 0, 64000, 96000, 1, -1};
+static const int k_fc_formats[] = {0, 1, 2, 3, 4, 5, 16, -1};
+/* Two or three wrong arguments at once: which is checked first. */
+static const int k_fc_order[][3] = {{100, 44100, 3}, {100, 1, 2}, {1024, 1, 3}, {100, 1, 3}};
+static const int k_fc_volumes[] = {0, 0x8000, 0x8001, 0xFFFF, 0x10000, 0xFFFFF, 0x100000, -1};
+
+static void fc_alc(const char *step, uint32_t *w)
+{
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_modes); i++) {
+        hle_step(fc_n(step, i));
+        w[(i + 1u) % FC_COUNT(k_fc_modes)] = (uint32_t)nkVaudioAlc(k_fc_modes[i]);
+    }
+}
+
+/* A refused reserve can leave Vaudio claimed (PSPAutotests audio/blocking/vaudio.expected), so each is released. */
+static uint32_t fc_try(const char *step, uint32_t i, int samples, int rate, int format, uint32_t *kept)
+{
+    hle_step(fc_n(step, i));
+    const int rc = nkVaudioReserve(samples, rate, format);
+    hle_step(fc_n("va-try-release", i));
+    const int released = nkVaudioRelease();
+    *kept += rc == 0 && released != 0;
+    return (uint32_t)rc;
+}
+
+static uint32_t fc_reserve(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkVaudioReserve(1024, 44100, 2);
+}
+
+static uint32_t fc_release(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkVaudioRelease();
+}
+
+static uint32_t fc_output(const char *step, int volume)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkVaudioOutput(volume, s_fc_silence);
+}
+
+static void fc_vaudio_rows(void)
+{
+    uint32_t w[24];
+    w[0] = fc_release("va-idle-release");
+    w[1] = fc_output("va-idle-output", 0x8000);
+    hle_step(fc_at("va-idle-src"));
+    w[2] = (uint32_t)sceAudioSRCChRelease();
+    hle_step(fc_at("va-idle-output2"));
+    w[3] = (uint32_t)sceAudioOutput2Release();
+    fc_row(w[0], w);
+
+    fc_alc("va-alc-before", w);
+    fc_row(w[0], w);
+    w[0] = fc_reserve("va-alc-reserve");
+    fc_alc("va-alc-held", &w[1]);
+    fc_row(w[0], w);
+    w[0] = fc_output("va-alc-output", 0x8000);
+    fc_alc("va-alc-playing", &w[1]);
+    fc_row(w[0], w);
+    w[0] = fc_release("va-alc-release");
+    fc_alc("va-alc-after", &w[1]);
+    fc_row(w[0], w);
+
+    (void)fc_reserve("va-effect-reserve");
+    for (uint32_t i = 0; i < 10u; i++) {
+        hle_step(fc_n("va-effect", i));
+        w[i] = (uint32_t)nkVaudioEffect(i < 8u ? (int)i - 1 : 1, i < 8u ? 0x8000 : i == 8u ? -1 : 0x8001);
+    }
+    hle_step(fc_at("va-effect-off"));
+    (void)nkVaudioEffect(0, 0x8000);
+    (void)fc_release("va-effect-release");
+    fc_row(w[1], w);
+
+    uint32_t *kept = &w[FC_COUNT(k_fc_samples)];
+    *kept = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_samples); i++) {
+        w[i] = fc_try("va-samples", i, k_fc_samples[i], 44100, 2, kept);
+    }
+    fc_row(w[0], w);
+    kept = &w[FC_COUNT(k_fc_rates)];
+    *kept = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_rates); i++) {
+        w[i] = fc_try("va-rates", i, 1024, k_fc_rates[i], 2, kept);
+    }
+    fc_row(w[0], w);
+    kept = &w[FC_COUNT(k_fc_formats)];
+    *kept = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_formats); i++) {
+        w[i] = fc_try("va-formats", i, 1024, 44100, k_fc_formats[i], kept);
+    }
+    fc_row(w[0], w);
+    kept = &w[FC_COUNT(k_fc_order)];
+    *kept = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_order); i++) {
+        w[i] = fc_try("va-order", i, k_fc_order[i][0], k_fc_order[i][1], k_fc_order[i][2], kept);
+    }
+    fc_row(w[0], w);
+
+    hle_arg_fill(w, 10u);
+    for (uint32_t i = 0; i < 10u; i++) {
+        hle_step(fc_n("va-output-reserve", i));
+        if (nkVaudioReserve(k_fc_samples[i % 5u], 44100, i < 5u ? 2 : 1) == 0) {
+            w[i] = fc_output("va-output", 0x8000);
+        }
+        (void)fc_release("va-output-release");
+    }
+    fc_row(w[0], w);
+
+    (void)fc_reserve("va-volume-reserve");
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_volumes); i++) {
+        w[i] = fc_output(fc_n("va-volume", i), k_fc_volumes[i]);
+    }
+    (void)fc_release("va-volume-release");
+    fc_row(w[0], w);
+
+    /* One step for both calls: a write between them would take longer than the sound. */
+    (void)fc_reserve("va-playing-reserve");
+    hle_step(fc_at("va-playing"));
+    uint32_t from = sceKernelGetSystemTimeLow();
+    w[0] = (uint32_t)nkVaudioOutput(0x8000, s_fc_silence);
+    uint32_t to = sceKernelGetSystemTimeLow();
+    w[1] = to - from;
+    w[2] = (uint32_t)nkVaudioRelease();
+    w[3] = sceKernelGetSystemTimeLow() - to;
+    w[4] = fc_release("va-playing-release");
+    fc_row(w[2], w);
+
+    w[0] = fc_reserve("va-held-reserve");
+    w[1] = fc_reserve("va-held-again");
+    hle_step(fc_at("va-held-src"));
+    w[2] = (uint32_t)sceAudioSRCChReserve(1024, 44100, 2);
+    hle_step(fc_at("va-held-output2"));
+    w[3] = (uint32_t)sceAudioOutput2Reserve(1024);
+    hle_step(fc_at("va-held-src-output"));
+    w[4] = (uint32_t)sceAudioSRCOutputBlocking(0x8000, s_fc_silence);
+    hle_step(fc_at("va-held-output2-output"));
+    w[5] = (uint32_t)sceAudioOutput2OutputBlocking(0x8000, s_fc_silence);
+    hle_step(fc_at("va-held-rest"));
+    w[6] = (uint32_t)sceAudioOutput2GetRestSample();
+    hle_step(fc_at("va-held-src-release"));
+    w[7] = (uint32_t)sceAudioSRCChRelease();
+    hle_step(fc_at("va-held-output2-release"));
+    w[8] = (uint32_t)sceAudioOutput2Release();
+    w[9] = fc_release("va-held-release");
+    fc_row(w[0], w);
+
+    hle_step(fc_at("va-src-reserve"));
+    w[0] = (uint32_t)sceAudioSRCChReserve(1024, 44100, 2);
+    w[1] = fc_reserve("va-src-vaudio");
+    w[2] = fc_output("va-src-output", 0x8000);
+    w[3] = fc_release("va-src-vaudio-release");
+    hle_step(fc_at("va-src-release"));
+    w[4] = (uint32_t)sceAudioSRCChRelease();
+    w[5] = fc_release("va-src-vaudio-release-again");
+    fc_row(w[1], w);
+
+    hle_step(fc_at("va-out2-reserve"));
+    w[0] = (uint32_t)sceAudioOutput2Reserve(1024);
+    w[1] = fc_reserve("va-out2-vaudio");
+    w[2] = fc_output("va-out2-output", 0x8000);
+    w[3] = fc_release("va-out2-vaudio-release");
+    hle_step(fc_at("va-out2-release"));
+    w[4] = (uint32_t)sceAudioOutput2Release();
+    w[5] = fc_reserve("va-out2-vaudio-after");
+    w[6] = fc_release("va-out2-vaudio-after-release");
+    fc_row(w[1], w);
+}
+
+/* -1: the sound hardware may still read s_fc_silence. Nothing is unloaded then. */
+static int fc_vaudio(void)
+{
+    uint32_t w[6];
+    const uint32_t loaded = fc_load(0x305u);
+    fc_load_row(loaded);
+    w[0] = mv_linked((const void *)nkVaudioReserve, 0x03B6807Du);
+    w[1] = mv_linked((const void *)nkVaudioRelease, 0x67585DFDu);
+    w[2] = mv_linked((const void *)nkVaudioOutput, 0x8986295Eu);
+    w[3] = mv_linked((const void *)nkVaudioAlc, 0xCBD4AC51u);
+    w[4] = mv_linked((const void *)nkVaudioEffect, 0x346FBE94u);
+    fc_row(w[0], w);
+    const int linked = w[0] == 1u && w[1] == 1u && w[2] == 1u && w[3] == 1u && w[4] == 1u;
+    if (linked) {
+        fc_vaudio_rows();
+    }
+    fc_skip_to("va-unload");
+    hle_arg_fill(w, 6u);
+    int idle = 1;
+    if (linked) {
+        hle_step(fc_at("va-last-sound"));
+        (void)sceKernelDelayThread(300000);
+        w[0] = fc_release("va-last-release");
+        hle_step(fc_at("va-last-src"));
+        w[1] = (uint32_t)sceAudioSRCChRelease();
+        hle_step(fc_at("va-last-output2"));
+        w[2] = (uint32_t)sceAudioOutput2Release();
+        w[3] = fc_reserve("va-last-reserve");
+        w[4] = fc_release("va-last-reserve-release");
+        idle = w[3] == 0u && w[4] == 0u;
+    }
+    if (idle && loaded == 0u) {
+        w[5] = fc_unload(0x305u);
+    }
+    fc_row(w[5], w);
+    return !idle ? -1 : linked && w[5] == 0u;
+}
+
+/* ---- sceNp ---- */
+
+static const uint32_t k_fc_np[] = {0x100, 0x102, 0x103, 0x104, 0x106, 0x105, 0x400, 0x401};
+static uint32_t s_fc_np_loaded;    /* a bit for each that is loaded */
+static uint8_t s_fc_private[0x1000] __attribute__((aligned(64)));
+/* PPSSPP caa91b54b535, Core/HLE/sceNp.cpp: one or two output pointers each. All get two. */
+static const struct {
+    int (*call)(void *first, void *second);
+    uint32_t nid;
+} k_fc_getters[] = {
+    {nkNpRating, 0xBB069A87u}, {nkNpChat, 0x1D60AE4Bu}, {nkNpOnlineId, 0x4B5C71C8u}, {nkNpId, 0x633B5F71u},
+    {nkNpProfile, 0x7E0864DFu}, {nkNpRegion, 0xA0BE3C4Bu}, {nkNpLanguages, 0xCDCC21D3u},
+};
+
+/* Whether a call wrote into s_fc_private. Nothing of what it wrote is kept. */
+static uint32_t fc_changed(void)
+{
+    uint32_t changed = 0;
+    for (uint32_t i = 0; i < sizeof(s_fc_private); i++) {
+        changed |= s_fc_private[i] != 0xA5u;
+    }
+    memset(s_fc_private, 0, sizeof(s_fc_private));
+    sceKernelDcacheWritebackInvalidateAll();
+    return changed;
+}
+
+static void fc_get(const char *step)
+{
+    uint32_t w[8];
+    hle_arg_fill(w, 7u);
+    w[7] = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_getters); i++) {
+        if (mv_linked((const void *)k_fc_getters[i].call, k_fc_getters[i].nid) != 1u) {
+            continue;
+        }
+        memset(s_fc_private, 0xA5, sizeof(s_fc_private));
+        hle_step(fc_n(step, i));
+        w[i] = (uint32_t)k_fc_getters[i].call(s_fc_private, s_fc_private + 0x800);
+        w[7] |= fc_changed() << i;
+    }
+    fc_row(w[0], w);
+}
+
+static int fc_np_linked(void)
+{
+    return mv_linked((const void *)nkNpInit, 0x857B47D3u) == 1u && mv_linked((const void *)nkNpTerm, 0x37E1E274u) == 1u;
+}
+
+static int fc_service_linked(void)
+{
+    return mv_linked((const void *)nkNpServiceInit, 0x0F8F5821u) == 1u &&
+           mv_linked((const void *)nkNpServiceTerm, 0x00ACFAC3u) == 1u &&
+           mv_linked((const void *)nkNpServiceMemory, 0x250488F9u) == 1u;
+}
+
+static uint32_t fc_np_init(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkNpInit();
+}
+
+static uint32_t fc_np_term(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkNpTerm();
+}
+
+static uint32_t fc_service_init(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkNpServiceInit(0x20000, 0x4000, 0x30);
+}
+
+static uint32_t fc_service_term(const char *step)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)nkNpServiceTerm();
+}
+
+/* The Init and all that needs it. `net` is 1 after sceNetInit. 1 when both libraries are ended again. After a refused
+   Init nothing more is asked, and its rows are SKIP. */
+static int fc_np_pass(int net)
+{
+    uint32_t w[3];
+    int ended = 1;
+    w[0] = fc_np_init(net ? "np-net-init" : "np-init");
+    fc_row(w[0], w);
+    if (w[0] != 0u) {
+        return 1;
+    }
+    fc_get(net ? "np-net-get" : "np-get");
+    if (fc_service_linked()) {
+        w[0] = fc_service_init(net ? "np-net-service" : "np-service");
+        const int served = w[0] == 0u;
+        memset(s_fc_private, 0xA5, sizeof(s_fc_private));
+        hle_step(fc_at("np-service-memory"));
+        w[1] = (uint32_t)nkNpServiceMemory(s_fc_private);
+        w[2] = fc_changed();
+        fc_row(w[0], w);
+        fc_get(net ? "np-net-get-service" : "np-get-service");
+        if (served) {
+            w[0] = fc_service_term(net ? "np-net-service-term" : "np-service-term");
+            ended = w[0] == 0u;
+            fc_row(w[0], w);
+        }
+    }
+    fc_skip_to(net ? "np-net-term" : "np-term");
+    w[0] = fc_np_term(net ? "np-net-np-term" : "np-term");
+    ended = ended && w[0] == 0u;
+    if (net) {
+        hle_step(fc_at("np-net-term"));
+        w[1] = (uint32_t)nkNetTerm();
+        ended = ended && w[1] == 0u;
+    }
+    fc_row(w[0], w);
+    return ended;
+}
+
+static void fc_np_load(uint32_t first, uint32_t end, uint32_t *w)
+{
+    for (uint32_t i = first; i < end; i++) {
+        w[i - first] = fc_load(k_fc_np[i]);
+        if (w[i - first] == 0u) {
+            s_fc_np_loaded |= 1u << i;
+        }
+    }
+}
+
+/* In the order 0x401 to 0x100. 1 when nothing of it is left. */
+static int fc_np_unload(int ended)
+{
+    uint32_t w[8];
+    hle_arg_fill(w, 8u);
+    hle_step(fc_at("np-settle"));
+    (void)sceKernelDelayThread(200000);    /* a library's own thread may still be ending */
+    for (uint32_t i = 0; ended && i < 8u; i++) {
+        const uint32_t n = 7u - i;
+        if (s_fc_np_loaded & (1u << n)) {
+            w[i] = fc_unload(k_fc_np[n]);
+            if (w[i] == 0u) {
+                s_fc_np_loaded &= ~(1u << n);
+            }
+        }
+    }
+    fc_row(w[0], w);
+    return s_fc_np_loaded == 0u;
+}
+
+static int fc_np(void)
+{
+    uint32_t w[6];
+    fc_np_load(0u, 6u, w);
+    fc_row(w[0], w);
+    fc_np_load(6u, 7u, w);
+    fc_load_row(w[0]);
+    fc_np_load(7u, 8u, w);
+    fc_load_row(w[0]);
+    w[0] = mv_linked((const void *)nkNpInit, 0x857B47D3u);
+    w[1] = mv_linked((const void *)nkNpServiceInit, 0x0F8F5821u);
+    w[2] = mv_linked((const void *)nkNetInit, 0x39AF39A6u);
+    w[3] = 0;
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_getters); i++) {
+        w[3] |= (uint32_t)(mv_linked((const void *)k_fc_getters[i].call, k_fc_getters[i].nid) == 1u) << i;
+    }
+    fc_row(w[0], w);
+    int ended = 1;
+    if (fc_np_linked()) {
+        ended = fc_np_pass(0);
+        fc_skip_to("np-net");
+        if (ended && mv_linked((const void *)nkNetInit, 0x39AF39A6u) == 1u &&
+            mv_linked((const void *)nkNetTerm, 0x281928A9u) == 1u) {
+            hle_step(fc_at("np-net"));
+            w[0] = (uint32_t)nkNetInit(0x20000, 42, 0x1000, 42, 0x1000);
+            const int net = w[0] == 0u;
+            fc_row(w[0], w);
+            if (net) {
+                ended = fc_np_pass(1);
+            }
+        }
+    }
+    fc_skip_to("np-unload");
+    return fc_np_unload(ended);
+}
+
+/* ---- scePauth ---- */
+
+static const uint32_t k_fc_modules[] = {0x300, 0x301, 0x302, 0x303, 0x304, 0x306, 0x307, 0x500};
+static const int k_fc_lengths[] = {0x160, 0x150, 0x1000, 16, 1, 0};
+static uint8_t s_fc_zeros[0x1100] __attribute__((aligned(64)));
+static uint8_t s_fc_work[0x200] __attribute__((aligned(64)));
+static uint32_t s_fc_pauth[19];
+
+static uint32_t fc_not_zero(const uint8_t *bytes, uint32_t count)
+{
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        any |= bytes[i];
+    }
+    return any != 0u;
+}
+
+/* Once, while a module that exports it is loaded. PPSSPP caa91b54b535, Core/HLE/scePauth.cpp, has the four arguments. */
+static void fc_pauth_ask(void)
+{
+    static uint32_t length;
+    if (s_fc_pauth[0] || fc_pauth_linked() != 1u) {
+        return;
+    }
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_lengths); i++) {
+        uint32_t *w = &s_fc_pauth[1u + i * 3u];
+        const uint32_t n = (uint32_t)k_fc_lengths[i];
+        memset(s_fc_zeros, 0, sizeof(s_fc_zeros));
+        memset(s_fc_work, 0, sizeof(s_fc_work));
+        length = HLE_SENTINEL;
+        hle_step(fc_n("pauth-call", i));
+        w[0] = (uint32_t)nkPauth(s_fc_zeros, (int)n, &length, s_fc_work);
+        w[1] = length;
+        w[2] = fc_not_zero(s_fc_zeros, n) | fc_not_zero(s_fc_zeros + n, sizeof(s_fc_zeros) - n) << 1 |
+               fc_not_zero(s_fc_work, sizeof(s_fc_work)) << 2;
+        s_fc_pauth[0]++;
+    }
+}
+
+static int fc_pauth_group(void)
+{
+    static const char *const file = "flash0:/kd/pauth.prx";
+    static SceIoStat st;
+    uint32_t w[24];
+    int clean = 1;
+    hle_arg_fill(s_fc_pauth, 19u);
+    s_fc_pauth[0] = 0;
+
+    /* All that is loaded: nothing counts as seen. */
+    s_fc_seen_count = 0;
+    s_fc_hits[0] = s_fc_hits[1] = 0;
+    w[0] = fc_new(NULL);
+    w[1] = s_fc_hits[0];
+    w[2] = s_fc_hits[1];
+    w[3] = fc_pauth_linked();
+    memset(&st, 0, sizeof(st));
+    hle_step(fc_at("pauth-stat"));
+    w[4] = (uint32_t)sceIoGetstat(file, &st);
+    w[5] = (uint32_t)st.st_size;
+    hle_step(fc_at("pauth-stat-font"));
+    w[6] = (uint32_t)sceIoGetstat("flash0:/font/ltn0.pgf", &st);
+    fc_row(w[1], w);
+    fc_pauth_ask();
+
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_modules); i++) {
+        s_fc_hits[0] = 0;
+        w[i * 3u] = fc_load(k_fc_modules[i]);
+        (void)fc_new(NULL);
+        w[i * 3u + 1u] = fc_pauth_linked();
+        w[i * 3u + 2u] = s_fc_hits[0];
+        fc_pauth_ask();
+        /* 0x300 stays: the other sound and movie modules need it. */
+        if (i && w[i * 3u] == 0u && fc_unload(k_fc_modules[i]) != 0u) {
+            clean = 0;
+        }
+    }
+    if (w[0] == 0u && fc_unload(k_fc_modules[0]) != 0u) {
+        clean = 0;
+    }
+    fc_row(w[2], w);
+
+    /* A game could load the firmware's file by its path. The PSP says whether it may. */
+    fc_remember();
+    hle_step(fc_at("pauth-file"));
+    const SceUID module = sceKernelLoadModule(file, 0, NULL);
+    s_fc_hits[0] = 0;
+    fc_load_row((uint32_t)module);
+    hle_arg_fill(w, 3u);
+    int started = 0;
+    if (module >= 0) {
+        int status = 0;
+        hle_step(fc_at("pauth-start"));
+        w[0] = (uint32_t)sceKernelStartModule(module, 0, NULL, &status, NULL);
+        started = (int)w[0] >= 0;
+    }
+    w[1] = fc_pauth_linked();
+    w[2] = s_fc_hits[0];
+    fc_row(w[0], w);
+    if (started) {
+        fc_pauth_ask();
+    }
+    fc_row(s_fc_pauth[0], s_fc_pauth);
+    hle_arg_fill(w, 2u);
+    if (started) {
+        int status = 0;
+        hle_step(fc_at("pauth-stop"));
+        w[0] = (uint32_t)sceKernelStopModule(module, 0, NULL, &status, NULL);
+    }
+    if (module >= 0) {
+        hle_step(fc_at("pauth-unload"));
+        w[1] = (uint32_t)sceKernelUnloadModule(module);
+        clean = clean && (int)w[1] >= 0;
+    }
+    fc_row(w[1], w);
+    return clean;
+}
+
+/* ---- sceUsb ---- */
+
+#define FC_NO_DRIVER "NKNoSuchDriver"
+#define FC_PSPLINK_DRIVER "USBHostFSDriver"
+static const char *const k_fc_drivers[] = {"USBBusDriver", FC_PSPLINK_DRIVER, "USBStor_Driver", FC_NO_DRIVER, ""};
+/* The number whose module brings it, and its name. */
+static const struct {
+    int module;
+    const char *name;
+} k_fc_accessories[] = {
+    {2, "USBAccBaseDriver"}, {3, "USBMicDriver"}, {4, "USBCamDriver"}, {4, "USBCamMicDriver"}, {5, "USBGpsDriver"},
+};
+
+static uint32_t fc_usb_driver(const char *name)
+{
+    hle_step(fc_at("usb-driver-state"));
+    return (uint32_t)nkUsbDriverState(name);
+}
+
+static uint32_t fc_usb_state(void)
+{
+    hle_step(fc_at("usb-get-state"));
+    return (uint32_t)nkUsbState();
+}
+
+static uint32_t fc_usb_load(const char *step, int module)
+{
+    hle_step(fc_at(step));
+    return (uint32_t)sceUtilityLoadUsbModule(module);
+}
+
+static uint32_t fc_usb_unload(int module)
+{
+    hle_step(fc_n("usb-unload", (uint32_t)module));
+    return (uint32_t)sceUtilityUnloadUsbModule(module);
+}
+
+static int fc_usb(void)
+{
+    static const char *const steps[] = {"usb-mod-1", "usb-mod-2", "usb-mod-3", "usb-mod-4", "usb-mod-5"};
+    static const int refused[] = {2, 0, 6, -1};
+    uint32_t w[7], drivers[5], unloads[6], more[4];
+    hle_arg_fill(drivers, 5u);
+    hle_arg_fill(unloads, 6u);
+    hle_arg_fill(more, 4u);
+    const int linked = mv_linked((const void *)nkUsbStart, 0xAE5DE6AFu) == 1u &&
+                       mv_linked((const void *)nkUsbStop, 0xC2464FA0u) == 1u &&
+                       mv_linked((const void *)nkUsbDriverState, 0x112CC951u) == 1u &&
+                       mv_linked((const void *)nkUsbState, 0xC21645A4u) == 1u;
+    if (linked) {
+        w[0] = mv_linked((const void *)nkUsbState, 0xC21645A4u);
+        w[1] = fc_usb_state();
+        for (uint32_t i = 0; i < 5u; i++) {
+            w[2u + i] = fc_usb_driver(k_fc_drivers[i]);
+        }
+        fc_row(w[1], w);
+        hle_step(fc_at("usb-start-invented"));
+        w[0] = (uint32_t)nkUsbStart(FC_NO_DRIVER, 0, NULL);
+        hle_step(fc_at("usb-stop-invented"));
+        w[1] = (uint32_t)nkUsbStop(FC_NO_DRIVER, 0, NULL);
+        w[2] = fc_usb_driver(FC_NO_DRIVER);
+        w[3] = fc_usb_state();
+        w[4] = fc_usb_driver(FC_PSPLINK_DRIVER);
+        fc_row(w[0], w);
+    }
+    fc_skip_to("usb-mod-1");
+
+    int clean = 1, base = 0;
+    for (int n = 1; n <= 5; n++) {
+        fc_remember();
+        const uint32_t rc = fc_usb_load(steps[n - 1], n);
+        fc_load_row(rc);
+        for (uint32_t i = 0; linked && i < 5u; i++) {
+            if (k_fc_accessories[i].module == n) {
+                drivers[i] = fc_usb_driver(k_fc_accessories[i].name);
+            }
+        }
+        if (n == 2) {
+            base = rc == 0u;    /* stays for 3, 4 and 5 */
+        } else if (rc == 0u) {
+            uint32_t *slot = &unloads[n == 1 ? 0 : n - 2];
+            *slot = fc_usb_unload(n);
+            clean = clean && *slot == 0u;
+        }
+    }
+    if (linked) {
+        fc_row(drivers[0], drivers);
+    }
+    fc_skip_to("usb-refused");
+    for (uint32_t i = 0; i < 4u; i++) {
+        more[i] = fc_usb_load(fc_n("usb-refused", i), refused[i]);
+        if (more[i] == 0u && !(i == 0u && base)) {
+            clean = clean && fc_usb_unload(refused[i]) == 0u;
+        }
+    }
+    fc_row(more[0], more);
+    if (base) {
+        unloads[4] = fc_usb_unload(2);
+        clean = clean && unloads[4] == 0u;
+        unloads[5] = fc_usb_unload(2);
+    }
+    fc_row(unloads[0], unloads);
+    if (linked) {
+        w[0] = fc_usb_state();
+        w[1] = fc_usb_driver(FC_PSPLINK_DRIVER);
+        fc_row(w[0], w);
+    }
+    fc_skip_to("late-load");
+    return clean && linked;
+}
+
+/* ---- sceNp in the wrong order ---- */
+
+static int fc_late(void)
+{
+    uint32_t w[8];
+    int ended = 1;
+    if (s_fc_np_loaded) {    /* a library of the first group is still there, so this would not be a fresh one */
+        return 0;
+    }
+    fc_np_load(0u, 8u, w);
+    fc_row(w[6], w);
+    if (fc_np_linked()) {
+        fc_get("late-get");
+        if (fc_service_linked()) {
+            w[0] = fc_service_init("late-service");
+            w[1] = fc_service_term("late-service-term");
+            w[2] = fc_service_term("late-service-term-again");
+            ended = w[0] != 0u || w[1] == 0u;
+            fc_row(w[0], w);
+        }
+        fc_skip_to("late-init");
+        w[0] = fc_np_term("late-term-first");
+        w[1] = fc_np_init("late-init");
+        w[2] = fc_np_init("late-init-again");
+        w[3] = fc_np_term("late-term");
+        w[4] = fc_np_term("late-term-again");
+        fc_row(w[1], w);
+        fc_get("late-get-after");
+    }
+    fc_skip_to("late-unload");
+    return fc_np_unload(ended);
+}
+
+/* ---- the run ---- */
+
+static struct {
+    int (*group)(void);
+    volatile int answer;
+} s_fc_part;
+
+static int fc_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_fc_part.answer = s_fc_part.group();
+    return 0;
+}
+
+/* A group's answer, or 0 when its thread could not be made. The wait leaves the rest of its time in s_left. */
+static int fc_within_time(int (*group)(void))
+{
+    static SceUInt s_left = FC_LIMIT_US;
+    const SceUID worker = sceKernelCreateThread("nk-first-calls", fc_worker, 0x28, 0x10000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    s_fc_part.group = group;
+    s_fc_part.answer = 0;
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    if (sceKernelWaitThreadEnd(worker, &s_left) < 0) {
+        hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+        return 0;
+    }
+    return sceKernelDeleteThread(worker) < 0 ? 0 : s_fc_part.answer;
+}
+
+/* No row after a restart is needed. A group that leaves a module loaded fails the run; the next one still starts. */
+static int hle_run(void)
+{
+    static int (*const groups[])(void) = {fc_control, fc_vaudio, fc_np, fc_pauth_group, fc_usb, fc_late};
+    int ok = 1;
+    for (uint32_t i = 0; i < FC_COUNT(groups); i++) {
+        const int answer = fc_within_time(groups[i]);
+        if (answer < 0) {
+            hle_need_restart(HLE_STEP_LINE("sound-not-ended") HLE_STEP_LINE("restart-needed"));
+        }
+        if (s_hle_restart_needed) {
+            return 0;
+        }
+        ok = ok && answer == 1;
+    }
+    hle_arg_skip_to(k_fc_rows, FC_COUNT(k_fc_rows));
+    return ok;
+}
+
+#endif /* HLE_CASE_FIRST_CALLS */
 
 #ifdef HLE_PENDING
 /* #6301. PSPSDK declares the print and cache calls void. Read $v0 as

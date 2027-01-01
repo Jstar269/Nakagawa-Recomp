@@ -8476,6 +8476,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #5868 and #2397: the same helper and the same checks.
         ("hle-async-pools", 291, "hle_async_pools", None,
          "HLE_CASE_ASYNC_POOLS", "PSP-HLE-ASYNC-POOLS-001"),
+        # #6328, #1986: HleFirstCallsProbeTests checks its rows.
+        ("hle-first-calls", 348, "hle_first_calls", None,
+         "HLE_CASE_FIRST_CALLS", "PSP-HLE-FIRST-CALLS-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -10813,7 +10816,8 @@ class HleIssuesProbeTests(unittest.TestCase):
         lookup = "LIBS += -lpspsystemctrl_user"
         bridge = "LIBS += -lpspkubridge -lpspsystemctrl_user"
         self.assertEqual(re.findall(r"^LIBS \+= .*pspsystemctrl_user.*$", self.makefile,
-                                    re.MULTILINE), [lookup, bridge, bridge])
+                                    re.MULTILINE),
+                         [lookup, bridge, bridge, "LIBS += -lpsputility -lpspkubridge -lpspsystemctrl_user"])
         self.assertIn("else ifneq ($(filter hle-callback-nids hle-icache,$(CASE)),)\n" + lookup + "\n", self.makefile)
         self.assertIn("else ifeq ($(CASE),hle-printf)\n" + bridge + "\n", self.makefile)
         self.assertIn("LIBS += -lpspkubridge -lpspsystemctrl_user",
@@ -22602,6 +22606,302 @@ class HleArgProbeTests(unittest.TestCase):
                 self.assertIn(called[written - 1], ("sceImposeSetLanguageMode(s_impose_lang, s_impose_button);",
                                                     "hle_impose_put_back()"))
         self.assertIn("s_impose_lang > 11 || s_impose_button < 0 || s_impose_button > 1", measure)
+
+
+class HleFirstCallsProbeTests(unittest.TestCase):
+    """CASE=hle-first-calls (348, PSP-HLE-FIRST-CALLS-001): #6328's and #1986's sceVaudio, sceNp, scePauth and sceUsb.
+    Its five groups run here against small stand-ins. They show which calls are made, in which order, what reaches a
+    row, and what is left loaded. What a PSP answers is the run's business alone."""
+
+    CASE = "hle-first-calls"
+    HOST = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize;
+typedef struct { int st_size; } SceIoStat;
+typedef struct { uintptr_t arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11, arg12; uint32_t ret1, ret2; } KernelCallArg;
+typedef struct { SceSize size; char name[28]; } SceKernelModuleInfo;
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define HLE_CAMPAIGN_ID "hle-first-calls"
+#define HLE_STEP_LINE(step) step " "
+#define THREAD_ATTR_USER 0x80000000u
+static const char *s_mode;
+static int s_hle_restart_needed, s_gone;
+static jmp_buf s_worker;
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+typedef struct HleArgRow { const char *case_id; uint32_t words; } HleArgRow;
+static uint32_t s_arg_next;
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("row %s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts("");
+}
+static void hle_arg_row(const HleArgRow *rows, uint32_t rc, const uint32_t *w) {
+    const HleArgRow *row = &rows[s_arg_next++];
+    hle_record(row->case_id, "PASS", rc, w, row->words);
+}
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end) {
+    for (; s_arg_next < end; s_arg_next++) printf("row %s SKIP\n", rows[s_arg_next].case_id);
+}
+static void hle_arg_fill(uint32_t *w, uint32_t n) { while (n--) *w++ = HLE_SENTINEL; }
+/* "hang STEP": the call after that step never comes back. */
+static void hle_step(const char *step) {
+    if (s_gone) exit(9);
+    printf("step %s\n", step);
+    if (!strncmp(s_mode, "hang ", 5) && !strcmp(s_mode + 5, step)) { s_gone = 1; longjmp(s_worker, 1); }
+}
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; printf("restart %s\n", line); }
+static int sceKernelSleepThread(void) { exit(8); }
+static int (*s_entry)(SceSize, void *);
+static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), int p, int s, unsigned a, void *o) {
+    (void)n; (void)s; (void)a; (void)o;
+    if (p <= 0x20 || s_gone) exit(7);    /* weaker than main, and nothing new after a hang */
+    s_entry = e;
+    return 1;
+}
+static int sceKernelStartThread(SceUID id, SceSize n, void *a) { (void)id; if (!setjmp(s_worker)) s_entry(n, a); return 0; }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { (void)id; (void)left; return s_gone ? (int)0x800201a8 : 0; }
+static int sceKernelDeleteThread(SceUID id) { (void)id; return 0; }
+static int sceKernelDelayThread(unsigned us) { (void)us; return 0; }
+static unsigned sceKernelGetSystemTimeLow(void) { static unsigned t; return t += 7; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+/* The modules: 0 is the program, each load brings one named after its number. */
+static int s_loaded[0x600];
+static int s_usb[8], s_file, s_np, s_service, s_net, s_owner;
+static int id_loaded(int id) {
+    return id == 1 || (id >= 0x10 && id < 0x18 && s_usb[id - 0x10]) || (id == 0x20 && s_file) ||
+           (id >= 0x100 && id < 0x600 && s_loaded[id]);
+}
+static uint32_t mv_linked(const void *f, uint32_t nid) {
+    (void)f;
+    if (nid == 0x98B83B5Du) return mode("exported") && (s_loaded[0x303] || s_file) ? 1 : 2;
+    return mode("unlinked") ? 2 : 1;
+}
+static uint32_t sctrlHENFindFunction(const char *module, const char *library, uint32_t nid) {
+    if (!strcmp(library, "scePauth")) return mode("exported") && nid == 0x98B83B5Du && !strcmp(module, "module-303");
+    if (mode("no list") && nid == 0x644395E2u) return 0;
+    return 0x88001000u + (nid == 0x748CBED9u);
+}
+static int kuKernelCall(void *f, KernelCallArg *a) {
+    a->ret1 = 0;
+    if ((uintptr_t)f == 0x88001001u) {
+        SceKernelModuleInfo *info = s_pointers[1];
+        if (info->size != sizeof(*info)) exit(6);
+        if (a->arg1 == 1) strcpy(info->name, "PSP_HLE_MEASURE"); else snprintf(info->name, 28, "module-%x", (unsigned)a->arg1);
+        return 0;
+    }
+    int n = 0;
+    for (int id = 1; id < 0x600; id++) if (id_loaded(id)) ((SceUID *)s_pointers[0])[n++] = id;
+    *(int *)s_pointers[2] = n;
+    return 0;
+}
+static int load(const char *what, int *slot, int n) { printf("load %s %x\n", what, (unsigned)n); *slot = 1; return 0; }
+static int unload(const char *what, int *slot, int n) {
+    printf("unload %s %x\n", what, (unsigned)n);
+    if (!*slot) return (int)0x80111103;
+    if ((n == 0x400 && s_np) || (n == 0x401 && s_service) || (n == 0x100 && s_net)) exit(5);
+    *slot = 0;
+    return 0;
+}
+static int sceUtilityLoadModule(int n) { return load("module", &s_loaded[n], n); }
+static int sceUtilityUnloadModule(int n) { return unload("module", &s_loaded[n], n); }
+static int usb_number(int n) { return n >= 1 && n <= 5; }
+int sceUtilityLoadUsbModule(int n) {
+    if (!usb_number(n)) return (int)0x80111101;
+    return s_usb[n] ? (int)0x80111102 : load("usb", &s_usb[n], n);
+}
+int sceUtilityUnloadUsbModule(int n) { return usb_number(n) ? unload("usb", &s_usb[n], n) : -1; }
+static SceUID sceKernelLoadModule(const char *p, int f, void *o) {
+    (void)f; (void)o;
+    if (strcmp(p, "flash0:/kd/pauth.prx")) exit(4);
+    return mode("exported") ? load("file", &s_file, 0), 0x20 : (int)0x80020148;
+}
+static int sceKernelStartModule(SceUID m, int n, void *a, int *s, void *o) { (void)n; (void)a; (void)s; (void)o; return m; }
+static int sceKernelStopModule(SceUID m, int n, void *a, int *s, void *o) { (void)m; (void)n; (void)a; (void)s; (void)o; return 0; }
+static int sceKernelUnloadModule(SceUID m) { return unload("file", &s_file, 0) ? -1 : m; }
+static int sceIoGetstat(const char *p, SceIoStat *s) { (void)p; s->st_size = 77; return 0; }
+/* One channel. s_owner: 1 Vaudio, 2 SRC, 3 Output2. */
+static int take(int who) { if (s_owner) return (int)0x80268002; s_owner = who; return 0; }
+static int drop(int who) { if (s_owner != who || mode("sound stays")) return (int)0x80260008; s_owner = 0; return 0; }
+static int play(int who, const void *p) {
+    for (int i = 0; i < 2048 * 2; i++) if (((const int16_t *)p)[i]) exit(3);    /* silence only */
+    return s_owner == who ? 1024 : (int)0x80260008;
+}
+int nkVaudioReserve(int n, int r, int f) { (void)r; return n > 0 && f == 2 ? take(1) : -5; }
+int nkVaudioRelease(void) { return drop(1); }
+int nkVaudioOutput(int v, void *p) { (void)v; return play(1, p); }
+static int s_alc;
+int nkVaudioAlc(int m) { s_alc = m; return m + 0x10; }
+int nkVaudioEffect(int e, int v) { (void)e; return v; }
+static int sceAudioSRCChReserve(int n, int r, int c) { (void)n; (void)r; (void)c; return take(2); }
+static int sceAudioSRCChRelease(void) { return drop(2); }
+static int sceAudioSRCOutputBlocking(int v, void *p) { (void)v; return play(2, p); }
+static int sceAudioOutput2Reserve(int n) { (void)n; return take(3); }
+static int sceAudioOutput2Release(void) { return drop(3); }
+static int sceAudioOutput2OutputBlocking(int v, void *p) { (void)v; return play(3, p); }
+static int sceAudioOutput2GetRestSample(void) { return 0; }
+int nkNetInit(int a, int b, int c, int d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; s_net = 1; return 0; }
+int nkNetTerm(void) { s_net = 0; return 0; }
+int nkNpInit(void) { if (mode("np refused")) return -7; s_np = 1; return 0; }
+int nkNpTerm(void) { const int was = s_np; s_np = 0; return was ? 0 : -8; }
+static int getter(void *p, int n) { memset(p, 0x42, 64); return n; }
+int nkNpRating(void *a, void *b) { (void)a; return getter(b, 0); }
+int nkNpChat(void *a, void *b) { (void)b; return getter(a, 1); }
+int nkNpOnlineId(void *a, void *b) { (void)a; (void)b; return 2; }
+int nkNpId(void *a, void *b) { (void)b; return getter(a, 3); }
+int nkNpProfile(void *a, void *b) { (void)b; return getter(a, 4); }
+int nkNpRegion(void *a, void *b) { (void)b; return getter(a, 5); }
+int nkNpLanguages(void *a, void *b) { (void)b; return getter(a, 6); }
+int nkNpServiceInit(int p, int s, int r) { (void)p; (void)s; (void)r; s_service = 1; return 0; }
+int nkNpServiceTerm(void) { if (mode("service stays")) return -6; s_service = 0; return 0; }
+int nkNpServiceMemory(void *p) { (void)getter(p, 0); return 0; }
+int nkPauth(void *d, int n, uint32_t *r, void *w) {
+    const uint8_t *bytes = d, *work = w;
+    for (int i = 0; i < 0x1100; i++) if (bytes[i]) exit(2);
+    for (int i = 0; i < 0x200; i++) if (work[i]) exit(2);
+    if (n < 0x150) return -9;
+    *r = 5;
+    ((uint8_t *)d)[0] = 0x42;
+    return 0;
+}
+static void usb_name(const char *what, const char *n) { printf("%s %s\n", what, n); }
+int nkUsbStart(const char *n, int s, void *a) { (void)s; (void)a; usb_name("usb-start", n); return (int)0x80243001; }
+int nkUsbStop(const char *n, int s, void *a) { (void)s; (void)a; usb_name("usb-stop", n); return (int)0x80243001; }
+int nkUsbState(void) { return 0x222; }
+int nkUsbDriverState(const char *n) { return n[0] ? 1 : -1; }
+"""
+    HOST_MAIN = r"""
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    const int ok = hle_run();
+    int left = s_file;
+    for (int i = 0; i < 0x600; i++) left += s_loaded[i];
+    for (int i = 0; i < 8; i++) left += s_usb[i];
+    printf("run %d left %d owner %d alc %d np %d\n", ok, left, s_owner, s_alc, s_np + s_service + s_net);
+    return 0;
+}
+"""
+
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_FIRST_CALLS */", start)]
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+
+    def _runs(self, *modes: str) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the first-calls probe")
+        code = re.sub(r"^#include <[^>]+>\n", "", self.section.split("\n", 1)[1], flags=re.MULTILINE)
+        code = re.sub(r"^__asm__\(.*?\);\n", "", code, flags=re.MULTILINE | re.DOTALL)
+        # A pointer doesn't fit the 32-bit words of the kernel call here, so the stand-in gets it beside them.
+        for old, new in (("static int fc_modules(SceUID *ids)\n{\n    static int count;\n",
+                          "static int fc_modules(SceUID *ids)\n{\n    static int count;\n"
+                          "    s_pointers[0] = ids;\n    s_pointers[2] = &count;\n"),
+                         ("    info.size = sizeof(info);\n", "    info.size = sizeof(info);\n    s_pointers[1] = &info;\n")):
+            self.assertEqual(code.count(old), 1, old)
+            code = code.replace(old, new)
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "first_calls"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=("static void *s_pointers[3];\n" + self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for mode in modes:
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+                out[mode] = done.stdout.splitlines()
+        return out
+
+    @staticmethod
+    def _rows(lines: list[str]) -> dict[str, list[str]]:
+        return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
+
+    def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
+        names = [name for name, _ in parse_golden.HLE_FIRST_CALLS_ROWS]
+        body = self.section.split("k_fc_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_FIRST_CALLS_ROWS)
+        for mode, lines in self._runs("good", "exported", "unlinked", "no list", "np refused", "service stays").items():
+            with self.subTest(mode=mode):
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                for name, words in parse_golden.HLE_FIRST_CALLS_ROWS:
+                    row = self._rows(lines)[name]
+                    self.assertIn(len(row), (1,) if row[0] == "SKIP" else (words + 2,), name)
+
+    def test_a_clean_run_leaves_nothing_behind(self) -> None:
+        for mode, lines in self._runs("good", "exported").items():
+            with self.subTest(mode=mode):
+                self.assertEqual(lines[-1], "run 1 left 0 owner 0 alc 0 np 0")
+                self.assertNotIn("SKIP", " ".join(lines))
+        # What is not there is no answer, and the run says so.
+        runs = self._runs("unlinked", "no list", "np refused", "service stays")
+        unlinked = self._rows(runs["unlinked"])
+        for name in ("va-alc-before", "np-init", "np-net", "usb-state", "usb-after", "late-init"):
+            self.assertEqual(unlinked[name], ["SKIP"], name)
+        self.assertEqual(runs["unlinked"][-1], "run 0 left 0 owner 0 alc 0 np 0")
+        self.assertEqual(self._rows(runs["no list"])["control"][0], "FAIL")
+        self.assertTrue(runs["no list"][-1].startswith("run 0 left 0"))
+        self.assertEqual(self._rows(runs["np refused"])["np-get"], ["SKIP"])
+        # A library that still runs stays loaded, and the late group doesn't begin.
+        self.assertIn("run 0 left 8 owner 0 alc 0 np 1", runs["service stays"])
+        self.assertEqual(self._rows(runs["service stays"])["late-load"], ["SKIP"])
+
+    def test_a_call_that_does_not_return_ends_everything(self) -> None:
+        for step in ("va-alc-held-2", "np-init", "np-get-4", "pauth-file", "usb-start-invented", "late-get-0"):
+            lines = self._runs(f"hang {step}")[f"hang {step}"]
+            with self.subTest(step=step):
+                self.assertEqual(lines[-3:-1], [f"step {step}", "restart worker-timeout restart-needed "])
+                self.assertTrue(lines[-1].startswith("run 0 "))
+        lines = self._runs("sound stays")["sound stays"]
+        self.assertEqual(lines[-2], "restart sound-not-ended restart-needed ")
+        self.assertNotIn("unload module 305", lines)
+
+    def test_answers_reach_their_words_and_private_bytes_reach_none(self) -> None:
+        rows = self._rows(self._runs("exported")["exported"])
+        self.assertEqual(rows["va-alc-before"][2:], ["10", "11", "12", "110", "f"])    # modes 0, 1, 2, 0x100, -1
+        self.assertEqual(rows["np-get"][2:], ["0", "1", "2", "3", "4", "5", "6", "7b"])    # the third wrote nothing
+        self.assertNotIn("42", " ".join(" ".join(row) for row in rows.values()))
+        self.assertEqual(rows["usb-mod-3"][2:5], ["0", "2", "1"])
+        self.assertEqual(bytes.fromhex("".join(f"{int(w, 16):08x}"[i:i + 2] for w in rows["usb-mod-3"][5:12]
+                                               for i in (6, 4, 2, 0))).rstrip(b"\0"), b"module-13")
+        self.assertEqual(rows["pauth-modules"][2 + 9:2 + 12], ["0", "1", "1"])    # 0x303 exports it
+        self.assertEqual(rows["pauth-call"][2:6], ["6", "0", "5", "1"])
+        self.assertEqual(self._rows(self._runs("good")["good"])["pauth-call"][2:4], ["0", "a5a5a5a5"])
+
+    def test_only_an_invented_driver_is_started_or_stopped(self) -> None:
+        lines = self._runs("good")["good"]
+        self.assertEqual([line for line in lines if re.match("usb-st", line)],
+                         ["usb-start NKNoSuchDriver", "usb-stop NKNoSuchDriver"])
+        self.assertEqual(re.findall(r"nkUsbSt(?:art|op)\((\w+), 0, NULL\)", self.section), ["FC_NO_DRIVER"] * 2)
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-first-calls)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+        self.assertEqual(pins["sceUsb"], "0xAE5DE6AF,0xC2464FA0,0xC21645A4,0x112CC951")
+        self.assertEqual(pins["scePauth"], "0x98B83B5D")
+        for library in ("sceNpAuth", "sceNetApctl", "sceNetAdhocctl", "sceNetResolver", "sceHttp", "sceReg"):
+            self.assertIn(f"--forbid-library {library}", gate)
+        # Each stub's NID is pinned, and is the one the name has.
+        names = dict((int(nid, 16), name) for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
+            (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8")))
+        stubs: dict[str, list[str]] = {}
+        for tag, nid in re.findall(r'MV_STUB\("(\w+)", (0x[0-9A-F]{8}), ', self.section):
+            stubs.setdefault(tag, []).append(nid)
+        for tag, library in re.findall(r'MV_LIBRARY\("(\w+)", "(\w+)"\)', self.section):
+            self.assertEqual(",".join(stubs[tag]), pins[library])
+            for nid in stubs[tag]:
+                self.assertTrue(names[int(nid, 16)].startswith(library), nid)
+
+    def test_the_runner_waits_longer_than_the_program(self) -> None:
+        limit = int(re.search(r"#define FC_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 
 class HleAdhocPdpProbeTests(unittest.TestCase):
