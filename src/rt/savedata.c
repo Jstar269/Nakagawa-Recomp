@@ -29,6 +29,7 @@
 #include "recomp.h"
 #include "vfs_path.h"
 #include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
+#include "../core/nk_platform.h"
 #include "../core/nk_shared_helpers.h"
 #include "../ui/nk_ui_text.h"
 #include <dirent.h>
@@ -211,6 +212,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
 /* src/rt/hle_io.c: what the stick's files occupy is changing, so the next question about the free
  * space counts again. */
 void io_memstick_changed(void);
+int io_memstick_has_writer(const char *folder);
 
 /* PPSSPP's savedata model keeps file-list requests within 99 entries.  The
  * PSP GETSIZE structure has no separate array-capacity field, so this existing
@@ -446,7 +448,8 @@ static int64_t sd_reported_mtime(const char *name, int64_t when) {
 /* One regular file's size and modification time (seconds since 1970-01-01 UTC), through the
  * same contained routes as host_read_file. A link, directory or special file is refused, so a
  * listing never reports an object outside the save directory. */
-static int host_file_stat(const char *dir, const char *name, uint64_t *size, int64_t *mtime) {
+static int host_file_stat_precise(const char *dir, const char *name, uint64_t *size, int64_t *mtime,
+                                  uint32_t *nanoseconds) {
     if (!path_sanitize(name)) return 0;
 #ifdef _WIN32
     char path[PATH_MAX];
@@ -469,6 +472,7 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     ft.HighPart = info.ftLastWriteTime.dwHighDateTime;
     if (size) *size = ((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
     if (mtime) *mtime = sd_reported_mtime(name, (int64_t)(ft.QuadPart / 10000000u) - 11644473600);
+    if (nanoseconds) *nanoseconds = (uint32_t)(ft.QuadPart % 10000000u) * 100u;
     return 1;
 #elif (defined(SR_CD_BACKEND_POSIX_AT) || defined(SR_CD_BACKEND_3DS))
     char rel[SR_CD_REL_MAX];
@@ -481,15 +485,24 @@ static int host_file_stat(const char *dir, const char *name, uint64_t *size, int
     if (st != SR_CD_OK || !f) return 0;
     struct stat info;
     int ok = fstat(fileno(f), &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= 0;
+    if (ok && nanoseconds) {
+        NkFileWriteTime written;
+        ok = nk_platform_file_write_time(f, &written) && written.seconds == info.st_mtime;
+        if (ok) *nanoseconds = written.nanoseconds;
+    }
     if (fclose(f) != 0) ok = 0;
     if (!ok) return 0;
     if (size) *size = (uint64_t)info.st_size;
     if (mtime) *mtime = sd_reported_mtime(name, (int64_t)info.st_mtime);
     return 1;
 #else
-    (void)dir; (void)size; (void)mtime;
+    (void)dir; (void)size; (void)mtime; (void)nanoseconds;
     return 0;
 #endif
+}
+
+static int host_file_stat(const char *dir, const char *name, uint64_t *size, int64_t *mtime) {
+    return host_file_stat_precise(dir, name, size, mtime, NULL);
 }
 
 /* Test builds only: every host allocation made through sd_alloc that is larger than `largest`
@@ -541,9 +554,7 @@ enum {
     HOST_READ_NO_ACCESS = 5     /* something has that name, but the host cannot open or read it */
 };
 
-#ifdef _WIN32
 static int save_dir_state(const char *dir);     /* below, with the modes */
-#endif
 
 /* A whole regular file read through ONE contained open, so the size checked against the guest's
  * buffer is the size of the bytes read. With `alloc_out` NULL the bytes go to `data`; otherwise
@@ -2362,6 +2373,60 @@ static int sfo_find(const uint8_t *b, uint32_t n, const char *key, uint16_t *fmt
     return 0;
 }
 
+/* What the list showed. The sorted names exclude the transaction's own files. A name the host gives
+ * no regular file for (a subfolder, a link) and a PARAM.SFO that can't be read count as they are:
+ * such a save could always be replaced, and it still can while nothing about it changes. */
+typedef struct {
+    int known;
+    uint8_t digest[32];
+} SaveIdentity;
+
+static int save_identity(const char *dir, uint8_t digest[32]) {
+    char **names = NULL;
+    size_t count = 0;
+    if (!savedata_sorted_names(dir, &names, &count)) return 0;
+    NkSha256 hash;
+    nk_sha256_init(&hash);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t size = 0;
+        int64_t time = 0;
+        uint32_t ns = 0;
+        const char *name = names[i];
+        const uint8_t regular = host_file_stat_precise(dir, name, &size, &time, &ns) != 0;
+        nk_sha256_update(&hash, (const uint8_t *)name, strlen(name) + 1u);
+        nk_sha256_update(&hash, &regular, sizeof(regular));
+        if (!regular) continue;
+        nk_sha256_update(&hash, (const uint8_t *)&size, sizeof(size));
+        nk_sha256_update(&hash, (const uint8_t *)&time, sizeof(time));
+        nk_sha256_update(&hash, (const uint8_t *)&ns, sizeof(ns));
+        if (sd_stricmp(name, "PARAM.SFO") == 0) {
+            uint8_t *bytes = NULL;
+            uint32_t n = 0;
+            const uint8_t status = (uint8_t)host_read_whole(dir, name, NULL, SFO_READ_MAX, &bytes, &n);
+            nk_sha256_update(&hash, &status, sizeof(status));
+            if (status == HOST_READ_OK && n) nk_sha256_update(&hash, bytes, n);
+            free(bytes);
+        }
+    }
+    free_names(names, count);
+    nk_sha256_finish(&hash, digest);
+    return 1;
+}
+
+/* A missing save has changed. An unreadable one keeps the mode's access error. */
+static uint32_t check_confirmation(const char *dir, const SaveIdentity *shown, uint32_t access_error) {
+    uint8_t now[32];
+    if (!shown) return 0;
+    if (shown->known && save_identity(dir, now)) {
+        if (memcmp(now, shown->digest, sizeof(now)) == 0) return 0;
+    } else if (save_dir_state(dir) != 0) {
+        fprintf(stderr, "savedata: cannot verify the save at %s\n", dir);
+        return access_error;
+    }
+    fprintf(stderr, "savedata: cancelled: the save at %s changed during confirmation\n", dir);
+    return SAVEDATA_DIALOG_RESULT_CANCEL;
+}
+
 /* The save's encryption mode: the first byte of PARAM.SFO's SAVEDATA_PARAMS, which is 0 for an
  * unencrypted save and 0x01, 0x21 or 0x41 for one the PSP encrypted (PPSSPP
  * SavedataParam::GetSaveCryptMode, revision c9e2afb6: "save created in PPSSPP and not encrypted
@@ -2590,10 +2655,20 @@ int sr_savedata_stop_deferred(uint64_t now_us) {
     return 0;
 }
 
+/* Both hosts can rename a file the game still writes through its old handle. */
+static int save_has_writer(const char *game, const char *save) {
+    char slot[96];
+    snprintf(slot, sizeof(slot), "ms0:/PSP/SAVEDATA/%s%s", game, save);
+    if (!io_memstick_has_writer(slot)) return 0;
+    fprintf(stderr, "savedata: SAVE refused: a file in %s is open for writing\n", slot);
+    return 1;
+}
+
 /* SAVE (and AUTOSAVE, LISTSAVE, MAKEDATA, WRITEDATA): one transaction over the members (see
  * "the SAVE transaction"). keep_previous: an automatically confirmed list overwrite keeps the
  * version it replaces under R names (resolve_save). */
-static uint32_t do_save(uint32_t param, const char *game, const char *save, int keep_previous) {
+static uint32_t do_save(uint32_t param, const char *game, const char *save, int keep_previous,
+                        const SaveIdentity *shown) {
     char dir[PATH_MAX], fileName[16], title[128], saveTitle[128], detail[1024], saveDir[64];
     rd_cstr(param + SDP_fileName, fileName, SDP_FILENAME_CAP);
     uint32_t dataBuf = MEM_R32(param + SDP_dataBuf);
@@ -2625,6 +2700,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         return ERR_SAVE_PARAM_UNMEASURED;
     }
 
+    if (save_has_writer(game, save)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     const int existed = dir_exists(dir);
     if (!s_storage.prepare(dir)) {
         /* A full volume can refuse even the save's folder: the game is told it is full (#5615). */
@@ -2677,6 +2753,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     rec.flags = keep_previous ? SD_RECORD_FLAG_KEEP_PREVIOUS : 0u;
     const int64_t when = savedata_stamp_unix_seconds();
     int nospace = 0, committed = 0, ok = 1;
+    uint32_t refusal = 0;
     char sn[40], pn[40];
     /* 2. Stage every member. */
     for (unsigned i = 0; ok && i < n; i++) {
@@ -2700,13 +2777,16 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     /* 4-6. Journal, publish, commit. */
     if (ok) {
         savedata_preempt_point(&d, NULL);
+        refusal = check_confirmation(dir, shown, ERR_SAVE_ACCESS_ERROR_UNMEASURED);
         uint8_t b[SD_RECORD_MAX];
         const uint32_t len = sd_record_encode(&rec, b);
-        ok = sd_write_new(&d, SAVEDATA_JOURNAL_NAME, b, len, when, &nospace) && sd_metadata_checkpoint(&d);
+        ok = !refusal && sd_write_new(&d, SAVEDATA_JOURNAL_NAME, b, len, when, &nospace) &&
+             sd_metadata_checkpoint(&d);
     }
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, NULL);
-        ok = stage_name(sn, sizeof(sn), i) && prev_name(pn, sizeof(pn), rec.s[i].name) &&
+        ok = !save_has_writer(game, save) &&
+             stage_name(sn, sizeof(sn), i) && prev_name(pn, sizeof(pn), rec.s[i].name) &&
              (!rec.s[i].prev || sd_rename(&d, rec.s[i].name, pn, 0)) &&
              sd_rename(&d, sn, rec.s[i].name, 0);
     }
@@ -2725,6 +2805,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         if (sdlog()) fprintf(stderr, "savedata: SAVE %s/%s (%" PRIu32 " bytes)\n", dir, fileName, dataSize);
         return 0;
     }
+    if (refusal && r != SD_RECOVER_FAILED) return refusal;
     if (!existed) {
         /* A first SAVE that failed leaves no empty directory that LIST would show as a save. */
         char rel[SR_CD_REL_MAX];
@@ -3653,6 +3734,7 @@ static size_t save_list_focus(const SaveListRow *rows, size_t count, uint32_t fo
 typedef struct {
     int cancel;             /* the dialog closes with result CANCEL; nothing is read or written */
     int keep_previous;      /* an automatic LISTSAVE onto an existing save keeps what it replaces */
+    const SaveIdentity *shown;
 } SaveChoice;
 
 /* The rows of a list-mode dialog (the rule is resolve_save's, below): `*entries_out` counts the
@@ -3761,12 +3843,10 @@ static uint32_t resolve_save(uint32_t param, uint32_t size, uint32_t mode, const
     const uint32_t refused = list ? save_list_rows(list, mode, game, rows, &count, &entries) : 0u;
     if (refused) return refused;
     if (!entries) {
-        if (mode != SD_LISTDELETE) return 0;
-        /* A LISTDELETE with no list has saveName's save as its one row, as the in-window list
-         * shows it (sr_savedata_list_rows), and the rules below decide it like any listed row
-         * (#3473). With no save directory there, the delete runs and finds nothing to delete. */
+        /* LISTSAVE and LISTDELETE show saveName as their one row without a list. */
+        if (mode == SD_LISTLOAD) return 0;
         save_list_add(&rows[0], game, save, mode);
-        if (rows[0].exists == 0) return 0;
+        if (mode == SD_LISTDELETE && rows[0].exists == 0) return 0;
         count = 1;
     }
 
@@ -3843,7 +3923,7 @@ static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, 
         case SD_AUTOSAVE: case SD_SAVE: case SD_LISTSAVE:
         case SD_MAKEDATA: case SD_MAKEDATASECURE:
         case SD_WRITEDATA: case SD_WRITEDATASECURE: {
-            uint32_t r = do_save(param, game, save, choice->keep_previous);
+            uint32_t r = do_save(param, game, save, choice->keep_previous, choice->shown);
             /* The MAKEDATA/WRITEDATA family reports in its own RW codes (PPSSPP): a full volume
              * as RW_MEMSTICK_FULL, a refused name as RW_BAD_PARAMS, an access failure as an
              * unavailable Memory Stick. Only a full volume is ever reported as full. */
@@ -3940,6 +4020,7 @@ typedef struct {
     char game[16];
     size_t count;
     SaveListRow rows[SAVEDATA_MAX_FILE_ENTRIES];
+    SaveIdentity shown[SAVEDATA_MAX_FILE_ENTRIES];
     uint8_t block[SAVEDATA_PARAM_MAX];                 /* the block, `size` bytes */
     uint32_t list;                                     /* saveNameList, or 0 */
     uint32_t list_bytes;                               /* its entries, the "" that ends them included */
@@ -4029,6 +4110,8 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
         if (snap->rows[i].exists < 0) snprintf(e->when, sizeof(e->when), "Unavailable");
         if (snap->rows[i].exists <= 0 || !save_dir(dir, sizeof(dir), game, snap->rows[i].name))
             continue;
+        if (mode != SD_LISTLOAD)
+            snap->shown[i].known = save_identity(dir, snap->shown[i].digest);
         save_list_title(dir, e->title, sizeof(e->title));
         SdCivilTime c;
         sd_civil_time(snap->rows[i].time, &c);
@@ -4059,10 +4142,10 @@ int sr_savedata_list_rows(uint32_t param, uint32_t size, uint32_t *mode_out, Sav
 
 /* One savedata operation under the root lock (savedata_lock). `chosen` is the row a person chose
  * on the in-window list, already checked against the list as it was opened; NULL resolves the
- * save from the block (resolve_save). `chosen_held_save` says whether that row was shown as a
- * save when the person chose it; one shown as unavailable was not (#5893). */
+ * save from the block (resolve_save). `shown` identifies an occupied row confirmed for
+ * replacement or deletion. A row shown as unavailable has no identity (#5893). */
 static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const char *game,
-                             const char *chosen, int chosen_held_save) {
+                             const char *chosen, const SaveIdentity *shown) {
     char save[24];
     SaveChoice choice;
     const int writes = mode == SD_AUTOSAVE || mode == SD_SAVE || mode == SD_LISTSAVE ||
@@ -4092,9 +4175,13 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
          * empty then and holds one now, or may (it cannot be looked up), was filled behind the
          * list, and nobody saw what a row shown as unavailable holds (#5893): the version this
          * save replaces is kept, as for a save nobody was asked about. */
-        if (mode == SD_LISTSAVE && !chosen_held_save && save_dir(dir, sizeof(dir), game, save) &&
-            save_dir_state(dir) != 0)
+        choice.shown = shown;
+        if (shown) {
+            r = save_dir(dir, sizeof(dir), game, save)
+                ? check_confirmation(dir, shown, savedata_access_error(mode)) : savedata_access_error(mode);
+        } else if (mode == SD_LISTSAVE && save_dir(dir, sizeof(dir), game, save) && save_dir_state(dir) != 0) {
             choice.keep_previous = 1;
+        }
     } else {
         r = resolve_save(param, size, mode, game, save, 21, &choice);
     }
@@ -4115,7 +4202,7 @@ uint32_t sr_savedata_execute_sized(uint32_t param, uint32_t size) {
     const uint32_t mode = MEM_R32(param + SDP_mode);
     char game[16];
     rd_cstr(param + SDP_gameName, game, 14);
-    return savedata_run(param, size, mode, game, NULL, 0);
+    return savedata_run(param, size, mode, game, NULL, NULL);
 }
 
 /* Carry out what a person chose on the in-window list: `name` is the row's saveName, or NULL
@@ -4174,7 +4261,9 @@ uint32_t sr_savedata_execute_list_choice(uint32_t param, uint32_t size, const ch
     char game[16], save[24];
     snprintf(game, sizeof(game), "%s", snap.game);
     snprintf(save, sizeof(save), "%s", snap.rows[chosen].name);
-    return savedata_run(param, size, snap.mode, game, save, snap.rows[chosen].exists > 0);
+    const SaveIdentity shown = snap.shown[chosen];
+    return savedata_run(param, size, snap.mode, game, save,
+                        snap.mode != SD_LISTLOAD && snap.rows[chosen].exists > 0 ? &shown : NULL);
 }
 
 /* Internal callers pass a full-sized (0x600-byte) block. */

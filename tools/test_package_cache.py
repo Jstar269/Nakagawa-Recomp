@@ -3178,6 +3178,18 @@ class PackageCacheTests(unittest.TestCase):
                 del before[note]
                 self.assertEqual(snapshot(root), before)
 
+    def test_a_linked_note_is_refused_and_not_followed(self) -> None:
+        target, cache = self._stop_swap(self.root, "after backup")
+        note = next(cache.glob("pending-*"))
+        real = nk_cli._is_link
+        with mock.patch.object(nk_cli, "_is_link", lambda path: Path(path) == note or real(path)):
+            with self.assertRaises(nk_cli.PackageBuildError):
+                nk_cli._restore_interrupted_swap(target, cache)
+        self.assertTrue(note.is_file())
+        self.assertEqual(len(list(cache.glob("previous-*"))), 1)
+        nk_cli._restore_interrupted_swap(target, cache)
+        self._assert_pair(target, "2")
+
     def test_a_damaged_record_is_replaced_by_the_next_build(self) -> None:
         cache, entry, target = self._promotion_fixture(self.root, whole=True)
         disc = target.name

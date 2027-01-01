@@ -188,6 +188,8 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     return 1;
 }
 void io_memstick_changed(void) {}
+/* These fixtures have no open guest files. */
+int io_memstick_has_writer(const char *folder) { (void)folder; return 0; }
 /* src/rt/hle.c supplies the host clock and the console time zone for save times: a fixed
  * 2001-09-09 01:46:40 UTC and UTC here. */
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
@@ -477,6 +479,14 @@ int __wrap_openat(int dirfd, const char *path, int flags, ...) {
 }
 #endif
 #include "savedata.c"
+
+/* These fixture clocks use whole seconds. */
+bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
+    struct stat st;
+    if (fstat(fileno(file), &st) != 0) return false;
+    *out = (NkFileWriteTime){st.st_mtime, 0u};
+    return true;
+}
 
 /* No GE in this harness: the VRAM coherence hooks the guest accessors call are inert. */
 volatile int g_sr_vram_read_pending;
@@ -2239,6 +2249,8 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     return 1;
 }
 void io_memstick_changed(void) {}
+/* These fixtures have no open guest files. */
+int io_memstick_has_writer(const char *folder) { (void)folder; return 0; }
 uint64_t sr_savedata_stamp_tick(void) { return 62135596800000000ull + 1000000000ull * 1000000ull; }
 int32_t sr_savedata_console_offset_minutes(void) { return 0; }
 /* src/rt/replay_checkpoint.c gates user-file writes while a save state loads (#2146); no load

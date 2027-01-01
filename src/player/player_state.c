@@ -21035,8 +21035,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     }
     aside[0] = '\0';
     if (had && !full) {
-        /* An empty save folder holds nothing to keep. */
-        if (!nk_platform_remove_tree(folder, NULL)) {
+        /* A file may have arrived while the backup was unpacked. */
+        if (!nk_platform_remove_empty_dir(folder)) {
             player_saves_refused(app, temp, full ? folder : NULL, safety);
             player_saves_error(error, error_size,
                                "The empty save folder could not be replaced. Nothing was "
@@ -26508,6 +26508,39 @@ done:
     return result;
 }
 
+/* Check both the folder picked and the copy that will take the old save's place. */
+static bool player_saves_check_import(PlayerApp *app, const char *folder, const char *name,
+                                      char *error, size_t error_size) {
+    char param[NK_MAX_PATH + 224];
+    snprintf(param, sizeof(param), "%s%cPARAM.SFO", folder, nk_platform_path_separator());
+    if (!nk_platform_file_exists(param)) {
+        player_saves_error(error, error_size,
+                           "\"%s\" has no PARAM.SFO, so it is not a PSP save. Pick a save's own "
+                           "folder inside SAVEDATA.", name);
+        return false;
+    }
+    {
+        uint8_t mode;
+        PlayerSaveSfo sfo = player_saves_read_sfo(param, &mode);
+        if (sfo != PLAYER_SAVE_SFO_PLAIN) {
+            player_saves_error(error, error_size,
+                               sfo == PLAYER_SAVE_SFO_ENCRYPTED
+                                   ? "\"%s\" is an encrypted PSP save. Nakagawa can't read those "
+                                     "yet, so it wasn't added."
+                               : sfo == PLAYER_SAVE_SFO_NOT_READ
+                                   ? "\"%s\" couldn't be opened, so it wasn't added."
+                                   : "\"%s\" may be damaged, so it wasn't added.", name);
+            player_dev_log_add(app, "saves", "add of %s refused: PARAM.SFO %s (mode 0x%02x)", name,
+                               sfo == PLAYER_SAVE_SFO_ENCRYPTED  ? "marks it encrypted"
+                               : sfo == PLAYER_SAVE_SFO_NOT_READ ? "could not be read"
+                                                                 : "does not parse",
+                               (unsigned)mode);
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Add a save on a READY stick (player_state.h). picked is the folder, name its last part. */
 static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, const char *picked,
                                                 const char *name, bool replace, bool other_name,
@@ -26627,6 +26660,11 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            copy.step == PLAYER_SAVES_STEP_NONE ? "" : " ", copy.problem);
         goto done;
     }
+    if (!player_saves_check_import(app, temp, name, error, error_size)) {
+        player_saves_refused(app, temp, exists ? target : NULL, safety);
+        player_saves_remove_fresh(savedata, fresh);
+        goto done;
+    }
     aside[0] = '\0';
     if (exists) {
         bool no_record = false;
@@ -26702,7 +26740,6 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     char folder[NK_MAX_PATH];
     char savedata[NK_MAX_PATH + 32];
     char target[NK_MAX_PATH + 128];
-    char param[NK_MAX_PATH + 32];
     char base[NK_MAX_PATH + 160];
     char temp[NK_MAX_PATH + 192];
     char old[NK_MAX_PATH + 192];
@@ -26750,34 +26787,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            name);
         return PLAYER_SAVES_FAILED;
     }
-    snprintf(param, sizeof(param), "%s%cPARAM.SFO", picked, sep);
-    if (!nk_platform_file_exists(param)) {
-        player_saves_error(error, error_size,
-                           "\"%s\" has no PARAM.SFO, so it is not a PSP save. Pick a save's own "
-                           "folder inside SAVEDATA.", name);
-        return PLAYER_SAVES_FAILED;
-    }
-    /* Checked before the question to replace a save and before anything is copied (#2577): in
-       place, this save would stop the game from loading or saving under its name. */
-    {
-        uint8_t mode;
-        PlayerSaveSfo sfo = player_saves_read_sfo(param, &mode);
-        if (sfo != PLAYER_SAVE_SFO_PLAIN) {
-            player_saves_error(error, error_size,
-                               sfo == PLAYER_SAVE_SFO_ENCRYPTED
-                                   ? "\"%s\" is an encrypted PSP save. Nakagawa can't read those "
-                                     "yet, so it wasn't added."
-                               : sfo == PLAYER_SAVE_SFO_NOT_READ
-                                   ? "\"%s\" couldn't be opened, so it wasn't added."
-                                   : "\"%s\" may be damaged, so it wasn't added.", name);
-            player_dev_log_add(app, "saves", "add of %s refused: PARAM.SFO %s (mode 0x%02x)", name,
-                               sfo == PLAYER_SAVE_SFO_ENCRYPTED  ? "marks it encrypted"
-                               : sfo == PLAYER_SAVE_SFO_NOT_READ ? "could not be read"
-                                                                 : "does not parse",
-                               (unsigned)mode);
-            return PLAYER_SAVES_FAILED;
-        }
-    }
+    if (!player_saves_check_import(app, picked, name, error, error_size)) return PLAYER_SAVES_FAILED;
     {
         const char *code = NULL;
         PlayerSavesPlace place = player_app_saves_place(&code);
@@ -26860,6 +26870,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            "\"%s\" could not be copied. No save was added. %s%s%s",
                            name, player_saves_step_here(copy.step),
                            copy.step == PLAYER_SAVES_STEP_NONE ? "" : " ", copy.problem);
+        return PLAYER_SAVES_FAILED;
+    }
+    if (!player_saves_check_import(app, temp, name, error, error_size)) {
+        player_saves_refused(app, temp, exists ? target : NULL, safety);
+        player_saves_remove_fresh(savedata, fresh);
         return PLAYER_SAVES_FAILED;
     }
     old[0] = '\0';

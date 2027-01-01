@@ -9,6 +9,8 @@
 #endif
 
 #include "replay_checkpoint.h"
+#include "nk_platform.h"
+#include "nk_shared_helpers.h"
 #include "nkstate.h"         /* save states: the container (#2146) */
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */
 #include "vfpu_tables.h"    /* sr_vfpu_sha256: the runtime's SHA-256 */
@@ -1190,6 +1192,19 @@ static int direct_asked(void) {
 static char *s_direct_path;        /* the file a direct state is saved to, or NULL */
 static const char *s_direct_load;  /* the one to load, or NULL */
 
+static char *state_path(const char *dir, const char *suffix) {
+    const char *disc = s_self_disc[0] && strcmp(s_self_disc, "-") != 0 ? s_self_disc : "NODISC";
+    char leaf[REC_DISC_LEN + sizeof "-direct.nkstate"];
+    const int n = snprintf(leaf, sizeof leaf, "%s%s", disc, suffix);
+    if (n < 0 || (size_t)n >= sizeof leaf) return NULL;
+    /* The shared join accepts both slashes. Only the host decides where the folder ends. */
+    const size_t len = strlen(dir);
+    const int separated = len && nk_platform_is_path_separator(dir[len - 1u]);
+    return nk_shared_path_join_alloc(dir, leaf, nk_platform_path_separator(),
+                                     separated ? NK_SHARED_PATH_JOIN_IF_LEFT_NEEDS_SEPARATOR
+                                               : NK_SHARED_PATH_JOIN_ALWAYS, 0u);
+}
+
 /* Direct states (state_direct.h) use the same variables and the same identity, and none of the
  * recording: the scheduler's hooks do the work. */
 static void direct_setup(const char *dir, const char *load, const char *at) {
@@ -1208,15 +1223,9 @@ static void direct_setup(const char *dir, const char *load, const char *at) {
     }
     s_direct_load = load;
     if (dir) {
-        static const char suffix[] = "-direct.nkstate";
-        const char *disc = strcmp(s_self_disc, "-") != 0 ? s_self_disc : "NODISC";
-        const size_t n = strlen(dir);
-        const int slash = n && dir[n - 1u] != '/' && dir[n - 1u] != '\\';
-        const size_t cap = n + 1u + strlen(disc) + sizeof suffix;
         savestate_parse_at(at);
-        s_direct_path = (char *)malloc(cap);
+        s_direct_path = state_path(dir, "-direct.nkstate");
         if (!s_direct_path) die("DIRECTSTATE_REFUSED reason=out-of-memory frame=start detail=the file's name");
-        snprintf(s_direct_path, cap, "%s%s%s%s", dir, slash ? "/" : "", disc, suffix);
     }
     s_direct = 1;
     sched_set_savestate_host_paced(1);
@@ -1520,17 +1529,12 @@ static void ss_save(uint32_t vcount) {
     NkStateBuf image = {0};
     NkStateStatus status = nkstate_capture(&s_self, &required, 1u, &rply, 1u, &image, detail, sizeof detail);
     free(payload.data);
-    const char *disc = s_self_disc[0] && strcmp(s_self_disc, "-") != 0 ? s_self_disc : "NODISC";
-    const size_t dir_len = strlen(s_ss_dir);
-    const int slash = dir_len && s_ss_dir[dir_len - 1u] != '/' && s_ss_dir[dir_len - 1u] != '\\';
-    const size_t path_cap = dir_len + 1u + strlen(disc) + sizeof ".nkstate";
-    char *path = (char *)malloc(path_cap);
+    char *path = state_path(s_ss_dir, ".nkstate");
     if (status == NKSTATE_OK && !path) {
         status = NKSTATE_NO_MEMORY;
         snprintf(detail, sizeof detail, "the file's name");
     }
     if (status == NKSTATE_OK) {
-        snprintf(path, path_cap, "%s%s%s.nkstate", s_ss_dir, slash ? "/" : "", disc);
         status = nkstate_write_file(path, &image, detail, sizeof detail);
     }
     if (status != NKSTATE_OK) {

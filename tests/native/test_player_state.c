@@ -24654,6 +24654,37 @@ static bool saves_test_make_link(const char *link, const char *target) {
 #endif
 }
 
+/* #6407. Change a file once the backup or extraction has begun. */
+typedef struct {
+    const char *path;
+    bool changed;
+} SavesArrival;
+
+static bool saves_test_arrive(void *context, uint64_t done, uint64_t total) {
+    SavesArrival *arrival = context;
+    (void)total;
+    if (done && !arrival->changed) {
+        write_text_file(arrival->path, "new bytes");
+        arrival->changed = true;
+    }
+    return true;
+}
+
+static void saves_test_changed_import(PlayerApp *app, const char *pick) {
+    char param[NK_MAX_PATH * 3], error[NK_MAX_PATH + 512];
+    removal_test_path(param, sizeof(param), pick, "PARAM.SFO", NULL, NULL);
+    saves_test_write_sfo(param, 0u);
+    SavesArrival arrival = {param, false};
+    PlayerSavesWatch watch = {.step = saves_test_arrive, .context = &arrival};
+    app->saves_watch = &watch;
+    PlayerSavesResult result = player_app_add_save(app, 0, pick, true, false, "20261223-120130",
+                                                   NULL, 0u, error, sizeof(error));
+    app->saves_watch = NULL;
+    assert(arrival.changed);
+    assert(result == PLAYER_SAVES_FAILED && strstr(error, "damaged"));
+    saves_test_write_sfo(param, 0u);
+}
+
 /* #2577: a save games could not load is refused when it is added, before the question to replace
    the save of that name and before anything is copied: one a PSP encrypted (SAVEDATA_PARAMS
    0x01, 0x21 and 0x41 are its modes 1, 3 and 5, and any other value is unknown), and one whose
@@ -24742,6 +24773,9 @@ static void test_add_save_refuses_a_save_games_cannot_load(void) {
         assert(nk_remove_utf8(target) == 0);
     }
     assert(player_app_list_save_backups(app, 0, list, 2u, &total) == 0u && total == 0u);
+
+    saves_test_changed_import(app, pick);
+    assert(saves_test_has_text(data_bin, "working save"));
 
     /* An unencrypted save is added as before, and so is one without the entry or whose entry
        lies outside the file, which the runtime loads as unencrypted. */
@@ -24984,6 +25018,19 @@ static void test_saves_restore_stops_when_the_backup_finds_nothing(void) {
     }
     /* A save folder that is empty when the restore looks holds nothing to back up. */
     assert(nk_platform_remove_tree(f.saves, NULL) && nk_platform_mkdir_p(f.saves));
+    char arrived[NK_MAX_PATH * 2];
+    removal_test_path(arrived, sizeof(arrived), f.saves, "NEW.BIN", NULL, NULL);
+    SavesArrival arrival = {arrived, false};
+    PlayerSavesWatch watch = {.step = saves_test_arrive, .context = &arrival};
+    app->saves_watch = &watch;
+    PlayerSavesResult restore = player_app_restore_saves(app, 0, good, "20261223-100250", kept,
+                                                        sizeof(kept), error, sizeof(error));
+    app->saves_watch = NULL;
+    assert(arrival.changed);
+    assert(restore == PLAYER_SAVES_FAILED && saves_test_has_text(arrived, "new bytes"));
+    assert(!kept[0] && !nk_platform_file_exists(data_bin) && saves_test_backups(app) == 1u);
+    assert(saves_test_entries_named(f.saves_root, ".SVN04946-restore-") == 0u);
+    assert(nk_remove_utf8(arrived) == 0);
     assert(player_app_restore_saves(app, 0, good, "20261223-100300", kept, sizeof(kept), error,
                                     sizeof(error)) == PLAYER_SAVES_DONE);
     assert(error[0] == '\0' && kept[0] == '\0');
@@ -26491,6 +26538,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
     stick_test_path(pick, sizeof(pick), pick_root, "SAVEDATA/SVS02744DATA00");
     assert(player_app_add_save(app, 0, pick, false, false, "20261129-100400", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_EXISTS);
+    saves_test_changed_import(app, pick);
+    assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/SVS02744DATA00/DATA.BIN", "restored own"));
     assert(player_app_add_save(app, 0, pick, true, false, "20261129-100400", added, sizeof(added),
                                error, sizeof(error)) == PLAYER_SAVES_DONE);
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
