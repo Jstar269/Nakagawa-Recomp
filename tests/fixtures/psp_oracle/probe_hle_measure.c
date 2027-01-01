@@ -14816,18 +14816,21 @@ static uint32_t fc_service_term(const char *step)
 }
 
 /* The Init and all that needs it. `net` is 1 after sceNetInit. 1 when both libraries are ended again. After a refused
-   Init nothing more is asked, and its rows are SKIP. */
+   Init only sceNetTerm follows, and the rows between are SKIP. */
 static int fc_np_pass(int net)
 {
     uint32_t w[3];
     int ended = 1;
     w[0] = fc_np_init(net ? "np-net-init" : "np-init");
     fc_row(w[0], w);
-    if (w[0] != 0u) {
+    const int begun = w[0] == 0u;
+    if (!begun && !net) {
         return 1;
     }
-    fc_get(net ? "np-net-get" : "np-get");
-    if (fc_service_linked()) {
+    if (begun) {
+        fc_get(net ? "np-net-get" : "np-get");
+    }
+    if (begun && fc_service_linked()) {
         w[0] = fc_service_init(net ? "np-net-service" : "np-service");
         const int served = w[0] == 0u;
         memset(s_fc_private, 0xA5, sizeof(s_fc_private));
@@ -14843,8 +14846,11 @@ static int fc_np_pass(int net)
         }
     }
     fc_skip_to(net ? "np-net-term" : "np-term");
-    w[0] = fc_np_term(net ? "np-net-np-term" : "np-term");
-    ended = ended && w[0] == 0u;
+    w[0] = HLE_SENTINEL;
+    if (begun) {
+        w[0] = fc_np_term(net ? "np-net-np-term" : "np-term");
+        ended = ended && w[0] == 0u;
+    }
     if (net) {
         hle_step(fc_at("np-net-term"));
         w[1] = (uint32_t)nkNetTerm();
@@ -15174,6 +15180,7 @@ static int fc_late(void)
         w[2] = fc_np_init("late-init-again");
         w[3] = fc_np_term("late-term");
         w[4] = fc_np_term("late-term-again");
+        ended = ended && ((w[1] != 0u && w[2] != 0u) || w[3] == 0u);
         fc_row(w[1], w);
         fc_get("late-get-after");
     }

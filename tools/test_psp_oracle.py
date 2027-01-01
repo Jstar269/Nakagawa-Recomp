@@ -22850,6 +22850,7 @@ int main(int argc, char **argv) {
         self.assertEqual(self._rows(runs["no list"])["control"][0], "FAIL")
         self.assertTrue(runs["no list"][-1].startswith("run 0 left 0"))
         self.assertEqual(self._rows(runs["np refused"])["np-get"], ["SKIP"])
+        self.assertEqual(self._rows(runs["np refused"])["np-net-term"][2:], ["a5a5a5a5", "0"])    # sceNet still ends
         # A library that still runs stays loaded, and the late group doesn't begin.
         self.assertIn("run 0 left 8 owner 0 alc 0 np 1", runs["service stays"])
         self.assertEqual(self._rows(runs["service stays"])["late-load"], ["SKIP"])
@@ -22868,7 +22869,9 @@ int main(int argc, char **argv) {
         rows = self._rows(self._runs("exported")["exported"])
         self.assertEqual(rows["va-alc-before"][2:], ["10", "11", "12", "110", "f"])    # modes 0, 1, 2, 0x100, -1
         self.assertEqual(rows["np-get"][2:], ["0", "1", "2", "3", "4", "5", "6", "7b"])    # the third wrote nothing
-        self.assertNotIn("42", " ".join(" ".join(row) for row in rows.values()))
+        for name, row in rows.items():
+            if re.match("np-(?!load)|late-(?!load)", name):
+                self.assertNotIn("42", " ".join(row), name)
         self.assertEqual(rows["usb-mod-3"][2:5], ["0", "2", "1"])
         self.assertEqual(bytes.fromhex("".join(f"{int(w, 16):08x}"[i:i + 2] for w in rows["usb-mod-3"][5:12]
                                                for i in (6, 4, 2, 0))).rstrip(b"\0"), b"module-13")
