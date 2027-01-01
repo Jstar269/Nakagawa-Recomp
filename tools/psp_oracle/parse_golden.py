@@ -2271,9 +2271,9 @@ _register_campaign_probe(
 # hle-first-calls (348, probe_hle_measure.c): #6328's and #1986's sceVaudio, sceNp, scePauth and sceUsb. A row is SKIP
 # when its library was not linked or its Init was refused; control is FAIL when the lookups it needs are missing.
 HLE_FIRST_CALLS_ROWS = (
-    ("control", 5), ("va-load", 24), ("va-link", 5), ("va-idle", 4), ("va-alc-before", 5), ("va-alc-held", 6),
+    ("control", 5), ("sdk", 3), ("va-load", 24), ("va-link", 5), ("va-idle", 4), ("va-alc-before", 5), ("va-alc-held", 6),
     ("va-alc-playing", 6), ("va-alc-after", 6), ("va-effect", 10), ("va-samples", 20), ("va-rates", 16),
-    ("va-formats", 9), ("va-order", 5), ("va-output", 10), ("va-volume", 8), ("va-playing", 5), ("va-held", 10),
+    ("va-formats", 9), ("va-order", 5), ("va-output", 10), ("va-volume", 8), ("va-playing", 10), ("va-held", 10),
     ("va-src-held", 6), ("va-out2-held", 7), ("va-unload", 6), ("np-load-net", 6), ("np-load-common", 24),
     ("np-load-service", 24), ("np-link", 4), ("np-init", 1), ("np-get", 8), ("np-service", 3), ("np-get-service", 8),
     ("np-service-term", 1), ("np-term", 1), ("np-net", 1), ("np-net-init", 1), ("np-net-get", 8),

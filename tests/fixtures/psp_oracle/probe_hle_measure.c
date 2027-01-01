@@ -14236,18 +14236,22 @@ static int hle_run(void)
    Rows:
    - control (5): CreateCallback found by sctrlHENFindFunction, the two kernel calls found, the modules listed, this
      program's own name among them. FAIL when one is missing: then no module name and no "not exported" counts.
+   - sdk (3): the SDK version before, the answer to declaring 6.06 (0x06060010) as a late game does, the version after.
+     Everything below is asked by a program that declares that version. The number ends with the program.
    - va-load, np-load-common, np-load-service, pauth-file, usb-mod-<n> (24): the load's answer; mv_linked of
      scePauth_98B83B5D after it; how many modules are new; the names of the first three, 7 words each.
    - va-link (5): mv_linked of ChReserve, ChRelease, OutputBlocking, SetAlcMode, SetEffectType.
    - va-idle (4): with nothing reserved: ChRelease, OutputBlocking, SRC's release, Output2's release.
    - va-alc-before (5): SetAlcMode of 0, 1, 2, 0x100 and -1; va-alc-held (6): a reserve, then the same five;
-     va-alc-playing (6): an output, then the five; va-alc-after (6): the release, then the five. 0 is set last.
+     va-alc-playing (6): the last output, then the five, each right after an output of its own; va-alc-after (6): the release, then the five. 0 is set last.
    - va-effect (10): SetEffectType of -1 to 6 at volume 0x8000, then of 1 at -1 and 0x8001, with a reservation.
    - va-samples (20), va-rates (16), va-formats (9), va-order (5): one ChReserve for each entry of k_fc_samples,
      k_fc_rates, k_fc_formats and k_fc_order, each followed by a release. Last word: accepted ones whose release failed.
    - va-output (10): one output for each of five sample counts in format 2, then in format 1.
    - va-volume (8): one output for each volume of k_fc_volumes.
-   - va-playing (5): an output and its microseconds, the release right after it and its microseconds, the next release.
+   - va-playing (10): FC_ROUNDS times from silence: an output, and the release right after it. The first output's answer
+     and the least, middle and most microseconds of all; the same four words of the release; the release after the sound
+     has ended; in how many rounds all three answers were the first round's.
    - va-held (10): with Vaudio reserved: the reserve, Vaudio again, SRC, Output2, an SRC output, an Output2 output,
      Output2's rest, SRC's release, Output2's release, Vaudio's release.
    - va-src-held (6): SRC reserved, Vaudio's reserve, output and release, SRC's release, Vaudio's release.
@@ -14278,12 +14282,27 @@ static int hle_run(void)
    - usb-after (2): GetState, PSPLink's driver.
    - late-load (8): the net modules, 0x400 and 0x401 again. late-get (8): the getters before sceNpInit.
      late-service (3): sceNpServiceInit before it, two sceNpServiceTerm. late-init (5): sceNpTerm before the Init, Init
-     twice, Term twice. late-get-after (8): the getters after it. late-unload (8). */
+     twice, Term twice. late-get-after (8): the getters after it. late-unload (8).
+
+   Controls: in each group one call at least has to be refused (va-samples of -1, the getters before sceNpInit, a length
+   of 0, a driver that does not exist), so that a stub which answers 0 to everything shows. Before each group of the sound
+   rows that needs a free channel, fc_quiet waits for the sound to end and releases it, so no row inherits the last one's.
+
+   Two runs have to agree in every word but these:
+   - va-playing 1, 2, 3, 5, 6 and 7: microseconds of sceKernelGetSystemTimeLow.
+   - pauth-file result and 0, pauth-start result and 0, pauth-unload result and 1: the module's handle of this boot,
+     when the PSP loads the file. A negative answer is an error and has to agree.
+   - va-held 6: the samples left at that moment, when Output2 took the channel (word 3 is 0). Otherwise it has to agree.
+   The answers of sceUtility's and the module manager's loads are those of a PSP with ARK, which hooks such calls. */
 
 #include <kubridge.h>
 #include <pspmodulemgr.h>
 #include <systemctrl.h>
 
+/* PSPSDK has no stub for the 6.06 call. */
+__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
+        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
 __asm__(MV_LIBRARY("nk_vaudio", "sceVaudio")
         MV_STUB("nk_vaudio", 0x03B6807D, nkVaudioReserve)
         MV_STUB("nk_vaudio", 0x67585DFD, nkVaudioRelease)
@@ -14314,6 +14333,8 @@ __asm__(MV_LIBRARY("nk_usb", "sceUsb")
         MV_STUB("nk_usb", 0xC2464FA0, nkUsbStop)
         MV_STUB("nk_usb", 0xC21645A4, nkUsbState)
         MV_STUB("nk_usb", 0x112CC951, nkUsbDriverState) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare606(int version);
 int nkVaudioReserve(int samples, int rate, int format);
 int nkVaudioRelease(void);
 int nkVaudioOutput(int volume, void *samples);
@@ -14344,13 +14365,14 @@ int sceUtilityUnloadUsbModule(int module);
 
 #define FC_LIMIT_US 170000000u    /* for all groups together */
 #define FC_MODULES 160u
+#define FC_ROUNDS 9u
 #define FC_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
 
 static const HleArgRow k_fc_rows[] = {
-    {"control", 5u},
+    {"control", 5u}, {"sdk", 3u},
     {"va-load", 24u}, {"va-link", 5u}, {"va-idle", 4u}, {"va-alc-before", 5u}, {"va-alc-held", 6u},
     {"va-alc-playing", 6u}, {"va-alc-after", 6u}, {"va-effect", 10u}, {"va-samples", 20u}, {"va-rates", 16u},
-    {"va-formats", 9u}, {"va-order", 5u}, {"va-output", 10u}, {"va-volume", 8u}, {"va-playing", 5u}, {"va-held", 10u},
+    {"va-formats", 9u}, {"va-order", 5u}, {"va-output", 10u}, {"va-volume", 8u}, {"va-playing", 10u}, {"va-held", 10u},
     {"va-src-held", 6u}, {"va-out2-held", 7u}, {"va-unload", 6u},
     {"np-load-net", 6u}, {"np-load-common", 24u}, {"np-load-service", 24u}, {"np-link", 4u},
     {"np-init", 1u}, {"np-get", 8u}, {"np-service", 3u}, {"np-get-service", 8u}, {"np-service-term", 1u},
@@ -14518,6 +14540,12 @@ static int fc_control(void)
     (void)fc_at("");
     s_arg_next++;
     hle_record("control", ok ? "PASS" : "FAIL", (uint32_t)count, w, 5u);
+
+    hle_step(fc_at("sdk-declare"));
+    w[0] = (uint32_t)nkSdkVersion();
+    w[1] = (uint32_t)nkSdkDeclare606(0x06060010);
+    w[2] = (uint32_t)nkSdkVersion();
+    fc_row(w[1], w);
     return ok;
 }
 
@@ -14561,6 +14589,7 @@ static uint32_t fc_reserve(const char *step)
 static uint32_t fc_release(const char *step)
 {
     hle_step(fc_at(step));
+    (void)sceKernelDelayThread(60000);    /* the last sound has ended; va-playing asks while it plays */
     return (uint32_t)nkVaudioRelease();
 }
 
@@ -14568,6 +14597,63 @@ static uint32_t fc_output(const char *step, int volume)
 {
     hle_step(fc_at(step));
     return (uint32_t)nkVaudioOutput(volume, s_fc_silence);
+}
+
+/* Sound of 2048 samples lasts 46 ms, and a release can be refused while it plays. Afterwards nobody holds the channel. */
+static void fc_quiet(void)
+{
+    hle_step(fc_at("va-quiet"));
+    (void)sceKernelDelayThread(120000);
+    (void)nkVaudioRelease();
+    hle_step(fc_at("va-quiet-src"));
+    (void)sceAudioSRCChRelease();
+    hle_step(fc_at("va-quiet-output2"));
+    (void)sceAudioOutput2Release();
+}
+
+/* The least, the middle and the most of FC_ROUNDS times. */
+static void fc_times(uint32_t *out, uint32_t *t)
+{
+    for (uint32_t i = 1; i < FC_ROUNDS; i++) {
+        for (uint32_t j = i; j && t[j] < t[j - 1u]; j--) {
+            const uint32_t more = t[j - 1u];
+            t[j - 1u] = t[j];
+            t[j] = more;
+        }
+    }
+    out[0] = t[0];
+    out[1] = t[FC_ROUNDS / 2u];
+    out[2] = t[FC_ROUNDS - 1u];
+}
+
+static void fc_playing_row(void)
+{
+    uint32_t w[10], outputs[FC_ROUNDS], releases[FC_ROUNDS];
+    w[9] = 0;
+    for (uint32_t i = 0; i < FC_ROUNDS; i++) {
+        fc_quiet();
+        (void)fc_reserve("va-playing-reserve");
+        /* One step for both calls: a write between them would take longer than the sound. */
+        hle_step(fc_n("va-playing", i));
+        const uint32_t from = sceKernelGetSystemTimeLow();
+        const uint32_t played = (uint32_t)nkVaudioOutput(0x8000, s_fc_silence);
+        const uint32_t to = sceKernelGetSystemTimeLow();
+        const uint32_t released = (uint32_t)nkVaudioRelease();
+        releases[i] = sceKernelGetSystemTimeLow() - to;
+        outputs[i] = to - from;
+        hle_step(fc_at("va-playing-later"));
+        (void)sceKernelDelayThread(120000);
+        const uint32_t later = (uint32_t)nkVaudioRelease();
+        if (i == 0u) {
+            w[0] = played;
+            w[4] = released;
+            w[8] = later;
+        }
+        w[9] += played == w[0] && released == w[4] && later == w[8];
+    }
+    fc_times(&w[1], outputs);
+    fc_times(&w[5], releases);
+    fc_row(w[4], w);
 }
 
 static void fc_vaudio_rows(void)
@@ -14586,13 +14672,18 @@ static void fc_vaudio_rows(void)
     w[0] = fc_reserve("va-alc-reserve");
     fc_alc("va-alc-held", &w[1]);
     fc_row(w[0], w);
-    w[0] = fc_output("va-alc-output", 0x8000);
-    fc_alc("va-alc-playing", &w[1]);
+    /* Each level follows its own output at once: a step's write in between could outlast the 23 ms of sound. */
+    for (uint32_t i = 0; i < FC_COUNT(k_fc_modes); i++) {
+        hle_step(fc_n("va-alc-playing", i));
+        w[0] = (uint32_t)nkVaudioOutput(0x8000, s_fc_silence);
+        w[1u + (i + 1u) % FC_COUNT(k_fc_modes)] = (uint32_t)nkVaudioAlc(k_fc_modes[i]);
+    }
     fc_row(w[0], w);
     w[0] = fc_release("va-alc-release");
     fc_alc("va-alc-after", &w[1]);
     fc_row(w[0], w);
 
+    fc_quiet();
     (void)fc_reserve("va-effect-reserve");
     for (uint32_t i = 0; i < 10u; i++) {
         hle_step(fc_n("va-effect", i));
@@ -14600,7 +14691,7 @@ static void fc_vaudio_rows(void)
     }
     hle_step(fc_at("va-effect-off"));
     (void)nkVaudioEffect(0, 0x8000);
-    (void)fc_release("va-effect-release");
+    fc_quiet();
     fc_row(w[1], w);
 
     uint32_t *kept = &w[FC_COUNT(k_fc_samples)];
@@ -14634,7 +14725,7 @@ static void fc_vaudio_rows(void)
         if (nkVaudioReserve(k_fc_samples[i % 5u], 44100, i < 5u ? 2 : 1) == 0) {
             w[i] = fc_output("va-output", 0x8000);
         }
-        (void)fc_release("va-output-release");
+        fc_quiet();
     }
     fc_row(w[0], w);
 
@@ -14642,21 +14733,10 @@ static void fc_vaudio_rows(void)
     for (uint32_t i = 0; i < FC_COUNT(k_fc_volumes); i++) {
         w[i] = fc_output(fc_n("va-volume", i), k_fc_volumes[i]);
     }
-    (void)fc_release("va-volume-release");
     fc_row(w[0], w);
+    fc_playing_row();
 
-    /* One step for both calls: a write between them would take longer than the sound. */
-    (void)fc_reserve("va-playing-reserve");
-    hle_step(fc_at("va-playing"));
-    uint32_t from = sceKernelGetSystemTimeLow();
-    w[0] = (uint32_t)nkVaudioOutput(0x8000, s_fc_silence);
-    uint32_t to = sceKernelGetSystemTimeLow();
-    w[1] = to - from;
-    w[2] = (uint32_t)nkVaudioRelease();
-    w[3] = sceKernelGetSystemTimeLow() - to;
-    w[4] = fc_release("va-playing-release");
-    fc_row(w[2], w);
-
+    fc_quiet();
     w[0] = fc_reserve("va-held-reserve");
     w[1] = fc_reserve("va-held-again");
     hle_step(fc_at("va-held-src"));
@@ -14670,12 +14750,14 @@ static void fc_vaudio_rows(void)
     hle_step(fc_at("va-held-rest"));
     w[6] = (uint32_t)sceAudioOutput2GetRestSample();
     hle_step(fc_at("va-held-src-release"));
+    (void)sceKernelDelayThread(60000);
     w[7] = (uint32_t)sceAudioSRCChRelease();
     hle_step(fc_at("va-held-output2-release"));
     w[8] = (uint32_t)sceAudioOutput2Release();
     w[9] = fc_release("va-held-release");
     fc_row(w[0], w);
 
+    fc_quiet();
     hle_step(fc_at("va-src-reserve"));
     w[0] = (uint32_t)sceAudioSRCChReserve(1024, 44100, 2);
     w[1] = fc_reserve("va-src-vaudio");
@@ -14686,6 +14768,7 @@ static void fc_vaudio_rows(void)
     w[5] = fc_release("va-src-vaudio-release-again");
     fc_row(w[1], w);
 
+    fc_quiet();
     hle_step(fc_at("va-out2-reserve"));
     w[0] = (uint32_t)sceAudioOutput2Reserve(1024);
     w[1] = fc_reserve("va-out2-vaudio");

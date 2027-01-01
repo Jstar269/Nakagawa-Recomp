@@ -22665,8 +22665,7 @@ static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), in
 static int sceKernelStartThread(SceUID id, SceSize n, void *a) { (void)id; if (!setjmp(s_worker)) s_entry(n, a); return 0; }
 static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { (void)id; (void)left; return s_gone ? (int)0x800201a8 : 0; }
 static int sceKernelDeleteThread(SceUID id) { (void)id; return 0; }
-static int sceKernelDelayThread(unsigned us) { (void)us; return 0; }
-static unsigned sceKernelGetSystemTimeLow(void) { static unsigned t; return t += 7; }
+static unsigned sceKernelGetSystemTimeLow(void) { static unsigned t, step; return t += ++step; }
 static void sceKernelDcacheWritebackInvalidateAll(void) {}
 /* The modules: 0 is the program, each load brings one named after its number. */
 static int s_loaded[0x600];
@@ -22725,11 +22724,18 @@ static int sceKernelUnloadModule(SceUID m) { return unload("file", &s_file, 0) ?
 static int sceIoGetstat(const char *p, SceIoStat *s) { (void)p; s->st_size = 77; return 0; }
 /* One channel. s_owner: 1 Vaudio, 2 SRC, 3 Output2. */
 static int take(int who) { if (s_owner) return (int)0x80268002; s_owner = who; return 0; }
-static int drop(int who) { if (s_owner != who || mode("sound stays")) return (int)0x80260008; s_owner = 0; return 0; }
+static int s_plays;    /* a release is refused until a wait has ended the sound */
+static int sceKernelDelayThread(unsigned us) { if (us >= 50000u) s_plays = 0; return 0; }
+static int drop(int who) { if (s_plays) return (int)0x80260002; if (s_owner != who || mode("sound stays")) return (int)0x80260008; s_owner = 0; return 0; }
 static int play(int who, const void *p) {
     for (int i = 0; i < 2048 * 2; i++) if (((const int16_t *)p)[i]) exit(3);    /* silence only */
-    return s_owner == who ? 1024 : (int)0x80260008;
+    if (s_owner != who) return (int)0x80260008;
+    s_plays = 1;
+    return 1024;
 }
+static int s_sdk;
+int nkSdkVersion(void) { return s_sdk; }
+int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
 int nkVaudioReserve(int n, int r, int f) { (void)r; return n > 0 && f == 2 ? take(1) : -5; }
 int nkVaudioRelease(void) { return drop(1); }
 int nkVaudioOutput(int v, void *p) { (void)v; return play(1, p); }
@@ -22868,6 +22874,16 @@ int main(int argc, char **argv) {
     def test_answers_reach_their_words_and_private_bytes_reach_none(self) -> None:
         rows = self._rows(self._runs("exported")["exported"])
         self.assertEqual(rows["va-alc-before"][2:], ["10", "11", "12", "110", "f"])    # modes 0, 1, 2, 0x100, -1
+        self.assertEqual(rows["sdk"][2:], ["0", "0", "6060010"])
+        # While it plays the release is refused, and no later row finds the channel still held. The stand-in's clock
+        # takes one microsecond more at each reading.
+        playing = [int(word, 16) for word in rows["va-playing"][2:]]
+        self.assertEqual([playing[i] for i in (0, 4, 8, 9)], [1024, 0x80260002, 0, 9])
+        self.assertEqual(playing[1:4], [2, 14, 26])
+        self.assertEqual(playing[5:8], [3, 15, 27])
+        self.assertEqual(rows["va-output"][2:], ["400"] * 5 + ["a5a5a5a5"] * 5)    # the stand-in takes format 2 only
+        for name in ("va-held", "va-src-held", "va-out2-held"):
+            self.assertEqual(rows[name][2], "0", name)
         self.assertEqual(rows["np-get"][2:], ["0", "1", "2", "3", "4", "5", "6", "7b"])    # the third wrote nothing
         for name, row in rows.items():
             if re.match("np-(?!load)|late-(?!load)", name):
@@ -22897,10 +22913,16 @@ int main(int argc, char **argv) {
         stubs: dict[str, list[str]] = {}
         for tag, nid in re.findall(r'MV_STUB\("(\w+)", (0x[0-9A-F]{8}), ', self.section):
             stubs.setdefault(tag, []).append(nid)
-        for tag, library in re.findall(r'MV_LIBRARY\("(\w+)", "(\w+)"\)', self.section):
-            self.assertEqual(",".join(stubs[tag]), pins[library])
+        for tag, library in re.findall(r'MV_LIBRARY(?:_AS)?\("(\w+)", "(\w+)"', self.section):
+            if library == "SysMemUserForUser":    # the C library brings the other four
+                self.assertEqual([names[int(nid, 16)] for nid in stubs[tag]],
+                                 ["sceKernelGetCompiledSdkVersion", "sceKernelSetCompiledSdkVersion606"])
+                self.assertTrue(pins[library].endswith("," + ",".join(stubs[tag])))
+            else:
+                self.assertEqual(",".join(stubs[tag]), pins[library])
             for nid in stubs[tag]:
-                self.assertTrue(names[int(nid, 16)].startswith(library), nid)
+                if library != "SysMemUserForUser":    # its names begin with sceKernel
+                    self.assertTrue(names[int(nid, 16)].startswith(library), nid)
 
     def test_the_runner_waits_longer_than_the_program(self) -> None:
         limit = int(re.search(r"#define FC_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
