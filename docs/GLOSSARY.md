@@ -39,7 +39,7 @@ Status: CURRENT. Plain meanings of the words in the player, the issues and the d
   decide how Nakagawa must behave ([HARDWARE_ORACLE.md](HARDWARE_ORACLE.md)).
 - **Decompilation (decomp):** Rebuilding a game's source code until it compiles back to the original bytes. That is a
   different job from recompiling, done in separate projects
-  ([Related projects](PROJECT_MODEL.md#matching-decompilations-for-contributors)).
+  ([Matching decompilations](PROJECT_MODEL.md#matching-decompilations-for-contributors)).
 - **Title manifest:** A file that describes one game to the recompiler: its disc ID, program, modules and data
   folders. It holds no game data.
 

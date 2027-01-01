@@ -66,8 +66,9 @@ build happens on your own PC.
 ### Where are my saves?
 
 In one Memory Stick folder that your games share, as on a PSP. On Windows it is normally
-`%LOCALAPPDATA%\Nakagawa\saves\Memory Stick`. The **Saves** page of each game has **Open save folder**. A portable
-copy keeps them in its own `bin\data` folder instead ([your saves](SETUP.md#your-saves-the-shared-memory-stick)).
+`%LOCALAPPDATA%\Nakagawa\saves\Memory Stick`. A portable copy keeps them in its own `bin\data` folder instead
+([your saves](SETUP.md#your-saves-the-shared-memory-stick)). On a computer, the **Saves** page of each game has
+**Open save folder**. On Android, versions after v0.1.0 have **Copy to a folder** there instead.
 
 Versions up to v0.0.4, and v0.1.0 on Android, kept one folder for each game. The first game you start after updating
 copies those saves over and leaves the old folders in place.
@@ -144,10 +145,11 @@ tell us.
 
 ### Is the player accessible?
 
-You can use the launcher with a controller, a keyboard or a mouse alone, and it never uses colour alone to carry
-meaning. On Windows it gives its text and buttons to screen readers, but nobody has tried one with it yet
-([#2748](https://github.com/Jstar269/Nakagawa-Recomp/issues/2748)). [ACCESSIBILITY.md](../ACCESSIBILITY.md) says what
-works, what doesn't, and how to report a barrier.
+You can use the launcher with a controller, a keyboard or a mouse alone, except for choosing a file such as your
+disc image: that opens your system's own file picker. The launcher never uses colour alone to carry meaning. In
+versions after v0.1.0 it also gives its text and buttons to screen readers on Windows, but nobody has tried one with
+it yet ([#2748](https://github.com/Jstar269/Nakagawa-Recomp/issues/2748)). [ACCESSIBILITY.md](../ACCESSIBILITY.md)
+says what works, what doesn't, and how to report a barrier.
 
 ## The project
 
