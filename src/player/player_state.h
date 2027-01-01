@@ -936,8 +936,14 @@ typedef enum {
     PLAYER_REPORT_CREATING,     /* writing the ZIP (runs the toolchain check) */
     PLAYER_REPORT_DONE,         /* the ZIP is at path */
     PLAYER_REPORT_FAILED,
-    PLAYER_REPORT_NO_PYTHON     /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_NO_PYTHON,    /* no interpreter: the page gives the command to run */
+    PLAYER_REPORT_DISK_FULL    /* Copy details without a ZIP */
 } PlayerReportPhase;
+
+/* nk_cli.py report --json signals a full drive by exit status even if it can't write a log. */
+static inline PlayerReportPhase player_report_failure_phase(int exit_code) {
+    return exit_code == 28 ? PLAYER_REPORT_DISK_FULL : PLAYER_REPORT_FAILED;
+}
 
 #define PLAYER_REPORT_MAX_FILES 24
 #define PLAYER_REPORT_FILE_NAME 72
@@ -1142,6 +1148,9 @@ typedef struct {
 /* Room for six named folders or a partial restore's reason, full name lists and
  * page-visibility notices. The restore's bound is checked in player_state.c. */
 #define PLAYER_ERROR_DETAILS_MAX (MAX_PATH_LEN * 6 + 1024)
+
+/* What an action on the saves says of itself, before the reason, on their page and in the library. */
+#define PLAYER_SAVES_STATUS_LEAD_MAX 1024u
 
 /* The error card's second action, next to its recovery action. */
 typedef enum {
@@ -2321,7 +2330,7 @@ struct PlayerApp {
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it, or it could not be read), or an empty string. Shown on the
      * Library screen. */
-    char library_notice[448];
+    char library_notice[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     /* library.json did not load at start, so the games it holds are unknown: the build
      * queue waits instead of dropping them as gone (#5584). A saved add ends it, since
      * that reads the file again; a waiting game still not in it then keeps its place
@@ -2335,6 +2344,8 @@ struct PlayerApp {
     bool save_backup_failed;
     char save_backup_disc_id[NK_MAX_DISC_ID_LEN];
     char save_backup_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
+    char save_backup_originals_disc_id[NK_MAX_DISC_ID_LEN];
+    char save_backup_originals_notice[PLAYER_SAVE_BACKUP_NOTICE_MAX];
     char saves_left_out[NK_MAX_PATH]; /* the odd stick entry the log named last, so once each */
     bool vulkan_missing;       /* Android says it has no Vulkan 1.1 (player_vulkan_missing) */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
@@ -3481,7 +3492,7 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: a failed automatic
-   save backup before play (save_backup_notice, #3405), settings that could not be saved
+   save backup before play (#3405), omitted originals (#6192), settings that could not be saved
    (settings_save_failed, #5585), the data folder notice, the library file's notice, the drop
    summary, what the command line had that was ignored (cli_notice), the first move's kept copies
    (#2744), the saves the last run's recovery refused (#4584), the last cancel (#4884), a game
@@ -3491,6 +3502,7 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
     (sizeof(((PlayerApp *)0)->save_backup_notice) + \
+     sizeof(((PlayerApp *)0)->save_backup_originals_notice) + \
      sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
@@ -3499,6 +3511,8 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->removed_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* What is said about the saves once their page was left: as long as that page's own line. */
+void player_app_say_saves_in_library(PlayerApp *app, const char *text);
 /* The notice every Settings page shows into out: settings_notice, then settings that could not
    be saved (settings_save_failed), joined by a space. Empty when neither is set. */
 #define PLAYER_SETTINGS_NOTICES_MAX \
@@ -4638,6 +4652,7 @@ typedef struct {
     size_t save_backup_unsure; /* saves on the shared stick that may be this game's, not backed up */
     /* The newest backup before play holds the saves as they are. False also when none was made. */
     bool save_backup_worked;
+    char save_backup_originals[400]; /* unchanged files only the import holds */
     char save_backup_left_out[400]; /* installs too big for that backup, by name */
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     bool timing_enabled;
@@ -4743,6 +4758,13 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
    (`inbox_imported`), no longer holds, so it reads as being checked again, with no
    offer. True when it changed the report. */
 bool player_android_inbox_pending(NkAndroidInboxReport *report);
+/* Even an empty inbox was a completed check. A change invalidates that answer too. */
+static inline bool player_android_inbox_changed(NkAndroidInboxReport *report, bool *checked) {
+    if (!*checked) return false;
+    *checked = false;
+    (void)player_android_inbox_pending(report);
+    return true;
+}
 /* True for the first report of a folder that can't be read, false for every later one, whatever
    came between: the player's log says it once per run (#5902). `logged` remembers it. */
 bool player_android_inbox_log_unreadable(const NkAndroidInboxReport *report, bool *logged);

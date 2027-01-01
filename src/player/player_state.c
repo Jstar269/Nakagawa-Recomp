@@ -748,6 +748,8 @@ size_t player_library_status_text(bool has_runtime, bool checking, bool check_fa
         written = snprintf(out, out_size, "Status: Prepared");
     } else if (checking) {
         written = snprintf(out, out_size, "Status: Checking package…");
+    } else if (nk_android_disc_needs_picker(reason)) {
+        written = snprintf(out, out_size, "%s", reason);
     } else if (check_failed) {
         written = snprintf(out, out_size, "Check failed: %s",
                            first[0] ? first : "the package could not be checked");
@@ -13174,6 +13176,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
     work->save_backup_unsure = 0u;
+    work->save_backup_originals[0] = '\0';
     work->save_backup_left_out[0] = '\0';
     work->save_backup_redirected = false;
     work->save_backup_worked = false;
@@ -13494,7 +13497,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->save_backup_notice,
+    const char *notices[] = {app->save_backup_notice, app->save_backup_originals_notice,
                              app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
@@ -13504,6 +13507,11 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
         size_t used = strlen(out);
         snprintf(out + used, out_size - used, "%s%s", used ? " " : "", notices[i]);
     }
+}
+
+void player_app_say_saves_in_library(PlayerApp *app, const char *text) {
+    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                   (int)sizeof(app->library_notice) - 1, text);
 }
 
 void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size) {
@@ -13823,6 +13831,10 @@ static void player_app_note_save_backup_failed(PlayerApp *app, const GameRecord 
 
 /* A backup of the game worked, or it left the library: nothing is left to do about a failure. */
 static void player_app_settle_save_backup(PlayerApp *app, const GameRecord *game) {
+    if (strcmp(app->save_backup_originals_disc_id, game->disc_id) == 0) {
+        app->save_backup_originals_disc_id[0] = '\0';
+        app->save_backup_originals_notice[0] = '\0';
+    }
     if (strcmp(app->save_backup_disc_id, game->disc_id) != 0) return;
     app->save_backup_failed = false;
     app->save_backup_disc_id[0] = '\0';
@@ -13865,6 +13877,12 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                            work->game.disc_id, work->save_backup_error);
     } else if (work->save_backup_worked) {
         player_app_settle_save_backup(app, &work->game);
+    }
+    if (work->save_backup_originals[0]) {
+        snprintf(app->save_backup_originals_disc_id, sizeof(app->save_backup_originals_disc_id),
+                 "%s", work->game.disc_id);
+        snprintf(app->save_backup_originals_notice, sizeof(app->save_backup_originals_notice), "%s: %s",
+                 work->game.title_name, work->save_backup_originals);
     }
     if (!work->save_backup_error[0] && work->save_backup_redirected) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_SKIPPED: %s: %s",
@@ -14811,6 +14829,30 @@ static bool player_startup_reason_line(const char *line, char *code, size_t capa
     return true;
 }
 
+/* Only whole lines are events. A NUL (including a punched hole in an Android
+   log) invalidates this line through its newline, never the next line. */
+static bool player_log_line(FILE *file, uint64_t *offset, uint64_t end, char *line,
+                            size_t size, bool final) {
+    size_t used = 0;
+    bool invalid = false;
+    while (*offset < end) {
+        int ch = fgetc(file);
+        if (ch == EOF) return false;
+        ++*offset;
+        if (ch == '\n') {
+            if (used && line[used - 1u] == '\r') --used;
+            line[invalid ? 0u : used] = '\0';
+            return true;
+        }
+        if (!ch && (!invalid || (*offset % 16384u) == 0u))
+            *offset = nk_platform_skip_file_hole(file, *offset, end);
+        if (!ch || used + 1u >= size) invalid = true;
+        else line[used++] = (char)ch;
+    }
+    line[used] = '\0';
+    return final && !invalid && used > 0u;
+}
+
 static bool player_read_semantic_stop(const char *path, char *boundary,
                                      size_t boundary_size,
                                      unsigned int *issue_number) {
@@ -14823,21 +14865,15 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
     if (!events) return false;
     char line[512];
     bool found = false;
-    /* Only a line's start is read as an event: the guest's and the runtime's own
-       output share the file, and a later chunk of a long line is not a line
-       (audit 2026-11-17). */
-    bool at_line_start = true;
-    while (fgets(line, sizeof(line), events)) {
-        size_t chunk_len = strlen(line);
-        bool chunk_at_start = at_line_start;
-        at_line_start = chunk_len > 0 && line[chunk_len - 1u] == '\n';
-        if (!chunk_at_start) continue;
-        if (!at_line_start && !feof(events)) continue;
-        if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
-        /* The first stop is the reason (#5913). Packages built before the runtime kept one
-           name per stop wrote a second line for the same stop on its way out. */
-        found = true;
-        break;
+    int64_t end = nk_fseek64(events, 0, SEEK_END) == 0 ? nk_ftell64(events) : -1;
+    if (end > 0 && nk_fseek64(events, 0, SEEK_SET) == 0) {
+        uint64_t offset = 0;
+        while (player_log_line(events, &offset, (uint64_t)end, line, sizeof(line), true)) {
+            if (player_semantic_stop_line(line, boundary, boundary_size, issue_number)) {
+                found = true; /* The first stop is the reason (#5913). */
+                break;
+            }
+        }
     }
     fclose(events);
     return found;
@@ -15842,25 +15878,9 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
     uint64_t offset = app->boot_event_read_offset;
     const uint64_t snapshot_end = (uint64_t)file_end;
     char line[PLAYER_BOOT_EVENT_LINE_MAX];
-    size_t used = 0u;
-    bool overflow = false;
-    while (offset < snapshot_end) {
-        int ch = fgetc(events);
-        if (ch == EOF) break;
-        offset++;
-        if (ch == '\n') {
-            if (!overflow) {
-                if (used && line[used - 1u] == '\r') --used;
-                line[used] = '\0';
-                player_consume_boot_event_line(app, line, live);
-            }
-            app->boot_event_read_offset = offset;
-            used = 0u;
-            overflow = false;
-        } else {
-            if (ch && used + 1u < sizeof(line)) line[used++] = (char)ch;
-            else overflow = true;
-        }
+    while (player_log_line(events, &offset, snapshot_end, line, sizeof(line), false)) {
+        if (line[0]) player_consume_boot_event_line(app, line, live);
+        app->boot_event_read_offset = offset;
     }
     fclose(events);
 }
@@ -17509,7 +17529,17 @@ static void player_unpack_failed(PlayerApp *app, const char *code, const char *m
     PlayerOpenPage page = player_open_page_keep(app, !setup && app->active_view != VIEW_PREREQ_PROGRESS);
     player_unpack_end(app, PLAYER_PREREQ_IDLE, VIEW_LIBRARY);
     app->prerequisites.open_report = false;
-    if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
+    if (report && strcmp(code, "DISK_FULL") == 0) {
+        /* Keep the problem the player came to report. No preview job needs to run. */
+        memset(&app->report, 0, sizeof(app->report));
+        app->report.phase = PLAYER_REPORT_DISK_FULL;
+        /* The room was missing for the tools: no report file was tried. */
+        snprintf(app->report.message, sizeof(app->report.message), "%.*s",
+                 (int)sizeof(app->report.message) - 1, message);
+        app->report_next_waiting = false;
+        player_dev_log_add(app, "report", "%s: %s", code, message);
+        player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    } else if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
         (void)player_tools_bundle_invalid(app, message, report);
     } else {
         player_app_set_error(app, code, strcmp(code, "DISK_FULL") == 0
@@ -21419,6 +21449,7 @@ typedef struct PlayerStick {
     char **written;
     size_t written_count;
     size_t own_count;
+    char originals[400];
     char note[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 128u];
 } PlayerStick;
 
@@ -23733,7 +23764,7 @@ bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, si
     return false;
 }
 
-/* "A, B and 3 more" into a bounded note: the first six names, or fewer when no more fit whole. */
+/* "A, B and 3 more" into a bounded note: the first six names that fit whole. */
 typedef struct {
     size_t count;                  /* every name given */
     size_t named;                  /* those in the note */
@@ -23744,7 +23775,7 @@ typedef struct {
 static void player_saves_name_note(char *note, size_t note_size, PlayerSavesNamed *names,
                                    const char *name) {
     const size_t used = strlen(note);
-    if (names->named == names->count && names->named < 6u &&
+    if (names->named < 6u &&
         used + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX <= note_size) {
         (void)snprintf(note + used, note_size - used, "%s%s", names->named ? ", " : "", name);
         ++names->named;
@@ -23872,10 +23903,31 @@ static char **player_program_paths(const NkPbpHomebrewWritten *written, const ch
     return paths;
 }
 
+/* #6192: an old backup can use these files only while the same import is here. */
+static void player_program_omitted(const NkPbpHomebrewWritten *files, size_t kept,
+                                   char *out, size_t size) {
+    const size_t dropped = files->own_count - kept;
+    if (!files->omitted_count && !dropped) return;
+    char list[300] = "";
+    PlayerSavesNamed names = {0};
+    /* Name the large originals first, then the small ones displaced by the player's files. */
+    for (size_t i = 0; i < files->omitted_count + dropped; ++i) {
+        const char *name = i < files->omitted_count ? files->own[files->own_count + i]
+                                                    : files->own[kept + i - files->omitted_count];
+        const char *leaf = strrchr(name, '/');
+        if (leaf && strlen(list) + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX > sizeof(list))
+            name = leaf + 1;
+        player_saves_name_note(list, sizeof(list), &names, name);
+    }
+    player_saves_name_note_end(list, sizeof(list), &names);
+    snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_PROGRAM_OMITTED), list);
+}
+
 /* A homebrew program keeps its saves in its own folder in PSP/GAME. What it wrote or changed there goes
    into a backup, and so do its small own files, as a save that came with the folder looks like them; the
    rest its import has (#5625). Where that can't be told, the folder stays one unit. */
-static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game) {
+static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game,
+                                       NkPbpHomebrewWritten *files) {
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
     char unit[sizeof(folder) + 16u];
     NkPbpHomebrewWritten written;
@@ -23893,11 +23945,13 @@ static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const
         stick->program = at;
         stick->written_count = written.count + written.own_count;
         stick->own_count = written.own_count;
+        *files = written;
         if (stick->written_count > 0u)
             snprintf(stick->note, sizeof(stick->note), PLAYER_BACKUP_PROGRAM "%s %s\n",
                      written.version, unit);
+    } else {
+        nk_pbp_homebrew_written_free(&written);
     }
-    nk_pbp_homebrew_written_free(&written);
 }
 
 /* The small files of a homebrew program in its import, which is laid out like a stick. They are what a
@@ -23907,6 +23961,7 @@ typedef struct {
     char root[NK_MAX_PATH];
     char **paths;
     size_t count;
+    char originals[400];
     char note[sizeof(((PlayerStick *)0)->note)];
 } PlayerImportFiles;
 
@@ -23930,6 +23985,7 @@ static bool player_import_files(PlayerApp *app, const GameRecord *game, PlayerIm
     snprintf(unit, sizeof(unit), "PSP/GAME/%s", folder);
     /* A file there that differs from the import's own list is damaged, and no save. */
     for (; files.count > 0u; --files.count) free(files.paths[files.count - 1u]);
+    player_program_omitted(&files, files.own_count, out->originals, sizeof(out->originals));
     if (files.own_count > 0u && (out->paths = player_program_paths(&files, unit)) != NULL) {
         out->count = files.own_count;
         snprintf(out->note, sizeof(out->note), PLAYER_BACKUP_PROGRAM "%s %s\n", files.version, unit);
@@ -23942,18 +23998,26 @@ static PlayerSavesResult player_saves_zip_import(PlayerApp *app, const GameRecor
                                                  const char *stamp, char *out_path, size_t out_size,
                                                  char *error, size_t error_size) {
     PlayerImportFiles files;
-    if (!player_import_files(app, game, &files))
-        return player_saves_go_on(app, 0u) ? PLAYER_SAVES_NOTHING : PLAYER_SAVES_STOPPED;
+    if (!player_import_files(app, game, &files)) {
+        if (!player_saves_go_on(app, 0u)) return PLAYER_SAVES_STOPPED;
+        if (!files.originals[0]) return PLAYER_SAVES_NOTHING;
+        player_saves_error(error, error_size, "%s", files.originals);
+        return PLAYER_SAVES_FAILED;
+    }
     const PlayerSavesResult result = player_saves_zip_into(
         app, game, files.root, (const char *const *)files.paths, files.count, files.note, stamp,
         PLAYER_SAVE_BACKUP_MANUAL, 1u, out_path, out_size, NULL, error, error_size);
+    if (result == PLAYER_SAVES_DONE && files.originals[0])
+        player_saves_error(error, error_size, "%s", files.originals);
     player_import_files_free(&files);
     return result;
 }
 
 static void player_save_backup_first_start(PlayerLaunchWork *work, bool on_stick) {
     PlayerImportFiles files;
-    if (!player_import_files(NULL, &work->game, &files)) return;
+    const bool have_files = player_import_files(NULL, &work->game, &files);
+    snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", files.originals);
+    if (!have_files) return;
     player_save_backup_snapshot(work, files.root, (const char *const *)files.paths, files.count, files.note,
                                 on_stick);
     player_import_files_free(&files);
@@ -24061,8 +24125,10 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
                                       size_t error_size) {
     const bool installs =
         kind != PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || player_homebrew_key_valid(game->disc_id);
+    NkPbpHomebrewWritten files = {0};
+    stick->originals[0] = '\0';
     if (kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_MANUAL)
-        player_stick_split_program(app, stick, game);
+        player_stick_split_program(app, stick, game, &files);
     else
         player_stick_unsplit(stick);
     const char **paths = player_stick_paths_room(app, stick, game->iso_path);
@@ -24070,10 +24136,13 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
     *out_paths = NULL;
     *out_count = 0u;
     if (!paths) {
+        nk_pbp_homebrew_written_free(&files);
         player_saves_error(error, error_size, "There was not enough memory to back up the saves.");
         return false;
     }
     (void)player_stick_mark_left_out(app, stick, installs, paths, &saves_fit);
+    player_program_omitted(&files, stick->own_count, stick->originals, sizeof(stick->originals));
+    nk_pbp_homebrew_written_free(&files);
     if (!saves_fit) {
         if (why) *why = PLAYER_NO_BACKUP_TOO_BIG;
         player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG,
@@ -24232,10 +24301,13 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
     if (result == PLAYER_SAVES_DONE || result == PLAYER_SAVES_NOTHING) {
         char note[400];
         player_stick_left_out_note(&stick, false, note, sizeof(note));
-        if (note[0]) {
-            player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
-                                   error, error_size);
-            /* Nothing but folders too big for it: no backup was made. */
+        if (note[0] || stick.originals[0]) {
+            char folders[PLAYER_SAVE_BACKUP_ERROR_MAX] = "";
+            if (note[0])
+                player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
+                                       folders, sizeof(folders));
+            player_saves_error(error, error_size, "%s%s%s", folders,
+                               folders[0] && stick.originals[0] ? " " : "", stick.originals);
             if (result == PLAYER_SAVES_NOTHING) result = PLAYER_SAVES_FAILED;
         }
     }
@@ -24256,6 +24328,7 @@ static void player_save_backup_before_launch_own(PlayerLaunchWork *work, const c
                                                PLAYER_SAVE_BACKUP_BEFORE_LAUNCH, &paths, &count);
     if (part) player_stick_left_out_note(&stick, false, work->save_backup_left_out,
                                          sizeof(work->save_backup_left_out));
+    if (part) snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", stick.originals);
     if (!part || count > 0u)
         player_save_backup_snapshot(work, folder, paths, count, part ? stick.note : "", false);
     free(paths);
@@ -24289,6 +24362,7 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
                                   &count, NULL, error, error_size)) {
         player_stick_left_out_note(&stick, false, work->save_backup_left_out,
                                    sizeof(work->save_backup_left_out));
+        snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", stick.originals);
         if (count > 0u)
             player_save_backup_snapshot(work, stick.paths.stick, paths, count, stick.note, true);
         free(paths);

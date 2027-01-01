@@ -2427,6 +2427,7 @@ static int sdl3vk_second_stick_selftest(void) {
 
     profile_test_use_defaults();
     remove(tmp_profile);
+    remove("selftest_second_stick_profile.json.v6.bak");   /* the reader's copy of the older version */
     sdl3vk_reset_input_profile();
     aim_reset();
     s_aim_clock_ns = aim_clock_ns_default;
@@ -5543,6 +5544,8 @@ static int sdl3vk_lifecycle_selftest(void) {
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
     if (pads_ready) (void)remove(pads);
+    (void)cap_test_rmdir("startup_pads/config");
+    (void)cap_test_rmdir("startup_pads");
     (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
         char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
@@ -9254,6 +9257,21 @@ static int sdl3vk_capture_selftest_body(const char *root) {
         if (pick_device_index(cpu_only, 0u) != -1) {
             fprintf(stderr, "device pick: no candidate must pick none\n"); ok = 0;
         }
+        /* States set while recording (#4076): unasked, by driver and not by vendor; asked for, on every driver. */
+        static const struct { uint32_t driver; int most; } k_dyn[] = {
+            { VK_DRIVER_ID_NVIDIA_PROPRIETARY, 2 }, { VK_DRIVER_ID_MESA_LLVMPIPE, 2 }, { VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, 1 },
+            { VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, 0 }, { VK_DRIVER_ID_MESA_NVK, 0 }, { VK_DRIVER_ID_AMD_PROPRIETARY, 0 },
+            { VK_DRIVER_ID_MESA_RADV, 0 }, { VK_DRIVER_ID_QUALCOMM_PROPRIETARY, 0 }, { 0u /* not named */, 0 },
+        };
+        for (size_t i = 0; i < sizeof k_dyn / sizeof k_dyn[0]; i++) {
+            const uint32_t d = k_dyn[i].driver;
+            if (dynamic_state_most(NULL, d) == k_dyn[i].most && dynamic_state_most("1", d) == 2 &&
+                dynamic_state_most("depth", d) == 1 && dynamic_state_most("0", d) == 0) continue;
+            fprintf(stderr, "dynamic state: driver %u gets %d (want %d), with 1, depth and 0 asked for %d, %d and %d\n", (unsigned)d,
+                    dynamic_state_most(NULL, d), k_dyn[i].most, dynamic_state_most("1", d), dynamic_state_most("depth", d),
+                    dynamic_state_most("0", d));
+            ok = 0;
+        }
     }
     if (!ok) return 1;
 
@@ -11584,14 +11602,17 @@ static int sdl3vk_capture_selftest_body(const char *root) {
     return 0;
 }
 
-/* Runs the body from a scratch working directory beneath SR_SELFTEST_BUILD_ROOT. Its relative
- * paths (the FBSNAP default build/snapshots, the selftest_*.ppm frames, the input-profile
- * fixtures) resolve against the working directory, so they land in scratch, never in the
- * checkout's build/ or its root. The original working directory is restored on every path. */
+/* Runs the body from a scratch working directory of this process beneath SR_SELFTEST_BUILD_ROOT, so
+ * copies side by side share no file (#6359). Its relative paths (the FBSNAP default build/snapshots,
+ * the selftest_*.ppm frames, the input-profile fixtures) resolve against the working directory, so
+ * they land in scratch, never in the checkout's build/ or its root. The original working directory is
+ * restored on every path. */
 int sdl3vk_capture_selftest(void) {
-    static const char scratch_rel[] = SR_SELFTEST_BUILD_ROOT "/gpu_capture_selftest";
+    char scratch_rel[400];
     char original[1024];
     char scratch[1024];
+    snprintf(scratch_rel, sizeof scratch_rel, "%s/gpu_capture_selftest.%lu", SR_SELFTEST_BUILD_ROOT,
+             nk_platform_process_id());
     if (!nk_platform_absolute_path(".", original, sizeof original) ||
         !nk_platform_mkdir_p(scratch_rel) ||
         !nk_platform_absolute_path(scratch_rel, scratch, sizeof scratch)) {
@@ -11608,5 +11629,6 @@ int sdl3vk_capture_selftest(void) {
         fprintf(stderr, "gpu capture selftest: cannot restore working directory '%s'\n", original);
         return 1;
     }
+    (void)cap_test_rmdir(scratch);   /* stays while a file of a failed run is in it */
     return rc;
 }

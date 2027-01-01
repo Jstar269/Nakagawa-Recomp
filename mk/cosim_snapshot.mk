@@ -313,7 +313,7 @@ VERIFY_GENERATOR := tests/fixtures/verify/generate.py
 VERIFY_DRIVER    := tests/fixtures/verify/selftest.py
 VERIFY_CORE_SRCS := $(filter-out src/rt/snapshot_runner.c,$(SNAPSHOT_RUNNER_SRCS)) src/rt/verify.c
 # Preprocess one hooked runtime unit as the default build compiles it: no -DSR_VERIFY.
-VERIFY_PREPROCESS = $(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) $(HLE_INCLUDES) -E -P src/rt/$(1).c -o $(BUILD_DIR)/default_$(1).i
+VERIFY_PREPROCESS = $(CC) $(HLE_INCLUDES) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) -I$(BUILD_DIR) -E -P src/rt/$(1).c -o $(BUILD_DIR)/default_$(1).i
 VERIFY_GAME_VARS = GAME_NAME=verify GAME_ELF=$(VERIFY_FIXTURE)/guest.prx \
 	GAME_BASE=$(SNAPSHOT_BASE_ADDR) GAME_ENTRY=$(SNAPSHOT_BASE_ADDR) \
 	GAME_PSP_HEADER=$(VERIFY_FIXTURE)/guest.psp GAME_EXTRA_ELFS= TITLE_MANIFEST= \

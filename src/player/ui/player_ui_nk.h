@@ -1063,7 +1063,8 @@ typedef enum {
     PLAYER_UI_REPORT_CREATING,
     PLAYER_UI_REPORT_DONE,
     PLAYER_UI_REPORT_FAILED,
-    PLAYER_UI_REPORT_NO_PYTHON
+    PLAYER_UI_REPORT_NO_PYTHON,
+    PLAYER_UI_REPORT_DISK_FULL
 } PlayerUiReportStep;
 
 #define PLAYER_UI_SETTINGS_TOOLS 16u
@@ -1682,14 +1683,22 @@ typedef struct {
 } PlayerUiAchievementRow;
 
 typedef struct {
+    bool pending;
+    bool pressed; /* Play was pressed while the game's build is checked */
+    NkUiId fallback;
+} PlayerUiTitleFocus;
+
+typedef struct {
     const PlayerUiTitle *title;
+    PlayerUiTitleFocus *primary_focus;
     const char *inbox_folder; /* The destination for a missing package. */
     bool inbox_folder_shown;  /* Developer mode: the page draws that path (#5509). */
     /* The Android inbox notice (#4498), in drawing order; NULL lines are not drawn. */
     const char *android_inbox_state;
     const char *android_inbox_plays;
     const char *android_inbox_reason;
-    /* What Replace and play does (#4498); the page draws that button under it. */
+    bool android_inbox_checking; /* wait for this visit and this file before offering Play */
+    /* What Replace and play does (#4498). */
     const char *android_inbox_replace;
     /* The exported file (#4212): the page offers Choose exported file, for a game with no
        package and for one whose package a newer file replaces (#5524). While a copy runs,
@@ -1890,6 +1899,7 @@ enum {
     PLAYER_UI_ID_TITLE_RECORD = 0x2026u,            /* Record the next session (#4969) */
     PLAYER_UI_ID_TITLE_CHOOSE_INPUT = 0x2027u,      /* Choose files (#4871) */
     PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
+    PLAYER_UI_ID_TITLE_PLAY_INSTALLED = 0x2032u,
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
@@ -2279,6 +2289,7 @@ int player_ui_wizard_chip(int step);
 
 PlayerUiAction player_ui_screen_library(NkUi *ui,
                                         const PlayerUiLibraryModel *model);
+void player_ui_title_added_file(PlayerUiTitleModel *model, PlayerUiTitle *title, NkInboxCopy copy);
 PlayerUiAction player_ui_screen_title(NkUi *ui,
                                       const PlayerUiTitleModel *model);
 /* Whether the player has seen the title page's Try Ace card (#4263), read after nk_ui_end
@@ -2777,6 +2788,15 @@ bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
    for one frame at most (#2810). False, with "" copied, when there is none. */
 bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
+/* nk_ui_press_waits: the next frame comes before the next press. */
+bool player_ui_nk_press_waits(const PlayerUiNk *player);
+/* nk_ui_drop_input, for a pass that draws nothing: no later frame answers its presses. */
+void player_ui_nk_drop_input(PlayerUiNk *player);
+/* What the player is on: a view, a wizard step, a page, a question or a text box. Another one has
+   another key, which is never 0. */
+uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app);
+/* The key of the page the last frame drew, and when it was on the screen; 0 when it could not be shown. */
+uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player, uint64_t *shown_ns);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): the rest of the display frame while something on
    screen still moves (a drag's momentum, a ring, rule or fill easing), until
@@ -2944,6 +2964,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused);
    whether a game is starting or running, and the window's focus (#2207). */
 void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app);
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
+bool player_ui_nk_inbox_changed(const PlayerUiNk *player);
 /* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
    window has shown a frame, and keeps what it found (#5919). The worker only reads. */
 void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);

@@ -2762,7 +2762,7 @@ bool nk_pbp_homebrew_seed_memstick(const char *iso_path, const char *folder,
 void nk_pbp_homebrew_written_free(NkPbpHomebrewWritten *written)
 {
     for (size_t i = 0; i < written->count; ++i) free(written->paths[i]);
-    for (size_t i = 0; i < written->own_count; ++i) free(written->own[i]);
+    for (size_t i = 0; i < written->own_count + written->omitted_count; ++i) free(written->own[i]);
     free(written->paths);
     free(written->own);
     memset(written, 0, sizeof(*written));
@@ -2923,11 +2923,11 @@ static bool hb_written_add(HbWrittenWalk *walk, const char *rel)
     return true;
 }
 
-/* The file rel, which has the import's bytes, when it is small enough to be a save. */
+/* The file rel, which has the import's bytes, including any save too big to back up. */
 static bool hb_own_add(HbWrittenWalk *walk, const char *rel)
 {
     const HbEntry *entry = hb_manifest_file(&walk->program->manifest, rel);
-    if (entry == NULL || entry->size > NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES || strcmp(rel, "EBOOT.PBP") == 0)
+    if (entry == NULL || strcmp(rel, "EBOOT.PBP") == 0)
         return true;
     if (walk->own_count == walk->own_capacity) {
         const size_t capacity = walk->own_capacity ? walk->own_capacity * 2u : 16u;
@@ -2961,14 +2961,17 @@ static bool hb_own_choose(HbWrittenWalk *walk)
     size_t count = 0;
     if (walk->own_count > 1u) qsort(walk->own, walk->own_count, sizeof(*walk->own), hb_own_by_size);
     while (count < walk->own_count && count < NK_PBP_HOMEBREW_OWN_MAX_FILES &&
+           walk->own[count].size <= NK_PBP_HOMEBREW_OWN_FILE_MAX_BYTES &&
            walk->own[count].size <= left)
         left -= walk->own[count++].size;
-    if (count == 0u) return true;
+    if (!walk->own_count) return true;
     qsort(walk->own, count, sizeof(*walk->own), hb_own_by_path);
-    if ((out->own = (char **)calloc(count, sizeof(*out->own))) == NULL) return false;
-    for (; out->own_count < count; ++out->own_count) {
-        out->own[out->own_count] = walk->own[out->own_count].path;
-        walk->own[out->own_count].path = NULL;
+    if ((out->own = (char **)calloc(walk->own_count, sizeof(*out->own))) == NULL) return false;
+    out->own_count = count;
+    out->omitted_count = walk->own_count - count;
+    for (size_t i = 0; i < walk->own_count; ++i) {
+        out->own[i] = walk->own[i].path;
+        walk->own[i].path = NULL;
     }
     return true;
 }
