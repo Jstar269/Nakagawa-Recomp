@@ -730,9 +730,9 @@ int main(void) {
     def test_return_slot_for_direct_entries_and_table_neighbours(self):
         # System V MIPS ABI, Stack Frame. MIPS32 Vol. II, stores and coprocessor
         # moves. Allegrex vector stores follow PSP-A3-12/13 and codegen._frame_step.
-        leaf, table = DATA + 16, DATA + 64
+        leaf, table, call = DATA + 16, DATA + 64, 0x0C000000 | (TARGET >> 2)
         for direct in (True, False):
-            addr = LOAD + WINDOW - 32 if direct else TARGET
+            addr = LOAD + WINDOW - 36 if direct else TARGET
             self.piece_main(*([addr] if direct else []))
             words = {addr: 0x27BDFFF0, addr + 4: 0xAFBF0008, addr + 8: 0, addr + 12: 0,
                      addr + 16: 0x8FBF0008, addr + 20: 0x03E00008, addr + 24: 0x27BD0010}
@@ -760,6 +760,33 @@ int main(void) {
                     ("svl.q", {8: 0xF7A0000C}, False),
                     ("svr.q", {8: 0xF7A00002}, False),
                     ("through a pointer", {8: 0xAC800000}, True),
+                    # A register made from $sp is a pointer whose place is known.
+                    ("pointer to the slot", {8: 0x27A80008, 12: 0xAD000000}, False),
+                    ("pointer beside the slot", {8: 0x27A80008, 12: 0xAD00FFFC}, True),
+                    ("copy of the stack pointer", {8: 0x03A04021, 12: 0xAD000008}, False),
+                    ("copy of a pointer", {8: 0x27A80004, 12: 0x01004825, 16: 0xAD200004, 20: 0x8FBF0008,
+                                           24: 0x03E00008, 28: 0x27BD0010}, False),
+                    ("pointer that is replaced", {8: 0x27A80008, 12: 0x8C880000, 16: 0xAD000000, 20: 0x8FBF0008,
+                                                  24: 0x03E00008, 28: 0x27BD0010}, True),
+                    ("pointer on one path", {8: 0x10800002, 12: 0x03A04025, 16: 0x27A80008, 20: 0xAD000000,
+                                             24: 0x8FBF0008, 28: 0x03E00008, 32: 0x27BD0010}, False),
+                    ("pointer set at the end of a loop", {8: 0xAD000000, 12: 0x1480FFFE, 16: 0x27A80008, 20: 0x8FBF0008,
+                                                          24: 0x03E00008, 28: 0x27BD0010}, False),
+                    ("pointer moved by a loop", {8: 0x27A80000, 12: 0xAD000000, 16: 0x1480FFFE, 20: 0x25080004,
+                                                 24: 0x8FBF0008, 28: 0x03E00008, 32: 0x27BD0010}, True),
+                    # A call puts its own way back into $ra, before its delay slot runs.
+                    ("call", {8: call}, True),
+                    ("call, no reload", {8: call, 16: 0}, False),
+                    ("call by register, no reload", {8: 0x0080F809, 16: 0}, False),
+                    ("call by register, other link", {8: 0x00801009, 16: 0}, True),
+                    ("branch with a link, no reload", {8: 0x04910001, 16: 0}, False),
+                    ("reload before the call", {8: 0x8FBF0008, 12: call, 16: 0}, False),
+                    ("reload on one path", {8: call, 16: 0x10800001, 20: 0, 24: 0x8FBF0008, 28: 0x03E00008,
+                                            32: 0x27BD0010}, True),
+                    ("reload skipped on one path", {8: call, 16: 0x10800002, 20: 0, 24: 0x8FBF0008, 28: 0x03E00008,
+                                                    32: 0x27BD0010}, False),
+                    ("reload in the call's delay slot", {8: call, 12: 0x8FBF0008}, False),
+                    ("reload in a linking branch's slot", {8: 0x04910001, 12: 0x8FBF0008}, False),
                     ("branch slot", {8: 0x10800001, 12: 0xAFA00008}, False),
                     ("mfc0", {8: 0x401F6000, 16: 0}, False),
                     ("mfv", {8: 0x487F0000, 16: 0}, False),

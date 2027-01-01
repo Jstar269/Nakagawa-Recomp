@@ -446,8 +446,13 @@ every whole value of that list and every 32 bytes in a row from one of its table
 The scan refuses a match if 32 bytes in a row remain outside filler.
 Fewer are no finding: two files often share the next number or a few bytes of padding beside a table. Add a
 value only when the scan has reported it and a public source defines every byte.
-At some positions in a package, the scan can miss a shared piece that is mostly filler or public text with
-a few bytes beside it.
+
+Two kinds of short match can get past this rule. A whole copied file is far longer than either.
+
+- A piece of a public table that is flat or rises by one constant step is not set aside. The limit beside it
+  stays 64 bytes, so 32 bytes of a game next to 32 bytes of such a piece are not reported.
+- At some positions in a package the scan does not look at a short match that is mostly filler or public data.
+  Up to 32 bytes of a game beside it can then be missed.
 
 Depending on alignment, up to 13 leading bytes of dtoa's powers of ten used to disappear, because the first
 block looked like filler. The scan now looks up such blocks too.

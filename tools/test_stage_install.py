@@ -3344,8 +3344,8 @@ class OriginalBytesTests(unittest.TestCase):
                         self._assert_found(self._package(run), self.disc)
 
     def test_public_data_with_a_few_shared_bytes_beside_it_is_public(self):
-        """Every program built with a library holds its tables and texts, and the next bytes are often the same
-        by chance: v0.1.0's packages share up to five with discs that have nothing else of theirs (#6372)."""
+        """Two programs built with one library can share its tables and texts, and the next bytes are often the
+        same by chance: v0.1.0's packages share up to five with discs that have nothing else of theirs (#6372)."""
         for name, table in stage_install._public_tables().items():
             mid = len(table) // 2
             runs = {

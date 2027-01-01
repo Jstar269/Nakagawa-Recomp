@@ -115,15 +115,16 @@ def frame_size(elf, addr):
     return 0x10000 - (word & 0xFFFF)
 
 
-def store_overlaps_slot(word, depth, slot):
-    """Does this stack store touch the word at entry SP + slot? An unknown depth might.
+def store_overlaps_slot(word, depth, slot, base=SP):
+    """Does this store through ``base`` touch the word at entry SP + slot? An unknown depth might.
 
-    A store through another register counts as elsewhere. Nearly every routine writes through a
-    pointer, and refusing them lost about half of the real ones in games' own recordings."""
+    ``depth`` says how far ``base`` is below the entry SP. A store through a register whose place is
+    unknown counts as elsewhere. Nearly every routine writes through a pointer, and refusing them
+    lost about half of the real ones in games' own recordings."""
     op = word >> 26
     if op not in (0x28, 0x29, 0x2A, 0x2B, 0x2E, 0x38, 0x39, 0x3A, 0x3D, 0x3E):
         return False
-    if (word >> 21) & 31 != SP:
+    if (word >> 21) & 31 != base:
         return False
     if depth is None:
         return True

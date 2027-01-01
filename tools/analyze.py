@@ -1945,6 +1945,30 @@ def _discard_transfer_link(tracked, word):
         tracked.pop((word >> 11) & 31, None)
 
 
+_IN_RA = -1  # beside frame offsets, which are never negative: $ra holds the caller's address
+
+
+def _moved_stack_places(word, reg, depth, places):
+    """Where ``reg`` may point after ``word``, in bytes below the entry ``$sp``: a copy of a register that
+    points into the stack, or one constant step away from it. Empty when that isn't known."""
+    op, funct = word >> 26, word & 0x3F
+    rs, rt = (word >> 21) & 0x1F, (word >> 16) & 0x1F
+
+    def known(source):
+        if source == 29:
+            return frozenset() if depth is None else frozenset({depth})
+        return places.get(source, frozenset())
+
+    if op in (0x08, 0x09):  # addi, addiu
+        step = (word & 0xFFFF) - ((word & 0x8000) << 1)
+        return frozenset(at - step for at in known(rs))
+    if op == 0 and funct in (0x20, 0x21, 0x25) and 0 in (rs, rt):  # add, addu, or: a copy
+        return known(rs or rt)
+    if op == 0 and funct in (0x0A, 0x0B):  # movz, movn: a copy or nothing
+        return known(rs) | known(reg)
+    return frozenset()
+
+
 def _gpr_writes(word):
     """GPRs ``word`` writes: a frozenset, ``None`` for a control transfer, or
     ``"unknown"`` for an encoding this decoder does not classify."""
@@ -3080,28 +3104,40 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, trans
                 saved.setdefault(offset, pc)
             pc += 4
 
-        def valid(pc, live, branch=None):
+        # ``live``: the frame slots that hold the caller's address on every path, and _IN_RA while $ra does.
+        # ``places``: where each other register may point, in bytes below the entry $sp.
+        def valid(pc, live, places, branch=None):
             word = word_at(pc)
             if word is None or not translates(pc, word, branch):
                 return False
             depth = profile.depth_at(pc if branch is None else branch)
             if word >> 16 == 0x8FBF:
+                live.add(_IN_RA)
                 return depth == profile.frame and (word & 0xFFFF) in live
             writes = _gpr_writes(word)
             if writes == "unknown" or (writes is not None and 31 in writes):
                 return False
-            for offset in live.copy():
-                if entry_frame_balance.store_overlaps_slot(word, depth, offset - profile.frame):
+            base = (word >> 21) & 31
+            below = {depth} if base == 29 else places.get(base, ())
+            for offset in live - {_IN_RA}:
+                if any(entry_frame_balance.store_overlaps_slot(word, at, offset - profile.frame, base) for at in below):
                     live.remove(offset)
-            if saved.get(word & 0xFFFF) == pc:
+            if saved.get(word & 0xFFFF) == pc and _IN_RA in live:
                 live.add(word & 0xFFFF)
+            for reg in writes or ():
+                moved = _moved_stack_places(word, reg, depth, places)
+                places.pop(reg, None)
+                if moved and reg != 29:
+                    places[reg] = moved
             return True
 
-        # A reload needs the save on every path, including back edges and delay slots.
+        # A reload needs the save on every path, including back edges and delay slots, and a return needs
+        # the caller's address in $ra.
         incoming: dict[int, set[int]] = {}
-        work: list[tuple[int, set[int]]] = [(addr, set())]
+        pointing: dict[int, dict[int, frozenset[int]]] = {}
+        work: list[tuple[int, set[int], dict[int, frozenset[int]], bool]] = [(addr, {_IN_RA}, {}, False)]
         while work:
-            pc, live = work.pop()
+            pc, live, places, back = work.pop()
             if pc not in profile.depths:
                 # An extra body must include every successor, even at the capture edge.
                 if body_words is not None:
@@ -3109,26 +3145,43 @@ def _seed_capture_entries(d, calls, word_at, method_size, code_candidates, trans
                 continue
             if pc in incoming:
                 live = live & incoming[pc]
-                if live == incoming[pc]:
+                before = pointing[pc]
+                # A pointer that a loop moves counts as elsewhere, like any other whose place is unknown.
+                places = {reg: before[reg] if back and reg in before
+                          else before.get(reg, frozenset()) | places.get(reg, frozenset())
+                          for reg in before.keys() | places.keys()}
+                if live == incoming[pc] and places == before:
                     continue
-            incoming[pc] = live.copy()
-            if not valid(pc, live):
-                return False
+            incoming[pc], pointing[pc] = live.copy(), places.copy()
             word = word_at(pc)
+            if word == 0x03E00008 and _IN_RA not in live:
+                return False
+            if not valid(pc, live, places):
+                return False
             if _cfg_control_transfer(word):
                 if body_words is not None:
                     body_words.add(pc + 4)
-                fallthrough = live.copy() if entry_frame_balance.branch_likely(word) else live
-                if not valid(pc + 4, live, pc):
+                # The link is written before the delay slot runs, and whether or not the branch is taken.
+                link = {31: ()}
+                _discard_transfer_link(link, word)
+                if not link:
+                    live.discard(_IN_RA)
+                if word >> 26 == 0 and word & 63 == 9:
+                    places.pop((word >> 11) & 31, None)
+                likely = entry_frame_balance.branch_likely(word)
+                fallthrough = (live.copy(), places.copy()) if likely else (live, places)
+                if not valid(pc + 4, live, places, pc):
                     return False
+                if not link and _IN_RA in live:
+                    return False  # the slot reloaded $ra, and the called routine would return past this one
                 target = jump_target(pc, word) if word >> 26 == 2 else branch_target(pc, word)
                 if target is not None:
-                    work.append((target, live.copy()))
+                    work.append((target, live.copy(), places.copy(), target <= pc))
                 if _is_hard_terminator(word):
                     continue
-                live = fallthrough
+                live, places = fallthrough
                 pc += 4
-            work.append((pc + 4, live))
+            work.append((pc + 4, live, places, False))
         return len(incoming) == len(profile.depths)
 
     def body(addr):
