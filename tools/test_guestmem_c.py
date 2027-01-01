@@ -225,7 +225,7 @@ class TestSpanHelperWiring(unittest.TestCase):
         self.assertIn("sr_guest_rect_geometry", writable)
         self.assertIn("sr_guest_span_writable(span.first, span.total_bytes)", writable)
 
-    @unittest.skipUnless(CC, "needs a C compiler")
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: needs a C compiler")
     def test_arena_bound_matches_selftest_reference(self):
         # #6278 and #6282. The ordinary partition still has a 64 MiB backing.
         for mib, end in ((32, 0x0C000000), (64, 0x0C000000), (76, 0x0CC00000)):

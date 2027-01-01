@@ -5574,7 +5574,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         builder = (ROOT / "tests/native/test_package_builder.c").read_text(encoding="utf-8")
         cc = shutil.which("gcc") or shutil.which("clang")
         if not cc:
-            self.skipTest("needs a C compiler")
+            self.skipTest("TOOLCHAIN_MISSING: needs a C compiler")
         # Run the Android branches of main with the platform-specific tests left out.
         helper = builder[builder.index("static int s_not_run_checks;"):builder.index("static char *copy_env_value")]
         calls = builder[builder.index("    test_progress_line_parsing();"):]
