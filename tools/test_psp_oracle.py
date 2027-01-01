@@ -15390,6 +15390,10 @@ class GeRetEmptyProbeTests(unittest.TestCase):
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-ret-empty"), "ge-ret-empty").complete)
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-ret-empty").name, "ge_ret_empty_log.txt")
         self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"\n', self.probe)
+        # Its import block includes the SDK's pspimport.s, which the assembler has to find.
+        makefile = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        cases = _matched(re.search(r"ifneq \(\$\(filter ([^,]*),\$\(CASE\)\),\)\nCFLAGS \+= -Wa,-I", makefile)).group(1)
+        self.assertIn("ge-ret-empty", cases.split())
 
     def test_the_order_of_the_cells(self) -> None:
         names = parse_golden.GE_RET_EMPTY_CELLS
