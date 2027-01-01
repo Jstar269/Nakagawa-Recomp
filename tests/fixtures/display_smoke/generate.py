@@ -2710,10 +2710,14 @@ def run_vramdump(build_dir: Path) -> int:
                 raise RuntimeError(
                     "display-smoke SR_EXIT_AT_VBLANK did not save its pipeline cache: " + cold_output
                 )
+            # The renderer's file (vkpc), and since #6354 one for the title's small shaders (vkps).
             cache_folder = cache_root / "cache" / "gegpu"
-            cache_files = list(cache_folder.iterdir()) if cache_folder.is_dir() else []
-            if len(cache_files) != 1 or not cache_files[0].is_file() or cache_files[0].stat().st_size == 0:
-                raise RuntimeError("display-smoke SR_EXIT_AT_VBLANK did not leave one cache file")
+            cache_files = sorted(cache_folder.iterdir()) if cache_folder.is_dir() else []
+            kinds = sorted(path.suffix for path in cache_files)
+            if (kinds not in ([".vkpc"], [".vkpc", ".vkps"])
+                    or not all(path.is_file() and path.stat().st_size for path in cache_files)):
+                raise RuntimeError("display-smoke SR_EXIT_AT_VBLANK did not leave one cache file of each kind: "
+                                   + (", ".join(path.name for path in cache_files) or "none"))
 
             warm_output = cache_exit_run("pipeline-cache-warm-exit")
             if not re.search(r"gegpu: pipeline cache: loaded \d+ bytes \(", warm_output):

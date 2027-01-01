@@ -16506,7 +16506,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "ready", ("WAIT_MS=100",), post_build_ready=True,
                 env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "2500",
-                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "500",
+                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500",
                            "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "12000"})
             stdout = str(run["stdout"])
             before_pass = stdout[:stdout.index("wait_ms result=PASS")]
