@@ -15391,10 +15391,11 @@ class GeRetEmptyProbeTests(unittest.TestCase):
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-ret-empty").name, "ge_ret_empty_log.txt")
         self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"\n', self.probe)
 
-    def test_the_controls_come_first(self) -> None:
+    def test_the_order_of_the_cells(self) -> None:
         names = parse_golden.GE_RET_EMPTY_CELLS
-        self.assertEqual(names[:7], ("call", "call2", "nest3", "nest3-in", "call-offset", "sig3", "sig2-hw"))
-        self.assertEqual(names[7], "plain")
+        self.assertEqual(names[:5], ("call", "call2", "nest3", "nest3-in", "call-offset"))
+        self.assertEqual(names[5:10], ("pair2", "pair", "pair-offset", "ctx-pair", "plain"))
+        self.assertEqual(names[-4:], ("sig3", "sig2-hw", "sig-ret", "sig-hw-ret"))
 
     def test_every_wait_is_a_poll_with_a_limit(self) -> None:
         self.assertNotIn("while (", self.code)
@@ -15411,26 +15412,205 @@ class GeRetEmptyProbeTests(unittest.TestCase):
         self.assertLess(stuck.index("s_ger_restart_needed = 1;"), stuck.index("ge_reset_queues("))
         self.assertLess(stuck.index("ge_reset_queues("), stuck.index("ger_emit_cell("))
         run = self.bodies["run_ge_ret_empty"]
-        self.assertIn("if (ready && !s_ger_restart_needed && ", run)
+        self.assertLess(stuck.index("s_ger_closed |= GER_C_RESTART;"), stuck.index("ge_reset_queues("))
+        self.assertIn("uint32_t stops = GER_C_RESTART | GER_C_LATE | GER_C_NOT_READY;", self.bodies["ger_may_run"])
         self.assertLess(run.index("if (s_ger_restart_needed) ger_park_for_restart(emulated);"),
                         run.index("ger_run_now("))
         self.assertLess(run.rindex("ger_park_for_restart(emulated);"), run.index("sceGeUnsetCallback("))
         stop = self.probe[self.probe.index("int module_stop("):]
         self.assertLess(stop.index("if (s_ger_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
 
-    def test_old_return_addresses_are_landings_before_an_empty_ret(self) -> None:
-        """A RET that took one of them would otherwise run the same words for ever."""
-        cell = self.bodies["ger_cell"]
-        self.assertLess(cell.index("ger_run_now(s_ger_prime"), cell.index("ger_landing(&s_ger_prime[7], 1u);"))
-        self.assertLess(cell.index("ger_landing(&s_ger_prime[33], 2u);"), cell.index("sceGeListEnQueue(list"))
-        self.assertLess(cell.index("ger_landing(s_ger_site[n], 3u + n);"),
-                        cell.index("&s_ger_list[GER_LIST_WORDS]"))
-        build = self.bodies["ger_build"]
-        for kind in ("PAIR", "PAIR2", "PAIR_OFFSET"):
-            part = build[build.index(f"case GER_K_{kind}:"):]
-            part = part[:part.index("break;")]
-            self.assertEqual(part.count("ger_call("), part.count("] = ger_call("), kind)
-            self.assertLess(part.index("s_ger_site[0] = ger_call("), part.index("ger_empty_ret(1u);"))
+    # A GE and its driver as uofw reads it: both return addresses are 0 whenever a list starts. argv[1] says what
+    # a RET without a CALL does. These are models for the program's own rules, not statements about a PSP.
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define PSP_GE_LIST_DONE 0
+#define PSP_GE_LIST_STALL_REACHED 3
+#define __asm__(...)
+typedef struct { uint32_t context[512]; } PspGeContext;
+typedef struct { uint32_t stack[8]; } SceGeStack, PspGeStack;
+typedef struct { unsigned size; PspGeContext *context; uint32_t numStacks; SceGeStack *stacks; } PspGeListArgs;
+typedef void (*PspGeCallback)(int, void *);
+typedef struct { PspGeCallback signal_func; void *signal_arg; PspGeCallback finish_func; void *finish_arg; } PspGeCallbackData;
+typedef struct { int list_state, draw_state, idle; uint32_t elapsed_us; } GeIdleWait;
+static const char *s_mode;
+static uint32_t s_now, s_regs[256], s_oadr, s_oadr1, s_oadr2, *s_radr1, *s_radr2, *s_pc, *s_stall;
+static int s_depth, s_busy, s_hung, s_cb, s_soft, s_empty, s_id, s_sdk;
+static struct { uint32_t *pc, *radr1, *radr2, oadr, oadr1, oadr2; int depth; } s_saved[8];
+static PspGeCallbackData s_data;
+static volatile int s_ger_restart_needed;
+static int mode(const char *m) { return !strcmp(s_mode, m); }
+static uint32_t *ger_home(void);
+static uint32_t *ge_at(uint32_t data) {      /* the address with these low 24 bits that is next to the lists */
+    const uint32_t d = (data + s_oadr - (uint32_t)(uintptr_t)ger_home()) & 0xffffffu;
+    return (uint32_t *)((uintptr_t)ger_home() + (d < 0x800000u ? (intptr_t)d : (intptr_t)d - 0x1000000));
+}
+static void ge_run(void) {
+    for (int steps = 0; s_busy && !s_hung && s_pc != s_stall; steps++) {
+        if (!s_pc) { puts("ADDRESS-0"); s_busy = 0; return; }
+        if (steps > 100000) { s_hung = 1; return; }
+        const uint32_t w = *s_pc++, c = w >> 24, d = w & 0xffffffu;
+        s_regs[c] = w;
+        if (c == 0x13) s_oadr = d << 8;
+        if (c == 0x08) s_pc = ge_at(d);
+        if (c == 0x0A) {
+            if (!s_depth) { s_radr1 = s_pc; s_oadr1 = s_oadr; s_depth = 1; }
+            else { s_radr2 = s_pc; s_oadr2 = s_oadr; s_depth = 2; }
+            s_pc = ge_at(d);
+        }
+        if (c == 0x0B) {
+            if (s_depth == 2) { s_pc = s_radr2; s_oadr = s_oadr2; s_depth = 1; }
+            else if (s_depth == 1) { s_pc = s_radr1; s_oadr = s_oadr1; s_depth = 0; }
+            else {
+                s_empty++;
+                if (mode("radr1")) s_pc = s_radr1;
+                if (mode("radr2") || (mode("second-radr2") && s_empty > 1)) s_pc = s_radr2;
+                if (mode("end")) s_busy = 0;
+                if (mode("stop")) s_hung = 1;
+            }
+        }
+        if (c == 0x0E) {
+            const uint32_t how = d >> 16, off = (d << 16) | (*s_pc & 0xffffu);
+            if (how == 0x14) {
+                s_saved[s_soft].pc = s_pc + 1; s_saved[s_soft].depth = s_depth;
+                s_saved[s_soft].radr1 = s_radr1; s_saved[s_soft].radr2 = s_radr2;
+                s_saved[s_soft].oadr = s_oadr; s_saved[s_soft].oadr1 = s_oadr1; s_saved[s_soft++].oadr2 = s_oadr2;
+                s_depth = 0;
+                s_pc += (int32_t)off / 4 - 1;
+            } else if (how == 0x12 && s_soft) {
+                s_pc = s_saved[--s_soft].pc; s_depth = s_saved[s_soft].depth;
+                s_radr1 = s_saved[s_soft].radr1; s_radr2 = s_saved[s_soft].radr2;
+                s_oadr = s_saved[s_soft].oadr; s_oadr1 = s_saved[s_soft].oadr1; s_oadr2 = s_saved[s_soft].oadr2;
+            } else {
+                puts("BAD-SIGNAL");
+                s_hung = 1;
+            }
+        }
+        if (c == 0x0F) {
+            s_pc++;
+            s_busy = 0;
+            if (s_cb >= 0 && !mode("no-finish"))
+                ((void (*)(int, void *, void *))(void (*)(void))s_data.finish_func)(d, s_data.finish_arg, s_pc);
+        }
+    }
+}
+static int sceGeListEnQueue(const void *list, void *stall, int cbid, PspGeListArgs *args) {
+    if (mode("refused") && cbid >= 0) return -1;
+    if (s_busy) { puts("QUEUED"); exit(4); }
+    s_radr1 = s_radr2 = NULL;
+    s_oadr = s_oadr1 = s_oadr2 = 0;
+    s_depth = s_soft = s_empty = 0;
+    s_pc = (uint32_t *)list; s_stall = stall; s_cb = cbid; s_busy = 1;
+    ge_run();
+    return ++s_id;
+}
+static int sceGeListUpdateStallAddr(int id, void *stall) {
+    if (!s_busy) return (int)0x80000020;
+    s_stall = stall;
+    ge_run();
+    return 0;
+}
+static int sceGeListSync(int id, int how) {
+    if (how != 1) exit(5);
+    if (id == 0x0BADF00D) return mode("no-error") ? 0 : (int)0x80000100;
+    return !s_busy ? 0 : s_hung ? 2 : 3;
+}
+static int sceGeDrawSync(int how) {
+    if (how == 2) return (int)0x80000107;
+    if (how != 1) exit(5);
+    return s_busy ? 1 : 0;
+}
+static uint32_t sceGeGetCmd(int c) { return s_regs[c]; }
+static int sceGeGetStack(int level, PspGeStack *stack) { return level < 0 ? s_soft : -1; }
+static int sceGeSaveContext(PspGeContext *c) { return s_busy ? -1 : 0; }
+static int sceGeSetCallback(PspGeCallbackData *d) { s_data = *d; return 0; }
+static int sceGeUnsetCallback(int id) { return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return ++s_now; }
+static void sceKernelDelayThread(unsigned us) { s_now += us; }
+static void sceKernelDcacheWritebackAll(void) {}
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+int sceKernelGetCompiledSdkVersion(void) { return s_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { s_sdk = version; return 0; }
+static void sceKernelSleepThread(void) { puts("PARKED"); exit(0); }
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { printf("%s", line); }
+static void emit_record_extended(int emulated, const char *test, const char *cell, const char *status, uint32_t result,
+                                 const uint32_t *out, size_t count) {
+    printf("%s %s %u", cell, status, (unsigned)count);
+    for (size_t k = 0; k < count; k++) printf(" %x", (unsigned)out[k]);
+    puts("");
+}
+static GeIdleWait ge_wait_idle(int id, uint32_t limit) {
+    GeIdleWait w = {id < 0 ? id : sceGeListSync(id, 1), s_busy, !s_busy, 1};
+    if (s_busy) s_now += limit;
+    return w;
+}
+static int ge_reset_queues(GeIdleWait *w) { puts("BREAK"); s_busy = s_hung = 0; *w = ge_wait_idle(-1, 1); return 0; }
+"""
+
+    def _model(self, program: Path, mode: str) -> tuple[list[str], dict[str, list[str]]]:
+        done = subprocess.run([program, mode], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+        lines = done.stdout.splitlines()
+        # A cell's status, then the words of its -cb record.
+        cells = {match[1]: line.split()[1:2] + line.split()[3:]
+                 for line in lines if (match := re.match(r"ger-([a-z0-9-]+-p\d)-cb ", line))}
+        self.assertEqual(list(cells), [f"{cell}-p{number}" for number in range(3) for cell in parse_golden.GE_RET_EMPTY_CELLS])
+        return lines, cells
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_no_way_of_an_empty_ret_reaches_address_0_once_a_list_has_shown_it(self) -> None:
+        """The program itself on a model of the GE, for each thing a RET without a CALL could do."""
+        names = parse_golden.GE_RET_EMPTY_CELLS
+        own = {"pair2", "pair", "pair-offset", "ctx-pair", "pair2-eight", "pair2-then", "sig-hw-ret"}
+        empty = set(names[5:]) - {"sig3", "sig2-hw"}
+        bare = empty - own
+        one = {"pair", "pair-offset", "ctx-pair", "sig-hw-ret"}
+        everywhere = {f"{cell}-p{number}" for cell in names for number in range(3)}
+
+        def each(cells: set[str]) -> set[str]:
+            return {f"{cell}-p{number}" for cell in cells for number in range(3)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "ger.exe"
+            source = (self.HOST + self.section[self.section.index("/* ge-ret-empty"):]
+                      + "static uint32_t *ger_home(void) { return s_ger_list; }\n"
+                        "int main(int argc, char **argv) { s_mode = argv[1]; run_ge_ret_empty(0); return 0; }\n")
+            subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=source.encode(), check=True)
+            for mode, skipped, failed in (
+                    ("on", set(), set()),
+                    ("radr1", each(bare), set()),
+                    ("radr2", each(bare | one), set()),
+                    ("end", each(bare | one), set()),
+                    ("second-radr2", each({"twice", "eight", "then-call", "then-nest3", "sig-ret", "sig-hw-ret"}), set()),
+                    ("no-finish", each(empty), each({"call", "call2"})),
+                    ("refused", each(empty), everywhere - each(empty))):
+                with self.subTest(mode=mode):
+                    lines, cells = self._model(program, mode)
+                    self.assertNotIn("ADDRESS-0", lines)
+                    self.assertNotIn("BREAK", lines)
+                    self.assertEqual({cell for cell, row in cells.items() if row[0] == "SKIP"}, skipped)
+                    self.assertEqual({cell for cell, row in cells.items() if row[0] == "FAIL"}, failed)
+                    self.assertEqual(lines[-1].split()[:2], ["ge-ret-empty-done", "FAIL" if failed else "PASS"])
+                    if mode in ("on", "radr1", "radr2"):
+                        # The id of the first finish call: where the list went.
+                        end = {"on": "5000", "radr1": "6003", "radr2": "6004"}[mode]
+                        self.assertEqual((cells["pair2-p0"][25], cells["pair2-eight-p2"][25]), (end, end))
+                        self.assertEqual(cells["call2-p0"][25], "5000")
+
+            # A call that must fail is accepted: nothing runs, and no word looks like an answer.
+            lines, cells = self._model(program, "no-error")
+            self.assertEqual({(row[0], row[1], row[7]) for row in cells.values()}, {("SKIP", "a5a5a5a5", "a5a5a5a5")})
+            self.assertEqual(lines[-1].split()[:2], ["ge-ret-empty-done", "FAIL"])
+
+            lines, cells = self._model(program, "stop")
+            self.assertEqual((lines.count("BREAK"), lines[-1]), (1, "PARKED"))
+            self.assertEqual({cell for cell, row in cells.items() if row[0] != "SKIP"},
+                             {f"{cell}-p0" for cell in names[:6]})
 
 
 class GeSignalProbeTests(unittest.TestCase):
