@@ -24696,13 +24696,23 @@ static void saves_test_changed_import(PlayerApp *app, const char *pick) {
 typedef struct {
     char backups[NK_MAX_PATH];
     const char *path;
+    bool backed_up;
     bool changed;
 } SavesLateWrite;
+
+static bool saves_test_find_zip(const char *name, bool is_dir, void *context) {
+    const size_t length = strlen(name);
+    (void)is_dir;
+    if (length > 4u && strcmp(name + length - 4u, ".zip") == 0)
+        ((SavesLateWrite *)context)->backed_up = true;
+    return true;
+}
 
 static bool saves_test_write_late(void *context, uint64_t done, uint64_t total) {
     SavesLateWrite *late = context;
     (void)done; (void)total;
-    if (!late->changed && saves_test_entries_named(late->backups, "SVE02577-") == 1u) {
+    if (!late->changed) (void)nk_platform_list_dir(late->backups, saves_test_find_zip, late);
+    if (late->backed_up && !late->changed) {
         write_text_file(late->path, "late bytes");
         late->changed = true;
     }
@@ -24717,7 +24727,7 @@ static void saves_test_late_write_is_kept(PlayerApp *app, const char *saves, con
     saves_test_make_save(saves, "working save");
     removal_test_path(save, sizeof(save), saves, "PSP", "SAVEDATA", "SVB01883DATA00");
     removal_test_path(data, sizeof(data), save, "DATA.BIN", NULL, NULL);
-    SavesLateWrite late = {"", data, false};
+    SavesLateWrite late = {"", data, false, false};
     assert(player_app_save_backup_folder(&app->games[0], late.backups, sizeof(late.backups)));
     PlayerSavesWatch watch = {.step = saves_test_write_late, .context = &late};
     app->saves_watch = &watch;
