@@ -8413,15 +8413,20 @@ def _refuse_offset0_pointers(images):
     from a null code pointer.
     """
     import prx_reloc_model
+    from elf_bounds import validate_elf32_envelope
     for image_path, image_base in images:
         try:
             with open(image_path, "rb") as source:
                 image_data = source.read()
+            if not image_data.startswith(b"\x7fELF"):
+                validate_elf32_envelope(image_data, image_path)  # its refusal says what to give instead
             offset0_sites = zero_based_offset0_pointers(image_data, image_base, image_path)
         except (OSError, prx_reloc_model.RelocationModelError) as exc:
             raise _Refusal(
                 2, f"codegen: {image_path}: cannot tell a pointer to module offset 0 from a "
                    f"null code pointer at base 0x{image_base or 0:08x}: {exc}\n") from None
+        except ValueError as exc:
+            raise _Refusal(2, f"codegen: {exc}\n") from None
         if offset0_sites:
             listed = ", ".join(f"{kind} at 0x{site:08x}" for site, kind in offset0_sites[:8])
             more = f" and {len(offset0_sites) - 8} more" if len(offset0_sites) > 8 else ""

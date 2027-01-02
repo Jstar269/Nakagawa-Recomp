@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import codegen
+import imports
 import prxload
 
 
@@ -139,9 +140,9 @@ class PspHeaderImageExtentTests(unittest.TestCase):
 
 class WrongInputTests(unittest.TestCase):
     def test_a_file_that_is_no_elf_is_refused_in_words(self):
-        """make hands GAME_ELF to this command and to the code generator, and with -j either may come first.
+        """make hands GAME_ELF to this command, the import map and the code generator; with -j any may come first.
 
-        Failing before: a Python traceback here, and no advice from either."""
+        Failing before: a Python traceback from the first two, and no advice from any."""
         with tempfile.TemporaryDirectory() as td:
             given = Path(td) / "given.bin"
             for magic, advice in ((b"\0PBP", "give the .elf or .prx it was packed from"),
@@ -157,9 +158,13 @@ class WrongInputTests(unittest.TestCase):
                     self.assertTrue(said.getvalue().startswith(f"prxload: {given}: not an ELF"), said.getvalue())
                     self.assertIn(advice, said.getvalue())
                     self.assertEqual("docs/PORTING.md" in said.getvalue(), magic != b"MZ\0\0")
+                    with contextlib.redirect_stderr(io.StringIO()) as named:
+                        self.assertEqual(imports.main(["imports.py", str(given), "08804000"]), 2)
                     with self.assertRaises(codegen._Refusal) as refused:
                         codegen._refuse_offset0_pointers([(str(given), 0x08804000)])
-                    self.assertIn(advice, refused.exception.message)
+                    reason = said.getvalue().removeprefix("prxload: ")
+                    self.assertEqual(named.getvalue(), f"imports: {reason}")
+                    self.assertEqual(refused.exception.message, f"codegen: {reason}")
 
 
 if __name__ == "__main__":
