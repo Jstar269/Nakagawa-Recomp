@@ -3013,7 +3013,13 @@ static uint32_t h_SasRevVON(CpuState *s) {
  * own comment says the times were measured on a PSP with pspautotests audio/timing/sastiming. At the
  * 222 MHz clock: 110 us, and for each sample of the grain 0.49 us, 0.64 us for a reverb that is
  * heard, and for each playing voice 0.445 us (0.405 us PCM, 0.41 us noise) with 0.0675 us more per
- * unit of pitch (not for noise). A faster PLL takes less. Here in picoseconds. */
+ * unit of pitch (not for noise). A faster PLL takes less. Here in picoseconds.
+ *
+ * What differs from PPSSPP: the voices are counted before the mix, so one that ends in this grain always counts, where
+ * PPSSPP counts once it has started the mix. The mix does not queue behind the Media Engine's other work, as
+ * MEScheduleJob (Core/HLE/sceVideocodec.cpp) has it there: two mixes at once, or a mix beside a decode, each take their
+ * own time. And only the scaled time is cut to whole microseconds: it can be 1 us longer from 222 MHz on, and a few more
+ * below that. */
 static uint32_t sas_mix_us(void) {
     const uint64_t grain = (uint64_t)s_sas_core.grain;
     uint64_t per_sample = 490000u;
