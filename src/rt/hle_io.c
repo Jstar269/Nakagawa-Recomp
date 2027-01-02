@@ -484,6 +484,9 @@ uint32_t h_IoWrite(CpuState *s) {
     }
     clearerr(f->host);
     if (f->write_counted && count != 0u && done == 0u) return 0x80010005u;
+    /* A handle keeps its own length, as on a PSP-3000 (measured 2027-01-01, #6407). A PSP also makes it the
+     * file's length at each write and at close, so a handle with an older end cuts the file. Not done here,
+     * on purpose: the file never shrinks, which protects the player's save. */
     f->off += done; if (f->off > f->size) f->size = f->off;
     return done;
 }
@@ -598,8 +601,6 @@ static uint32_t io_read_payload(CpuState *s) {
         if (perf_started) sr_perf_storage_read(SR_PERF_STORAGE_VFS, done, perf_started, done == count);
         return done;
     }
-    /* Only a read that reaches the end needs to know whether another handle moved it. */
-    if ((f->off >= f->size || count > f->size - f->off) && !io_refresh_file_size(f)) return 0x80010005u;
     if (f->off >= f->size) return 0u;
     if (count > f->size - f->off) count = f->size - f->off;
     if (!sr_guest_span_writable_any_view(dst, count)) return 0x80010016u;

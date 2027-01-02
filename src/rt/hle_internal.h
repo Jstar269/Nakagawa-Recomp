@@ -1635,8 +1635,7 @@ uint32_t h_IoRead(CpuState *s);
 uint32_t io_read_now(CpuState *s);   /* the read itself, with no drive time: a queued request's completion */
 uint32_t hle_io_umd_read_us(uint64_t bytes);   /* how long the UMD drive takes to transfer that much (hle_io.c) */
 void hle_io_release_thread(uint32_t thread_uid);   /* a thread ended: abandon the disc fetch it waited for */
-int io_refresh_file_size(Fd *f);
-uint32_t io_seek_destination(Fd *f, int64_t offset, uint32_t whence, const char *api, uint32_t *position, uint32_t *error_high);
+uint32_t io_seek_destination(const Fd *f, int64_t offset, uint32_t whence, const char *api, uint32_t *position, uint32_t *error_high);
 uint32_t h_IoLseek32(CpuState *s);
 uint32_t io_lseek32_async_complete(CpuState *s);   /* sceIoLseek32Async's completion */
 /* The volatile-memory lock handlers (hle_kernel_memory.c); hle_power.c registers their scePower
