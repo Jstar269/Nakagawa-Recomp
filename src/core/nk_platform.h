@@ -684,12 +684,13 @@ typedef struct {
 typedef enum {
     NK_INSTANCE_ACQUIRED = 0,  /* this process holds it now */
     NK_INSTANCE_RUNNING,       /* another live process holds it; see owner_pid */
-    NK_INSTANCE_UNAVAILABLE    /* the OS refused the objects: run unguarded, say so */
+    NK_INSTANCE_UNAVAILABLE    /* the guard could not be taken */
 } NkInstanceResult;
 
 typedef struct {
     void *mutex;    /* Win32: the named mutex */
     void *mapping;  /* Win32: a named page holding the holder's process ID */
+    int directory_fd; /* Linux: the locked data folder */
     bool held;
     int owner_pid;  /* after NK_INSTANCE_RUNNING: the holder's process ID, 0 when not yet known */
 } NkSingleInstance;
@@ -699,8 +700,8 @@ typedef struct {
    without releasing it (a crash) leaves it abandoned, and the next start takes it over. A
    mutex belongs to a thread: acquire and release on the same thread, and a second acquire on
    the holding thread succeeds again.
-   POSIX: there is no guard yet. Every call returns NK_INSTANCE_ACQUIRED and a second start
-   opens beside the first. */
+   Linux: lock the directory itself, so different paths to it share one guard. No owner PID.
+   Other POSIX hosts have no guard. */
 NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance, const char *name);
 /* Release and close what acquire opened; safe on a zeroed or already released instance. */
 void nk_platform_single_instance_release(NkSingleInstance *instance);

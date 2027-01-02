@@ -1359,6 +1359,7 @@ nkstate-selftest: $(GENERIC_TITLE_CONFIG_HEADER)
 	$(CC) $(CFLAGS) -I$(GENERIC_TITLE_CONFIG_DIR) $(LDFLAGS) -o $(BUILD_DIR)/nkstate_selftest.exe \
 		-DNK_NKSTATE_TEST_SEAMS -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -DSR_BUILD_ID=\"$(NKSTATE_SELFTEST_BUILD_ID)\" \
 		tests/native/nkstate_selftest.c src/rt/nkstate.c src/rt/replay_checkpoint.c \
+		src/core/nk_shared_helpers.c $(PLAYER_PLATFORM_SRC) $(PLAYER_PLATFORM_LIBS) \
 		src/rt/sr_coro.c src/rt/flight_recorder.c src/rt/guest_interp.c src/rt/domain_mode.c src/rt/stale_code.c \
 		src/rt/vfpu_tables.c src/rt/title_config.c src/rt/perf.c -lm
 	$(BUILD_DIR)/nkstate_selftest.exe

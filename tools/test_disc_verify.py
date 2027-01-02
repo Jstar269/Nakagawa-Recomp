@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+from functools import partial
 import hashlib
 import io
 import json
@@ -368,6 +369,27 @@ class BringupLibraryTests(unittest.TestCase):
     def by_file(self) -> dict[str, dict]:
         return {Path(game["iso_path"]).name: game for game in self.games()}
 
+    def test_a_path_the_player_has_no_room_for_is_refused(self) -> None:
+        # The player counts UTF-8 bytes, and keeps 511 of them.
+        self.write("first.iso", RETAIL)
+        before = (self.root / "library.json").read_bytes()
+        metadata = mock.Mock(disc_id="TEST70002", title="Long", version="1.00")
+        for path, refused in (("x" * 511, False), ("x" * 512, True), ("\u00e9" * 256, True)):
+            with self.subTest(length=len(path)):
+                (self.root / "library.json").write_bytes(before)
+                add = partial(self.nk_cli._write_bringup_library_locked, self.root, Path(path), metadata,
+                              "long", "EBOOT.BIN", True, "", None)
+                if refused:
+                    with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "too long") as caught:
+                        add()
+                    # The bring-up prints the reason, not only that the import failed.
+                    self.assertIn("shorter path", self.nk_cli._bringup_import_failure(
+                        caught.exception, {})[2] or "")
+                    self.assertEqual((self.root / "library.json").read_bytes(), before)
+                else:
+                    add()
+                    self.assertEqual(len(self.games()), 2)
+
     def test_a_fan_translation_and_its_retail_disc_are_both_kept(self) -> None:
         self.write("translation.iso", MODIFIED)
         self.assertEqual([game["disc_verification"] for game in self.games()],
@@ -423,6 +445,41 @@ class BringupLibraryTests(unittest.TestCase):
         self.assertEqual(len(self.games()), 4)
         self.assertEqual(set(self.by_file()), {"new.iso", "translation.iso", "other.iso", "gone.iso"})
         self.assertEqual(self.by_file()["translation.iso"]["content_sha1"], digest(MODIFIED).sha1)
+
+    def test_failed_checksum_leaves_the_library_alone(self) -> None:
+        # #6398: the same path used to lose its history. An unread image has no key.
+        self.write("retail.iso", RETAIL)
+        path = self.root / "library.json"
+        payload = json.loads(path.read_bytes())
+        payload["games"][0].update(last_played="yesterday", learn_from_play=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        before = path.read_bytes()
+        cli = self.nk_cli
+        state = mock.Mock(
+            user_root=self.root, work_dir=self.root, checks={}, progress=None, args=None,
+            selected="EBOOT.BIN", preflight={"selected_executable_source": "EBOOT.BIN"},
+            metadata=mock.Mock(disc_id="TEST70001", matched_profile=mock.Mock(
+                archive_format=next(iter(cli.SUPPORTED_ARCHIVE_FORMATS)))),
+        )
+        failure = disc_verify.DiscVerifyError("Read failed", boundary_code="DISC_IMAGE_READ_FAILED")
+        for image in ("retail.iso", "other.iso"):
+            with (
+                self.subTest(image=image),
+                mock.patch.object(cli, "_find_public_manifest", return_value=(None, {"id": "test"})),
+                mock.patch.object(cli, "_extract_iso_executable"),
+                mock.patch.object(cli, "_copy_optional_modules", return_value=None),
+                mock.patch.object(cli, "_write_bringup_report"),
+                mock.patch.object(cli, "_bringup_human_summary"),
+                mock.patch.object(disc_verify, "hash_image", side_effect=failure) as checksum,
+                mock.patch("builtins.print"),
+            ):
+                path.write_bytes(before)
+                state.iso_path = self.root / image
+                state.report = {"counts": {}}
+                result = cli._bringup_prepare_import(state)
+                checksum.assert_called_once_with(state.iso_path)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(result, 1)
 
     def test_a_bring_up_of_the_same_image_keeps_the_players_fields(self) -> None:
         """The player's prepare state belongs to the image; a bring-up write of the same

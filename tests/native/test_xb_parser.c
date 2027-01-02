@@ -2740,6 +2740,11 @@ static void title_join(char *out, size_t out_size, const char *root,
     }
 }
 
+static void title_kept_tree(char *out, size_t out_size, const char *tree, int number) {
+    int written = snprintf(out, out_size, "%s.kept-%d", tree, number);
+    assert(written > 0 && (size_t)written < out_size);
+}
+
 static bool title_cancel_always(void *userdata) {
     (void)userdata;
     return true;
@@ -2780,6 +2785,12 @@ static NkResult run_title_stage(const PlayerStageTitleRequest *request,
     printf("[XB_TEST] player_stage_title(%s) -> %d %s\n", request->disc_id,
            (int)result, message[0] ? message : "(no message)");
     return result;
+}
+
+static void add_file_during_copy(const char *current_path, int percent,
+                                 size_t files_extracted, size_t total_files, void *userdata) {
+    (void)current_path; (void)percent; (void)files_extracted; (void)total_files;
+    if (nk_platform_path_missing(userdata)) write_file_bytes(userdata, "mine", 4);
 }
 
 static void count_stage_progress(const char *current_path, int percent,
@@ -2972,9 +2983,31 @@ static void test_title_staging_transaction(void) {
         assert(!player_stage_image_changed(paths.final_root, request.iso_path));
         title_age_file(request.iso_path);
         assert(player_stage_image_changed(paths.final_root, request.iso_path));
+        /* #6396: a file that setup didn't put there stays in the old folder, one that arrives
+         * during the copy included, and the message names that folder. */
+        char kept_root[NATIVE_TEST_PATH_MAX];
+        title_kept_tree(kept_root, sizeof(kept_root), paths.final_root, 1);
+        title_join(path, sizeof(path), paths.final_root, "xbdata/assets.xb.d/data/mine.bin");
+        PlayerStageCallbacks adding = { NULL, add_file_during_copy, path };
+        assert(run_title_stage(&request, &adding, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_STAGED && strstr(message, kept_root));
+        assert(!nk_platform_file_exists(path) && !nk_platform_dir_exists(paths.retired_root));
+        title_join(path, sizeof(path), kept_root, "xbdata/assets.xb.d/data/mine.bin");
+        assert(nk_platform_get_file_size(path) == 4);
+        title_join(path, sizeof(path), kept_root, "reuse-marker.bin");
+        assert(nk_platform_get_file_size(path) == 4);
+        assert(native_test_remove_tree(kept_root));
+        /* An old folder with nothing else in it goes, without a message. */
+        request.disc_version = "1.01";
         assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
                                sizeof(prepared_root), message, sizeof(message)) == NK_OK);
-        assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+        assert(outcome == PLAYER_STAGE_TITLE_STAGED && !message[0]);
+        request.disc_version = "1.00";
+        assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_OK);
+        assert(outcome == PLAYER_STAGE_TITLE_STAGED && !message[0]);
+        assert(!nk_platform_dir_exists(kept_root) && !nk_platform_dir_exists(paths.retired_root));
         assert(!nk_platform_file_exists(marker));
         assert(!player_stage_image_changed(paths.final_root, request.iso_path));
 
@@ -2995,10 +3028,12 @@ static void test_title_staging_transaction(void) {
         assert(run_title_stage(&request, NULL, &reused, &outcome, prepared_root,
                                sizeof(prepared_root), message, sizeof(message)) == NK_OK);
         assert(outcome == PLAYER_STAGE_TITLE_REUSED && nk_platform_file_exists(marker));
+        assert(nk_remove_utf8(marker) == 0);
     }
 
     /* 3. What an interrupted run leaves (an unpromoted staging tree and a
-     * replaced tree not yet removed) is cleared, never promoted. */
+     * replaced tree not yet removed) is never promoted. The first is cleared, the
+     * second too unless it has a file of the player's. */
     title_join(path, sizeof(path), paths.staging_root, "partial.bin");
     assert(nk_platform_mkdir_p(paths.staging_root));
     write_file_bytes(path, "partial", 7);
@@ -3010,6 +3045,10 @@ static void test_title_staging_transaction(void) {
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);
     assert(!nk_platform_dir_exists(paths.staging_root));
     assert(!nk_platform_dir_exists(paths.retired_root));
+    char kept_tree[NATIVE_TEST_PATH_MAX];
+    title_kept_tree(kept_tree, sizeof(kept_tree), paths.final_root, 1);
+    title_join(path, sizeof(path), kept_tree, "old.bin");
+    assert(strstr(message, kept_tree) && nk_platform_get_file_size(path) == 3);
 
     /* An interruption before promotion leaves no game folder at all; the next
      * run clears the partial tree and stages from the start. */
@@ -3027,8 +3066,8 @@ static void test_title_staging_transaction(void) {
     assert(nk_platform_file_exists(path));
     assert(!nk_platform_dir_exists(paths.staging_root));
 
-    /* 4. A tree from an older build (no staging record, no data folder) is
-     * replaced by a complete one; the replaced tree does not linger. */
+    /* 4. A tree from an older build (no staging record, no data folder) is replaced by a complete
+     * one. Its different EBOOT.BIN may be the player's, so that folder gets the next free name. */
     assert(native_test_remove_tree(paths.final_root));
     assert(nk_platform_mkdir_p(paths.final_root));
     title_join(path, sizeof(path), paths.final_root, "EBOOT.BIN");
@@ -3036,6 +3075,11 @@ static void test_title_staging_transaction(void) {
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
+    assert(native_test_remove_tree(kept_tree));
+    title_kept_tree(kept_tree, sizeof(kept_tree), paths.final_root, 2);
+    title_join(path, sizeof(path), kept_tree, "EBOOT.BIN");
+    assert(strstr(message, kept_tree) && nk_platform_get_file_size(path) == 4);
+    assert(native_test_remove_tree(kept_tree));
     title_join(path, sizeof(path), paths.final_root, "xbdata/assets.xb.d/data/raw.bin");
     assert(nk_platform_file_exists(path));
     assert(!nk_platform_dir_exists(paths.retired_root));
@@ -3048,6 +3092,27 @@ static void test_title_staging_transaction(void) {
     title_join(save, sizeof(save), paths.final_root, "memstick/PSP/SAVEDATA/TEST/DATA.BIN");
     write_file_bytes(save, "save", 4);
     request.disc_version = "1.01";
+    /* Even a source among the saves would move. Check the file the path resolves to. */
+    {
+        char inside[NATIVE_TEST_PATH_MAX], alias[NATIVE_TEST_PATH_MAX];
+        title_join(inside, sizeof(inside), paths.final_root, "memstick/disc.iso");
+        assert(rename(iso_path, inside) == 0);
+        title_join(alias, sizeof(alias), paths.final_root, "memstick/../memstick/disc.iso");
+        request.iso_path = alias;
+        assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(strstr(message, paths.final_root) && nk_platform_file_exists(save));
+#if !defined(_WIN32)
+        assert(symlink(inside, iso_path) == 0);
+        request.iso_path = iso_path;
+        assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
+                               sizeof(prepared_root), message, sizeof(message)) == NK_ERROR_ALREADY_EXISTS);
+        assert(strstr(message, paths.final_root) && nk_platform_file_exists(save));
+        assert(unlink(iso_path) == 0);
+#endif
+        assert(rename(inside, iso_path) == 0);
+        request.iso_path = iso_path;
+    }
     assert(run_title_stage(&request, NULL, &summary, &outcome, prepared_root,
                            sizeof(prepared_root), message, sizeof(message)) == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_STAGED);
@@ -3415,14 +3480,11 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     char held_file[NATIVE_TEST_PATH_MAX];
     title_join(held_file, sizeof(held_file), path, "held.bin");
     write_file_bytes(held_file, "held", 4);
-    /* A folder nobody may list stands in for a file a program holds. A
-     * superuser bypasses the permission, so the leftover would just go. The
-     * mode is changed and restored on one descriptor, which stays valid even
-     * when a superuser's staging removes the folder. */
+    /* Setup can't compare a folder nobody may list. The mode is changed and
+     * restored on one descriptor, which stays valid when the folder moves. */
     int held_fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(held_fd >= 0);
     assert(fchmod(held_fd, 0) == 0);
-    bool stuck = geteuid() != 0;
 #endif
     NkResult result = run_title_stage(&fixture.request, NULL, &summary, &outcome,
                                       prepared_root, sizeof(prepared_root),
@@ -3430,17 +3492,19 @@ static void test_title_staging_reuses_past_a_stuck_leftover(void) {
     bool leftover_kept = nk_platform_dir_exists(fixture.paths.retired_root);
 #if defined(_WIN32) || defined(_WIN64)
     CloseHandle(holder);
-    bool stuck = true;
+    assert(leftover_kept);
 #else
-    /* A superuser (a root container) reads past the permission and removes
-     * the leftover; anyone else finds it kept. */
+    /* The folder itself can move, so it is put aside with its file (#6396).
+     * A superuser can list it and finds a file that the new tree lacks. */
     assert(fchmod(held_fd, 0700) == 0);
     assert(close(held_fd) == 0);
+    char aside[sizeof(fixture.paths.final_root) + 32];
+    snprintf(aside, sizeof(aside), "%s.kept-1/held/held.bin", fixture.paths.final_root);
+    assert(!leftover_kept && nk_platform_get_file_size(aside) == 4);
 #endif
     assert(result == NK_OK);
     assert(outcome == PLAYER_STAGE_TITLE_REUSED);
     assert(strcmp(prepared_root, fixture.paths.final_root) == 0);
-    if (stuck) assert(leftover_kept);
 
     /* Once nothing holds it, the next staging of the title clears it. */
     assert(run_title_stage(&fixture.request, NULL, &summary, &outcome, prepared_root,

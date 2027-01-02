@@ -8350,7 +8350,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("PICK_DROPPED", str(run["stderr"]))
 
     # settings.json's number for what the Online play card says (PLAYER_ONLINE_PLAY_CARD).
-    CARD_VERSION = 4
+    CARD_VERSION = 5
 
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
@@ -8392,9 +8392,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
         off = {"online_play": False, "online_play_consent": ""}
         for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_card"),
-                                  (2, {"online_play_asked_card": 4}, "online_play_settings"),
+                                  (2, {"online_play_asked_card": self.CARD_VERSION}, "online_play_settings"),
                                   (3, {}, "online_play_card"),
-                                  (4, {}, "online_play_settings"),
+                                  (4, {"online_play_asked_card": 4}, "online_play_card"),
+                                  (self.CARD_VERSION, {}, "online_play_settings"),
                                   (3, {**off, "online_play_ask_again": True}, "online_play_card"),
                                   (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
             with self.subTest(card=card, extra=extra):
@@ -9022,12 +9023,9 @@ class NativePlayerUiTests(unittest.TestCase):
         return states
 
     def test_next_ui_online_play_without_a_transport_uses_the_shipped_list(self) -> None:
-        """#4954: a build with no HTTPS transport names no list host on the Online play card,
-        and its picker shows the shipped list and why without asking for the live one. The same
-        steps with a transport name the host and ask."""
+        """#6397: every card names the host. Only a current yes and HTTPS allow a request."""
         host = "metadata.ppsspp.org"
-        shipped = ("This version can't download the current server list, so it uses the list that "
-                   "came with Nakagawa.")
+        shipped = "This version can't download the current server list"
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
@@ -9048,7 +9046,12 @@ class NativePlayerUiTests(unittest.TestCase):
                                         settings=settings, env_extra=env)
                 self.assertEqual(self.screens(card)[-1][0], "online_play_card", card["stdout"])
                 self.assertEqual(shipped in drawn(card), not transport, drawn(card))
-                self.assertEqual(host in drawn(card), transport, drawn(card))
+                self.assertIn(host, drawn(card))
+                for asked in (4, self.CARD_VERSION):
+                    older = {**consented, "online_play_consent_card": 4, "online_play_asked_card": asked}
+                    blocked = self.next_ui_run("online-play-servers", ("WAIT_MS=300",),
+                                               settings=older, env_extra=env)
+                    self.assertNotIn("adhoc_list_request=", str(blocked["stdout"]))
                 picker = self.next_ui_run("online-play-servers", ("WAIT_MS=300",),
                                           settings=consented, env_extra=env)
                 self.assertEqual("adhoc_list_request=" in str(picker["stdout"]), transport,
@@ -23187,7 +23190,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
 
     def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
-        """#5839/#4952: card 2 or 3 meets card 4 once at a game start. A newest-card
+        """#5839/#4952: card 2, 3 or 4 meets the current card once at a game start. A newest-card
         yes without HTTPS permission also meets it. NOT NOW preserves either yes and
         starts the game, including Play online; Back cancels without answering.
         GitHub is asked only after TURN ON. Failing before: an older yes saw no card.
@@ -23201,6 +23204,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  [UPDATE_RELEASES_URL], True, True),
                 ("NOT NOW", 2, ("KEY_RETURN", *again), [], True, False),
                 ("NOT NOW", 3, ("KEY_RETURN", *again), [], True, False),
+                ("NOT NOW", 4, ("KEY_RETURN", *again), [], True, False),
                 ("Back", 2, ("KEY_ESCAPE", "WAIT_MS=1500"), [], True, False),
                 ("NOT NOW", self.CARD_VERSION, ("KEY_RETURN", *again), [], True, False)):
             with self.subTest(label, card=card):

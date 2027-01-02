@@ -1648,6 +1648,7 @@ uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_
 int io_memstick_capacity(uint32_t info[5]);
 /* The game changed what the stick's files occupy: its next question walks the folder again. */
 void io_memstick_changed(void);
+int io_memstick_has_writer(const char *folder);
 /* Whether growing one Memory Stick file from old_end to new_end bytes fits what the card has free,
  * which is never less than the capacity devctl reports (#3745, #5615): 1 it fits, 0 it does not,
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */

@@ -3197,7 +3197,7 @@ int main(int argc, char **argv) {
             begin = posix.index(start)
             return posix[begin:posix.index(end, begin)]
 
-        code = (cut("static long long posix_elapsed_ms(", "/* There is no single-instance guard on POSIX yet")
+        code = (cut("static long long posix_elapsed_ms(", "NkInstanceResult nk_platform_single_instance_acquire(")
                 + cut("static JNIEnv *android_thread_env(", "\n}\n") + "\n}\n"
                 + cut("void nk_platform_file_lock_drop(", "\n}\n") + "\n}\n"
                 + cut("/* A duplicate of the launcher's locked", "static bool android_launch_file(")
@@ -5949,8 +5949,12 @@ class AndroidPackageExportTests(unittest.TestCase):
         host = self.user / "packages" / "ULUS99998"
         export = self.nk_cli.android_export_root(self.user, "ULUS99998") / "packages" / "ULUS99998"
         # An export swap that stopped between its two renames left its old package aside.
-        export.mkdir(parents=True)
-        (export / "marker").write_text("android", encoding="ascii")
+        from test_package_cache import PackageCacheTests
+
+        fixture = PackageCacheTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.installed_package(export.parents[1], export, "android", disc=export.name)
         backup = self.nk_cli._swap_in_package_folder(self._staging("android-new"), export, cache)
         self.assertIsNotNone(backup)
         self.assertNotEqual(self.nk_cli._swap_backup_prefix(host),
@@ -5958,8 +5962,7 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIsNone(self.nk_cli._restore_interrupted_swap(host, cache))
         self.assertFalse(host.exists())
         # The PC's own interrupted swap is restored, and only into the PC's folder.
-        host.mkdir(parents=True)
-        (host / "marker").write_text("pc", encoding="ascii")
+        fixture.installed_package(self.user, host, "pc", disc=host.name)
         self.nk_cli._swap_in_package_folder(self._staging("pc-new"), host, cache)
         shutil.rmtree(host)
         shutil.rmtree(export)

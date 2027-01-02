@@ -39,6 +39,7 @@
 #include "cpu_lle.c"  /* flow helpers the linked interpreter needs */
 
 #include "nkstate.h"
+#include "nk_platform.h"
 #include "osk_text_entry.h" /* SR_OSK_TEXT_PENDING */
 #include "replay_checkpoint.h"
 #include "vfpu_tables.h"
@@ -1315,6 +1316,11 @@ static int rr_child(void) {
     FrameTrace t;
     fresh_machine(&s);
     g_visit_cpu = &s;
+    SrDirectStateConfig direct;
+    if (getenv("SR_DIRECT_STATE") && sr_direct_state_config(&direct)) {
+        printf("direct path %s\n", direct.save_path);
+        return 0;
+    }
     sr_flight_init(); /* as the runtime's startup does; inert while SR_FLIGHT is unset */
 #ifndef _WIN32
     if (g_child.file_max) {
@@ -1502,6 +1508,7 @@ static void rr_env(const char *record, const char *replay) {
     set_env("SR_FLIGHT", "");
     set_env("SR_FLIGHT_TRIGGER", "");
     set_env("SR_FLIGHT_OUTPUT", "");
+    set_env("SR_DIRECT_STATE", "");
     set_env("SR_SAVESTATE_DIR", "");
     set_env("SR_SAVESTATE_AT", "");
     set_env("SR_LOADSTATE", "");
@@ -2361,6 +2368,35 @@ static unsigned ss_count(const char *text, const char *needle) {
     return n;
 }
 
+/* #6407. A backslash can be part of the folder name. */
+static void test_state_folder(void) {
+    if (nk_platform_is_path_separator('\\')) return;
+    static const char dir[] = SS_DIR "/nkstate-slot\\";
+    static const char inside[] = SS_DIR "/nkstate-slot\\/NODISC.nkstate";
+    static const char sibling[] = SS_DIR "/nkstate-slot\\NODISC.nkstate";
+    int st;
+    CHECK(nk_platform_mkdir_p(dir) && spit(sibling, "keep", 4u), "prepare the state folder");
+    remove(inside);
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", dir);
+    set_env("SR_SAVESTATE_AT", "12");
+    char *log = rr_run(&st);
+    size_t len = 0;
+    char *bytes = slurp(sibling, &len);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_SAVED frame=12") && nk_platform_file_exists(inside) &&
+              bytes && len == 4u && !memcmp(bytes, "keep", 4u), "#6407 save inside and keep the sibling");
+    free(bytes);
+    free(log);
+    set_env("SR_DIRECT_STATE", "1");
+    log = rr_run(&st);
+    CHECK(st == 0 && strstr(log, "/nkstate-slot\\/NODISC-direct.nkstate"),
+          "#6407 direct path stays inside the folder: %.300s", log);
+    free(log);
+    remove(inside);
+    remove(sibling);
+    CHECK(nk_platform_remove_empty_dir(dir), "remove the state folder");
+}
+
 static void test_save_load(void) {
     int st;
     char *log, *payload, *stream_a, *stream;
@@ -2858,6 +2894,7 @@ int main(int argc, char **argv) {
     test_record_replay();
     test_played_recording();
     test_record_unavailable_keyboard();
+    test_state_folder();
     test_save_load();
     if (g_failed) {
         fprintf(stderr, "NKSTATE SELFTEST FAILED\n");

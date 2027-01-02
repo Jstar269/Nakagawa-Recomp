@@ -3941,6 +3941,11 @@ static void player_online_play_list_start(PlayerApp *app, bool refresh) {
         player_online_play_load_shipped(app, nk_adhoc_list_status_text(NK_ADHOC_LIST_UNSUPPORTED));
         return;
     }
+    /* Older cards could omit the host. Showing the new card is not a yes. */
+    if (app->settings.online_play_consent_card < PLAYER_ONLINE_PLAY_CARD) {
+        player_online_play_load_shipped(app, NK_UI_STR(SETTINGS_ONLINE_LIST_CONSENT));
+        return;
+    }
     if (s_adhoc_list_job != NULL || (app->online_play_list_live && !refresh)) return;
     if (!app->online_play_list_live && app->online_play_list.count == 0u) {
         player_online_play_load_shipped(app, "");
@@ -8079,7 +8084,8 @@ static int player_stage_inspected_title(PlayerApp *app) {
                (unsigned)summary.extracted_layout_count);
         return 8;
     }
-    player_app_wizard_finish_extraction(app, NK_OK, NULL);
+    player_app_wizard_finish_extraction(app, NK_OK, message);
+    if (message[0]) printf("[PLAYER] %s\n", message);
     printf("[PLAYER] STAGING_RESULT status=PASS view=PLAYER_VIEW_READY_LIBRARY "
            "disc_id=%s reused=%d assets=%u audio=%u visual=%u layout=%u runtime=%s\n",
            app->inspecting_game.disc_id, outcome == PLAYER_STAGE_TITLE_REUSED,
@@ -9431,6 +9437,7 @@ struct PlayerRun {
     bool achievements_login_abandoned;
     bool achievements_signout_pending;
     bool achievements_queue_load_checked;
+    bool achievements_queue_writable;
     /* When player_achievements_drop_unsupported looks again (SDL_GetTicks; 0: at once), and the
        disc image it hashed last, with that hash. */
     uint64_t achievements_unsupported_check_ms;
@@ -10030,7 +10037,7 @@ static bool player_achievements_save_queue(PlayerRun *run) {
 /* After a factory reset nothing is saved (player_shutdown): the data folder was moved aside,
    and writing the queue would make it again with the old account's unlocks in it. */
 static bool player_achievements_queue_saves_allowed(const PlayerRun *run) {
-    return run && !run->app.factory_reset_done;
+    return run && run->achievements_queue_writable && !run->app.factory_reset_done;
 }
 
 static void player_achievements_save_queue_or_report(PlayerRun *run);
@@ -10050,9 +10057,10 @@ static void player_achievements_load_queue(PlayerRun *run) {
     }
     NkAchQueueLoad report;
     const bool loaded = nk_ach_load_queue_file(run->achievements, path, &report);
+    /* A folder that returns after a failed load may still hold unsent unlocks. */
+    run->achievements_queue_writable = loaded || report.kept_aside;
     if (report.unreadable && report.kept_aside) {
-        snprintf(notice, notice_size, "A saved offline unlock queue could not be read; it "
-                                      "was kept as unlock-queue.bin.unreadable.");
+        snprintf(notice, notice_size, NK_UI_STR(ACHIEVEMENTS_QUEUE_KEPT), report.kept_suffix);
     } else if (!loaded) {
         snprintf(notice, notice_size, "A saved offline unlock queue could not be read; it is "
                                       "left untouched and nothing is saved over it now.");
@@ -11184,10 +11192,6 @@ static void player_run_init(PlayerRun *run) {
     run->app.update_check_available = !(PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK")) &&
                                       !player_ui_test_adhoc_list_no_transport() &&
                                       nk_update_check_available(player_ui_test_update_transport());
-    run->launch_index = -1;
-    run->override_w = 1280;
-    run->override_h = 720;
-    run->capture_render_scale = 1.0f;
 }
 
 /* Reads the normalized command line (player_cli_normalize), then checks it. */
@@ -11389,8 +11393,10 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
         player_ui_test_active(&run->ui_test)) {
         return PLAYER_RUN_CONTINUE;
     }
-    if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) return PLAYER_RUN_CONTINUE;
-    switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
+    NkInstanceResult result = NK_INSTANCE_UNAVAILABLE;
+    if (nk_platform_get_app_data_dir(data_root, sizeof(data_root)))
+        result = nk_platform_single_instance_acquire(&run->instance, data_root);
+    switch (result) {
     case NK_INSTANCE_ACQUIRED:
         /* No other launcher uses this folder and this one has started nothing yet, so a staging
            folder in it is an interrupted import's (#5414), and one in the inbox an interrupted
@@ -11400,9 +11406,8 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
         nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:
-        fprintf(stderr, "[PLAYER] Could not check for another open Nakagawa Recomp; "
-                        "starting anyway.\n");
-        return PLAYER_RUN_CONTINUE;
+        player_start_refused(cli, NK_UI_STR(SECOND_START_UNAVAILABLE));
+        return 2;
     case NK_INSTANCE_RUNNING:
         break;
     }
@@ -11418,8 +11423,10 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     } else if (run->initial_iso_path) {
         fprintf(stderr, "[PLAYER] Nakagawa Recomp is already open, so %s was not added. "
                         "Add it from the open window.\n", run->initial_iso_path);
-    } else {
+    } else if (run->instance.owner_pid > 0) {
         fprintf(stderr, "[PLAYER] Nakagawa Recomp is already open; showing that window.\n");
+    } else {
+        fprintf(stderr, "[PLAYER] %s\n", NK_UI_STR(SECOND_START_TITLE));
     }
     bool shown = false;
     if (run->instance.owner_pid > 0) {
@@ -14290,8 +14297,19 @@ int main(int argc, char *argv[]) {
 
     static PlayerRun run;
     memset(&run, 0, sizeof(run));
-    player_app_init_profile(&run.app);
+    player_app_init_defaults(&run.app);
     player_ui_test_init(&run.ui_test);
+    run.launch_index = -1;
+    run.override_w = 1280;
+    run.override_h = 720;
+    run.capture_render_scale = 1.0f;
+    run.app.runtime_check = pending;
+
+    /* Take the guard before reading settings, even if the first launcher is about to exit. */
+    int code = player_parse_command_line(&run, argc, argv);
+    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
+    if (code != PLAYER_RUN_CONTINUE) return player_start_ended(&run, &cli, false, code);
+    player_app_load_settings(&run.app, NULL);
     /* LauncherActivity passes no arguments. Show the mark before recovery and discovery.
        The library decides whether Welcome follows it. */
     const bool early = argc == 1 && player_ui_nk_host() == NK_HOST_ANDROID;
@@ -14304,11 +14322,7 @@ int main(int argc, char *argv[]) {
         player_render_active_ui(&run, run.next_ui, &run.app, run.renderer, run.window);
     }
     player_run_init(&run);
-    run.app.runtime_check = pending;
-
-    int code = player_parse_command_line(&run, argc, argv);
-    if (code == PLAYER_RUN_CONTINUE) code = player_claim_single_instance(&run, &cli);
-    if (code == PLAYER_RUN_CONTINUE) code = player_load_library(&run);
+    code = player_load_library(&run);
     if (code == PLAYER_RUN_CONTINUE) {
         /* A screenshot and a UI test show the list in their first frame. */
         const bool list_first = run.screenshot_path || run.test_view ||

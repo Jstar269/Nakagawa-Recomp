@@ -484,6 +484,9 @@ uint32_t h_IoWrite(CpuState *s) {
     }
     clearerr(f->host);
     if (f->write_counted && count != 0u && done == 0u) return 0x80010005u;
+    /* A handle keeps its own length, as on a PSP-3000 (measured 2027-01-01, #6407). A PSP also makes it the
+     * file's length at each write and at close, so a handle with an older end cuts the file. Not done here,
+     * on purpose: the file never shrinks, which protects the player's save. */
     f->off += done; if (f->off > f->size) f->size = f->off;
     return done;
 }
@@ -2963,6 +2966,15 @@ static int io_memstick_one_object(const char *a, const char *b) {
     return 1;
 }
 #endif
+
+int io_memstick_has_writer(const char *folder) {
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        const Fd *f = &s_fds[fd];
+        if (f->writable && io_fd_on_memstick(f) && io_memstick_below(f->guest_path, folder))
+            return 1;
+    }
+    return 0;
+}
 
 /* Whether the game itself has the file open. The descriptor table decides, never the host: POSIX
  * deletes an open file, and Windows refuses one that any program holds. */

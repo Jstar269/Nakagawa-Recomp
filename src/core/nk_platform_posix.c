@@ -1653,17 +1653,31 @@ bool nk_platform_file_lock_probe_existing(const char *path, NkFileLockFailure *f
     return true;
 }
 
-/* There is no single-instance guard on POSIX yet (#2006 added the Windows one): every start
-   reports NK_INSTANCE_ACQUIRED, and a second player opens beside the first. */
 NkInstanceResult nk_platform_single_instance_acquire(NkSingleInstance *instance,
                                                      const char *name) {
-    (void)name;
-    if (instance) memset(instance, 0, sizeof(*instance));
+    if (!instance) return NK_INSTANCE_UNAVAILABLE;
+    memset(instance, 0, sizeof(*instance));
+    if (nk_platform_host_kind() != NK_HOST_LINUX) return NK_INSTANCE_ACQUIRED;
+    if (!name || !*name) return NK_INSTANCE_UNAVAILABLE;
+    int fd = open(name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return NK_INSTANCE_UNAVAILABLE;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int error = errno;
+        close(fd);
+        if (error == EWOULDBLOCK) return NK_INSTANCE_RUNNING;
+        /* Some network drives have no locks. The launcher must still open there. */
+        return error == ENOLCK || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP || error == EINVAL
+                   ? NK_INSTANCE_ACQUIRED : NK_INSTANCE_UNAVAILABLE;
+    }
+    instance->directory_fd = fd;
+    instance->held = true;
     return NK_INSTANCE_ACQUIRED;
 }
 
 void nk_platform_single_instance_release(NkSingleInstance *instance) {
-    if (instance) memset(instance, 0, sizeof(*instance));
+    if (!instance || !instance->held) return;
+    close(instance->directory_fd);
+    memset(instance, 0, sizeof(*instance));
 }
 
 void nk_platform_file_lock_release(NkFileLock *lock) {
