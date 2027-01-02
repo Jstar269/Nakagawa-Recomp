@@ -3873,7 +3873,9 @@ games it lights only the characters, and in a game without lamps it does nothing
   cloud processor, and unlit ones the same time as before. With it on: 40 more bytes for each corner drawn, one 480-byte
   record for each set of lamps in a batch, about 50 MB of buffers, and the formula once for each pixel of a lit
   triangle, for each lamp. A draw that reads the colours below it takes the snapshot path, also where the interlock path
-  is on. `SR_GPU_TNL=1` hands lit draws back to the processor. No graphics card, phone or handheld has been measured.
+  is on. `SR_GPU_TNL=1` hands lit draws back to the processor. On an RTX 3080 at 4x, 24 untextured layers over the
+  whole screen took 3.1 ms instead of 1.0 with one point lamp and its highlight, and 4.4 ms with four lamps. No weaker
+  card, phone or handheld has been measured.
 - **Ray traced light.** The two never run together. `light` is one key with one value: traced light
   ([#1330](https://github.com/Jstar269/nakagawa-recomp/issues/1330)) is to be another value of it, which a build that
   does not know it refuses, and not a second switch. A draw whose light is traced takes its lamps from the scene record,
