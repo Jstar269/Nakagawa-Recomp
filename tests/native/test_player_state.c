@@ -36747,9 +36747,12 @@ static void test_release_install_build_starts_no_outside_python(const char *self
     free(app);
     assert(native_test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] a release install's BUILD PACKAGE starts no outside Python PASS\n");
-#else
+#elif defined(__ANDROID__)
     (void)self_executable;
     note_case_not_run("release-install Python: a release install is Windows only");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] not for this system: a release install is Windows only\n");
 #endif
 }
 
@@ -36941,9 +36944,12 @@ static void test_semicolon_data_folder_downloaded_tools_refused(const char *self
     free(app);
     assert(native_test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] #4205: semicolon data folder preflight refusal PASS\n");
-#else
+#elif defined(__ANDROID__)
     (void)self_executable;
     note_case_not_run("#4205 semicolon data folder: the download is Windows only");
+#else
+    (void)self_executable;
+    printf("[PLAYER_STATE_TEST] not for this system: #4205, the download is Windows only\n");
 #endif
 }
 

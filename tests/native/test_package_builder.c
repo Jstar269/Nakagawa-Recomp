@@ -1083,6 +1083,16 @@ static void omitted(const char *name) {
     ++s_not_run_checks;
 }
 
+/* A case for another desktop system. This one lacks nothing that it needs, so only a device run,
+ * which has to name everything it leaves out, counts it. */
+static void elsewhere(const char *name) {
+#if defined(__ANDROID__)
+    omitted(name);
+#else
+    printf("[PACKAGE_BUILDER_TEST] not for this system: %s\n", name);
+#endif
+}
+
 static char *copy_env_value(const char *name) {
     const char *value = getenv(name);
     if (!value) return NULL;
@@ -3318,7 +3328,7 @@ static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
         assert_packed_nothing_left(&fx);
     }
 #else
-    omitted("a disk that fills in the middle: needs Linux's /dev/full");
+    elsewhere("a disk that fills in the middle: needs Linux's /dev/full");
 #endif
     /* The next try works. */
     packed_unpacks(&fx);
@@ -3620,7 +3630,7 @@ static void test_packed_tools_two_windows_at_once(void) {
     }
     assert_packed_whole(&fx);
 #else
-    omitted("four processes at once: needs fork");
+    elsewhere("four processes at once: needs fork");
 #endif
     free(fx.list);
 }
@@ -7326,12 +7336,15 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_cancel_keeps_a_build_that_has_not_ended();
 #else
-    omitted("a cancelled build that has not ended: the case asks "
+    elsewhere("a cancelled build that has not ended: the case asks "
          "kill() whether the child lives and is reaped, which only the POSIX desktop has");
 #endif
 #if defined(NK_TB_HAS_KILL_WRAP)
     test_cancel_keeps_a_build_whose_stop_was_refused();
     test_cancel_ends_a_build_whose_request_was_refused();
+#elif defined(_WIN32) || defined(_WIN64) || defined(__APPLE__)
+    elsewhere("test_cancel_keeps_a_build_whose_stop_was_refused needs --wrap=kill");
+    elsewhere("test_cancel_ends_a_build_whose_request_was_refused needs --wrap=kill");
 #else
     omitted("test_cancel_keeps_a_build_whose_stop_was_refused needs --wrap=kill");
     omitted("test_cancel_ends_a_build_whose_request_was_refused needs --wrap=kill");
@@ -7352,7 +7365,7 @@ int main(int argc, char *argv[]) {
 #if defined(_WIN32) || defined(_WIN64)
     test_bootstrap_start_refuses_a_running_worker();
 #else
-    omitted("test_bootstrap_start_refuses_a_running_worker needs Windows");
+    elsewhere("test_bootstrap_start_refuses_a_running_worker needs Windows");
 #endif
     test_build_speed_reaches_the_child();
     test_android_export_reaches_the_child();
@@ -7368,7 +7381,7 @@ int main(int argc, char *argv[]) {
 #if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
     test_python_versioned_names();
 #else
-    omitted("versioned CPython names: the python3.15/python3.14 "
+    elsewhere("versioned CPython names: the python3.15/python3.14 "
          "names and bare-PYTHON PATH lookup are the Linux/POSIX search; Windows searches "
          "python3.exe/python.exe and Android only the app's libnk_python.so");
 #endif
@@ -7380,7 +7393,7 @@ int main(int argc, char *argv[]) {
 #if defined(_WIN32) || defined(_WIN64)
     test_build_path_keeps_non_english_folders();
 #else
-    omitted("test_build_path_keeps_non_english_folders needs Windows");
+    elsewhere("test_build_path_keeps_non_english_folders needs Windows");
 #endif
     test_build_vulkan_selection();
     test_pinned_prerequisite_manifest();
@@ -7415,16 +7428,16 @@ int main(int argc, char *argv[]) {
     test_winhttp_go_offline_ends_stalled_download();
     test_bootstrap_download_cancel_is_prompt();
 #else
-    omitted("test_native_download_verification needs Windows");
-    omitted("test_native_transport_user_agent_limit needs Windows");
-    omitted("test_native_transport_names_its_failure needs Windows");
-    omitted("test_native_transport_call_keeps_its_error needs Windows");
-    omitted("test_native_transport_cancel needs Windows");
-    omitted("test_native_transport_cancel_ordering needs Windows");
-    omitted("test_winhttp_loopback_answers needs Windows");
-    omitted("test_winhttp_cancel_at_each_stage needs Windows");
-    omitted("test_winhttp_go_offline_ends_stalled_download needs Windows");
-    omitted("test_bootstrap_download_cancel_is_prompt needs Windows");
+    elsewhere("test_native_download_verification needs Windows");
+    elsewhere("test_native_transport_user_agent_limit needs Windows");
+    elsewhere("test_native_transport_names_its_failure needs Windows");
+    elsewhere("test_native_transport_call_keeps_its_error needs Windows");
+    elsewhere("test_native_transport_cancel needs Windows");
+    elsewhere("test_native_transport_cancel_ordering needs Windows");
+    elsewhere("test_winhttp_loopback_answers needs Windows");
+    elsewhere("test_winhttp_cancel_at_each_stage needs Windows");
+    elsewhere("test_winhttp_go_offline_ends_stalled_download needs Windows");
+    elsewhere("test_bootstrap_download_cancel_is_prompt needs Windows");
 #endif
 
     native_test_assert_real_config_untouched();

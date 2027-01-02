@@ -39,6 +39,7 @@
 #include "flight_recorder.h"
 #include "perf.h"
 #include "iso.h"
+#include "nk_iso.h"
 #include "videorec.h"
 /* The guest time mpeg.c reads, which a case moves on (test_mpeg_slow_reader). */
 static uint64_t s_media_vtime_us;
@@ -4459,6 +4460,18 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
 }
 
 void iso_set_overlay(IsoOverlay overlay) { (void)overlay; }   /* no package patches a file here */
+
+/* hle_io.c reads the mounted disc's PARAM.SFO with these two to name an HD release. This disc has no
+ * PARAM.SFO, so neither is called, but the Windows linker asks for both names all the same. */
+bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata *meta) {
+    (void)sfo; (void)sfo_size; (void)meta;
+    return false;
+}
+
+const char *nk_iso_hd_candidate(const char *id, const char **marker) {
+    (void)id; (void)marker;
+    return NULL;
+}
 
 uint32_t iso_physical_lba(uint32_t lba_or_token) { return lba_or_token; }
 

@@ -5552,7 +5552,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         player = (ROOT / "tests/native/test_player_state.c").read_text(encoding="utf-8")
         helper = player.split("static int s_cases_not_run = 0;", 1)[1].split("\n}", 1)[0]
         calls = "\n".join(player.split("static void " + name + "(", 1)[1].split("\n}", 1)[0]
-                          .rsplit("#else", 1)[1].split("#endif", 1)[0] for name in (
+                          .rsplit("#elif defined(__ANDROID__)", 1)[1].split("#else", 1)[0] for name in (
                               "test_release_install_build_starts_no_outside_python",
                               "test_semicolon_data_folder_downloaded_tools_refused"))
         summary = player[player.index("    if (s_cases_not_run > 0) {"):].split("\n}", 1)[0]
