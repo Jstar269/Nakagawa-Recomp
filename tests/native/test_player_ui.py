@@ -6320,7 +6320,9 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 last = frames[-1]
                 self.assertEqual((last["selected_disc"], last["next_route"]), (disc, "2"))
-                self.assertRegex(last["next_primary_label"], "BUILD_GAME$", run["stdout"])
+                self.assertIn(last["next_primary_label"].removeprefix("disabled:"),
+                              (primary_label_token("ADAPTER_TITLE_ACTION_BUILD_PACKAGE"),
+                               primary_label_token("ADAPTER_TITLE_ACTION_REBUILD_PACKAGE")), run["stdout"])
                 self.assertEqual(last["no_start_note"], "0")
                 self.assertIn(catalog_text("TITLE_NO_TEST"), self.page_texts(run, "2")[-1])
 
@@ -9239,7 +9241,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(ends in drawn(card), said, drawn(card))
         servers = self.next_ui_run("online-play-servers", ("WAIT_MS=200",), settings=off,
                                    env_extra=env)
-        self.assertIn("TURN ON saves it. A game connects when it goes online.", drawn(servers))
+        self.assertIn("Turn on saves it. A game connects when it goes online.", drawn(servers))
         page = self.next_ui_run("online-settings", ("WAIT_MS=200",), settings=off, env_extra=env)
         self.assertNotIn("in Settings", drawn(page))
         if os.name != "nt":
@@ -19338,7 +19340,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for frame in pending[1:]:
             # The label ends in an ellipsis, which the harness decodes with the
             # console code page, so compare the words only.
-            self.assertTrue(frame["next_primary_label"].startswith("disabled:STARTING"),
+            self.assertTrue(frame["next_primary_label"].startswith("disabled:Starting"),
                             frame["next_primary_label"])
             self.assertEqual(frame["next_package"], self.PACKAGE_STARTING)
         first = frames.index(pending[0])
@@ -19410,7 +19412,7 @@ class NativePlayerUiTests(unittest.TestCase):
         for frame in building:
             self.assertEqual(frame["next_route"], "2")  # title
             self.assertEqual(frame["next_package"], self.PACKAGE_READY)
-            self.assertTrue(frame["next_primary_label"].startswith("disabled:REBUILDING"),
+            self.assertTrue(frame["next_primary_label"].startswith("disabled:Rebuilding"),
                             frame["next_primary_label"])
             self.assertEqual(frame["next_primary"], "0")  # PLAYER_UI_PRIMARY_NONE
         after = frames[-1]
@@ -20742,7 +20744,8 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(android=android, page="library"):
                 run = self.next_ui_run("library", wait, library_titles=1, wait_background=True,
                                        env_extra=env)
-                self.assertEqual(title(run), ("0", "disabled:") if android else ("2", "BUILD_GAME"))
+                self.assertEqual(title(run), ("0", "disabled:") if android else
+                                 ("2", primary_label_token("ADAPTER_TITLE_ACTION_BUILD_PACKAGE")))
             with self.subTest(android=android, page="title"):
                 run = self.next_ui_run("library", (*wait, "KEY_RETURN", *wait), library_titles=1,
                                        wait_background=True, env_extra=env)
@@ -22216,7 +22219,7 @@ class NativePlayerUiTests(unittest.TestCase):
                      "WAIT_MS=1500"), settings=local, env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
                 drawn = " ".join(line[len(prefix):] for line in str(run["stdout"]).splitlines()
                                  if line.startswith(prefix))
-                self.assertIn("Local play is on now. It turns off when you choose TURN ON.", drawn)
+                self.assertIn("Local play is on now. It turns off when you choose Turn on.", drawn)
                 self.assertEqual(started, [self.ORIGINAL_GAME] if turn_on else [], run["stdout"])
                 saved = run["settings"]
                 if turn_on:
@@ -22987,10 +22990,10 @@ class NativePlayerUiTests(unittest.TestCase):
         The drawn texts are checked by test_player_screens.c; this pins the
         state the launcher hands the screen."""
         cases = {
-            "TEST00006": ("STOP_GAME", self.PACKAGE_RUNNING),
-            "starting:TEST00006": ("STOP_GAME", self.PACKAGE_STARTING),
+            "TEST00006": (primary_label_token("ADAPTER_TITLE_ACTION_STOP"), self.PACKAGE_RUNNING),
+            "starting:TEST00006": (primary_label_token("ADAPTER_TITLE_ACTION_STOP"), self.PACKAGE_STARTING),
             # #5952: stopped, but its program has not ended yet.
-            "stopping:TEST00006": ("disabled:ENDING…", self.PACKAGE_STOPPING),
+            "stopping:TEST00006": ("disabled:" + primary_label_token("ADAPTER_TITLE_ACTION_STOPPING"), self.PACKAGE_STOPPING),
         }
         for running, (label, state) in cases.items():
             with self.subTest(running=running):
@@ -23353,7 +23356,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assert_started(frames, True, str(screens))
                 self.assertEqual(requests, expected)
                 if label == "late":
-                    held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                    held = [f for f in frames if f["next_primary_label"].startswith("disabled:Starting")]
                     began = next(f for f in frames if f["launch_pending"] == "1")
                     waited = int(began["ticks_ms"]) - int(held[0]["ticks_ms"])
                     # A slow runner's frames are late too, so only a hold with no limit fails here;
@@ -23369,7 +23372,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     # Two frames, so Back comes before the start goes on without an answer (1.9 s).
                     "WAIT_ONLY_MS=100", "WAIT_ONLY_MS=100", back, "WAIT_ONLY_MS=100", "RELEASE_HOLD",
                     "WAIT_MS=1500", held=True)
-                held = [f for f in frames if f["next_primary_label"].startswith("disabled:STARTING")]
+                held = [f for f in frames if f["next_primary_label"].startswith("disabled:Starting")]
                 self.assertGreater(len(held), 1, "the page shows the game starting")
                 self.assert_started(frames, False, str(screens))
                 self.assertEqual(screens[-1], self.TITLE_VIEW)
