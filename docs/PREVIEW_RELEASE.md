@@ -498,7 +498,7 @@ What the scan does not show:
 
 The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
-Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds the player on Ubuntu 24.04, so the binaries need glibc 2.39 or newer; it fails when the runner's glibc is another one or a staged file needs a newer symbol version. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds SDL3's public headers from that build as `bin/include/SDL3` (Ubuntu 24.04 packages no SDL3, so a package build there compiles against these), the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
+Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds on Ubuntu 22.04. It checks the runner for glibc 2.35 and every staged ELF with `python tools/linux_portable.py --check-bin dist/bin`. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds SDL3's public headers from that build as `bin/include/SDL3` (Ubuntu 22.04 packages no SDL3, so a package build there compiles against these), the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
 
 SDL3 picks its video, audio and controller backends when it is built, from the development packages installed then, and opens them at run time by library name, so a library built without them looks like any other to the runtime manifest. Before the attestation the job runs `python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends`, which reads `libSDL3.so.0` and refuses one that does not name the X11, Wayland, libdecor, PipeWire, PulseAudio, ALSA, udev and D-Bus libraries (`RUNTIME_LIBRARY_BACKEND_MISSING`, [#4055](https://github.com/Jstar269/Nakagawa-Recomp/issues/4055)). It checks that SDL3 can open each one, not that a given desktop has it. Run the same command on any stage built outside that job.
 
@@ -533,7 +533,7 @@ The two Linux jobs run only on a dispatch from `main` for a frozen candidate. Bo
 
 #### Start the finished Linux archive
 
-Before publishing, run this Bash check on a clean Ubuntu 24.04 host with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
+Before publishing, run this Bash check on clean Ubuntu 22.04 and Debian 12 hosts with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
 
 ```bash
 (
@@ -589,7 +589,7 @@ PY
 )
 ```
 
-Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. Audio output and controller input still need a person to try them on a desktop.
+Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. On both systems, use the same archive to build and play a game with the [host tools](SETUP.md#linux-x64-archive-experimental). Record the game and result for each system. Audio output and controller input still need a person to try them on a desktop.
 
 ### Build the Windows installer
 
@@ -1043,7 +1043,8 @@ build attestation instead: `gh attestation verify <file> --repo Jstar269/Nakagaw
 
 **What it must pass.** Each finished desktop package goes to a fresh machine. There its checksums and the two scans of
 [Recreate the package](#recreate-the-package) run, for forbidden files and for private paths. Then the packaged player
-draws a page without a window and builds a source-owned title with `--prepare`. On Windows the only build tools it can
+draws a page without a window and builds a source-owned title with `--prepare`. On Linux it must then present eight frames of that title under Xvfb.
+On Windows the only build tools it can
 find are the package's own, which it unpacks itself. It must leave nothing in the user's own folders. If anything fails, nothing is
 published and the last build stays.
 
