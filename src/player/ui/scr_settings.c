@@ -393,10 +393,11 @@ static void settings_games(SettingsList *list, const PlayerUiSettingsModel *m) {
                  NK_UI_STR(SETTINGS_RESOLUTION), NK_UI_STR(SETTINGS_HELP_RESOLUTION), resolution, SCR_VALUE);
     settings_row(list, PLAYER_UI_ID_SETTINGS_ENHANCED, PLAYER_UI_SETTINGS_OPEN_ACE,
                  NK_UI_STR(TITLE_ENHANCED_OPTIONS), NULL, m->preset, SCR_LINK);
+    const char *display = player_ui_host_is_pc(m->host) ? NK_UI_STR(PREF_DISPLAY_HELP) : NK_UI_STR(PREF_DISPLAY_HELP_DEVICE);
     if (list->query)
-        settings_match(list, PLAYER_UI_ID_SETTINGS_DISPLAY, NK_UI_STR(PREF_DISPLAY), NK_UI_STR(PREF_DISPLAY_HELP));
+        settings_match(list, PLAYER_UI_ID_SETTINGS_DISPLAY, NK_UI_STR(PREF_DISPLAY), display);
     else if (scr_row(list->ui, PLAYER_UI_ID_SETTINGS_DISPLAY, list->p, NK_UI_STR(PREF_DISPLAY),
-                NK_UI_STR(PREF_DISPLAY_HELP), safe_text(m->scaling, NK_UI_STR(SETTINGS_SHARP)),
+                display, safe_text(m->scaling, NK_UI_STR(SETTINGS_SHARP)),
                 list->width, SCR_LINK, 0, SCR_NONE))
         list->result = settings_select(PLAYER_UI_DISPLAY);
     if (list->side) nk_ui_focus_beside(list->ui, PLAYER_UI_ID_SETTINGS_DISPLAY, list->side, 0);

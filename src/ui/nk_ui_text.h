@@ -163,6 +163,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_PREF_SAVINGS "What turns off"
 #define NK_UI_EN_PREF_DISPLAY "Display options"
 #define NK_UI_EN_PREF_DISPLAY_HELP "Scaling, VSync and window settings"
+#define NK_UI_EN_PREF_DISPLAY_HELP_DEVICE "Scaling and VSync"
 #define NK_UI_EN_PREF_LANGUAGE "Games use this language when available."
 #define NK_UI_EN_PREF_BUILD "Set up new games automatically. This can slow down other work."
 #define NK_UI_EN_PREF_MOVE "Bring in older saves"

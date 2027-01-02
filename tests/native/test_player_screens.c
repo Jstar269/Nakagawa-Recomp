@@ -567,6 +567,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
 
 /* The host the flow cases are drawn for: the device cases set their own over it. */
 static NkHostKind g_flow_host = NK_HOST_WINDOWS;
+static bool g_flow_no_build;
 /* Android's Problem report page: nothing logged yet, and after Copy details. */
 static bool g_flow_log_empty;
 static bool g_flow_report_copied;
@@ -889,6 +890,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.host = g_flow_host;
+    /* A phone or handheld builds no games, so its pages have no build rows. */
+    if (g_flow_no_build) settings.build_unavailable = true;
     settings.search = g_settings_search;
     settings.enhanced_icon = g_settings_icon;
     settings.update_check_available = true;
@@ -22528,6 +22531,8 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         fitted.w = (int)scale.logical_w;
         fitted.h = (int)scale.logical_h;
         fitted.text = 100;
+        g_flow_host = g_capture_device->host;
+        g_flow_no_build = !player_ui_host_is_pc(g_flow_host);
         shot = &fitted;
     }
     static const char *const names[] = {
@@ -22636,7 +22641,8 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         bool review = strstr(shot->name, "-review-") != NULL;
         PlayerUiCollectionModel model = {
             .width = shot->w, .height = shot->h, .performance = shot->performance,
-            .choose = strstr(shot->name, "-choice-") != NULL, .drop_hint = shot->w > shot->h,
+            .choose = strstr(shot->name, "-choice-") != NULL,
+            .drop_hint = g_capture_device ? player_ui_host_is_pc(g_capture_device->host) : shot->w > shot->h,
             .looking = strstr(shot->name, "-search-") != NULL,
             .result = strstr(shot->name, "-result-") != NULL, .selected = true
         };
@@ -23065,6 +23071,7 @@ static int capture_screens(const char *directory) {
         g_flow_width = scale.logical_w;
         g_flow_height = scale.logical_h;
         g_flow_host = g_capture_device->host;
+        g_flow_no_build = !player_ui_host_is_pc(g_flow_host);
         memset(&title, 0, sizeof(title));
         title.title = &title_fixture;
         goto flows;
