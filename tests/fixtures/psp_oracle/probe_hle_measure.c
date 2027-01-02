@@ -16027,7 +16027,7 @@ static const HleArgRow k_ds_rows[] = {
     {"drive-end", 6u},
 };
 
-#else /* HLE_CASE_DISC_DREAD */
+#else
 
 /* #6331: the two things that the first form of 350 did and no game does. Each folder is listed with an entry of zeros and
    with the filled one; after that each list is asked once more after its end, the disc's last. No name and no size is
@@ -17031,7 +17031,7 @@ static int ds_drive_calls(void)
 /* The drive is stopped only in the last part. */
 static int (*const k_ds_parts[])(void) = {ds_drive, ds_dates, ds_paths, ds_other_thread, ds_seeks, ds_drive_calls};
 
-#else /* HLE_CASE_DISC_DREAD */
+#else
 
 static uint32_t s_ds_kept[DS_LIST_MAX][DS_ENTRY_WORDS];    /* the listing with zeros */
 static uint32_t s_ds_d[DS_ENTRY_WORDS + DS_GUARD] __attribute__((aligned(64)));
@@ -17181,7 +17181,7 @@ static int hle_run(void)
     return ok;
 }
 
-#endif /* HLE_CASE_DISC_STAT || HLE_CASE_DISC_DREAD */
+#endif /* HLE_CASE_DISC_STAT */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS

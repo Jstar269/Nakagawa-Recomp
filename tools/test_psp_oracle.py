@@ -8236,7 +8236,8 @@ def _c_walk(name, env, functions, defines, arrays, emit, active=()):
 _SHARED_FAMILY_SECTIONS = {"HLE_CASE_UTILITY_NETCONF_SHARING": "HLE_CASE_UTILITY_DIALOGS",
                            "HLE_CASE_UTILITY_ATTENDED_NETCONF": "HLE_CASE_UTILITY_DIALOGS",
                            "HLE_CASE_UTILITY_ATTENDED_SHARING": "HLE_CASE_UTILITY_DIALOGS",
-                           "HLE_CASE_UTILITY_ATTENDED_GAMEDATA": "HLE_CASE_UTILITY_DIALOGS"}
+                           "HLE_CASE_UTILITY_ATTENDED_GAMEDATA": "HLE_CASE_UTILITY_DIALOGS",
+                           "HLE_CASE_DISC_DREAD": "HLE_CASE_DISC_STAT"}
 
 
 def _bool_expr(node: ast.expr) -> bool | None:
@@ -9440,8 +9441,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
                           # the name the last rename left it.
                           "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B",
-                          # hle-disc-stat: the file it made in its own ms0:/NKDSTAT.
-                          "DS_OWN"])
+                          # hle-disc-stat: the file in its own ms0:/NKDSTAT, left by a run that crashed (only
+                          # with this program's 16 bytes in it), then the one that this run made.
+                          "DS_OWN", "DS_OWN"])
         # In the other probe file: io-times' own file on ms0:.
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertEqual(re.findall(r"\bsceIoRemove\s*\(([^)]*)\)", issues), ["IO_FILE"])
@@ -23247,7 +23249,7 @@ class HleDiscStatProbeTests(unittest.TestCase):
     alone."""
 
     CASE = "hle-disc-stat"
-    START = "#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD\n\n/* Two cases"
+    START = "#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD\n"
     HOST = r"""
 #include <setjmp.h>
 #include <stddef.h>
@@ -23531,14 +23533,12 @@ int main(int argc, char **argv) {
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         probe = probe_source(fixture / "probe_hle_measure.c")
         start = probe.rindex(cls.START)
-        cls.section = probe[start:probe.index("#endif /* HLE_CASE_DISC_STAT || HLE_CASE_DISC_DREAD */", start)]
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_DISC_STAT */", start)]
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
 
     def _code(self, case: int) -> str:
         """The section as one of the two cases has it."""
-        part = r"((?:(?!#else|#endif).*\n)*)"
-        return re.sub(rf"^#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n{part}(?:#else .*\n{part})?#endif\n",
-                      lambda match: match.group(1 if case == 350 else 2) or "", self.section, flags=re.MULTILINE)
+        return _select_case_blocks(self.section, "HLE_CASE_DISC_STAT" if case == 350 else "HLE_CASE_DISC_DREAD")
 
     def _runs(self, *modes: str, case: int = 350) -> dict[str, list[str]]:
         compiler = shutil.which("gcc")
