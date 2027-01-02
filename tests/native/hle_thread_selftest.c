@@ -14763,8 +14763,8 @@ static void test_utility_module_table(void) {
 static void test_controlled_unsupported_registration(void) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
-    uint32_t first = sr_syscall(&cpu, 0xd5ebbbcdu);  /* __sceSasSetSteepWave */
-    uint32_t second = sr_syscall(&cpu, 0xd5ebbbcdu);
+    uint32_t first = sr_syscall(&cpu, 0x9b36444cu);  /* sceJpeg_9B36444C */
+    uint32_t second = sr_syscall(&cpu, 0x9b36444cu);
     expect(first == second && first != 0u,
            "a controlled refusal returns the same visible error on each call");
 
@@ -55470,7 +55470,7 @@ static void check_sound_state_walk_bounds(void) {
     /* Such a voice plays from its track: without one the next mix read at address 0. */
     expect(sr_hle_test_sas_lost_tracks_refused() == 2,
            "direct state: a mixer voice on an ATRAC track that it does not name is refused, a fading one too");
-    expect(sr_hle_test_sas_heard_effect_refused() == 6,
+    expect(sr_hle_test_sas_heard_effect_refused() == 8,
            "direct state: an effect volume or wet switch that is never heard is refused, below 0 and past its limit");
 }
 
@@ -76183,6 +76183,8 @@ static void test_impose_language_mode_pair(void) {
 #define NID_SAS_SET_ADSR_MODE  0x9ec3676au
 #define NID_SAS_SET_SIMPLE     0xcbcd4f79u
 #define NID_SAS_SET_NOISE      0xb7660a23u
+#define NID_SAS_SET_STEEP      0xd5ebbbcdu
+#define NID_SAS_SET_TRIANGLE   0xa232cbe6u
 #define NID_SAS_REV_TYPE       0x33d4ab37u
 #define NID_SAS_REV_EVOL       0xd5a229c9u
 #define NID_SAS_REV_PARAM      0x267a6dd2u
@@ -76206,6 +76208,16 @@ static int16_t sas_clamp16(int32_t v) {
     return v < -32768 ? (int16_t)-32768 : v > 32767 ? (int16_t)32767 : (int16_t)v;
 }
 
+/* Every voice at its full height 64 samples after its key-on, and at 0 64 samples after its key-off: without an envelope
+ * call a voice stays silent (PSP-SAS-014, the noenv- cells). */
+static void sas_test_envelopes(CpuState *cpu, uint32_t core) {
+    for (uint32_t v = 0; v < 32u; v++) {
+        cpu->r[4] = core; cpu->r[5] = v; cpu->r[6] = 0xfu; cpu->r[7] = 0x1000000u;
+        cpu->r[8] = 0; cpu->r[9] = 0; cpu->r[10] = 0x1000000u;
+        expect(sr_syscall(cpu, NID_SAS_SET_ADSR) == 0, "__sceSasSetADSR sets the fixture's envelope");
+    }
+}
+
 static void test_sas_core_mix_preserves_caller_pcm(void) {
     reset_fixture();
     sr_hle_init();
@@ -76223,6 +76235,7 @@ static void test_sas_core_mix_preserves_caller_pcm(void) {
     cpu.r[8] = 44100;
     expect(sr_syscall(&cpu, NID_SAS_INIT) == 0,
            "__sceSasInit accepts the grain/voice configuration");
+    sas_test_envelopes(&cpu, SAS_CORE);
 
     /* Stand-in for one grain of decoded BGM: a deterministic ramp with both
      * signs, distinct per channel so an L/R swap would also be caught. */
@@ -76290,8 +76303,8 @@ static void test_sas_core_mix_preserves_caller_pcm(void) {
      * voice replays identically and the expected buffer is exact. */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
     (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
-    cpu.r[4] = SAS_CORE; cpu.r[5] = 0; cpu.r[6] = SAS_VAG; cpu.r[7] = 64u; cpu.r[8] = 0;
-    (void)sr_syscall(&cpu, NID_SAS_SET_VOICE);   /* stops the voice, so that no fade of it is in the next grain */
+    cpu.r[4] = SAS_CORE; cpu.r[5] = SAS_OUT;
+    (void)sr_syscall(&cpu, NID_SAS_CORE);   /* the release ends the voice, so that no fade of it is in the next grain */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
     (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(SAS_OUT, bgm, SAS_TEST_GRAIN);
@@ -76330,6 +76343,7 @@ static void test_sas_mix_saturates_without_wrapping(void) {
 
     cpu.r[4] = sat_core; cpu.r[5] = sat_grain; cpu.r[6] = 32; cpu.r[7] = 0; cpu.r[8] = 44100;
     expect(sr_syscall(&cpu, NID_SAS_INIT) == 0, "__sceSasInit accepts the 256-sample grain");
+    sas_test_envelopes(&cpu, sat_core);
     for (uint32_t i = 0; i < sat_pcm_samples; i++) MEM_W16(sat_pcm + i * 2u, 0x7fffu);
 
     for (uint32_t v = 0; v < sat_voices; v++) {
@@ -76389,6 +76403,7 @@ static void sas_peak_overflow_grain(CpuState *cpu, int wide, int16_t *guest) {
     cpu->r[29] = 0x09012000u;
     cpu->r[4] = core; cpu->r[5] = grain; cpu->r[6] = 32; cpu->r[7] = 0; cpu->r[8] = 44100;
     expect(sr_syscall(cpu, NID_SAS_INIT) == 0, "peak fixture: __sceSasInit accepts the 256-sample grain");
+    sas_test_envelopes(cpu, core);
     for (uint32_t i = 0; i < pcm_samples; i++) MEM_W16(pcm + i * 2u, 0x7fffu);
     for (uint32_t v = 0; v < voices; v++) {
         cpu->r[4] = core; cpu->r[5] = v; cpu->r[6] = pcm; cpu->r[7] = pcm_samples; cpu->r[8] = 0xffffffffu;
@@ -76479,6 +76494,7 @@ static void sas_test_init(CpuState *cpu, uint32_t core, uint32_t output_mode) {
     cpu->r[7] = output_mode; cpu->r[8] = 44100;
     expect(sr_syscall(cpu, NID_SAS_INIT) == 0,
            "__sceSasInit accepts the synthetic state fixture");
+    sas_test_envelopes(cpu, core);
 }
 
 static void sas_test_vag(uint32_t addr, uint32_t blocks, uint8_t flags) {
@@ -76671,6 +76687,7 @@ static void sas_bl_play(SasBlRun *run, int band_limited, const SasBlVoice *voice
     cpu.r[29] = 0x09012000u;
     cpu.r[4] = SAS_BL_CORE; cpu.r[5] = SAS_BL_GRAIN; cpu.r[6] = 32; cpu.r[7] = 0; cpu.r[8] = 44100;
     expect(sr_syscall(&cpu, NID_SAS_INIT) == 0, "sas=sinc fixture: __sceSasInit accepts a 256-sample grain");
+    sas_test_envelopes(&cpu, SAS_BL_CORE);
     for (uint32_t v = 0; v < nvoices; v++) {
         const SasBlVoice *sv = &voices[v];
         for (uint32_t i = 0; i < sv->blocks * 16u; i++) MEM_W8(sv->vag + i, sv->data[i]);
@@ -77396,6 +77413,7 @@ static void sas_noise_grain(CpuState *cpu, uint32_t core, uint32_t out, int16_t 
     cpu->r[29] = 0x09012000u;
     cpu->r[4] = core; cpu->r[5] = SAS_TEST_GRAIN; cpu->r[6] = 32; cpu->r[7] = 0; cpu->r[8] = 44100;
     expect(sr_syscall(cpu, NID_SAS_INIT) == 0, "noise-seed fixture initialises the core");
+    sas_test_envelopes(cpu, core);
     cpu->r[4] = core; cpu->r[5] = 2; cpu->r[6] = 61;
     expect(sr_syscall(cpu, NID_SAS_SET_NOISE) == 0, "noise-seed fixture sets a noise voice");
     cpu->r[4] = core; cpu->r[5] = 2;
@@ -77477,9 +77495,9 @@ static void test_sas_core_with_mix_scales_caller_pcm(void) {
     memset(g_mem + (out - 0x08000000u), 0, SAS_TEST_GRAIN * 4u);
     cpu.r[4] = core; cpu.r[5] = out; (void)sr_syscall(&cpu, NID_SAS_CORE);
     sas_read_pcm(out, voice_only, SAS_TEST_GRAIN);
-    cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
+    sas_test_init(&cpu, core, 0);   /* no fade of the voice in the next grain */
     cpu.r[4] = core; cpu.r[5] = 0; cpu.r[6] = vag; cpu.r[7] = 64; cpu.r[8] = 0;
-    (void)sr_syscall(&cpu, NID_SAS_SET_VOICE);   /* no fade of the voice in the next grain */
+    (void)sr_syscall(&cpu, NID_SAS_SET_VOICE);
     cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(out, bgm, SAS_TEST_GRAIN);
     cpu.r[4] = core; cpu.r[5] = out; cpu.r[6] = 0; cpu.r[7] = 0;
@@ -77908,9 +77926,10 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
            "ADSRmode checks only the phases its mask selects");
     expect(sas_env_cell_call(&cpu, mode, core, 1, 0x80000000u, 5, 5, 5) == 0,
            "ADSRmode ignores the top bit of each value");
+    expect(sas_env_cell_call(&cpu, rates, core, 1, 0x00400000u, 0, 0, 0) == 0, "ADSR: attack rate for the curve check");
     sas_env_cell_key(&cpu, core, NID_SAS_SET_KEY_ON);
     expect(sas_env_cell_grain(&cpu, core, out) == 0x40000000u,
-           "refused ADSRmode calls leave the voice's default linear attack in place");
+           "refused ADSRmode calls leave the voice's linear attack in place");
 
     /* Exponential increase attack (mode 4) at 0x400000 per step: two grains on the curve. */
     sas_env_cell_begin(&cpu, core, pcm, 256u);
@@ -79512,8 +79531,8 @@ static void test_sas_pause_flags_and_paused_voice(void) {
 
 /* The key of a voice (#5651) replays pspautotests tests/audio/sascore/keyon.cpp (rev
  * ea71108f00933712c4662276261b39cd42249b1e) against its keyon.expected, which was recorded on a PSP:
- * corroborative, not measured by this project. The cells after the replay are this runtime's own: a
- * PCM setter lifts the key of a PCM voice, and so do the end of the sound data and an envelope that ends by itself. */
+ * corroborative, not measured by this project. Of the cells after the replay, a PCM sound that leaves the key of a PCM voice
+ * down is PSP-SAS-014's; that the end of the sound data and an envelope that ends by itself lift the key is this runtime's own. */
 static void test_sas_key_on_refused_while_the_key_is_down(void) {
     CpuState cpu;
     const uint32_t CORE = SAS_MIX_CORE, PCM = SAS_MIX_PCM;
@@ -79556,8 +79575,11 @@ static void test_sas_key_on_refused_while_the_key_is_down(void) {
     /* This runtime's own rules. */
     cpu.r[4] = CORE; cpu.r[5] = 0; cpu.r[6] = PCM; cpu.r[7] = 90; cpu.r[8] = 0xffffffffu;
     expect(sr_syscall(&cpu, NID_SAS_SET_VOICE_PCM) == 0u &&
+               sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0x80420016u,
+           "sas-key: a PCM sound over a PCM sound leaves the key down (PSP-SAS-014)");
+    expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, CORE, 0u) == 0u &&
                sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
-           "sas-key: a new source lifts the key, so the next key-on starts it");
+           "sas-key: the key-on after a key-off starts that sound");
     expect(sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) != 0u &&
                sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == 0u,
            "sas-key: a voice whose data ended takes a key-on without a key-off");
@@ -80123,7 +80145,7 @@ static void test_sas_noise_psp_sas_008(void) {
         expect(ok, what);
     }
     /* A second key-on starts the noise from its beginning, after the fade of the old one (PSP-SAS-012 has it too).
-     * MUTANT: sas_voice_restart leaves noise_bits as they are -- the grains differ. */
+     * MUTANT: sas_voice_restart leaves the register as it is -- the grains differ. */
     static int16_t first[SAS_MIX_GRAIN];
     sas_mix_cell_begin(&cpu);
     int again = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0) == 0u &&
@@ -80140,6 +80162,7 @@ static void test_sas_noise_psp_sas_008(void) {
      * MUTANT: one register for all voices -- the two take turns. MUTANT: the pitch check has no noise exception. */
     sas_mix_cell_begin(&cpu);
     int two = sas_mix_init(&cpu, 0u) == 0u;
+    sas_test_envelopes(&cpu, SAS_MIX_CORE);
     for (uint32_t v = 0; v < 2u; v++) {
         cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = v; cpu.r[6] = cpu.r[7] = 0x800u; cpu.r[8] = cpu.r[9] = 0u;
         two = two && sr_syscall(&cpu, NID_SAS_MIX_SET_VOLUME) == 0u && sas_rest_call(&cpu, 0xb7660a23u, v, 63u, 0u) == 0u;
@@ -80154,6 +80177,7 @@ static void test_sas_noise_psp_sas_008(void) {
     (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 1u);
     sas_mix_cell_begin(&cpu);
     two = two && sas_mix_init(&cpu, 0u) == 0u;
+    sas_test_envelopes(&cpu, SAS_MIX_CORE);
     cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = cpu.r[7] = 0x800u; cpu.r[8] = cpu.r[9] = 0u;
     two = two && sr_syscall(&cpu, NID_SAS_MIX_SET_VOLUME) == 0u && sas_rest_call(&cpu, 0xb7660a23u, 0u, 63u, 0u) == 0u &&
           sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, SAS_MIX_CORE, 0u) == 0u && sas_mix_core(&cpu) == 0u;
@@ -80469,6 +80493,316 @@ static void test_sas_voice_psp_sas_012_cells(void) {
                           (unsigned)k_sas_voice_cells[c].last, (unsigned)loud, (unsigned)k_sas_voice_cells[c].most);
         snprintf(what, sizeof(what), "PSP-SAS-012 sas-voice-%s: every sample is a PSP's", name);
         expect(same, what);
+    }
+    sr_hle_test_sas_reset();
+}
+
+/* The voices that make their own sound, and a new sound on a voice that holds one (#6301, #2807, #5651): every cell of
+ * sas-generators (run_sas_generators in tests/fixtures/psp_oracle/probe.c on the branch of that probe, PSP-SAS-014),
+ * PSP-measured on 2027-01-01 (UTC) on one PSP-3000, boots 688 and 690, with the same calls and the same sounds. Voice 0,
+ * grains of 256 samples. `calls` is a hash of what every call leaves: its answer, the height, the end flags, and the
+ * frames a mix wrote or the grain and the pause flags. `sound` is a hash over the hashes of the mixes, so a cell that
+ * agrees has every sample of the PSP.
+ *
+ * The first PCM sound has to lie where the probe had it: a noise that takes over a PCM voice steps by the bits of the
+ * address the voice stands at (sas_generator_takes_over).
+ *
+ * MUTANT: a PCM sound set over a playing one stops it. MUTANT: a VAG set in the release or in a pause stops it.
+ * MUTANT: __sceSasSetNoise lifts the key. MUTANT: a voice whose sound was replaced in a pause ends before the pause does.
+ * MUTANT: a wave starts at phase 0 on a playing VAG. MUTANT: the falling part of a triangle starts half a step late.
+ * MUTANT: the envelope moves at pitch 0. MUTANT: __sceSasSetGrain refuses 96. */
+enum { SGN_END, SGN_INIT, SGN_VOL, SGN_ENV, SGN_VAG, SGN_PCM, SGN_NOISE, SGN_STEEP, SGN_TRI, SGN_PITCH, SGN_ON, SGN_OFF,
+       SGN_PAUSE, SGN_GRAIN, SGN_MIX };
+enum { SGN_STEPS = 16, SGN_FRAMES = 2112, SGN_BLOCKS = 32, SGN_LOOP_BLOCKS = 12, SGN_LOOPS = 9, SGN_PCM_SAMPLES = 4096 };
+#define SGN_VAGS      0x08050000u
+#define SGN_PCMS      0x08832000u
+#define SGN_PCM_BYTES (2u * SGN_PCM_SAMPLES)
+/* The loop argument and the flags of the blocks: 6 starts the loop, 3 ends and repeats, 1 ends. */
+static const struct { uint32_t loop; uint8_t flags[SGN_LOOP_BLOCKS]; } k_sgn_loops[SGN_LOOPS] = {
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}}, {1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}},
+    {0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}}, {1, {0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 3}},
+    {1, {0, 0, 6, 0, 0, 0, 6, 0, 0, 0, 0, 3}}, {1, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}}, {1, {6, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 3}},
+    {1, {6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
+};
+#define SGN_RISE    {SGN_VAG, 0}       /* 32 blocks of 1 to 7, << 8, in a loop */
+#define SGN_FALL    {SGN_VAG, 1}       /* the same, negated */
+#define SGN_SQUARE  {SGN_VAG, 2}       /* 14 samples of 0x7000, then 14 of -0x7000 */
+#define SGN_LOOP(n) {SGN_VAG, 3 + (n)}
+#define SGN_UP      {SGN_PCM, 0}       /* 0x1000 + 4 i, once */
+#define SGN_DOWN    {SGN_PCM, 1}       /* the same, negated */
+#define SGN_AGAIN   {SGN_PCM, 2}       /* 512 samples of SGN_UP, back to sample 100 */
+#define SGN_HISS    {SGN_NOISE, 48}
+#define SGN_S50     {SGN_STEEP, 50}
+#define SGN_T50     {SGN_TRI, 50}
+#define SGN_KEY     {SGN_ON, 0}
+#define SGN_LIFT    {SGN_OFF, 0}
+#define SGN_STOP    {SGN_PAUSE, 1}
+#define SGN_GO      {SGN_PAUSE, 0}
+#define SGN_ONE     {SGN_MIX, 1}
+#define SGN_TWO     {SGN_MIX, 2}
+#define SGN_FOUR    {SGN_MIX, 4}
+#define SGN_BARE    {SGN_INIT, 256}, {SGN_VOL, 0x1000}
+#define SGN_NEW     SGN_BARE, {SGN_ENV, 0}
+#define SGN_NOENV(name, sound, ...) \
+    {"noenv-" name, {SGN_BARE, sound, SGN_KEY, SGN_ONE, SGN_ONE, SGN_ONE, SGN_ONE, SGN_FOUR}, __VA_ARGS__}
+#define SGN_PLAY(name, sound, ...) \
+    {name, {SGN_NEW, sound, SGN_KEY, SGN_ONE, SGN_ONE, SGN_ONE, SGN_ONE}, __VA_ARGS__}
+#define SGN_AT(name, sound, pitch, ...) \
+    {name, {SGN_NEW, sound, {SGN_PITCH, pitch}, SGN_KEY, SGN_ONE, SGN_ONE, SGN_ONE, SGN_ONE}, __VA_ARGS__}
+#define SGN_WAVE_S(name, value, ...) SGN_PLAY("steep-" name, SGN_CALL(SGN_STEEP, value), __VA_ARGS__)
+#define SGN_WAVE_T(name, value, ...) SGN_PLAY("tri-" name, SGN_CALL(SGN_TRI, value), __VA_ARGS__)
+#define SGN_CALL(op, value) {op, value}
+#define SGN_OVER(name, first, second, ...) \
+    {"over-" name, {SGN_NEW, first, SGN_KEY, SGN_TWO, second, SGN_TWO, SGN_KEY, SGN_TWO, SGN_LIFT, SGN_KEY, SGN_TWO}, \
+     __VA_ARGS__}
+#define SGN_PAUSED(name, first, second, ...) \
+    {"paused-" name, {SGN_NEW, first, SGN_KEY, SGN_ONE, SGN_STOP, SGN_ONE, second, SGN_ONE, SGN_KEY, SGN_GO, SGN_TWO, \
+                      SGN_KEY, SGN_TWO}, __VA_ARGS__}
+#define SGN_RELEASE(name, first, second, ...) \
+    {"release-" name, {SGN_NEW, first, SGN_KEY, SGN_ONE, SGN_LIFT, SGN_ONE, second, SGN_TWO, SGN_KEY, SGN_TWO, SGN_LIFT, \
+                       SGN_KEY, SGN_TWO}, __VA_ARGS__}
+#define SGN_RESIZE(name, size, ...) \
+    {name, {SGN_NEW, SGN_UP, SGN_KEY, SGN_ONE, {SGN_GRAIN, size}, SGN_ONE, SGN_ONE, SGN_ONE, {SGN_GRAIN, 256}, \
+            SGN_ONE, SGN_ONE, SGN_ONE}, __VA_ARGS__}
+static const struct { const char *name; struct { int op, value; } steps[SGN_STEPS]; uint32_t calls, sound; } k_sgn_cells[] = {
+    SGN_NOENV("vag", SGN_RISE, 0x3339ab4b, 0x1cf57fdc),
+    SGN_NOENV("vag-again", SGN_RISE, 0x3339ab4b, 0x1cf57fdc),
+    SGN_NOENV("pcm", SGN_UP, 0x3339ab4b, 0x1cf57fdc),
+    SGN_NOENV("noise", SGN_HISS, 0x3339ab4b, 0x1cf57fdc),
+    SGN_NOENV("steep", SGN_S50, 0x3339ab4b, 0x1cf57fdc),
+    SGN_NOENV("tri", SGN_T50, 0x3339ab4b, 0x1cf57fdc),
+    {"noenv-novol", {{SGN_INIT, 256}, SGN_RISE, SGN_KEY, SGN_ONE, SGN_ONE, SGN_ONE, SGN_ONE, SGN_FOUR}, 0x7f50d5fc, 0x1cf57fdc},
+    {"noenv-after", {SGN_NEW, SGN_FALL, SGN_KEY, SGN_ONE, SGN_BARE, SGN_RISE, SGN_KEY, SGN_ONE, SGN_ONE, SGN_ONE,
+                     SGN_FOUR}, 0x5b5b8f4c, 0x340302cc},
+    SGN_PLAY("square", SGN_SQUARE, 0xbff0f1e2, 0x4f398c29),
+    SGN_AT("square-p0800", SGN_SQUARE, 0x800, 0x7d479695, 0xe1d58a85),
+    SGN_AT("square-p2000", SGN_SQUARE, 0x2000, 0x7d479695, 0x7662a939),
+    SGN_AT("square-p4000", SGN_SQUARE, 0x4000, 0x7d479695, 0x1c743e51),
+    SGN_WAVE_S("000", 0, 0xbff0f1e2, 0x0727f891), SGN_WAVE_T("000", 0, 0xbff0f1e2, 0xb2c27fb3),
+    SGN_WAVE_S("001", 1, 0xbff0f1e2, 0xf19c9151), SGN_WAVE_T("001", 1, 0xbff0f1e2, 0x7c2123fd),
+    SGN_WAVE_S("002", 2, 0xbff0f1e2, 0xc23a53a1), SGN_WAVE_T("002", 2, 0xbff0f1e2, 0xf9d6ae79),
+    SGN_WAVE_S("010", 10, 0xbff0f1e2, 0x260b8681), SGN_WAVE_T("010", 10, 0xbff0f1e2, 0x36999b62),
+    SGN_WAVE_S("025", 25, 0xbff0f1e2, 0xbfaca611), SGN_WAVE_T("025", 25, 0xbff0f1e2, 0x94184e77),
+    SGN_WAVE_S("033", 33, 0xbff0f1e2, 0x1922f131), SGN_WAVE_T("033", 33, 0xbff0f1e2, 0x369c86f7),
+    SGN_WAVE_S("050", 50, 0xbff0f1e2, 0x2c9ee681), SGN_WAVE_T("050", 50, 0xbff0f1e2, 0x522272f4),
+    SGN_WAVE_S("075", 75, 0xbff0f1e2, 0x3b7bc341), SGN_WAVE_T("075", 75, 0xbff0f1e2, 0x3227f832),
+    SGN_WAVE_S("098", 98, 0xbff0f1e2, 0xcd788631), SGN_WAVE_T("098", 98, 0xbff0f1e2, 0xa42f6de2),
+    SGN_WAVE_S("099", 99, 0xbff0f1e2, 0xdb67ed61), SGN_WAVE_T("099", 99, 0xbff0f1e2, 0x98002e46),
+    SGN_WAVE_S("100", 100, 0xbff0f1e2, 0x9a6ad3d1), SGN_WAVE_T("100", 100, 0xbff0f1e2, 0x2b9f90f8),
+    SGN_WAVE_S("101", 101, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("101", 101, 0x965128d5, 0x2bbbb7f1),
+    SGN_WAVE_S("127", 127, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("127", 127, 0x965128d5, 0x2bbbb7f1),
+    SGN_WAVE_S("128", 128, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("128", 128, 0x965128d5, 0x2bbbb7f1),
+    SGN_WAVE_S("255", 255, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("255", 255, 0x965128d5, 0x2bbbb7f1),
+    SGN_WAVE_S("256", 256, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("256", 256, 0x965128d5, 0x2bbbb7f1),
+    SGN_WAVE_S("minus-1", -1, 0x965128d5, 0x2bbbb7f1), SGN_WAVE_T("minus-1", -1, 0x965128d5, 0x2bbbb7f1),
+    SGN_AT("steep-p0001", SGN_S50, 1, 0x7d479695, 0x9a6ad3d1),
+    SGN_AT("steep-p0333", SGN_S50, 0x333, 0x7d479695, 0x42bb2461),
+    SGN_AT("steep-p0800", SGN_S50, 0x800, 0x7d479695, 0x0bb0aa11),
+    SGN_AT("steep-p1001", SGN_S50, 0x1001, 0x7d479695, 0x413d0e81),
+    SGN_AT("steep-p2000", SGN_S50, 0x2000, 0x7d479695, 0xcb821ad1),
+    SGN_AT("steep-p4000", SGN_S50, 0x4000, 0x7d479695, 0x436f8171),
+    SGN_AT("tri-p0001", SGN_T50, 1, 0x7d479695, 0x225ded64),
+    SGN_AT("tri-p0333", SGN_T50, 0x333, 0x7d479695, 0xc8d5b807),
+    SGN_AT("tri-p0800", SGN_T50, 0x800, 0x7d479695, 0xa8da58da),
+    SGN_AT("tri-p1001", SGN_T50, 0x1001, 0x7d479695, 0xf63d2964),
+    SGN_AT("tri-p2000", SGN_T50, 0x2000, 0x7d479695, 0x3cd604d1),
+    SGN_AT("tri-p4000", SGN_T50, 0x4000, 0x7d479695, 0x36a41c17),
+    {"steep-long", {SGN_NEW, SGN_S50, SGN_KEY, {SGN_MIX, 16}}, 0xef7d1fec, 0x59a0d680},
+    {"tri-long", {SGN_NEW, SGN_T50, SGN_KEY, {SGN_MIX, 16}}, 0xef7d1fec, 0x1c73bfcb},
+    {"steep-change", {SGN_NEW, SGN_S50, SGN_KEY, SGN_ONE, {SGN_STEEP, 10}, SGN_ONE, {SGN_STEEP, 90}, SGN_TWO},
+     0x6ccf832c, 0x0e29ebbe},
+    {"tri-change", {SGN_NEW, SGN_T50, SGN_KEY, SGN_ONE, {SGN_TRI, 10}, SGN_ONE, {SGN_TRI, 90}, SGN_TWO}, 0x6ccf832c, 0xb885a531},
+    {"steep-pitch", {SGN_NEW, SGN_S50, SGN_KEY, SGN_ONE, {SGN_PITCH, 0x2000}, SGN_ONE, {SGN_PITCH, 0}, SGN_ONE,
+                     {SGN_PITCH, 0x1000}, SGN_ONE}, 0xefe6b4cc, 0x0264b051},
+    {"tri-pitch", {SGN_NEW, SGN_T50, SGN_KEY, SGN_ONE, {SGN_PITCH, 0x2000}, SGN_ONE, {SGN_PITCH, 0}, SGN_ONE,
+                   {SGN_PITCH, 0x1000}, SGN_ONE}, 0xefe6b4cc, 0x0d5c17a3},
+    {"steep-rekey", {SGN_NEW, SGN_S50, SGN_KEY, SGN_ONE, SGN_LIFT, SGN_ONE, SGN_KEY, SGN_TWO}, 0xd4cf832c, 0xe8064a8a},
+    {"tri-rekey", {SGN_NEW, SGN_T50, SGN_KEY, SGN_ONE, SGN_LIFT, SGN_ONE, SGN_KEY, SGN_TWO}, 0xd4cf832c, 0x6fe5286d},
+    {"steep-pause", {SGN_NEW, SGN_S50, SGN_KEY, SGN_ONE, SGN_STOP, SGN_ONE, SGN_GO, SGN_TWO}, 0xa9f2832c, 0xfc7cacbe},
+    {"tri-pause", {SGN_NEW, SGN_T50, SGN_KEY, SGN_ONE, SGN_STOP, SGN_ONE, SGN_GO, SGN_TWO}, 0xa9f2832c, 0xcf69b525},
+    SGN_RESIZE("grain-064", 64, 0xf123ed6c, 0x5aa27964),
+    SGN_RESIZE("grain-096", 96, 0x0666ad6c, 0x400b0784),
+    SGN_RESIZE("grain-128", 128, 0x6c36a36c, 0x6788b285),
+    SGN_PLAY("loop-whole", SGN_LOOP(0), 0xbff0f1e2, 0xf6fc93d1),
+    SGN_PLAY("loop-no-start", SGN_LOOP(1), 0xbff0f1e2, 0xf6fc93d1),
+    SGN_PLAY("loop-not-asked", SGN_LOOP(2), 0xca920cdb, 0x55ddf1fb),
+    SGN_PLAY("loop-middle", SGN_LOOP(3), 0xbff0f1e2, 0x46bbce11),
+    SGN_PLAY("loop-two-starts", SGN_LOOP(4), 0xbff0f1e2, 0x92b3b4d1),
+    SGN_PLAY("loop-no-flags", SGN_LOOP(5), 0xca920cdb, 0x55ddf1fb),
+    SGN_PLAY("loop-end-1", SGN_LOOP(6), 0xca920cdb, 0x55ddf1fb),
+    SGN_PLAY("loop-early", SGN_LOOP(7), 0xbff0f1e2, 0x05fc8379),
+    SGN_PLAY("loop-no-end", SGN_LOOP(8), 0xca920cdb, 0x55ddf1fb),
+    {"loop-stale", {SGN_NEW, SGN_LOOP(3), SGN_KEY, SGN_TWO, SGN_LIFT, SGN_LOOP(1), SGN_KEY, SGN_FOUR}, 0xf2ed182c, 0xb7d37620},
+    SGN_AT("pcm-p0000", SGN_UP, 0, 0x6da79695, 0x2bbbb7f1),
+    {"pcm-zero-first", {SGN_NEW, {SGN_PITCH, 0}, SGN_UP, SGN_KEY, SGN_TWO, {SGN_PITCH, 0x1000}, SGN_TWO}, 0x09f069bb, 0xfb508942},
+    {"pcm-zero-between", {SGN_NEW, SGN_UP, SGN_KEY, SGN_ONE, {SGN_PITCH, 0}, SGN_TWO, {SGN_PITCH, 0x1000}, SGN_TWO},
+     0x631ffc2c, 0x43a0976a},
+    {"pcm-zero-again", {SGN_NEW, SGN_AGAIN, {SGN_PITCH, 0}, SGN_KEY, SGN_TWO, {SGN_PITCH, 0x1000}, SGN_FOUR},
+     0x09f9dbbb, 0x0425a765},
+    SGN_OVER("vag-vag", SGN_RISE, SGN_FALL, 0x1d840234, 0xa9af0798),
+    SGN_OVER("vag-pcm", SGN_RISE, SGN_DOWN, 0xed9afd12, 0xf4872898),
+    SGN_OVER("vag-noise", SGN_RISE, SGN_HISS, 0x1d840234, 0x0c43d4e7),
+    SGN_OVER("vag-steep", SGN_RISE, SGN_S50, 0x1d840234, 0x2a94cae6),
+    SGN_OVER("vag-tri", SGN_RISE, SGN_T50, 0x1d840234, 0xea1dcd09),
+    SGN_OVER("pcm-vag", SGN_UP, SGN_FALL, 0xed9afd12, 0x579fe65e),
+    SGN_OVER("pcm-pcm", SGN_UP, SGN_DOWN, 0x1d840234, 0xd798ff06),
+    SGN_OVER("pcm-noise", SGN_UP, SGN_HISS, 0x1d840234, 0x4a036f9f),
+    SGN_OVER("pcm-steep", SGN_UP, SGN_S50, 0x1d840234, 0x2d1d81f2),
+    SGN_OVER("pcm-tri", SGN_UP, SGN_T50, 0x1d840234, 0xe0313ee9),
+    SGN_OVER("noise-vag", SGN_HISS, SGN_FALL, 0xed9afd12, 0x267b76bb),
+    SGN_OVER("noise-pcm", SGN_HISS, SGN_DOWN, 0xed9afd12, 0x96c82c04),
+    SGN_OVER("noise-noise", SGN_HISS, SGN_HISS, 0x1d840234, 0x7588cde4),
+    SGN_OVER("noise-steep", SGN_HISS, SGN_S50, 0x1d840234, 0xaf6bd512),
+    SGN_OVER("noise-tri", SGN_HISS, SGN_T50, 0x1d840234, 0xfe9d656f),
+    SGN_OVER("steep-vag", SGN_S50, SGN_FALL, 0xed9afd12, 0x79d264d1),
+    SGN_OVER("steep-pcm", SGN_S50, SGN_DOWN, 0xed9afd12, 0xa2c158a6),
+    SGN_OVER("steep-noise", SGN_S50, SGN_HISS, 0x1d840234, 0x96c1553b),
+    SGN_OVER("steep-tri", SGN_S50, SGN_T50, 0x1d840234, 0xec3e7ecb),
+    SGN_OVER("tri-vag", SGN_T50, SGN_FALL, 0xed9afd12, 0xe7817a83),
+    SGN_OVER("tri-pcm", SGN_T50, SGN_DOWN, 0xed9afd12, 0x3a49f47c),
+    SGN_OVER("tri-noise", SGN_T50, SGN_HISS, 0x1d840234, 0xb79983f9),
+    SGN_OVER("tri-steep", SGN_T50, SGN_S50, 0x1d840234, 0xf8ae0f96),
+    SGN_PAUSED("vag-vag", SGN_RISE, SGN_FALL, 0x71443142, 0x10a1e782),
+    SGN_PAUSED("vag-pcm", SGN_RISE, SGN_DOWN, 0x4ebc6224, 0x91ec9ef3),
+    SGN_PAUSED("vag-noise", SGN_RISE, SGN_HISS, 0x71443142, 0xde71f463),
+    SGN_PAUSED("vag-steep", SGN_RISE, SGN_S50, 0x71443142, 0x6bad30e3),
+    SGN_PAUSED("pcm-vag", SGN_UP, SGN_FALL, 0x4ebc6224, 0x0b1c781b),
+    SGN_PAUSED("pcm-pcm", SGN_UP, SGN_DOWN, 0x71443142, 0x60f34c58),
+    SGN_PAUSED("pcm-noise", SGN_UP, SGN_HISS, 0x71443142, 0x7fff8d29),
+    SGN_PAUSED("pcm-steep", SGN_UP, SGN_S50, 0x71443142, 0x71928664),
+    SGN_RELEASE("vag-vag", SGN_RISE, SGN_FALL, 0xdb941f02, 0x3de5a0e8),
+    SGN_RELEASE("vag-pcm", SGN_RISE, SGN_DOWN, 0xb63fb172, 0xaf34536a),
+    SGN_RELEASE("vag-noise", SGN_RISE, SGN_HISS, 0xdb941f02, 0xe612c804),
+    SGN_RELEASE("vag-steep", SGN_RISE, SGN_S50, 0xdb941f02, 0x53cf5bec),
+    SGN_RELEASE("pcm-vag", SGN_UP, SGN_FALL, 0xb63fb172, 0x71a846b1),
+    SGN_RELEASE("pcm-pcm", SGN_UP, SGN_DOWN, 0xdb941f02, 0xdd8567f9),
+    SGN_RELEASE("pcm-noise", SGN_UP, SGN_HISS, 0xdb941f02, 0xbb9b3650),
+    SGN_RELEASE("pcm-steep", SGN_UP, SGN_S50, 0xdb941f02, 0x4e0595e0),
+    SGN_RELEASE("noise-vag", SGN_HISS, SGN_FALL, 0xb63fb172, 0xe9f86655),
+    SGN_RELEASE("noise-pcm", SGN_HISS, SGN_DOWN, 0xb63fb172, 0xab8852d2),
+    SGN_RELEASE("noise-noise", SGN_HISS, SGN_HISS, 0xdb941f02, 0xc4123229),
+    SGN_RELEASE("noise-steep", SGN_HISS, SGN_S50, 0xdb941f02, 0x58308ce4),
+    SGN_PLAY("last-square", SGN_SQUARE, 0xbff0f1e2, 0x4f398c29),
+    SGN_PLAY("last-steep", SGN_S50, 0xbff0f1e2, 0x2c9ee681),
+};
+
+static void sas_gen_block(uint32_t at, uint8_t shift, uint8_t flag, int first, int second) {
+    MEM_W8(at, shift);
+    MEM_W8(at + 1u, flag);
+    for (uint32_t i = 2u; i < 16u; i++) MEM_W8(at + i, (uint8_t)(((i < 9u ? first : second) & 0xf) * 0x11));
+}
+static void sas_gen_sounds(void) {
+    for (uint32_t b = 0; b < SGN_BLOCKS; b++) {
+        const uint8_t flag = b == 0u ? 6u : b + 1u == SGN_BLOCKS ? 3u : 0u;
+        const int level = (int)(b % 7u) + 1;
+        sas_gen_block(SGN_VAGS + b * 16u, 4u, flag, level, level);
+        sas_gen_block(SGN_VAGS + (SGN_BLOCKS + b) * 16u, 4u, flag, -level, -level);
+        sas_gen_block(SGN_VAGS + (2u * SGN_BLOCKS + b) * 16u, 0u, flag, 7, -7);
+        for (uint32_t n = 0; n < SGN_LOOPS; n++) {   /* 1 to 7 and -1 to -5, << 8; what follows is never to be heard */
+            const uint32_t at = SGN_VAGS + ((3u + n) * SGN_BLOCKS + b) * 16u;
+            const int step = b < 7u ? (int)b + 1 : 6 - (int)b;
+            if (b < SGN_LOOP_BLOCKS) sas_gen_block(at, 4u, k_sgn_loops[n].flags[b], step, step);
+            else sas_gen_block(at, 0u, b + 1u == SGN_BLOCKS ? 1u : 0u, 7, -7);
+        }
+    }
+    for (uint32_t i = 0; i < SGN_PCM_SAMPLES; i++) {
+        MEM_W16(SGN_PCMS + 2u * i, (uint16_t)(0x1000u + 4u * i));
+        MEM_W16(SGN_PCMS + SGN_PCM_BYTES + 2u * i, (uint16_t)(0u - 0x1000u - 4u * i));
+    }
+}
+/* One step: w[0] its answer, and for a mix w[3] the frames written and w[4] the hash of them. */
+static void sas_gen_step(int op, int value, uint32_t w[5]) {
+    const uint32_t v = (uint32_t)value;
+    uint32_t hash = 2166136261u;
+    switch (op) {
+    case SGN_INIT: w[0] = sas_voice_do(NID_SAS_INIT, v, 32u, 0u, 44100u, 0, 0); break;
+    case SGN_VOL: w[0] = sas_voice_do(NID_SAS_SET_VOLUME, 0u, v, v, 0, 0, 0); break;
+    case SGN_ENV:
+        w[0] = sas_voice_do(NID_SAS_ADSR_SET_MODE, 0u, 0xfu, 0u, 1u, 1u, 1u) |
+               sas_voice_do(NID_SAS_ADSR_SET_RATES, 0u, 0xfu, 0x40000000u, 0x00100000u, 0u, 0x00040000u) |
+               sas_voice_do(NID_SAS_ADSR_SET_SL, 0u, 0x40000000u, 0, 0, 0, 0);
+        break;
+    case SGN_VAG:
+        w[0] = sas_voice_do(NID_SAS_SET_VOICE, 0u, SGN_VAGS + v * SGN_BLOCKS * 16u,
+                            (v < 3u ? SGN_BLOCKS : SGN_LOOP_BLOCKS) * 16u, v < 3u ? 1u : k_sgn_loops[v - 3u].loop, 0, 0);
+        break;
+    case SGN_PCM:
+        w[0] = v == 2u ? sas_voice_do(NID_SAS_SET_VOICE_PCM, 0u, SGN_PCMS, 512u, 100u, 0, 0)
+                       : sas_voice_do(NID_SAS_SET_VOICE_PCM, 0u, SGN_PCMS + v * SGN_PCM_BYTES, SGN_PCM_SAMPLES, 0xffffffffu, 0, 0);
+        break;
+    case SGN_NOISE: w[0] = sas_voice_do(NID_SAS_SET_NOISE, 0u, v, 0, 0, 0, 0); break;
+    case SGN_STEEP: w[0] = sas_voice_do(NID_SAS_SET_STEEP, 0u, v, 0, 0, 0, 0); break;
+    case SGN_TRI: w[0] = sas_voice_do(NID_SAS_SET_TRIANGLE, 0u, v, 0, 0, 0, 0); break;
+    case SGN_PITCH: w[0] = sas_voice_do(NID_SAS_SET_PITCH, 0u, v, 0, 0, 0, 0); break;
+    case SGN_ON: w[0] = sas_voice_do(NID_SAS_SET_KEY_ON, 0u, 0, 0, 0, 0, 0); break;
+    case SGN_OFF: w[0] = sas_voice_do(NID_SAS_SET_KEY_OFF, 0u, 0, 0, 0, 0, 0); break;
+    case SGN_PAUSE: w[0] = sas_voice_do(NID_SAS_SET_PAUSE, 1u, v, 0, 0, 0, 0); break;
+    case SGN_GRAIN: w[0] = sas_voice_do(NID_SAS_SET_GRAIN, v, 0, 0, 0, 0, 0); break;
+    default:
+        w[0] = w[3] = 0u;
+        for (uint32_t g = 0; g < v; g++) {
+            uint32_t frames = 0u;
+            for (uint32_t f = 0; f < SGN_FRAMES; f++) MEM_W32(SAS_MIX_OUT + 4u * f, 0xa5a5a5a5u);
+            w[0] |= sas_voice_do(NID_SAS_CORE, SAS_MIX_OUT, 0, 0, 0, 0, 0);
+            for (uint32_t f = 0; f < SGN_FRAMES; f++) if (MEM_R32(SAS_MIX_OUT + 4u * f) != 0xa5a5a5a5u) frames = f + 1u;
+            for (uint32_t f = 0; f < frames; f++) hash = (hash ^ MEM_R32(SAS_MIX_OUT + 4u * f)) * 16777619u;
+            w[3] += frames;
+        }
+        break;
+    }
+    w[1] = sas_voice_do(NID_SAS_GET_ENV_HEIGHT, 0u, 0, 0, 0, 0, 0);
+    w[2] = sas_voice_do(NID_SAS_GET_END, 0u, 0, 0, 0, 0, 0);
+    if (op != SGN_MIX) w[3] = sas_voice_do(NID_SAS_GET_GRAIN, 0u, 0, 0, 0, 0, 0) | sas_voice_do(NID_SAS_GET_PAUSE_FLAG, 0u, 0, 0, 0, 0, 0) << 16;
+    w[4] = hash;
+}
+static void test_sas_generators_psp_sas_014_cells(void) {
+    static const char *const ops[] = {"", "init", "volume", "envelope", "vag", "pcm", "noise", "steep", "triangle", "pitch",
+                                      "key-on", "key-off", "pause", "grain", "mix"};
+    CpuState cpu;
+    char what[128];
+    for (size_t c = 0; c < sizeof(k_sgn_cells) / sizeof(k_sgn_cells[0]); c++) {
+        uint32_t got[SGN_STEPS][5] = {{0}}, calls = 2166136261u, sound = 2166136261u, n = 0u;
+        sas_mix_cell_begin(&cpu);
+        sas_gen_sounds();
+        for (; n < SGN_STEPS && k_sgn_cells[c].steps[n].op != SGN_END; n++) {
+            sas_gen_step(k_sgn_cells[c].steps[n].op, k_sgn_cells[c].steps[n].value, got[n]);
+            for (uint32_t i = 0; i < 4u; i++) calls = (calls ^ got[n][i]) * 16777619u;
+            if (k_sgn_cells[c].steps[n].op == SGN_MIX) sound = (sound ^ got[n][4]) * 16777619u;
+        }
+        if (calls != k_sgn_cells[c].calls || sound != k_sgn_cells[c].sound)
+            for (uint32_t i = 0; i < n; i++)
+                printf("  sas-generators %s: %s %d answers 0x%08x, height 0x%08x, end 0x%08x, %s 0x%x, hash 0x%08x\n",
+                       k_sgn_cells[c].name, ops[k_sgn_cells[c].steps[i].op], k_sgn_cells[c].steps[i].value, (unsigned)got[i][0],
+                       (unsigned)got[i][1], (unsigned)got[i][2], k_sgn_cells[c].steps[i].op == SGN_MIX ? "frames" : "pause and grain",
+                       (unsigned)got[i][3], (unsigned)got[i][4]);
+        snprintf(what, sizeof(what), "PSP-SAS-014 sas-generators %s: the answers, heights, end flags and lengths are a PSP's",
+                 k_sgn_cells[c].name);
+        expect(calls == k_sgn_cells[c].calls, what);
+        snprintf(what, sizeof(what), "PSP-SAS-014 sas-generators %s: every sample is a PSP's", k_sgn_cells[c].name);
+        expect(sound == k_sgn_cells[c].sound, what);
+    }
+    sr_hle_test_sas_reset();
+}
+
+/* The arguments of the two wave calls (sg-scan-steep and -tri of the same record): 0 to 100, and the voice before them.
+ * A refused call leaves the voice as it was (inferred). MUTANT: the value is checked before the voice. */
+static void test_sas_wave_arguments_psp_sas_014(void) {
+    static const struct { uint32_t voice, value, answer; } rows[] = {
+        {0u, 0x7fffffffu, 0x80420017u}, {0u, 0x80000000u, 0x80420017u}, {0u, 0x10032u, 0x80420017u},
+        {0xffffffffu, 50u, 0x80420010u}, {32u, 50u, 0x80420010u}, {32u, 101u, 0x80420010u},
+    };
+    CpuState cpu;
+    for (int wave = 0; wave < 2; wave++) {
+        const uint32_t nid = wave ? NID_SAS_SET_TRIANGLE : NID_SAS_SET_STEEP;
+        sas_mix_cell_begin(&cpu);
+        int ok = sas_mix_init(&cpu, 0u) == 0u;
+        for (int value = -2; value <= 300; value++)
+            ok = ok && sas_voice_do(nid, 0u, (uint32_t)value, 0, 0, 0, 0) == (value >= 0 && value <= 100 ? 0u : 0x80420017u);
+        for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++)
+            ok = ok && sas_voice_do(nid, rows[i].voice, rows[i].value, 0, 0, 0, 0) == rows[i].answer;
+        expect(ok, wave ? "PSP-SAS-014: __sceSasSetTrianglarWave takes 0 to 100, and the voice is checked first"
+                        : "PSP-SAS-014: __sceSasSetSteepWave takes 0 to 100, and the voice is checked first");
     }
     sr_hle_test_sas_reset();
 }
@@ -81025,8 +81359,19 @@ static int sas_reverb_setup(CpuState *cpu, uint32_t evol_l, uint32_t evol_r) {
 }
 /* Direct save states (#2146): a mixer that holds all it can goes on after a load as if nothing had happened: an
  * echo in the reverb's delay lines, noise, a voice keyed on again over its own sound, which the next grain fades out,
- * one that starts in a few samples, and pitches that stand between two samples.
+ * one that starts in a few samples, and pitches that stand between two samples. Voices 4 to 7: a triangle, a PCM sound
+ * with another one set for the next key-on, a noise that took over a PCM sound and steps by its address, and a VAG that
+ * a PCM sound stopped in a pause, which still counts as on.
  * MUTANT: hle_sound_state_walk leaves out s_sas_reverb, s_sas_old or s_sasv -- the grains after the load differ. */
+static int sas_state_grain(CpuState *cpu, int g, uint32_t ends[2]) {
+    int ok = 1;
+    if (g == 4)
+        ok = sas_voice_do(NID_SAS_SET_KEY_OFF, 5u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_KEY_ON, 5u, 0, 0, 0, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_SET_PAUSE, 1u << 7, 0u, 0, 0, 0, 0) == 0u;
+    ok = ok && sas_mix_core(cpu) == 0u;
+    if (g == 3 || g == 4) ends[g - 3] = sas_mix_end_flag(cpu);
+    return ok;
+}
 static void test_direct_state_goes_on_with_the_whole_mixer(void) {
     enum { GRAINS = 12, SAMPLES = 2 * SAS_MIX_GRAIN };
     static int16_t went_on[GRAINS][SAMPLES];
@@ -81040,8 +81385,19 @@ static void test_direct_state_goes_on_with_the_whole_mixer(void) {
                             : sas_voice_sound(v, SV_VAG) == 0u && sas_voice_do(NID_SAS_MIX_SET_PITCH, v, pitch[v], 0, 0, 0, 0) == 0u) &&
              sas_voice_do(NID_SAS_MIX_SET_VOLUME, v, 0x500u, 0x400u, v == 0u ? 0x1000u : 0u, v == 2u ? 0x800u : 0u, 0) == 0u &&
              sas_voice_do(NID_SAS_SET_SIMPLE, v, 0x00ffu, 0x1fc0u, 0, 0, 0) == 0u;
+    sas_gen_sounds();
+    static const struct { uint32_t nid, a, b, c; } sounds[4] = {
+        {NID_SAS_SET_TRIANGLE, 30u, 0, 0}, {NID_SAS_SET_VOICE_PCM, SGN_PCMS, 4096u, 0xffffffffu},
+        {NID_SAS_SET_VOICE_PCM, SGN_PCMS, 4096u, 0xffffffffu}, {NID_SAS_SET_VOICE, SGN_VAGS, 512u, 1u}};
+    for (uint32_t v = 4; v < 8u; v++)
+        ok = ok && sas_voice_do(sounds[v - 4u].nid, v, sounds[v - 4u].a, sounds[v - 4u].b, sounds[v - 4u].c, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_MIX_SET_VOLUME, v, 0x200u, 0x300u, 0u, 0u, 0) == 0u &&
+             sas_voice_do(NID_SAS_SET_SIMPLE, v, 0x00ffu, 0x1fc0u, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_KEY_ON, v, 0, 0, 0, 0, 0) == 0u;
     for (uint32_t v = 0; v < 3u; v++) ok = ok && sas_voice_do(NID_SAS_SET_KEY_ON, v, 0, 0, 0, 0, 0) == 0u;
     for (int g = 0; g < 9; g++) ok = ok && sas_mix_core(&cpu) == 0u;
+    ok = ok && sas_voice_do(NID_SAS_SET_VOICE_PCM, 5u, SGN_PCMS + SGN_PCM_BYTES, 4096u, 0xffffffffu, 0, 0) == 0u &&
+         sas_voice_do(NID_SAS_SET_NOISE, 6u, 48u, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_PAUSE, 1u << 7, 1u, 0, 0, 0, 0) == 0u &&
+         sas_mix_core(&cpu) == 0u && sas_voice_do(NID_SAS_SET_VOICE_PCM, 7u, SGN_PCMS, 4096u, 0xffffffffu, 0, 0) == 0u;
     ok = ok && sas_voice_do(NID_SAS_SET_KEY_OFF, 2u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_SET_KEY_ON, 2u, 0, 0, 0, 0, 0) == 0u &&
          sas_voice_do(NID_SAS_SET_KEY_ON, 3u, 0, 0, 0, 0, 0) == 0u;
 
@@ -81049,8 +81405,9 @@ static void test_direct_state_goes_on_with_the_whole_mixer(void) {
     hle_sound_state_walk(&saved);
     expect(ok && !saved.failed, "direct state: a mixer with everything on saves");
     int heard = 0, same = 1;
+    uint32_t ends[2][2] = {{0u, 0u}, {1u, 1u}};
     for (int g = 0; g < GRAINS; g++) {
-        ok = ok && sas_mix_core(&cpu) == 0u;
+        ok = ok && sas_state_grain(&cpu, g, ends[0]);
         for (uint32_t i = 0; i < SAMPLES; i++) heard |= (went_on[g][i] = sas_mix_short(i));
     }
     sr_hle_test_sas_reset();   /* the loading process has played something else, in the same voice too */
@@ -81065,10 +81422,12 @@ static void test_direct_state_goes_on_with_the_whole_mixer(void) {
            "direct state: a loaded mixer saves the same bytes");
     if (loaded.failed) fprintf(stderr, "  direct state: %s\n", loaded.why);
     for (int g = 0; g < GRAINS; g++) {
-        ok = ok && sas_mix_core(&cpu) == 0u;
+        ok = ok && sas_state_grain(&cpu, g, ends[1]);
         for (uint32_t i = 0; i < SAMPLES; i++) same = same && went_on[g][i] == sas_mix_short(i);
     }
     expect(ok && heard && same, "direct state: a loaded mixer plays the samples the saving one played");
+    expect(!memcmp(ends[0], ends[1], sizeof ends[0]) && !(ends[1][0] & 1u << 7) && ends[1][1] & 1u << 7,
+           "direct state: a voice that a sound stopped in a pause ends when the pause does, after a load too");
     free(saved.out);
     free(again.out);
     sr_hle_test_sas_reset();
@@ -81223,20 +81582,66 @@ static void test_sas_key_beyond_psp_sas_005(void) {
          sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
     ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_key_on(&cpu) == 0u;
     expect(ok && sas_key_window(&cpu, &ok) != SAS_KEY_NONE, "sas-key: a key-off drops the key-on that waited for a sound");
-    /* Released or paused, a voice takes a new sound, VAG or PCM, as before: it stops, and its height stays. */
-    for (int sounds = 0; sounds < 4; sounds++) {
-        const int paused = sounds & 1;
-        sas_mix_cell_begin(&cpu);
-        ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
-             sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
-        if (paused) (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u);
-        else (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u);
-        ok = ok && (sounds & 2 ? sas_mix_set_voice_pcm(&cpu) : sas_mix_set_voice(&cpu, SAS_MIX_STEPS)) == 0u;
-        if (paused) (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 0u);
-        const uint32_t heard = sas_key_window(&cpu, &ok);
-        expect(ok && heard == SAS_KEY_NONE && sas_adsr_height(&cpu) != 0u && sas_adsr_key_on(&cpu) == 0u,
-               paused ? "sas-key: a sound set on a paused voice stops it" : "sas-key: a sound set in the release stops it");
+    /* A PCM sound set for later has its own length and loop: 512 samples, then back to sample 100.
+     * MUTANT: it takes over the length or the loop of the first one. */
+    sas_mix_cell_begin(&cpu);
+    sas_gen_sounds();
+    static const struct { int op, value; } calls[] = {{SGN_INIT, 256}, {SGN_VOL, 0x1000}, {SGN_ENV, 0}, {SGN_PCM, 1}, {SGN_ON, 0},
+                                                      {SGN_MIX, 1}, {SGN_PCM, 2}, {SGN_OFF, 0}, {SGN_ON, 0}, {SGN_MIX, 2}};
+    ok = 1;
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        uint32_t w[5];
+        sas_gen_step(calls[i].op, calls[i].value, w);
+        ok = ok && !w[0];
     }
+    ok = ok && sas_mix_core(&cpu) == 0u;   /* frames 512 to 767 after the key-on, whose sample 1 is heard at frame 33 */
+    for (int f = 0; f < SAS_MIX_GRAIN; f++) {
+        const int at = 512 + f - 32, sample = 0x1000 + 4 * (at < 512 ? at : at - 412);
+        ok = ok && sas_mix_short(2u * (uint32_t)f) == (sample * 16368) >> 14;
+    }
+    expect(ok, "sas-key: a PCM sound set for later has its own length and loop");
+}
+
+/* A new sound of each kind on a voice that sounds, for all 75 cases: 43 of them are cells of sas-generators, and the others
+ * follow the same rule. MUTANT: a sound that stops the voice takes its height away at once. */
+static void test_sas_new_sound_on_a_voice_that_sounds(void) {
+    enum { LATER, STOPS, AT_ONCE };
+    static const struct { const char *name; int op, value; } sounds[] = {
+        {"VAG", SGN_VAG, 0}, {"PCM", SGN_PCM, 0}, {"noise", SGN_NOISE, 48}, {"steep wave", SGN_STEEP, 50}, {"triangle", SGN_TRI, 50}};
+    static const char *const places[] = {"with its key down", "in its release", "in a pause"};
+    CpuState cpu;
+    char what[160];
+    for (int c = 0; c < 75; c++) {
+        const int first = c / 15, second = c / 3 % 5, place = c % 3;
+        const int does = second >= 2 ? AT_ONCE : second == first ? LATER : STOPS;
+        uint32_t w[5], now[5];
+        int ok = 1, heard = 0;
+        sas_mix_cell_begin(&cpu);
+        sas_gen_sounds();
+        sas_gen_step(SGN_INIT, 256, w); sas_gen_step(SGN_VOL, 0x1000, w); sas_gen_step(SGN_ENV, 0, w);
+        sas_gen_step(sounds[first].op, sounds[first].value, w); ok = ok && !w[0];
+        sas_gen_step(SGN_ON, 0, w); ok = ok && !w[0];
+        sas_gen_step(SGN_MIX, 1, w);
+        if (place) { sas_gen_step(place == 1 ? SGN_OFF : SGN_PAUSE, 1, w); ok = ok && !w[0]; sas_gen_step(SGN_MIX, 1, w); }
+        ok = ok && w[1] && !(w[2] & 1u);
+        sas_gen_step(sounds[second].op, sounds[second].value, now);
+        ok = ok && !now[0] && now[1] == w[1] && now[2] == w[2];   /* the call itself moves neither */
+        if (place == 2) {
+            sas_gen_step(SGN_MIX, 1, now); ok = ok && now[1] == w[1] && now[2] == w[2];
+            sas_gen_step(SGN_ON, 0, now); ok = ok && now[0] == 0x80420016u;
+            sas_gen_step(SGN_PAUSE, 0, now); ok = ok && !now[0];
+        }
+        sas_gen_step(SGN_MIX, 1, now);
+        for (uint32_t i = 0; i < 2u * SAS_MIX_GRAIN; i++) heard |= sas_mix_short(i) != 0;
+        ok = ok && (does == STOPS ? !now[1] && now[2] & 1u && !heard : now[1] && !(now[2] & 1u));
+        if (does == LATER) ok = ok && heard;   /* a noise that takes over a VAG can be level 0 */
+        sas_gen_step(SGN_ON, 0, now);
+        ok = ok && now[0] == (does == STOPS || place == 1 ? 0u : 0x80420016u);
+        snprintf(what, sizeof(what), "sas-key: a %s set on a voice that plays a %s %s %s", sounds[second].name, sounds[first].name,
+                 places[place], does == LATER ? "waits for the next key-on" : does == STOPS ? "stops it" : "sounds at once");
+        expect(ok, what);
+    }
+    sr_hle_test_sas_reset();
 }
 
 /* What the log says about a sound set while the key is down: one line a run for a VAG over a playing VAG,
@@ -81266,7 +81671,7 @@ static void test_sas_sound_set_while_playing_is_noted_once(void) {
 /* Loop marks in a VAG voice (#5651) replay pspautotests tests/audio/sascore/vag.cpp, testVAGData with
  * predict_nr 0, against the end flags of its vag.expected (same revision, recorded on a PSP): 16 blocks with
  * loop 1 and one 512-sample grain, longer than the data, where every block but the first carries the flag.
- * Which block the voice goes back to is not recorded; the first one is PPSSPP-derived. */
+ * That the voice goes back to its first block is PSP-measured (PSP-SAS-014, loop-no-start). */
 static void test_sas_vag_loop_without_a_start_mark(void) {
     static const struct { uint8_t flags; uint32_t ended; } cells[] = {
         {0x00u, 0xffffffffu}, {0x01u, 0xffffffffu}, {0x03u, 0xfffffffeu},
@@ -81305,12 +81710,12 @@ static void test_sas_vag_loop_without_a_start_mark(void) {
         const int64_t source = 0x1000 * (int64_t)((s - 33u) / 28u % 3u + 1u);
         if (sas_mix_short(2u * s) != (int32_t)((source * SAS_MIX_TOP_HEIGHT) >> 30)) plays = 0;
     }
-    expect(plays, "sas-vag: a loop with no start mark goes back to the first block (PPSSPP-derived)");
+    expect(plays, "sas-vag: a loop with no start mark goes back to the first block (PSP-SAS-014)");
 }
 
 /* __sceSasSetPitch's range (#5651) replays the "Pitches" cells of pspautotests tests/audio/sascore/pitch.expected
  * (same revision, recorded on a PSP). A voice at pitch 0 is silent and goes on where it was when a pitch is set:
- * PSP-measured for a VAG (PSP-SAS-008, the zero windows of sas-rest-pitch-stop and -zero), inferred for PCM.
+ * PSP-measured for a VAG (PSP-SAS-008, the zero windows of sas-rest-pitch-stop and -zero) and for PCM (PSP-SAS-014).
  *
  * MUTANT: the mixer keeps adding the sample a voice stands on -- the grain at pitch 0 is not silent. */
 static void test_sas_pitch_range_and_pitch_zero(void) {
@@ -81361,12 +81766,12 @@ static int sas_out_bytes_are(uint32_t out, uint32_t from, uint32_t to, uint8_t v
  * voice counts -16, -1, 0 and 33 return 0x80420002 and 1, 16, 31 and 32 return 0; output modes
  * -2, -1, 2, 3 and 4 return 0x80420003; and every sample rate but 44100 returns 0x80420004. The
  * handler returned 0x80420014, 0x80420010 and 0x80420016 for these until this test.
- * __sceSasSetGrain takes the same grains with the same code, PPSSPP-derived, not PSP-measured
- * (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceSas.cpp, sceSasSetGrain):
- * an accepted grain is what __sceSasGetGrain reads and how many frames the next __sceSasCore writes,
- * and a refused one changes neither. Not asserted, because no source measures it: a grain that is a
- * multiple of 0x20 but not of 0x40 (PPSSPP accepts it, this handler refuses it), and which code an
- * init with more than one bad argument returns. */
+ * An accepted grain of __sceSasSetGrain is what __sceSasGetGrain reads and how many frames the next
+ * __sceSasCore writes, PSP-measured with 64, 96 and 128 (PSP-SAS-014, the grain- cells). That it
+ * refuses what the init refuses, with the same code, and then changes neither is PPSSPP-derived, not
+ * PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceSas.cpp,
+ * sceSasSetGrain). That both take every multiple of 32 is inferred from 96. Not asserted, because no
+ * source measures it: which code an init with more than one bad argument returns. */
 static void test_sas_init_codes_and_set_grain(void) {
     CpuState cpu;
     const uint32_t CORE = 0x08030000u, OUT = 0x08010000u;
@@ -81405,20 +81810,15 @@ static void test_sas_init_codes_and_set_grain(void) {
         expect(sas_init_call(&cpu, CORE, 1024u, 32u, 0u, bad_rates[i]) == SAS_ERROR_INVALID_SAMPLE_RATE,
                "sas-init: a sample rate other than 44100 returns 0x80420004 (sascore.expected Sample rates)");
 
-    /* sascore.expected has 0x20 below the minimum. It does not settle 0x60. */
-    const uint32_t stops = sr_hle_test_unmodelled_stops();
-    rt_capture_begin();
-    const uint32_t grains[] = {0x60u, 0x60u, 0xa0u};
-    for (unsigned i = 0; i < 3; i++) {
-        expect(sas_init_call(&cpu, CORE, grains[i], 32u, 0u, 44100u) == SAS_ERROR_INVALID_GRAIN,
-               "Init keeps the invalid grain error");
-        cpu.r[4] = CORE; cpu.r[5] = grains[i];
-        expect(sr_syscall(&cpu, NID_SAS_SET_GRAIN) == SAS_ERROR_INVALID_GRAIN,
-               "SetGrain keeps the invalid grain error");
+    /* MUTANT: only multiples of 64 are taken. */
+    int steps = 1;
+    for (uint32_t grain = 0x40u; grain <= 0x800u; grain += 0x10u) {
+        const uint32_t want = grain % 0x20u ? SAS_ERROR_INVALID_GRAIN : 0u;
+        steps = steps && sas_init_call(&cpu, CORE, grain, 32u, 0u, 44100u) == want;
+        cpu.r[4] = CORE; cpu.r[5] = grain;
+        steps = steps && sr_syscall(&cpu, NID_SAS_SET_GRAIN) == want;
     }
-    const char *notes = rt_capture_end();
-    expect(sr_hle_test_unmodelled_stops() == stops && count_occurrences(notes, "__sceSasInit grain=") == 2 &&
-               count_occurrences(notes, "__sceSasSetGrain grain=") == 2, "each grain logged once per call");
+    expect(steps, "sas-grain: __sceSasInit and __sceSasSetGrain take every multiple of 32 from 64 to 2048");
 
     /* __sceSasSetGrain on a core of grain 256: the accepted grain is the next Core's length. */
     expect(sas_init_call(&cpu, CORE, 256u, 32u, 0u, 44100u) == 0u, "sas-grain: a core of grain 256");
@@ -116887,6 +117287,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_psp_sas_008();
     test_sas_noise_all_64_clocks();
     test_sas_voice_psp_sas_012_cells();
+    test_sas_generators_psp_sas_014_cells();
+    test_sas_wave_arguments_psp_sas_014();
     test_sas_pause_in_the_key_on_delay();
     test_sas_core_context();
     test_sas_voice_setter_limits();
@@ -116898,6 +117300,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_fade_edges();
     test_sas_block_that_comes_late();
     test_sas_key_beyond_psp_sas_005();
+    test_sas_new_sound_on_a_voice_that_sounds();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
     test_sas_pitch_range_and_pitch_zero();

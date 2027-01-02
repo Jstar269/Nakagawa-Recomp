@@ -933,7 +933,7 @@ static const NkStateExporter k_exporters[] = {
     {"RTC ", "calendar", 1u, walk_save, walk_load, &s_rtc_walk},
     {"POWR", "power and clocks", 1u, walk_save, walk_load, &s_power_walk},
     {"ATRC", "ATRAC tracks and decoders", 1u, walk_save, walk_load, &s_atrac_walk},
-    {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
+    {"SOND", "sound channels and the mixer", 2u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
     {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},

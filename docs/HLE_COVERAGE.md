@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 169 |
 | `ppsspp-derived` | 264 | 87 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 538 | 176 |
-| `unverified` | 28 | 12 |
+| `synthetic` | 539 | 176 |
+| `unverified` | 27 | 12 |
 | total | 894 | 444 |
 
 The VFPU census also lists 296 forms the runtime refuses at the
@@ -676,7 +676,7 @@ a title that translates none has generated code unchanged.
 | `0xa1336091` | `sceNpDrmSetLicenseeKey` | npdrm | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xa14f40b2` | `sceKernelVolatileMemTryLock` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xa2246614` | `sceNetAdhocDiscoverTerm` | network | `synthetic` | HLE selftest dispatch |
-| `0xa232cbe6` | `__sceSasSetTrianglarWave` | audio | `unverified` | no recorded evidence |
+| `0xa232cbe6` | `__sceSasSetTrianglarWave` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa291f107` | `sceKernelMaxFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa2bba8be` | `sceAtracGetSoundSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
 | `0xa2f0564e` | `sceVideocodecStop` | videocodec | `synthetic` | HLE selftest dispatch |
@@ -767,7 +767,7 @@ a title that translates none has generated code unchanged.
 | `0xbc6febc5` | `sceKernelReferSemaStatus` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xbc75d85b` | `sceFontGetFontList` | font | `synthetic` | HLE selftest dispatch |
 | `0xbc80ec7c` | `sceKernelExtendThreadStack` | kernel_thread | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
-| `0xbd11b7c2` | `__sceSasGetGrain` | audio | `synthetic` | HLE selftest dispatch |
+| `0xbd11b7c2` | `__sceSasGetGrain` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xbd123d9e` | `sceKernelDelaySysClockThread` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0xbd2bde07` | `sceUmdUnRegisterUMDCallBack` | umd | `synthetic` | HLE selftest dispatch |
 | `0xbd2f1094` | `sceKernelLoadExec` | kernel_module | `ppsspp-derived` | handler comment names PPSSPP |
@@ -833,7 +833,7 @@ a title that translates none has generated code unchanged.
 | `0xd0aeee87` | `sceKernelStopVTimer` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-VTIMER-001, PSP-HLE-VTIMER-002, PSP-HLE-VTIMER-003, PSP-HLE-TIMER-ORDER-001 |
 | `0xd13bde95` | `sceKernelCheckThreadStack` | kernel_thread | `synthetic` | HLE selftest dispatch |
 | `0xd1c8945e` | `sceHttpEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |
-| `0xd1e0a01e` | `__sceSasSetGrain` | audio | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
+| `0xd1e0a01e` | `__sceSasSetGrain` | audio | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP; unlinked hardware note |
 | `0xd1f59fdb` | `sceAtracStartEntry` | audio_codec | `unverified` | no recorded evidence |
 | `0xd1ff982a` | `sceKernelStopModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd27961c9` | `sceNetEtherStrton` | network | `synthetic` | HLE selftest dispatch |
@@ -845,7 +845,7 @@ a title that translates none has generated code unchanged.
 | `0xd59ead2f` | `sceKernelWakeupThread` | kernel_thread | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd5a229c9` | `__sceSasRevEVOL` | audio | `synthetic` | HLE selftest dispatch |
 | `0xd5c28cc0` | `sceAtracEndEntry` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |
-| `0xd5ebbbcd` | `__sceSasSetSteepWave` | audio | `synthetic` | HLE selftest dispatch |
+| `0xd5ebbbcd` | `__sceSasSetSteepWave` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd61e6961` | `sceKernelReleaseSubIntrHandler` | kernel_interrupt | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xd675ebb8` | `sceKernelSelfStopUnloadModule` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xd6a5f2f7` | `sceAtracGetMaxSample` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp |

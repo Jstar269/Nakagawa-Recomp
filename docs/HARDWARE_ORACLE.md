@@ -2086,6 +2086,56 @@ One console is one data point; see §11. Nothing here closes issue #70
   | ended (0) | `0x80110004`, the size | GetStatus, Update and ShutdownStart `0x80110005` |
 
   No call changed the savedata dialog's status. Its own result was `0x80110327`, and it made no folder.
+- **PSP-3000 runs of `sas-generators` (2027-01-01 UTC)**: one PSP-3000, game context, one launch each on boots 688 and
+  690, case 338 of the probe built from `276e8610f6`, a branch that is not in this tree. Both complete and
+  acceptance-eligible: 1643 records, all PASS. Every answer and every sample is the same in both. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2027-01-01) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-014` | `sas-generators`, its 130 cells and two scans (boots 688 and 690) | a wave or a noise over a playing sound at another pitch than `0x1000`, other arguments than 50 and another clock than 48 there; an ATRAC3 track on either side; a key-on between a new sound and the next grain; `__sceSasInit` with 96; other sample rates; the XMB context; another console | MEASURED: 1643 records, all PASS, twice |
+
+  What it establishes (#6301, #2807, #5651), with grains of 256 samples. The runtime now gives every sample of all 130
+  cells.
+
+  - **`__sceSasSetSteepWave` and `__sceSasSetTrianglarWave`** take 0 to 100 and refuse the rest with `0x80420017`, after the
+    voice (`0x80420010`). The pitch is the frequency in hertz: each sample moves a phase on by it, and a round has 44100.
+    With the argument `a` in percent,
+    - the steep wave is 8192 while the phase is below `441 * a`, then -8192;
+    - the triangle climbs to 16384 until phase `t`, falls to -16384 until `44100 - t`, and climbs again. `t` is half of
+      `441 * a`, rounded down. Its last part lies 1228 phases too low, so the wave has a step there. With 0 it only falls,
+      in 44099 phases;
+    - a new argument or a new pitch counts from the next sample on, and the phase goes on. Pitch 0 is silence.
+
+    With `t` rounded down and the last part worked out with 17 bits no sample is left over, also on the steepest edges
+    (arguments 1, 2, 10 and 99).
+  - **A new sound on a voice that sounds** depends on both:
+
+    | The voice plays | A VAG is set | A PCM sound is set | A noise or a wave is set |
+    | --- | --- | --- | --- |
+    | a VAG | it plays on | it stops | the new one sounds at once |
+    | a PCM sound | it stops | it plays on | the new one sounds at once |
+    | a noise or a wave | it stops | it stops | the new one sounds at once |
+
+    The same holds in the release and on a paused voice. Where the voice plays on, the new sound starts with the next
+    key-on that is taken. Where it stops, the height falls to 0 with the next grain that it isn't paused in. Where the voice
+    goes on, a key-on is refused with `0x80420016` until the key is lifted.
+  - **A noise or a wave that takes over** goes on from what the old sound left. A noise over a VAG is one constant level,
+    or silence, until the next key-on. Over a PCM sound its steps follow the bits of the address the voice stands at, and
+    over a wave those of `441 * a`. The phase of a wave over a VAG starts below 0. These rules give all 23 cells; what they
+    say beyond the cells is inferred.
+  - **A voice without an envelope call** after `__sceSasInit` plays and is not heard: its height stays 0. A second init
+    takes the envelope back.
+  - **`__sceSasSetGrain`** takes 96 as it takes 64 and 128. Each `__sceSasCore` after it writes that many frames, and the
+    sound goes on without a gap.
+  - **Loops of a VAG:** without a loop start it goes back to its first block. Of two starts the later one counts, and a
+    start in the sound before is forgotten. Flag 1 ends the sound, and so does its last block without a flag.
+  - **A key-on leaves the height a game reads** as the last grain left it, until the next grain. So after a key-off and a
+    key-on with no grain between, it is the height before the key-off.
+  - **A pause of a PCM sound** fades its current sample once and then the next one, which stands still. The steep and the
+    triangular wave run on inside the fade. After the pause each goes on where it was. A VAG that was paused between two of
+    its blocks goes on with the first sample of the next one, twice.
+  - **PCM at pitch 0** is silent, and the sound goes on when a pitch is set. Keyed on at pitch 0, its height stays 0 until
+    then.
 - **PSP-3000 run of `sas-effect` (2026-12-29 UTC)**: one PSP-3000, game context, one launch on boot 497, case 302 in
   `tests/fixtures/psp_oracle/probe.c` at `0b1f13fec51a`. Complete and acceptance-eligible: 505 records and the done
   record, all PASS. The raw log stays private.
@@ -3578,7 +3628,7 @@ One console is one data point; see §11. Nothing here closes issue #70
     second part comes only after the first has run out, the voice is silent and then plays all remaining frames, but
     the samples are no longer in step with the grains of the undivided run.
 
-  The runtime still refuses these three calls (`h_SasUnsupportedVoice`). Nothing in it changes with this record.
+  The runtime refused these three calls when this was recorded. It plays a mono track now (`h_SasSetVoiceATRAC3`).
 - **PSP-3000 single-case runs of `sas-rev`, `sas-rev-set` and `sas-voice` (2026-12-26 UTC)**: one PSP-3000, game context,
   one launch each; all three complete and acceptance-eligible, every record PASS. `sas-rev` (case 224, `run_sas_rev` in
   `tests/fixtures/psp_oracle/probe.c`) at `fcddb5d100cc` on boot 428: 1221 of 1221 records. `sas-rev-set` (case 225) at the
@@ -6818,6 +6868,7 @@ not expected PSP values.
 | `sas-rev` | `PSP-SAS-009` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 428, game context, `fcddb5d100cc`; 1221 of 1221 records, acceptance-eligible) | #3413: a click through each SAS effect type, sample by sample. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-rev-set` | `PSP-SAS-010` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 430, game context, `fcddb5d100cc`; 771 of 771 records, acceptance-eligible) | #3413, #5864: the SAS effects with other settings and sounds, and the noise at all 64 clock values. See [PSP-SAS-009 and PSP-SAS-010 captures 2026-12-26](#psp-sas-009-and-psp-sas-010-captures-2026-12-26). |
 | `sas-voice` | `PSP-SAS-012` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 432, game context, `fd187908bd87`; 916 of 916 records, acceptance-eligible) | #1296, #5653: one SAS voice sample by sample: pitches between two samples, rounding, envelope curves, and pauses, key-offs and changes. See [PSP-SAS-012 capture 2026-12-26](#psp-sas-012-capture-2026-12-26). |
+| `sas-generators` | `PSP-SAS-014` | `MEASURED` (2027-01-01 UTC, PSP-3000, boots 688 and 690, game context, `276e8610f6`; 1643 records, all PASS, acceptance-eligible, twice) | #6301, #2807, #5651: the steep and the triangular wave, a new sound of each kind on a voice that sounds, a voice without an envelope, the grains 64, 96 and 128, loop marks, and PCM at pitch 0. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `sas-effect` | `PSP-SAS-013` | `MEASURED` (2026-12-29 UTC, PSP-3000, boot 497, game context, `0b1f13fec51a`; 505 records and the done record, all PASS, acceptance-eligible) | #3413: which call moves the SAS effect volume and the wet switch, the effect after an init, two voices, four-channel output and changes while it sounds. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `sas-end` | `PSP-SAS-011` | `MEASURED` (2026-12-28 UTC, PSP-3000, boot 468, game context, `c935766ddc4f`; 11 records and the done record, all PASS, acceptance-eligible) | #6094: whether the SAS end flags change at a key-on or at the next grain, which grain reports a short sound's end, and key-ons and key-offs with no grain between them. The runtime keeps the flags of the last grain. The values are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize). |
 | `vcodec-words` | `PSP-VCODEC-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 414, game context, `a45e344a5fce`; 977 records, 96 PASS and 881 SKIP, as the decoder refused the made-up pictures; not acceptance-eligible) | #286: Media Engine boundary words over synthetic AVC access units. The answers and words of the set-up calls are under [Measured to date](#measured-to-date-index--exact-cells-only-do-not-generalize); no picture was decoded. |
@@ -6887,7 +6938,7 @@ These cases have no runner and no record id yet, and none has run on a PSP. Reco
 | --- | --- |
 | `hle-printf` | Repeat misc-printf with `printf` (0xcab439df). Try null and unmapped formats in separate runs for both it and `sceKernelPrintf` (0x13a5abef). |
 | `hle-callback-nids` | Check which library, if any, exports 0x9f9b46b9 and 0x0ed48fe2. Do not call either without a known signature. |
-| `sas-grain-step` | Compare Init and SetGrain at 0x40, 0x60 and 0x80 on fresh cores. Record each result, GetGrain and the next mix length. |
+| `sas-grain-step` | Compare Init and SetGrain at 0x40, 0x60 and 0x80 on fresh cores. Record each result, GetGrain and the length of the next three mixes. On a voice that sounds, SetGrain is measured (`PSP-SAS-014`). |
 | `hle-mpeg-size` | Call sceMpegQueryStreamSize with a valid synthetic header and size word, then an unmapped address for each in turn. Check for a change to the size word. |
 | `hle-mpeg-atrac` | Time sceMpegGetAtracAu with and without data and sceMpegAtracDecode with a held unit. Record returns and whether a ready peer runs. |
 
@@ -7495,8 +7546,9 @@ of `sas-voice-off`, on a voice in its release: `0x80420016`.
   heard.
 - *A pause, and a key-on while the voice sounds,* fade what was heard: each sample has 5/8 of the factor of the one before,
   the first the full one, for 21 samples (28644, 17902, 11187, 6993, 4369 and so on to 1). In a pause the sample stands
-  still, but a noise runs on; at a key-on the old sound moves on at its pitch. The envelope stands still in both. The
-  resume goes on at once where the pause began, and the new sound is heard 33 frames after the key-on.
+  still, but a noise runs on (`PSP-SAS-014` has PCM and the waves); at a key-on the old sound moves on at its pitch. The
+  envelope stands still in both. The resume goes on at once where the pause began, and the new sound is heard 33 frames
+  after the key-on.
 - *A PCM sound set over a VAG, and a VAG set over a PCM sound,* are silent at once, and the height is 0 after the next grain.
 - *A new volume or pitch* counts from the next grain on, without a ramp.
 - *Every noise voice* has a register of its own, which a key-on starts anew.

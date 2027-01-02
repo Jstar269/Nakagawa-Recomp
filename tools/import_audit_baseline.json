@@ -3480,10 +3480,10 @@
     "status": "controlled_unsupported"
   },
   "0xa232cbe6": {
-    "classification": "controlled_unsupported",
-    "handler": "h_SasUnsupportedVoice",
+    "classification": "dedicated",
+    "handler": "h_SasSetTrianglarWave",
     "name": "__sceSasSetTrianglarWave",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xa291f107": {
     "classification": "dedicated",
@@ -4498,10 +4498,10 @@
     "status": "unreviewed"
   },
   "0xd5ebbbcd": {
-    "classification": "controlled_unsupported",
-    "handler": "h_SasUnsupportedVoice",
+    "classification": "dedicated",
+    "handler": "h_SasSetSteepWave",
     "name": "__sceSasSetSteepWave",
-    "status": "controlled_unsupported"
+    "status": "partial"
   },
   "0xd61e6961": {
     "classification": "dedicated",

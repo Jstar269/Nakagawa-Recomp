@@ -1141,7 +1141,7 @@ class LiveManifestTests(unittest.TestCase):
             0x99944089: "h_SasSetVoice",
             0x9EC3676A: "h_SasSetADSRmode",
             0xA0CF2FA4: "h_SasSetKeyOff",
-            0xA232CBE6: "h_SasUnsupportedVoice",
+            0xA232CBE6: "h_SasSetTrianglarWave",
             0xA3589D81: "h_SasCore",
             0xAD84D37F: "h_SasSetPitch",
             0xB7660A23: "h_SasSetNoise",
@@ -1149,7 +1149,7 @@ class LiveManifestTests(unittest.TestCase):
             0xCBCD4F79: "h_SasSetSimpleADSR",
             0xD1E0A01E: "h_SasSetGrain",
             0xD5A229C9: "h_SasRevEVOL",
-            0xD5EBBBCD: "h_SasUnsupportedVoice",
+            0xD5EBBBCD: "h_SasSetSteepWave",
             0xE175EF66: "h_SasGetOutputmode",
             0xE1CD9561: "h_SasSetVoicePCM",
             0xE855BF76: "h_SasSetOutputmode",
@@ -2656,7 +2656,7 @@ class FindingRuleTests(unittest.TestCase):
         )
         self.assertEqual(hle_manifest.classify("h_Anything"), ("dedicated", "unreviewed"))
         self.assertEqual(
-            hle_manifest.classify("h_SasUnsupportedVoice"),
+            hle_manifest.classify("h_JpegUnknown"),
             ("controlled_unsupported", "controlled_unsupported"),
         )
         # The PSMF getters are no longer a blanket refusal: they drive the media

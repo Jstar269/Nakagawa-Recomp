@@ -1432,10 +1432,9 @@ void hle_register_output2_audio_handlers(void) {
  * and the initialized core identity before touching a voice.  This prevents the old
  * ``A1 & 31`` aliases from turning malformed calls into writes to another voice.
  *
- * The mixer is intentionally modest (VAG ADPCM, mono PCM, the measured noise and a
- * simple ADSR), but all successful setters retain the state consumed by later queries or
- * mixing.  Unsupported waveform operations return a controlled SAS error instead
- * of fabricating success. */
+ * The mixer is intentionally modest (VAG ADPCM, mono PCM, the measured noise and waves and
+ * a simple ADSR), but all successful setters retain the state consumed by later queries or
+ * mixing. */
 #define SAS_VOICES 32
 #define SAS_CORE_BYTES 3616u
 #define SAS_GRAIN_MIN 64
@@ -1445,6 +1444,7 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_PITCH_MIN 0
 #define SAS_PITCH_MAX 0x4000
 #define SAS_NOISE_FREQ_MAX 0x3f
+#define SAS_WAVE_MAX 100
 #define SAS_ENVELOPE_MAX 0x40000000
 #define SAS_ADSR_ATTACK  0x1u
 #define SAS_ADSR_DECAY   0x2u
@@ -1473,6 +1473,7 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_ERROR_ADPCM_SIZE    0x80420014u
 #define SAS_ERROR_LOOP_MODE     0x80420015u
 #define SAS_ERROR_INVALID_STATE 0x80420016u
+#define SAS_ERROR_WAVE_VAL      0x80420017u   /* pspsascore.h leaves it out; PSP-measured (sas_set_wave) */
 #define SAS_ERROR_VOLUME_VAL    0x80420018u
 #define SAS_ERROR_ADSR_VAL      0x80420019u
 #define SAS_ERROR_PCM_SIZE      0x8042001au
@@ -1493,13 +1494,15 @@ typedef enum {
     SAS_VOICE_PCM,
     SAS_VOICE_NOISE,
     SAS_VOICE_ATRAC3,
+    SAS_VOICE_STEEP,
+    SAS_VOICE_TRIANGLE,
 } SasVoiceType;
 
 typedef struct {
     int on;                       /* sounding: keyed on, a release included, and source not exhausted */
     int keyed;                    /* the key is down: from KeyOn to KeyOff, a new source or the voice's end */
     int waits;                    /* keyed on without a source, and no grain has run since */
-    int falls;                    /* stopped by a PCM sound: the next grain ends its envelope */
+    int falls;                    /* stopped by a sound of another kind: its next grain ends it (sas_voice_clear_source) */
     int paused;                   /* playback pause bit */
     SasAtrac atrac;
     SasVoiceType type;            /* explicit source kind; never inferred from vag */
@@ -1507,8 +1510,8 @@ typedef struct {
     uint32_t pos;                 /* byte offset of the next 16-byte block */
     int loop_requested;           /* guest loop policy; data markers cannot override 0 */
     int loop_start;               /* marked block offset to loop to (-1 = none) */
-    uint32_t next_vag, next_size; /* a VAG set while this one plays, for the next key-on (size 0 = none) */
-    int next_loop;
+    uint32_t next_sound, next_size;   /* a VAG set on a playing VAG, or a PCM sound on a playing one, for the next */
+    int next_loop;                /* key-on, with the last two arguments of its call (size 0 = none) */
     int hist1, hist2;             /* ADPCM filter state */
     int pitch;                    /* 0x1000 = native 44.1 kHz */
     int voll, volr;               /* dry L/R, -0x1000..0x1000; 0x1000 from __sceSasInit */
@@ -1523,14 +1526,16 @@ typedef struct {
     SasEnvelope envelope;
     int env_level;
     int noise;                    /* 0..63 (noise clock) */
+    int wave;                     /* 0..100, the argument of __sceSasSetSteepWave or __sceSasSetTrianglarWave */
     int delay;                    /* output samples until the sound starts (SAS_KEY_ON_DELAY) */
     int prev;                     /* the source sample before the one the voice stands on, 0 at its start */
     int pcm_stays;                /* a PCM voice's last step reached no new sample (sas_between) */
     int fades;                    /* paused while it sounded: the next grain fades it (sas_mix_fade) */
     int old_fades;                /* keyed on while it sounded: the next grain fades s_sas_old */
     int32_t noise_wait;           /* sas_noise_sample: counts down to the next tick, */
-    uint32_t noise_tick;          /* the ticks so far, */
-    uint16_t noise_bits;          /* and the register whose value is heard */
+    uint32_t noise_tick;          /* and the ticks so far */
+    uint32_t generator;           /* the noise's register, or the phase of a wave */
+    uint32_t noise_steps;         /* bit n: tick n of 32 moves the noise's register */
     /* Ace Mode's sas=sinc only (host-side, never read otherwise): the decoded samples before
      * the next grain's first one, oldest first (sas_mix_band_limited). */
     int16_t rs_hist[SAS_RS_REACH];
@@ -1561,7 +1566,6 @@ static int s_sas_max_voices = SAS_VOICES;
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
-static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
 static int s_sas_negative_size_noted;
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* Ace Mode's sas=sinc for the run (sr_hle_sas_set_band_limited); 0 is authentic. */
@@ -1649,7 +1653,7 @@ void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
-    s_sas_loop_start_noted = s_sas_negative_size_noted = 0;
+    s_sas_negative_size_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
 /* The envelope cells count a curve's steps from the start of a grain: no key-on delay in front of them. */
@@ -1730,21 +1734,9 @@ static int sas_vag_block(SasVoice *v) {
         v->hist2 = v->hist1; v->hist1 = samp;
     }
     v->pos += 16;
-    if (flags == 3 && v->loop_requested) {   /* data marker + guest policy */
-        /* A loop end with no loop start before it still loops: pspautotests
-         * tests/audio/sascore/vag.expected (recorded on a PSP, rev
-         * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project),
-         * "flagsAfter0=03", has the voice playing after its 16 blocks ran out once. Where it goes
-         * back to is not recorded. The first block is PPSSPP-derived, not PSP-measured:
-         * hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HW/SasAudio.cpp,
-         * VagDecoder::GetSamples with loopStartBlock_ -1. */
-        if (v->loop_start < 0 && !s_sas_lookahead && !s_sas_loop_start_noted) {
-            s_sas_loop_start_noted = 1;
-            fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: a looping SAS voice whose data marks no "
-                            "loop start goes back to its first block\n");
-        }
-        v->pos = v->loop_start >= 0 ? (uint32_t)v->loop_start : 0u;
-    }
+    /* Data marker + guest policy. Without a loop start the sound goes back to its first block, of two the later one
+     * counts, and one of the sound before is forgotten: PSP-measured (PSP-SAS-014, sas-generators, the loop- cells). */
+    if (flags == 3 && v->loop_requested) v->pos = v->loop_start >= 0 ? (uint32_t)v->loop_start : 0u;
     v->bufn = 28; v->bufi = 0;
     return 1;
 }
@@ -1784,15 +1776,10 @@ static uint32_t sas_voice_for(uint32_t core, uint32_t raw_voice, SasVoice **out)
     return 0;
 }
 
+/* A multiple of 32: PSP-measured for 96 in __sceSasSetGrain (PSP-SAS-014, sas-generators, grain-096), and a run that was
+ * not eligible has an init take it too. That the other odd multiples are taken as well is inferred. */
 static int sas_grain_valid(int32_t grain) {
-    return grain >= SAS_GRAIN_MIN && grain <= SAS_GRAIN_MAX && (grain % 64) == 0;
-}
-
-/* sascore.expected tests 0x20 below the minimum, but no half step in range. */
-static uint32_t sas_grain_error(const char *name, int32_t grain) {
-    if (grain >= SAS_GRAIN_MIN && grain <= SAS_GRAIN_MAX && grain % 32 == 0)
-        return hle_note_error(name, (uint32_t)grain, SAS_ERROR_INVALID_GRAIN);
-    return SAS_ERROR_INVALID_GRAIN;
+    return grain >= SAS_GRAIN_MIN && grain <= SAS_GRAIN_MAX && (grain % 32) == 0;
 }
 
 /* What __sceSasCore writes. After an init with four channels __sceSasSetOutputmode switches between the two (pspautotests
@@ -1859,10 +1846,11 @@ static void sas_voice_data_ended(SasVoice *v) {
  * decoded during the grain, first is the output sample the voice starts at and played how many it has played. */
 typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
 
-/* Noise (#5864). A 16-bit register is heard as a signed sample. At each step it moves up one bit, and a 1 comes
- * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise is 4 * a + r: a tick comes
+/* Noise (#5864). The low 16 bits of a register are heard as a signed sample. At each step it moves up one bit, and a 1
+ * comes in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise is 4 * a + r: a tick comes
  * every (0x4000 >> a) + 1 samples, and of eight ticks 4 + r step the register, always the same ones
- * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is.
+ * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is. A key-on
+ * sets which ticks step; the register has 32 bits (both PSP-SAS-014, sas_generator_takes_over).
  *
  * PSP-measured on 2026-12-26 on one PSP-3000: every change of the first 11 and the number of them over up to 163840
  * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), statistics at ten
@@ -1871,17 +1859,50 @@ typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
 static const uint8_t k_sas_noise_steps[5] = {0xaa, 0xea, 0xee, 0xfe, 0x55};
 
 static int sas_noise_sample(SasVoice *v) {
-    const uint32_t a = (uint32_t)v->noise >> 2;
     if (!v->noise_wait--) {
-        if (k_sas_noise_steps[a == 15u ? 4u : (uint32_t)v->noise & 3u] >> (v->noise_tick & 7u) & 1u) {
-            const uint32_t taps = v->noise_bits & 0x4e00u;
+        if (v->noise_steps >> (v->noise_tick & 31u) & 1u) {
+            const uint32_t taps = v->generator & 0x4e00u;
             const uint32_t odd = (taps >> 14 ^ taps >> 11 ^ taps >> 10 ^ taps >> 9) & 1u;
-            v->noise_bits = (uint16_t)(v->noise_bits << 1 | (odd ^ 1u));
+            v->generator = v->generator << 1 | (odd ^ 1u);
         }
         v->noise_tick++;
-        v->noise_wait = 0x4000 >> a;
+        v->noise_wait = 0x4000 >> (v->noise >> 2);
     }
-    return (int16_t)v->noise_bits;
+    return (int16_t)v->generator;
+}
+
+/* The two waves (#6301). The pitch is the frequency in hertz: each sample moves the phase on by it, and a round has
+ * 44100. Their argument, 0 to 100, is in percent.
+ *   Steep: 8192 for that part of the round and -8192 for the rest.
+ *   Triangle: up to 16384 in half of that part, down to -16384, and back up to 0 in the other half. The way down starts
+ *   at a whole phase, the half rounded down. The last part is worked out from a phase below 0 of which only 17 bits are
+ *   kept, so it lies 1228 phases too low and the sound has a step there. What leaves 16 bits comes round. With 0 the way
+ *   down takes one phase less than the round.
+ * PSP-measured (PSP-SAS-014): with these rules every sample of every wave cell of sas-generators is the PSP's, eleven
+ * arguments and seven pitches, a new argument and a new pitch while the voice sounds among them. Nothing is left open on
+ * the steepest edges. The phase below 0 after another sound is told apart by the signs here (sas_generator_takes_over). */
+#define SAS_WAVE_ROUND 44100
+static int sas_steep_sample(SasVoice *v) {
+    const int high = v->generator < (uint32_t)v->wave * (SAS_WAVE_ROUND / 100u);
+    v->generator += (uint32_t)v->pitch;
+    if (v->generator >= SAS_WAVE_ROUND) v->generator -= SAS_WAVE_ROUND;
+    return high ? 8192 : -8192;
+}
+static int sas_triangle_sample(SasVoice *v) {
+    const int32_t phase = (int32_t)v->generator, rise = v->wave ? v->wave * (SAS_WAVE_ROUND / 100) : 1, top = rise / 2;
+    int64_t value;
+    if (phase >= top && phase < SAS_WAVE_ROUND - top)
+        value = 16384 - ((int64_t)phase - top) * 32768 / (SAS_WAVE_ROUND - rise);
+    else
+        value = ((phase < top ? phase : phase - SAS_WAVE_ROUND) & 0x1ffff) * (int64_t)32768 / rise;
+    v->generator += (uint32_t)v->pitch;
+    if ((int32_t)v->generator >= SAS_WAVE_ROUND) v->generator -= SAS_WAVE_ROUND;
+    return (int16_t)value;
+}
+
+/* A noise or a wave: the voice makes its samples itself, moves on as it does, and its sound has no end. */
+static int sas_generates(const SasVoice *v) {
+    return v->type == SAS_VOICE_NOISE || v->type == SAS_VOICE_STEEP || v->type == SAS_VOICE_TRIANGLE;
 }
 
 /* Sample `at` of a PCM sound, round its loop. */
@@ -1896,8 +1917,9 @@ static int sas_pcm_sample(const SasVoice *v, uint32_t at, int *sample) {
 
 /* The voice's current source sample, 0 at the end of its sound. */
 static int sas_next_sample(SasVoice *v, int *sample) {
-    if (v->type == SAS_VOICE_NOISE) {
-        *sample = sas_noise_sample(v);
+    if (sas_generates(v)) {
+        *sample = v->type == SAS_VOICE_NOISE ? sas_noise_sample(v) : v->type == SAS_VOICE_STEEP ? sas_steep_sample(v)
+                                                                                                : sas_triangle_sample(v);
         return 1;
     }
     if (v->type == SAS_VOICE_ATRAC3) {
@@ -1941,7 +1963,7 @@ static int sas_between(const SasVoice *v, int sample, int *out) {
         from = sample;
         if (!sas_pcm_sample(v, v->pcm_pos + (uint32_t)v->pcm_stays + 1u, &to)) return 0;
     }
-    *out = v->type == SAS_VOICE_NOISE ? sample : from - ((-(to - from) * (int)v->frac) >> 12);
+    *out = sas_generates(v) ? sample : from - ((-(to - from) * (int)v->frac) >> 12);
     return 1;
 }
 
@@ -1976,8 +1998,8 @@ static uint32_t sas_live_end_flags(void) {
  * samples (sas_between, #5653), rounded up, as a PSP does. After each output sample a 12-bit fraction advances by the
  * pitch (0x1000 = one source sample per output sample) and every whole step moves to the next decoded
  * sample. A pitch above 0x1000 skips samples with no low-pass filter (aliasing), and one below draws the
- * line out. A PCM voice steps the same way but no faster than 0x1000 (sas_voice_step), and a noise voice
- * ignores the pitch.
+ * line out. A PCM voice steps the same way but no faster than 0x1000 (sas_voice_step), a noise voice
+ * ignores the pitch, and for a wave it is the frequency.
  *
  * With sas=sinc (#2054, docs/ENHANCEMENT_CONTRACT.md section 10.7) a VAG voice runs the same loop:
  * its decode position, fraction, envelope, end of sample and end flags are the authentic ones. The
@@ -2080,15 +2102,18 @@ static void sas_voice_move(SasVoice *v, SasRsGrain *grain) {
 }
 
 /* A voice that is paused or keyed on again while it sounds does not stop at once: over the next samples what it
- * played goes on, each at 5/8 of the factor before, the first at the full one. A paused voice's sample stands still
- * (a noise runs on), and of one that is keyed on again the old sound moves on at its pitch; the envelope stands
- * still in both. After 21 samples the factor is below 1/0x4000. The new sound starts after them (SAS_KEY_ON_DELAY).
+ * played goes on, each at 5/8 of the factor before, the first at the full one. A paused voice's sample stands still,
+ * of a PCM sound the one after it from the second output sample on, and a noise or a wave runs on. Of a voice that is
+ * keyed on again the old sound moves on at its pitch. The envelope stands still in both. After 21 samples the factor is
+ * below 1/0x4000. The new sound starts after them (SAS_KEY_ON_DELAY).
  * `v` is a copy, so the voice goes on after a pause where it was.
  *
  * PSP-measured (PSP-SAS-012: sas-voice-pause, -pause-flat, -pause-release, -again-in-release, -again-at-once,
- * -two-noise). A PCM sound set over a VAG, and a sound's own end, have no fade (sas-voice-sound-pcm, -once-*). */
+ * -two-noise; PSP-SAS-014 for PCM and the waves). A PCM sound set over a VAG, and a sound's own end, have no fade
+ * (sas-voice-sound-pcm, -once-*). */
 #define SAS_FADE_SAMPLES 21
 static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, int32_t *mixsl, int32_t *mixsr) {
+    const int generates = sas_generates(&v);
     if (v.delay || (v.pitch == 0 && v.type != SAS_VOICE_NOISE)) return;   /* it was silent */
     int64_t gain[4] = {sas_gain(v.voll, v.env_level), sas_gain(v.volr, v.env_level), sas_gain(v.effect_l, v.env_level),
                        sas_gain(v.effect_r, v.env_level)};
@@ -2096,13 +2121,13 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
     int samp = 0, between = 0;
     s_sas_lookahead = 1;   /* `v` is not one of s_sasv, whose number the decoder's log works out */
     for (int i = 0; i < SAS_FADE_SAMPLES; i++) {
-        if (!i || moves || v.type == SAS_VOICE_NOISE)
-            if (!sas_fetch_sample(&v, NULL, &samp) || !sas_between(&v, samp, &between)) break;
+        if (!sas_fetch_sample(&v, NULL, &samp) || !sas_between(&v, samp, &between)) break;
         for (int side = 0; side < 4; side++) {
             mix[side][i] += sas_side(between, (int)(gain[side] >> (3 * i)));
             gain[side] *= 5;
         }
-        if (moves && v.type != SAS_VOICE_NOISE) sas_voice_move(&v, NULL);
+        if (moves && !generates) sas_voice_move(&v, NULL);
+        v.pcm_stays |= !moves;   /* as after a step that reaches no new sample: sas_next_sample */
     }
     s_sas_lookahead = 0;
 }
@@ -2341,12 +2366,23 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     for (int vi = 0; vi < s_sas_max_voices; vi++) {
         SasVoice *v = &s_sasv[vi];
         if (v->waits) v->waits = v->keyed = 0;   /* no sound came: the grain lifts the key (PSP-SAS-005, -007) */
-        if (v->falls) {
+        if (v->falls && !v->paused) {
             v->falls = 0;
             sas_voice_data_ended(v);
         }
         if (v->old_fades) sas_mix_fade(s_sas_old[vi], 1, mixl, mixr, mixsl, mixsr);
-        if (v->fades && v->on) sas_mix_fade(*v, 0, mixl, mixr, mixsl, mixsr);
+        if (v->fades && v->on) {
+            sas_mix_fade(*v, 0, mixl, mixr, mixsl, mixsr);
+            /* A pause that begins between two blocks of a VAG forgets the sample before it, so after the pause the next
+             * block's first sample is heard twice: PSP-measured (PSP-SAS-014, paused-vag-vag). The voice stays between the
+             * blocks, as a noise or a wave set in the pause shows (paused-vag-noise, -steep). */
+            if (v->type == SAS_VOICE_VAG && !v->delay && v->bufi >= v->bufn) {
+                SasVoice next = *v;
+                s_sas_lookahead = 1;
+                (void)sas_fetch_sample(&next, NULL, &v->prev);
+                s_sas_lookahead = 0;
+            }
+        }
         v->old_fades = v->fades = 0;
         if (!v->on || v->paused) continue;
         const int stopped = v->pitch == 0 && v->type != SAS_VOICE_NOISE;   /* h_SasSetPitch */
@@ -2356,7 +2392,10 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
         if (rs) { pre = *v; sas_rs_begin(v, &grain); }
         for (int i = 0; i < n; i++) {
             int samp = 0, between = 0;
-            if (v->delay) { v->delay--; continue; }
+            if (v->delay) {
+                if (!--v->delay) v->env_level = 0;
+                continue;
+            }
             if (!sas_fetch_sample(v, rs ? &grain : NULL, &samp) || !sas_between(v, samp, &between)) {
                 sas_voice_data_ended(v);
                 break;
@@ -2369,8 +2408,9 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
                 mixsl[i] += sas_side(between, sas_gain(v->effect_l, v->env_level));
                 mixsr[i] += sas_side(between, sas_gain(v->effect_r, v->env_level));
             }
+            if (stopped) continue;   /* its height stays too */
             sas_advance_envelope(v);
-            if (!stopped && v->type != SAS_VOICE_NOISE) sas_voice_move(v, rs ? &grain : NULL);
+            if (!sas_generates(v)) sas_voice_move(v, rs ? &grain : NULL);
         }
         if (rs) sas_mix_band_limited(v, &pre, &grain, mixl, mixr, mixsl, mixsr);
     }
@@ -2464,7 +2504,7 @@ static void sas_voice_state_check(SrStateIo *io, const char *which, const SasVoi
     if (v->atrac.id || v->type == SAS_VOICE_ATRAC3)
         sr_state_fail(io, "%s %d plays an ATRAC track, which has no exporter", which, i);
     /* A voice stands at most one past its block's last sample (sas_voice_move). */
-    if ((uint32_t)v->type > SAS_VOICE_ATRAC3 || (v->bufn != 0 && v->bufn != 28) || v->bufi < 0 || v->bufi > v->bufn)
+    if ((uint32_t)v->type > SAS_VOICE_TRIANGLE || (v->bufn != 0 && v->bufn != 28) || v->bufi < 0 || v->bufi > v->bufn)
         sr_state_fail(io, "%s %d: type %d, sample %d of %d", which, i, (int)v->type, v->bufi, v->bufn);
     /* The factors of the mix, which is worked out in int. */
     const int volumes[] = {v->voll, v->volr, v->effect_l, v->effect_r};
@@ -2477,9 +2517,9 @@ static void sas_voice_state_check(SrStateIo *io, const char *which, const SasVoi
         sr_state_fail(io, "%s %d: height %d, pitch %d, step %u or its samples before", which, i, v->env_level,
                       v->pitch, v->frac);
     if (v->delay < 0 || v->delay > SAS_KEY_ON_DELAY || (v->pcm_stays & ~1) || v->noise < 0 ||
-        v->noise > SAS_NOISE_FREQ_MAX || v->noise_wait < 0 || v->noise_wait > 0x4000)
-        sr_state_fail(io, "%s %d: starts in %d, holds %d, noise clock %d, next tick in %d", which, i, v->delay,
-                      v->pcm_stays, v->noise, (int)v->noise_wait);
+        v->noise > SAS_NOISE_FREQ_MAX || v->noise_wait < 0 || v->noise_wait > 0x4000 || v->wave < 0 || v->wave > SAS_WAVE_MAX)
+        sr_state_fail(io, "%s %d: starts in %d, holds %d, noise clock %d, next tick in %d, wave %d", which, i, v->delay,
+                      v->pcm_stays, v->noise, (int)v->noise_wait, v->wave);
 }
 void hle_sound_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_input_ready);
@@ -2544,16 +2584,17 @@ int sr_hle_test_sas_lost_tracks_refused(void) {
     }
     return refused;
 }
-/* The same for what is heard of the effect: each of the two volumes and the wet switch, below 0 and past its limit. */
+/* The same for what is heard of the effect, each of the two volumes and the wet switch, and for the argument of a voice's
+ * wave: below 0 and past its limit. */
 int sr_hle_test_sas_heard_effect_refused(void) {
     int refused = 0;
-    for (int i = 0; i < 6; i++) {
-        int *const now = &s_sas_core.effect_now[i / 2];
+    for (int i = 0; i < 8; i++) {
+        int *const now = i < 6 ? &s_sas_core.effect_now[i / 2] : &s_sasv[3].wave;
         const int before = *now;
         SrStateIo changed = {0};
-        *now = i % 2 ? -1 : i < 4 ? SAS_VOLUME_MAX + 1 : 33;
+        *now = i % 2 ? -1 : i < 4 ? SAS_VOLUME_MAX + 1 : i < 6 ? 33 : SAS_WAVE_MAX + 1;
         hle_sound_state_walk(&changed);
-        refused += changed.failed && strstr(changed.why, "holds a value none has") != NULL;
+        refused += changed.failed && strstr(changed.why, i < 6 ? "holds a value none has" : "wave") != NULL;
         free(changed.out);
         *now = before;
     }
@@ -2574,7 +2615,7 @@ static uint32_t h_SasInit(CpuState *s) {
     /* The codes are the ones pspautotests sascore.expected records (SAS_ERROR_INVALID_GRAIN
      * above); they were 0x80420014, 0x80420010 and 0x80420016.  Each cell there has one bad
      * argument, so the order of these checks when several are bad is not measured. */
-    if (!sas_grain_valid(grain)) return sas_grain_error("__sceSasInit grain", grain);
+    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
     if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_INVALID_MAX_VOICES;
     if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_OUTPUT_MODE;
     if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_SAMPLE_RATE;
@@ -2613,51 +2654,95 @@ static uint32_t h_SasInit(CpuState *s) {
 
 /* A voice's playback position and decoder state, back to the start of its source. */
 static void sas_voice_restart(SasVoice *v) {
-    v->noise_bits = 0u; v->noise_tick = 0u; v->noise_wait = 1;
+    v->generator = v->noise_tick = 0u; v->noise_wait = 1;
+    v->noise_steps = k_sas_noise_steps[v->noise >= 60 ? 4 : v->noise & 3] * 0x01010101u;
     v->delay = SAS_KEY_ON_DELAY; v->prev = v->pcm_stays = 0;
     v->pos = 0; v->pcm_pos = 0; v->hist1 = v->hist2 = 0; v->bufn = v->bufi = 0; v->frac = 0;
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }
 
-/* The voice's source plays from its start, its envelope with it. */
+/* The voice's source plays from its start, its envelope with it. The height that a game reads is the one the last grain
+ * left until the next grain: PSP-measured (PSP-SAS-014, the last key-on of the over- and release- cells). */
 static void sas_voice_start(SasVoice *v) {
     sas_voice_restart(v);
-    sas_envelope_key_on(&v->envelope); v->env_level = v->falls = 0; v->on = 1;
+    sas_envelope_key_on(&v->envelope); v->falls = 0; v->on = 1;
 }
 
-/* What a voice does whose sound is set while its key is down (#5651). PSP-SAS-005 (sas-key), PSP-measured
- * on one PSP-3000 with custom firmware ARK 5.3.1, 2026-12-25:
- *   a VAG over a playing VAG: the output stays at the first sound's level for the four grains recorded, the
- *     key stays down and the voice stays on; nothing of the new sound is heard (h_SasSetVoice);
- *   a PCM sound over a playing VAG: the voice stops and its key is up (sas_voice_clear_source). Its
- *     height is still at the top right after the setter and 0 after the next grains (h_SasSetVoicePCM);
- *   a VAG on a voice keyed on without a sound: with no grain in between it starts by itself and the key
- *     stays down (h_SasSetVoice); after two grains it is silent and the key is up (sas_voice_clear_source).
- * PSP-SAS-006 (sas-next), the same console in the night after, goes past the first VAG's end: it plays on,
- * and goes round if it loops. One that does not loop ends as any other: silence, height 0, the end flag set
- * and the key up. The next accepted key-on plays the new VAG from its start.
- * NOT measured:
- *   - A sound set over a PCM or noise voice, on a paused voice or in the release, and a PCM or noise sound
- *     for a voice that waits for one: the voice stops, as before the record, and its height stays.
- *     The one grain after which the height falls is ours too: the record has it after two. */
+/* What a voice does whose sound is set while it sounds (#5651, #6301). PSP-measured on one PSP-3000: PSP-SAS-005 and
+ * -006 on 2026-12-25, PSP-SAS-014 (sas-generators) on 2027-01-01.
+ *
+ *   The voice plays  | a VAG is set          | a PCM sound is set     | a noise or a wave is set
+ *   a VAG            | plays on, new one later | stops                  | the new one sounds at once
+ *   a PCM sound      | stops                 | plays on, new one later | the new one sounds at once
+ *   a noise, a wave  | stops                 | stops                  | the new one sounds at once
+ *
+ * The same holds in the release and on a paused voice.
+ *   "Plays on": nothing of the new sound is heard. The first one goes to its end or round its loop, and the next key-on
+ *     that is accepted starts the new one (sas_sound_for_later).
+ *   "Stops": the key is up at once here. The height, and the end flag until then, go with the next grain that the voice is
+ *     not paused in, and that grain is silent. A key-on in front of that grain is taken (not measured).
+ *   "Sounds at once": the key, the height and the pause stay, so a key-on is refused (sas_voice_generates).
+ * A VAG on a voice keyed on without a sound: with no grain in between it starts by itself and the key stays down; after
+ * two grains it is silent and the key is up. NOT measured: another sound for such a voice, and an ATRAC3 track on either
+ * side of the table. Those drop the key-on or stop the voice, and its height stays. */
 
-/* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source, loop
- * setting or decoder state is left from the one before, and the key is up. That drops a key-on the voice
- * took while it had no source. Where no record shows that a PSP does so, it is noted, because the game was
- * told the key-on succeeded. */
+/* Before a setter gives a voice its new source: the voice stops, and no source, loop setting or decoder state is left
+ * from the one before, and the key is up. That drops a key-on the voice took while it had no source. Where no record
+ * shows that a PSP does so, it is noted, because the game was told the key-on succeeded. */
 static void sas_voice_clear_source(SasVoice *v) {
     if (v->waits && !s_sas_key_before_source_noted) {
         s_sas_key_before_source_noted = 1;
         fputs("HLE: SAS_KEY_ON_BEFORE_SOURCE: a SAS voice was keyed on before its sound was set. It stays "
               "silent until the next key-on.\n", stderr);
     }
-    v->on = v->keyed = v->waits = v->old_fades = 0; v->type = SAS_VOICE_OFF;
-    v->next_vag = v->next_size = 0; v->next_loop = 0;
+    v->on = v->keyed = v->waits = v->old_fades = v->fades = 0; v->type = SAS_VOICE_OFF;
+    v->next_sound = v->next_size = 0; v->next_loop = 0;
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
-    v->noise = 0;
+    v->noise = v->wave = 0;
     v->atrac = (SasAtrac){0};
     sas_voice_restart(v);
+}
+
+/* A VAG on a voice that plays one, or a PCM sound on one that plays one: 1 when the voice keeps it for its next key-on. */
+static int sas_sound_for_later(SasVoice *v, SasVoiceType type, uint32_t sound, uint32_t size, int loop) {
+    if (v->type != type || !v->on || v->falls) return 0;
+    v->next_sound = sound; v->next_size = size; v->next_loop = loop;
+    if (!s_sas_set_while_playing_noted) {
+        s_sas_set_while_playing_noted = 1;
+        fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
+              "one. The first one plays on, and the new one starts with the next key-on that is "
+              "accepted, as on a PSP.\n", stderr);
+    }
+    return 1;
+}
+
+/* A noise or a wave for a voice. On one that sounds nothing but the source changes, and the new sound goes on from what the
+ * old one left in two words of the voice:
+ *   after     | the noise's register, or the phase     | the ticks that move the register
+ *   a VAG     | minus the samples left of its block, in 1/4096 | none
+ *   PCM       | the fraction of its position           | the bits of the address it stands at
+ *   a noise   | its register                           | its own
+ *   a wave    | its phase                              | the bits of 441 times its argument
+ * So a noise set on a playing VAG is heard as one constant level, or not at all, until the next key-on, and a wave mostly
+ * as a level too. A game that wants to hear it lifts the key first.
+ * PSP-measured (PSP-SAS-014): with these rules every sample of the 23 cells is the PSP's, all at pitch 0x1000 and with the
+ * arguments 48 and 50. The fraction, the argument of a triangle and what a clock with other ticks does to a noise that
+ * sounds are inferred. */
+static void sas_voice_generates(SasVoice *v, SasVoiceType type) {
+    if (!v->on || v->falls || v->type == SAS_VOICE_ATRAC3) {
+        sas_voice_clear_source(v);
+    } else if (v->type == SAS_VOICE_VAG) {
+        v->generator = (uint32_t)((v->bufi - v->bufn) * 0x1000 + (int32_t)v->frac);
+        v->noise_steps = 0u;
+    } else if (v->type == SAS_VOICE_PCM) {
+        v->generator = v->frac;
+        v->noise_steps = v->pcm + v->pcm_pos * 2u;
+    } else if (v->type != SAS_VOICE_NOISE) {
+        v->noise_steps = (uint32_t)v->wave * (SAS_WAVE_ROUND / 100u);
+    }
+    v->next_sound = v->next_size = 0;
+    v->type = type;
 }
 
 static uint32_t h_SasSetVoice(CpuState *s) {
@@ -2687,21 +2772,12 @@ static uint32_t h_SasSetVoice(CpuState *s) {
         s_sas_negative_size_noted = 1;
         fprintf(stderr, "HLE: __sceSasSetVoice took the negative size %d, as a PSP does; the sound is empty here\n", (int)given);
     }
-    if (v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused) {
-        v->next_vag = A2; v->next_size = size; v->next_loop = loop;
-        if (!s_sas_set_while_playing_noted) {
-            s_sas_set_while_playing_noted = 1;
-            fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
-                  "one. The first one plays on, and the new one starts with the next key-on that is "
-                  "accepted, as on a PSP.\n", stderr);
-        }
-        return 0;
-    }
-    v->falls |= v->type == SAS_VOICE_PCM && v->on && v->keyed && !v->paused;   /* sas-voice-sound-over-pcm */
-    const int starts = v->waits && !v->paused;
+    if (sas_sound_for_later(v, SAS_VOICE_VAG, A2, size, loop)) return 0;
+    const int stops = v->on, starts = v->waits && !v->paused;
     if (starts) v->waits = 0;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = size; v->loop_requested = loop;
+    if (stops) v->on = v->falls = 1;
     if (starts) { v->keyed = 1; sas_voice_start(v); }
     return 0;
 }
@@ -2720,19 +2796,22 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
     if (loop_start >= samples) return SAS_ERROR_LOOP_MODE;
     if (loop_start < 0) loop_start = -1;
     if (!A2 || !sr_guest_span_readable(A2, (uint32_t)samples * 2u)) return SAS_ERROR_ADDRESS;
-    v->falls |= v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused;
+    if (sas_sound_for_later(v, SAS_VOICE_PCM, A2, (uint32_t)samples, loop_start)) return 0;
+    const int stops = v->on;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_PCM; v->pcm = A2; v->pcm_samples = (uint32_t)samples;
-    v->pcm_loop_start = loop_start; v->loop_requested = loop_start >= 0;
+    v->pcm_loop_start = loop_start;
+    if (stops) v->on = v->falls = 1;
     return 0;
 }
 
 /* A pitch is 0 to 0x4000. pspautotests tests/audio/sascore/pitch.expected (recorded on a PSP, rev
  * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project) accepts
  * 0 to 8, 0x100, 0x800, 0x3fff and 0x4000 and refuses -1, 0x4001, 0x8000 and 0x80000001 with
- * 0x80420012. A VAG voice at pitch 0 is silent from the next sample on, stays on, and goes on where it was when
- * a pitch is set again: PSP-measured (PSP-SAS-008, sas-rest-pitch-stop and -zero). For a PCM voice that is
- * inferred. */
+ * 0x80420012. A voice at pitch 0 is silent from the next sample on, stays on, and goes on where it was when
+ * a pitch is set again: PSP-measured for VAG (PSP-SAS-008, sas-rest-pitch-stop and -zero), PCM and the waves (PSP-SAS-014,
+ * the pcm- and -pitch cells of sas-generators). A noise has no pitch. The height stands still at pitch 0: a PCM voice
+ * keyed on there is still at 0 after two grains (pcm-p0000, pcm-zero-first). For a VAG and the waves that is inferred. */
 static uint32_t h_SasSetPitch(CpuState *s) {
     SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
     int32_t pitch = (int32_t)A2;
@@ -2816,10 +2895,23 @@ static uint32_t h_SasSetNoise(CpuState *s) {
     int32_t freq = (int32_t)A2;
     if (e) return e;
     if (freq < 0 || freq > SAS_NOISE_FREQ_MAX) return SAS_ERROR_NOISE_CLOCK;
-    sas_voice_clear_source(v);
-    v->type = SAS_VOICE_NOISE; v->noise = freq;
+    sas_voice_generates(v, SAS_VOICE_NOISE);
+    v->noise = freq;
     return 0;
 }
+
+/* __sceSasSetSteepWave and __sceSasSetTrianglarWave take 0 to 100. The voice is checked first: PSP-measured (PSP-SAS-014,
+ * sg-scan-steep and -tri). */
+static uint32_t sas_set_wave(CpuState *s, SasVoiceType type) {
+    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (A2 > SAS_WAVE_MAX) return SAS_ERROR_WAVE_VAL;
+    sas_voice_generates(v, type);
+    v->wave = (int)A2;
+    return 0;
+}
+static uint32_t h_SasSetSteepWave(CpuState *s) { return sas_set_wave(s, SAS_VOICE_STEEP); }
+static uint32_t h_SasSetTrianglarWave(CpuState *s) { return sas_set_wave(s, SAS_VOICE_TRIANGLE); }
 
 /* The flags are the snapshot refreshed by the last __sceSasCore / __sceSasCoreWithMix cycle
  * (all voices off at init), as pspsascore.h specifies. */
@@ -2850,9 +2942,13 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     v->keyed = 1;
     if (v->on && !v->delay) { s_sas_old[A1] = *v; v->old_fades = 1; }   /* sas_mix_fade */
     if (v->type == SAS_VOICE_OFF) { v->waits = 1; return 0; }   /* nothing to play yet */
-    if (v->next_size) {   /* a VAG set while the last one played */
-        v->vag = v->next_vag; v->vag_size = v->next_size; v->loop_requested = v->next_loop;
-        v->loop_start = -1; v->next_vag = v->next_size = 0; v->next_loop = 0;
+    if (v->next_size) {   /* a sound set while the last one played */
+        if (v->type == SAS_VOICE_PCM) {
+            v->pcm = v->next_sound; v->pcm_samples = v->next_size; v->pcm_loop_start = v->next_loop;
+        } else {
+            v->vag = v->next_sound; v->vag_size = v->next_size; v->loop_requested = v->next_loop; v->loop_start = -1;
+        }
+        v->next_sound = v->next_size = 0;
     }
     sas_voice_start(v);
     if (sas_log_on()) {
@@ -2917,15 +3013,17 @@ static uint32_t h_SasSetPause(CpuState *s) {
     return 0;
 }
 
-/* __sceSasSetGrain takes the grains __sceSasInit takes and refuses the others with the same code,
- * leaving the grain as it was (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- * Core/HLE/sceSas.cpp, sceSasSetGrain: "the same bounds sceSasInit uses"; PPSSPP-derived, not
- * PSP-measured).  The new grain is how many frames each __sceSasCore writes. */
+/* The new grain is how many frames each __sceSasCore writes from the next one on, and the sound goes on without a gap:
+ * PSP-measured with 64, 96 and 128 on a voice that sounds (PSP-SAS-014, sas-generators, the grain- cells). A run that was
+ * not eligible has the first grain of a silent core still in the old length; that is open. That it takes the grains
+ * __sceSasInit takes and refuses the others with the same code, leaving the grain as it was, is PPSSPP-derived, not
+ * PSP-measured (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b, Core/HLE/sceSas.cpp, sceSasSetGrain: "the same
+ * bounds sceSasInit uses"). */
 static uint32_t h_SasSetGrain(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     int32_t grain = (int32_t)A1;
     if (e) return e;
-    if (!sas_grain_valid(grain)) return sas_grain_error("__sceSasSetGrain grain", grain);
+    if (!sas_grain_valid(grain)) return SAS_ERROR_INVALID_GRAIN;
     s_sas_core.grain = grain; return 0;
 }
 
@@ -3101,13 +3199,6 @@ static uint32_t h_SasUnsetATRAC3(CpuState *s) {
     return 0;
 }
 
-/* Square and triangular waves still have no source. */
-static uint32_t h_SasUnsupportedVoice(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
-    (void)v;
-    return e ? e : SAS_ERROR_INVALID_STATE;
-}
-
 /* sceSasCore: stateful SAS registrations.  This helper is called outside the selftest
  * gate, exactly like the sceAtrac family, so the executable HLE harness dispatches the
  * same registrations the game does instead of carrying a second, drifting test mapping. */
@@ -3137,8 +3228,8 @@ void hle_register_sas_handlers(void) {
     sr_hle_register(0xe855bf76, "__sceSasSetOutputmode", h_SasSetOutputmode);
     sr_hle_register(0xd1e0a01e, "__sceSasSetGrain", h_SasSetGrain);
     sr_hle_register(0xbd11b7c2, "__sceSasGetGrain", h_SasGetGrain);
-    sr_hle_register(0xd5ebbbcd, "__sceSasSetSteepWave", h_SasUnsupportedVoice);
-    sr_hle_register(0xa232cbe6, "__sceSasSetTrianglarWave", h_SasUnsupportedVoice);
+    sr_hle_register(0xd5ebbbcd, "__sceSasSetSteepWave", h_SasSetSteepWave);
+    sr_hle_register(0xa232cbe6, "__sceSasSetTrianglarWave", h_SasSetTrianglarWave);
     sr_hle_register(0xe1cd9561, "__sceSasSetVoicePCM", h_SasSetVoicePCM);
     sr_hle_register(0x4aa9ead6, "__sceSasSetVoiceATRAC3", h_SasSetVoiceATRAC3);
     sr_hle_register(0x7497ea85, "__sceSasConcatenateATRAC3", h_SasConcatenateATRAC3);

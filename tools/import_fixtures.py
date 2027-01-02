@@ -535,8 +535,8 @@ MIXED_FIXTURE_LIBS = [
     ("ThreadManForUser", [0x446D8DE6, 0x349D6D6C, 0x64D4540E]),
     # dedicated: the PSMF video getter drives the media producer and host codecs
     ("scePsmfPlayer", [0x46F61F8B]),
-    # controlled unsupported: triangular wave setter
-    ("sceSasCore", [0xA232CBE6]),
+    # controlled unsupported: a JPEG call without a recorded contract
+    ("sceJpeg", [0x9B36444C]),
     # missing: nobody registers these synthetic NIDs
     ("SynthLibA", [0x00C0FFEE, 0x0BADF00D]),
     # duplicate NID imported by two different libraries

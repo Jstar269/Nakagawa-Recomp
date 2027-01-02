@@ -2765,19 +2765,28 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         }
         for handler in ("h_SasSetVoiceATRAC3", "h_SasConcatenateATRAC3", "h_SasUnsetATRAC3")
     },
-    "h_SasUnsupportedVoice": {
-        "status": "controlled_unsupported",
-        "description": "SAS waveform voice entry points without implemented codecs; returns PSP_SAS_ERROR_INVALID_STATE (0x80420016, pspsascore.h).",
+    **{
+        handler: {
+            "status": "partial",
+            "evidence": [
+                "docs/HARDWARE_ORACLE.md (PSP-SAS-014: sas-generators)",
+                "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
+                "tests/native/hle_thread_selftest.c:test_sas_wave_arguments_psp_sas_014",
+            ],
+            "limitation": "Checks voice before the argument. 0 to 100 is taken, the rest returns 0x80420017. Every recorded sample agrees, for eleven arguments and seven pitches. A wave set on a voice that sounds is measured at pitch 0x1000 only. Another core or sample rate, and interrupt and suspended dispatch calls, are unmeasured.",
+        }
+        for handler in ("h_SasSetSteepWave", "h_SasSetTrianglarWave")
     },
     "h_SasCore": {
         "status": "partial",
         "evidence": [
-            "docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005 and PSP-SAS-006)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-005, PSP-SAS-006 and PSP-SAS-014)",
             "PSPAutotests tests/intr/delays/delays.expected (59f23c04)",
             "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
             "tests/native/hle_thread_selftest.c:test_sas_core_context",
             "tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_pitch_cells",
             "tests/native/hle_thread_selftest.c:test_sas_voice_psp_sas_012_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
         ],
         "limitation": "One grain updates PCM, heights and end flags. An interrupt returns 0x80020064 and suspended dispatch or masked interrupts return 0x800201a7. Ordering against bad addresses and exact scheduling are unmeasured. VAG predictors above 4 use predictor 0 here, which differs for example at 7.",
     },
@@ -2802,11 +2811,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetVoicePCM": {
         "status": "partial",
         "evidence": [
-            "docs/HARDWARE_ORACLE.md (PSP-SAS-003)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003 and PSP-SAS-014)",
             "PSPAutotests tests/audio/sascore/pcm.expected (59f23c04, recorded on a PSP)",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits",
         ],
-        "limitation": "Bad sample counts take precedence over voice 32. A negative loop start disabling the loop is inferred. The PSP accepts a null source in pcm.expected. This runtime refuses it because playback there is unknown.",
+        "limitation": "Bad sample counts take precedence over voice 32. A playing PCM voice keeps its sound until the next accepted key-on, and a voice that plays anything else stops. A negative loop start disabling the loop is inferred. The PSP accepts a null source in pcm.expected. This runtime refuses it because playback there is unknown.",
     },
     "h_SasGetEnvelopeHeight": {
         "status": "partial",
@@ -2820,20 +2830,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetKeyOn": {
         "status": "partial",
         "evidence": [
-            "docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-008)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-005, PSP-SAS-008 and PSP-SAS-014)",
             "PSPAutotests tests/audio/sascore/keyon.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_key_on_refused_while_the_key_is_down",
         ],
-        "limitation": "After voice validation a paused or held key returns 0x80420016 without restarting. A sourceless voice takes one key-on. Setting PCM before its first grain is unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
+        "limitation": "After voice validation a paused or held key returns 0x80420016 without restarting. A key-on between a new sound that stops the voice and the next grain is taken, which is unmeasured. A sourceless voice takes one key-on. Setting PCM before its first grain is unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
     },
     "h_SasSetPitch": {
         "status": "partial",
         "evidence": [
-            "docs/HARDWARE_ORACLE.md (PSP-SAS-003 and PSP-SAS-008)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-003, PSP-SAS-008 and PSP-SAS-014)",
             "PSPAutotests tests/audio/sascore/pitch.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_pitch_range_and_pitch_zero",
         ],
-        "limitation": "Checks voice before pitch. Values outside 0 to 0x4000 return 0x80420012. Zero silences VAG without advancing it. PCM at zero is unmeasured. Interrupt and suspended dispatch calls are unmeasured.",
+        "limitation": "Checks voice before pitch. Values outside 0 to 0x4000 return 0x80420012. Zero silences VAG, PCM and the waves without advancing them. That the height stands still too is measured for PCM and inferred for the others. Interrupt and suspended dispatch calls are unmeasured.",
     },
     "h_SasSetSimpleADSR": {
         "status": "partial",
@@ -2847,11 +2859,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetVoice": {
         "status": "partial",
         "evidence": [
-            "docs/HARDWARE_ORACLE.md (PSP-SAS-005 and PSP-SAS-006)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-005, PSP-SAS-006 and PSP-SAS-014)",
             "PSPAutotests tests/audio/sascore/vag.expected (59f23c04)",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_voice_setter_limits",
         ],
-        "limitation": "Checks block size, voice and loop mode in that order. A playing VAG keeps its sound until the next accepted key-on. A null address, size larger than the arena or negative size gives an empty sound here. Only setup is recorded for those cases. Interrupt and suspended dispatch calls are unmeasured.",
+        "limitation": "Checks block size, voice and loop mode in that order. A playing VAG keeps its sound until the next accepted key-on, and a voice that plays anything else stops. A null address, size larger than the arena or negative size gives an empty sound here. Only setup is recorded for those cases. Interrupt and suspended dispatch calls are unmeasured.",
     },
     # The SAS envelope setters that PSP-SAS-002 (sas-adsr) measures and this runtime reproduces (#2807).
     "h_SasSetADSRmode": {
@@ -2942,18 +2955,20 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_over_an_init",
         ],
-        "limitation": "One bad argument at a time. In-range grains divisible by 32 but not 64 return 0x80420001 pending measurement. Error order is unknown. A second core replaces the first here",
+        "limitation": "One bad argument at a time. In-range grains divisible by 32 but not 64 are taken, as __sceSasSetGrain takes 96 (PSP-SAS-014); for the init that is inferred. Error order is unknown. A second core replaces the first here",
     },
     "h_SasSetNoise": {
         "status": "partial",
         "evidence": [
             "tools/psp_oracle/manifest.json:PSP-SAS-008",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-014: sas-generators)",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008",
             "tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks",
             "PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010",
             "tests/native/hle_thread_selftest.c:test_sas_state_contracts",
         ],
-        "limitation": "PSP-SAS-008 checks statistics for ten clocks and sample runs for five. Change timing agrees at all 64 clocks (PSP-SAS-010). Two voices and a repeated key-on agree with PSP-SAS-012",
+        "limitation": "PSP-SAS-008 checks statistics for ten clocks and sample runs for five. Change timing agrees at all 64 clocks (PSP-SAS-010). Two voices and a repeated key-on agree with PSP-SAS-012. On a voice that sounds it agrees with PSP-SAS-014 at clock 48 and pitch 0x1000; other clocks there are inferred",
     },
     "h_SasSetKeyOff": {
         "status": "partial",
@@ -3005,19 +3020,22 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetGrain": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-014: the grain- cells of sas-generators)",
             "PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured",
+            "tests/native/hle_thread_selftest.c:test_sas_generators_psp_sas_014_cells",
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
         ],
-        "limitation": "The size check follows the recorded Init cases. Both calls report 0x80420001 for in-range multiples of 32 between multiples of 64. SetGrain itself is unmeasured.",
+        "limitation": "64, 96 and 128 take effect with the next grain and leave no gap in a voice that sounds, as measured. The other multiples of 32 are inferred, and the refusals follow the recorded Init cases. A change before the first grain of a silent core is open.",
     },
     "h_SasGetGrain": {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK pspsascore.h: __sceSasGetGrain)",
+            "docs/HARDWARE_ORACLE.md (PSP-SAS-014: the grain- cells of sas-generators)",
             "tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain",
             "tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init",
         ],
-        "limitation": "no PSP measurement: reads the grain last set by an init or __sceSasSetGrain",
+        "limitation": "reads the grain last set by an init or __sceSasSetGrain, measured for 64, 96, 128 and 256",
     },
     "h_SasRevType": {
         "status": "partial",

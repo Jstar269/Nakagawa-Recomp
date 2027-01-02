@@ -4908,6 +4908,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         mixer("__sceSasSetPitch", voice, pitch)
         mixer("__sceSasSetVolume", voice, 0x100, 0x180, 0, 0)
     mixer("__sceSasSetVoice", 8, DIRECT_VAG, 128, 1)
+    for voice in (1, 2, 5, 6, 7, 8, 9):   # a voice without an envelope is silent
+        mixer("__sceSasSetADSR", voice, 15, 0x1000000, 0, 0, 0x1000000)
     for voice in (1, 2, 5, 6, 7, 8):
         mixer("__sceSasSetKeyOn", voice)
     asm.label("play")
@@ -4933,7 +4935,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     # Voice 8 plays a sound while the next one is set, and takes that one at its next key-on, four turns later.
     at_turn(2, "__sceSasSetKeyOff", 8)
     at_turn(3, "__sceSasSetKeyOn", 8)
-    # Voice 9 starts a sound in each turn and is given another kind of one while it plays.
+    # Voice 9 starts a sound in each turn and is given another kind of one while it plays, which stops it.
     mixer("__sceSasSetVoice", 9, DIRECT_VAG, 128, 1)
     mixer("__sceSasSetKeyOn", 9)
 
@@ -4941,7 +4943,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         """Voice 9 + the turn, 10 to 31, one in each of the first turns: keyed on before it has a sound."""
         asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x0A, T0, T1, 23))
         asm.branch(0x04, T1, ZERO, f"no_{call}_early")
-        for register, value in zip((A2, A3, T0), arguments, strict=False):
+        for register, value in zip((A2, A3, T0, T1, T2), arguments, strict=False):
             asm.li(register, value)
         asm.emit(_i(0x23, S1, A1, shared("turn")), _i(0x09, A1, A1, 9))
         asm.li(A0, DIRECT_MIXER)
@@ -4953,6 +4955,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         mixer("__sceSasCore", DIRECT_GRAIN_BUFFER)
         panned = call == "sceAudioOutputPannedBlocking"
         if panned:
+            early_voice("__sceSasSetADSR", 15, 0x1000000, 0, 0, 0x1000000)
             early_voice("__sceSasSetKeyOn")
         else:
             at_turn(3, "__sceSasSetVoice", 8, DIRECT_VAG, 128, 1)   # one that loops, or it would be over by then

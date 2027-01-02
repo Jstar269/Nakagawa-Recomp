@@ -4007,9 +4007,9 @@ default until item 4 is met.
 - **What changes.** A VAG voice's output samples are a Kaiser-windowed sinc (24 zero crossings, beta 7) evaluated at
   the voice's exact position, with a DC gain of exactly 1. Above a pitch of 0x1000 the cutoff drops by the pitch
   ratio, so the source is low-passed below the output's Nyquist frequency before it is decimated. The code is in
-  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices are mixed as
-  they are without the item: a PCM voice follows a pitch up to 0x1000, and a noise voice ignores the pitch. The
-  fade of a voice that is paused or keyed on again is the authentic one.
+  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM, noise and wave voices are
+  mixed as they are without the item: a PCM voice follows a pitch up to 0x1000, a noise voice ignores the pitch, and for a
+  wave it is the frequency. The fade of a voice that is paused or keyed on again is the authentic one.
 - **Guest memory.** VRAM bytes are unchanged. The sample values the SAS core writes into the guest's output buffer
   change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 23 to 30 dB,
   and the images above the source's Nyquist frequency by 64 to 73 dB. A title that reads that buffer back (a level

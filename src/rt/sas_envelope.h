@@ -37,14 +37,9 @@
  * are left out; KeyOn enters the attack state directly, without PPSSPP's
  * STATE_KEYON / STATE_KEYON_STEP delay, because that delay belongs with the
  * mixer's key-on sample delay (the first 32 output samples after a key-on,
- * SasAudio.cpp MixVoice), which hle_audio.c keeps (SAS_KEY_ON_DELAY); a voice that
- * no envelope call has configured keeps this runtime's previous default curve
- * (sas_envelope_reset). That default departs from both references: PPSSPP
- * (SasAudio.h) and jpcsp (SoundVoice.java) start every rate and the sustain
- * level at 0, so an unconfigured voice stays silent there. It is kept until a
- * PSP measurement settles it. The height read back is also clamped at 0 from
- * below (PPSSPP clamps only the top), so a decay step that overshoots zero
- * never reads as a negative height.
+ * SasAudio.cpp MixVoice), which hle_audio.c keeps (SAS_KEY_ON_DELAY). The height
+ * read back is also clamped at 0 from below (PPSSPP clamps only the top), so a
+ * decay step that overshoots zero never reads as a negative height.
  * Modified for this project (2026-11-25, #2807): a linear decay ends at the
  * first step that brings the height to the sustain level or below it, where
  * PPSSPP ends it only below the level. That is what PSP-SAS-002 measures: from
@@ -56,6 +51,9 @@
  * holds 0x04000000. The DIRECT decay keeps PPSSPP's rule (only below the
  * level), because no PSP row measures it at the level. An exponential release
  * ends below 0x4000 (SAS_ENVELOPE_RELEASED).
+ * Modified for this project (2027-01-01, #6301): a voice that no envelope call
+ * has configured is silent, as on a PSP (sas_envelope_reset). Until then it kept
+ * this runtime's own attack and release.
  * The rate formulas and curves are PPSSPP's model, not PSP measurements.
  */
 #ifndef NK_RT_SAS_ENVELOPE_H
@@ -95,15 +93,15 @@ typedef struct {
     int64_t height;   /* 64-bit so a step never has to care about overflow */
 } SasEnvelope;
 
-/* The curve a voice has before any envelope call. This keeps the runtime's earlier
- * behaviour for such voices (attack to full height in 64 samples, held while keyed on,
- * release in 64 samples); what a PSP does for a voice the game never configures is
- * unmeasured. */
+/* The envelope a voice has after an init and before any envelope call: with no rate it never leaves height 0, so the
+ * voice plays and is not heard. PSP-measured for a VAG, a PCM sound, a noise and both waves, eight grains each, and after
+ * a second init (PSP-SAS-014, the noenv- cells of sas-generators). The curves and the sustain level are not measured:
+ * they count only for a game that sets the rates and not them. */
 static inline void sas_envelope_reset(SasEnvelope *e) {
-    e->attack_rate = 0x1000000;  e->attack_type = SAS_CURVE_LINEAR_INCREASE;
+    e->attack_rate = 0;          e->attack_type = SAS_CURVE_LINEAR_INCREASE;
     e->decay_rate = 0;           e->decay_type = SAS_CURVE_LINEAR_DECREASE;
     e->sustain_rate = 0;         e->sustain_type = SAS_CURVE_LINEAR_DECREASE;
-    e->release_rate = 0x1000000; e->release_type = SAS_CURVE_LINEAR_DECREASE;
+    e->release_rate = 0;         e->release_type = SAS_CURVE_LINEAR_DECREASE;
     e->sustain_level = SAS_ENVELOPE_HEIGHT_MAX;
     e->state = SAS_ENV_OFF;
     e->height = 0;
