@@ -150,10 +150,12 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_REGION 304
 #define GE_CASE_TALL 311
+#define GE_CASE_TEXEL_EDGES 312
 #define GE_CASE_MIP_CHAINS 342
 #define GE_CASE_RAM_TARGET 343
 #define GE_CASE_LINE_TEXELS 344
 #define GE_CASE_WIDE 345
+#define GE_CASE_SPRITE_TEXELS 346
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -12616,6 +12618,34 @@ static int ww_run(void)
     return go_on;
 }
 #endif /* GE_CASE_WIDE */
+
+#if PSP_ORACLE_CASE == GE_CASE_TEXEL_EDGES || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+/* ---- The pictures of ge-texel-edges (312, PSP-GE-EXACT-010, #6244) ----
+ * A picture is 12x12 pixels of a 64x64 texture, twelve in a row, 16 pixels apart from (8, 8) on. In its number bit 0 is mirrored in
+ * u, bit 1 mirrored in v, and bit 2 is 16 texels instead of 8. Pictures 0 to 15 are strips from texel (8, 8), with bit 3 from
+ * (32, 32). Pictures 16 to 23, from (8, 8), are sprites; for the skewed kinds strips whose triangles meet along the other
+ * diagonal. The case itself isn't in this tree: these are its corners, for the control of ge-sprite-texels. */
+enum { TE_PLAIN, TE_SIZE, TE_MAG, TE_MIN, TE_MIP, TE_AUTO, TE_REGION, TE_X, TE_Y, TE_U, TE_V, TE_TURN, TE_SKEW_X, TE_SKEW_Y,
+       TE_SKEW_U, TE_SKEW_V, TE_FLAT_U, TE_FLAT_V, TE_KINDS };
+#define TE_PICTURES 24u
+
+static uint32_t te_left(uint32_t picture) { return 8u + 16u * (picture % 12u); }
+static uint32_t te_top(uint32_t picture) { return 8u + 16u * (picture / 12u); }
+
+/* The corner of a picture on its right (r) and at its bottom (d). */
+static void te_corner(uint32_t kind, uint32_t picture, uint32_t r, uint32_t d)
+{
+    const uint32_t texels = picture & 4u ? 16u : 8u, from = picture < 16u && (picture & 8u) != 0u ? 32u : 8u;
+    const uint32_t col = (picture & 1u) ^ (kind == TE_TURN ? d : r);
+    const uint32_t row = (picture >> 1 & 1u) ^ (kind == TE_TURN ? 1u - r : d);
+    const uint32_t u = from + (kind == TE_FLAT_U ? 0u : texels * col) + (kind == TE_SKEW_U ? d : 0u);
+    const uint32_t v = from + (kind == TE_FLAT_V ? 0u : texels * row) + (kind == TE_SKEW_V ? r : 0u);
+    const uint32_t x = te_left(picture) + 12u * r + (kind == TE_SKEW_X ? d : 0u);
+    const uint32_t y = te_top(picture) + 12u * d + (kind == TE_SKEW_Y ? r : 0u);
+    gq_vert((float)u + (kind == TE_U ? 0.25f : 0.0f), (float)v + (kind == TE_V ? 0.25f : 0.0f), 0xffffffffu,
+            (float)x + (kind == TE_X ? 0.25f : 0.0f), (float)y + (kind == TE_Y ? 0.25f : 0.0f), 0.0f);
+}
+#endif /* GE_CASE_TEXEL_EDGES or GE_CASE_SPRITE_TEXELS */
 
 #if GQ_MENU
 static int gp_run(void)
