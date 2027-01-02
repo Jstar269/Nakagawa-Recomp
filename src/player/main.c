@@ -12509,7 +12509,7 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
-/* Only the name Settings shows, never a serial number, an address or a path: players post this log. */
+/* A pad's label alone, without its serial number, address or device path: players post this log. */
 static void player_pad_log(const char *what, const char *name) {
     printf("[PLAYER] Gamepad %s: %s\n", what, name[0] ? name : NK_UI_STR(ADAPTER_CONTROLLER_FALLBACK));
 }

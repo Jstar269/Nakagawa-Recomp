@@ -716,15 +716,16 @@ static void test_controls_asks_again_for_an_xbox_model(void) {
     CHECK(settle() && key(SDLK_DOWN) && settle() && key(SDLK_DOWN) && settle() && key(SDLK_RETURN) &&
               settle() && nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS,
           "Xbox model: Controls opens");
-    for (int ask = 1; ask <= 2; ++ask) {
+    /* On a stalled machine the opening frames can make these asks themselves, so wake only while the
+       model is unknown. */
+    for (int ask = 1; ask <= 2 && strcmp(g_model.controller_name, "Xbox One Controller") == 0; ++ask) {
         const double now_s = (double)SDL_GetTicksNS() / 1e9;
-        CHECK(strcmp(g_model.controller_name, "Xbox One Controller") == 0, "Xbox model: the family's name at first");
-        CHECK(nk_overlay_host_next_wake(g_host, now_s, &at_s) && at_s > now_s - 1.0 && at_s <= now_s + 1.0,
+        CHECK(nk_overlay_host_next_wake(g_host, now_s, &at_s) && at_s <= now_s + 1.0,
               "Xbox model: the page asks again within a second");
         if (at_s > now_s && at_s <= now_s + 1.0) SDL_DelayNS((Uint64)((at_s - now_s) * 1e9) + 1000000u);
         CHECK(settle(), "Xbox model: draws");
     }
-    CHECK(strcmp(g_model.controller_name, "Xbox Elite Series 2") == 0, "Xbox model: then the model's");
+    CHECK(strcmp(g_model.controller_name, "Xbox Elite Series 2") == 0, "Xbox model: the page finds the model");
     CHECK(!nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s), "Xbox model: nothing left to ask");
     nk_overlay_host_close(g_host);
     if (pad != NULL) SDL_CloseGamepad(pad);

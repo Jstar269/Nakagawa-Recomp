@@ -225,6 +225,23 @@ static void test_controller_display_name_of_odd_names(void) {
     /* 62 bytes of room hold 20 characters of three bytes, not a piece of the next. */
     nk_pad_display_name((NkPadIdentity){1, kana, 0, 0}, NULL, 0, "controller", label, 63);
     assert(strlen(label) == 60u);
+
+    /* Names that look the same are the same name, and a name of blanks is no name. */
+    const NkPadIdentity alike[][2] = {
+        {{4, "Studio Pad", 1, 1}, {7, "Studio\n Pad ", 1, 2}}, {{4, NULL, 1, 1}, {7, " ", 1, 2}},
+        {{4, " ", 0x054c, 0x0ce6}, {7, "DualSense", 1, 1}}
+    };
+    const char *const second[] = {"#2 Studio Pad", "#2 controller", "#2 DualSense"};
+    for (size_t i = 0; i < sizeof(alike) / sizeof(*alike); ++i) {
+        nk_pad_display_name(alike[i][1], alike[i], 2, "controller", label, sizeof(label));
+        assert(strcmp(label, second[i]) == 0);
+    }
+    /* Too little room for the number itself: nothing is written past the end. */
+    for (size_t size = 1; size <= 4; ++size) {
+        memset(label, '~', sizeof(label));
+        nk_pad_display_name(alike[0][1], alike[0], 2, "controller", label, size);
+        assert(strlen(label) == size - 1u && label[size] == '~');
+    }
 }
 
 /* -----------------------------------------------------------------------------

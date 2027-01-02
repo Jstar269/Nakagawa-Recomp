@@ -307,7 +307,8 @@ On every system, a family name with the ID of a known model becomes the model's 
 from SDL's controller list). A more specific name from SDL stays. Two connected pads with the same name get `#1` and
 `#2` in front, in the order they connected, until one leaves. The launcher and the game each count for themselves, so a
 pad can have another number in the game. Control characters and bytes that are not UTF-8 are left out of a pad's name,
-because the log is a text file players post. The log never has a pad's serial number, Bluetooth address or device path.
+because the log is a text file players post. Nakagawa never asks SDL for a pad's serial number, Bluetooth address or
+device path.
 
 Windows can take time to list the pad. Both keep the factory open and check again once a second for up to
 five seconds while the ID is unknown. They check again when a pad joins or leaves. If the match is unclear, SDL's

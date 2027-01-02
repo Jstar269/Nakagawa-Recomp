@@ -86,7 +86,7 @@ const char *nk_pad_model_name(const char *name, uint16_t vendor, uint16_t produc
 }
 
 /* A pad can report any bytes as its name. Control characters, bytes that are not UTF-8 and blanks
-   at the ends are left out, so a name stays on its own line of the log. */
+   at the ends are left out, so a name can't write a line of its own into the log. */
 static void copy_pad_name(char *out, size_t size, const char *name) {
     size_t left = strlen(name), used = 0, end = 0;
     while (left) {
@@ -106,21 +106,26 @@ static void copy_pad_name(char *out, size_t size, const char *name) {
     out[end] = '\0';
 }
 
+/* Two names are the same when they look the same, so each is cleaned before it is compared. */
+static const char *pad_label(const NkPadIdentity *pad, char *buf, size_t size) {
+    copy_pad_name(buf, size, pad->name ? pad->name : "");
+    return nk_pad_model_name(buf, pad->vendor, pad->product);
+}
+
 void nk_pad_display_name(NkPadIdentity pad, const NkPadIdentity *peers, size_t count,
                          const char *fallback, char *out, size_t size) {
-    const char *name = nk_pad_model_name(pad.name, pad.vendor, pad.product);
+    char own[NK_PAD_LABEL_SIZE], other[NK_PAD_LABEL_SIZE];
+    const char *name = pad_label(&pad, own, sizeof(own));
     size_t number = 1;
     bool duplicate = false;
     for (size_t i = 0; i < count; ++i) {
-        const char *peer = nk_pad_model_name(peers[i].name, peers[i].vendor, peers[i].product);
-        if (peers[i].id == pad.id || strcmp(name, peer) != 0) continue;
+        if (peers[i].id == pad.id || strcmp(name, pad_label(&peers[i], other, sizeof(other))) != 0) continue;
         duplicate = true;
         if (peers[i].id < pad.id) ++number;
     }
     int prefix = duplicate ? snprintf(out, size, "#%zu ", number) : 0;
     if (prefix < 0 || (size_t)prefix >= size) return;
-    copy_pad_name(out + prefix, size - prefix, name);
-    if (duplicate && !out[prefix]) copy_pad_name(out + prefix, size - prefix, fallback);
+    copy_pad_name(out + prefix, size - prefix, duplicate && !name[0] ? fallback : name);
 }
 
 /* -----------------------------------------------------------------------------
