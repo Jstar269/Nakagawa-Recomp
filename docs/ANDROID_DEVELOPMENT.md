@@ -1571,6 +1571,11 @@ Keep the logs private. Stop logcat and restore normal requests with the frame lo
 adb shell 'setprop debug.nakagawa.launcher_frames ""'
 ```
 
+### A graphics driver the player adds (#6474)
+
+On a device with an Adreno chip, games can use a driver from a ZIP file the player adds. It is off by default.
+[`ANDROID_GPU_DRIVER.md`](ANDROID_GPU_DRIVER.md) has the design and the steps and measurements for a real device.
+
 ## Native tests on a device
 
 The native CTest set (the core, launcher-state and UI tests, and the runtime's coroutine, FP

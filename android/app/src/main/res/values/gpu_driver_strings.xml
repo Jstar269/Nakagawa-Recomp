@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2027 the Nakagawa Recomp authors -->
+<!-- The graphics driver page (GpuDriverActivity, #6474) and what a game's start says about it. -->
+<resources>
+    <string name="gpu_driver_title">Graphics driver</string>
+    <string name="gpu_driver_about">Games draw with the graphics driver built into your device. On a device with an Adreno graphics chip you can add another driver from a ZIP file and use it for all games. Games in Authentic always use the built-in driver.</string>
+    <string name="gpu_driver_warning">A driver is program code. It runs inside Nakagawa and can read, change or delete your games and saves. Add only a file from someone you trust. Nakagawa comes with no added driver and downloads none.</string>
+    <string name="gpu_driver_built_in">Built-in</string>
+    <string name="gpu_driver_none">No driver added</string>
+    <!-- The driver's own name and version, from its file. -->
+    <string name="gpu_driver_added">Added: %1$s</string>
+    <string name="gpu_driver_add">Add a driver file</string>
+    <string name="gpu_driver_remove">Remove the added driver</string>
+    <string name="gpu_driver_checking">Checking the file…</string>
+    <string name="gpu_driver_done">The driver was added. Choose it above to use it.</string>
+    <string name="gpu_driver_removed">The added driver was removed.</string>
+    <string name="gpu_driver_impossible">This device has no Adreno graphics chip, so it can\'t use an added driver.</string>
+    <string name="gpu_driver_stopped">The last game stopped while it was starting with the added driver. Games use the built-in driver again.</string>
+    <string name="gpu_driver_failed">The added driver did not start. Games use the built-in driver again. Reason: %1$s</string>
+    <string name="gpu_driver_no_mark">Nakagawa can\'t write to this device\'s storage, so games use the built-in driver.</string>
+    <string name="gpu_driver_no_picker">This device has no app to choose a file with.</string>
+    <!-- After "Nothing was added.", why the file was refused. -->
+    <string name="gpu_driver_refused">Nothing was added. %1$s</string>
+    <string name="gpu_driver_too_big">The file is too big for a graphics driver.</string>
+    <string name="gpu_driver_bad_zip">The file is not a ZIP, or it is damaged or unsafe.</string>
+    <string name="gpu_driver_no_description">The ZIP is not a driver package: its description (meta.json) is missing or can\'t be read.</string>
+    <string name="gpu_driver_newer_android">The driver needs a newer version of Android.</string>
+    <string name="gpu_driver_other_processor">The driver is for another type of processor.</string>
+    <string name="gpu_driver_bad_library">A library in the driver is damaged or unsafe.</string>
+    <string name="gpu_driver_page_size">The driver does not support this device\'s memory page size.</string>
+    <string name="gpu_driver_not_a_driver">The ZIP holds no graphics driver for Android.</string>
+    <string name="gpu_driver_storage">The file could not be read or saved.</string>
+    <!-- Shown over a game as it starts, in two lines at most. -->
+    <string name="gpu_driver_toast_stopped">The added graphics driver stopped the last start. Using the built-in driver.</string>
+    <string name="gpu_driver_toast_failed">The added graphics driver did not start. Using the built-in driver.</string>
+    <string name="gpu_driver_toast_storage">Nakagawa can\'t write to this device\'s storage. Using the built-in graphics driver.</string>
+</resources>

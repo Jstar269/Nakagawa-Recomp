@@ -239,6 +239,14 @@
     },
     {
       "tests": [
+        "test_android_gpu_driver"
+      ],
+      "reason": "a JDK is required",
+      "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",
+      "runner": "self-hosted"
+    },
+    {
+      "tests": [
         "test_android_build.AndroidPageAlignmentCheckTests.test_zipalign_holds_a_stored_library_to_a_16_kb_boundary"
       ],
       "reason": "no zipalign",

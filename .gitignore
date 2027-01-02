@@ -92,6 +92,7 @@ EBOOT.BIN.dec*
 !/third_party/monocypher/
 !/third_party/libchdr/
 !/third_party/xbrz/
+!/third_party/adrenotools/
 !/third_party/fidelityfx_sdk/
 !/third_party/rcheevos/
 !/third_party/anime4k/
