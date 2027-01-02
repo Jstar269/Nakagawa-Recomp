@@ -12367,7 +12367,10 @@ static int player_open_window(PlayerRun *run) {
             app->settings.launcher_window_position_valid, &run->startup_window);
     }
 
-    if (run->interactive_window && app->settings.launcher_fullscreen) {
+    if (run->interactive_window && nk_platform_host_kind() == NK_HOST_ANDROID) {
+        /* Before the first picture: drawn beside Android's bars, it jumped as they went (#6263). */
+        player_apply_launcher_fullscreen(app, run->window, &run->applied_launcher_fullscreen);
+    } else if (run->interactive_window && app->settings.launcher_fullscreen) {
         run->applied_launcher_fullscreen = SDL_SetWindowFullscreen(run->window, true);
         if (!run->applied_launcher_fullscreen) {
             app->settings.launcher_fullscreen = false;

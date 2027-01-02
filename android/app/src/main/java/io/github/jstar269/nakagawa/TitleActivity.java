@@ -3,6 +3,7 @@
 
 package io.github.jstar269.nakagawa;
 
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -18,6 +19,8 @@ import android.os.Process;
 import android.os.RemoteException;
 import android.util.Log;
 import android.view.MotionEvent;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 
 import java.io.BufferedInputStream;
 import java.io.File;
@@ -197,10 +200,25 @@ public class TitleActivity extends SDLActivity {
         // into immersive mode with both system bars hidden, and the window may also lie in a
         // display cutout, so no strip of the display is kept back. SDL asks Android for every
         // edge of the cutout as it applies the fullscreen style, on every supported version.
+        hideSystemBars(this);
         // Back pauses the game (the runtime takes SDLK_AC_BACK as Esc); it never ends the run.
         NakagawaHost.sendBackToSdl(this);
         // watchStartup() is not called: a run that really stopped ends its process, which brings the
         // launcher back, and Quit from the raised launcher leaves the old game's activity in the way.
+    }
+
+    /**
+     * Hides both system bars before the window's first picture (#6263). SDL's onCreate asks for a
+     * window with bars, and the runtime makes its window fullscreen only once it runs: until then
+     * Android showed its clock on a strip in the system's own color. Call after SDL's onCreate;
+     * its fullscreen style then finds the bars hidden and keeps them so.
+     */
+    private static void hideSystemBars(Activity activity) {
+        activity.getWindow().setDecorFitsSystemWindows(false);
+        WindowInsetsController bars = activity.getWindow().getDecorView().getWindowInsetsController();
+        if (bars == null) return;
+        bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        bars.hide(WindowInsets.Type.systemBars());
     }
 
     /** Asks the launcher for the shared stick's locked descriptor (LauncherActivity.StickLock). */

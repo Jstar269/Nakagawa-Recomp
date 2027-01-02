@@ -2168,6 +2168,8 @@ class AndroidAppContractTests(unittest.TestCase):
         assert style is not None
         self.assertEqual(style.get("parent"), "@android:style/Theme.DeviceDefault.NoActionBar")
         self.assertEqual(style.findtext("item[@name='android:windowBackground']"), "@drawable/launcher_start")
+        for bar in ("status", "navigation"):  # where Android keeps its bars: no strip in its own color (#6263)
+            self.assertEqual(style.findtext(f"item[@name='android:{bar}BarColor']"), "@color/launcher_ground")
         text = (ANDROID / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
         application = re.search(r"<application\b([^>]*)>", text, re.S)
         self.assertIsNotNone(application)
@@ -11805,7 +11807,13 @@ class AndroidHandheldLandscapeTests(unittest.TestCase):
         items = {item.get("name"): item.text for item in theme}
         self.assertEqual(items["android:windowBackground"], "@android:color/black")
         self.assertEqual(items["android:windowSplashScreenBackground"], "@android:color/black")
-        self.assertEqual(items["android:windowFullscreen"], "true")
+        # #6263: Android's own first window always has the system bars, so there is none, and a bar
+        # Android keeps is black too. A fullscreen flag from the theme, which SDL clears as it
+        # starts, makes Android show the status bar again.
+        self.assertNotIn("android:windowFullscreen", items)
+        self.assertEqual(items["android:windowDisablePreview"], "true")
+        self.assertEqual(items["android:statusBarColor"], "@android:color/black")
+        self.assertEqual(items["android:navigationBarColor"], "@android:color/black")
         # Otherwise each entry is the same activity: its process, one instance, private, and the
         # changes it handles without a restart.
         differs = (ANDROID_NS + "name", ANDROID_NS + "screenOrientation")
@@ -12137,6 +12145,49 @@ public class WatchProbe {
     }
 }
 """, "OK")
+
+    def test_the_first_picture_has_no_system_bars(self) -> None:
+        """#6263: SDL's onCreate asks for a window with bars, and the runtime's fullscreen follows
+        only later. A game's activity hides the bars in between, or Android's clock shows on a strip
+        in the system's color. The launcher keeps its bars in portrait, so the player decides, but
+        before it makes the renderer that draws the first picture."""
+        main = (ROOT / "src/player/main.c").read_text(encoding="utf-8")
+        start = main[main.index('player_host_startup("windowCreated");'):main.index("run->renderer = SDL_CreateRenderer(")]
+        self.assertIn("nk_platform_host_kind() == NK_HOST_ANDROID", start)
+        self.assertIn("player_apply_launcher_fullscreen(app, run->window, &run->applied_launcher_fullscreen);", start)
+        title = self._java("TitleActivity.java")
+        create = _java_method(title, "    protected void onCreate(Bundle savedInstanceState)")
+        self.assertLess(create.index("super.onCreate(savedInstanceState);"), create.index("hideSystemBars(this);"))
+        hide = _java_method(title, "    private static void hideSystemBars(Activity activity)")
+        self._run_probe("BarsProbe", """public class BarsProbe {
+    static class WindowInsets { static class Type { static int systemBars() { return 7; } } }
+    static class WindowInsetsController {
+        static final int BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE = 2;
+        int behavior, hidden;
+        void setSystemBarsBehavior(int value) { behavior = value; }
+        void hide(int types) { hidden |= types; }
+    }
+    static class Activity {
+        WindowInsetsController bars;
+        boolean fits = true;
+        void setDecorFitsSystemWindows(boolean value) { fits = value; }
+        Activity getWindow() { return this; }
+        Activity getDecorView() { return this; }
+        WindowInsetsController getWindowInsetsController() { return bars; }
+    }
+""" + hide + """
+    public static void main(String[] args) {
+        Activity activity = new Activity();
+        hideSystemBars(activity);
+        activity.bars = new WindowInsetsController();
+        hideSystemBars(activity);
+        if (activity.fits) throw new AssertionError("the game's picture starts smaller, beside the bars");
+        if (activity.bars.hidden != 7) throw new AssertionError("a bar stays");
+        if (activity.bars.behavior != 2) throw new AssertionError("a swipe brings them back for good");
+        System.out.println("BARS_PROBE_OK");
+    }
+}
+""", "BARS_PROBE_OK")
 
     def test_a_question_closed_without_an_answer_comes_back(self) -> None:
         """#5903: the launcher's own ask and onRequestPermissionsResult, run against stand-ins for
