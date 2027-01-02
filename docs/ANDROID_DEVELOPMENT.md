@@ -462,9 +462,6 @@ NK_ANDROID_ALIGNMENT_REQUIRED=1 \
 python -m unittest -v tools.test_android_build.AndroidApkPageAlignmentTests
 ```
 
-On Windows it also fails when the APK's `libSDL3.so` is not the one `android/app/deps.cmake` names;
-elsewhere that test is a `NOT_RUN` skip.
-
 It reads every `lib/arm64-v8a/*.so` in the APK and fails on any `LOAD` segment aligned to less
 than 0x4000 (the Align column of `llvm-readelf -lW`), and runs `zipalign -c -P 16 -v 4` on the APK
 from the build-tools under `ANDROID_HOME`. It prints how many libraries and `LOAD` segments it
@@ -479,6 +476,10 @@ as the toolchain's under `nk.toolchain`, named by `NK_ANDROID_JNILIBS`. The rele
 built without `nk.toolchain`, so that folder is not part of the release check; requiring the whole
 module (`NK_ANDROID_ALIGNMENT_REQUIRED=1` on `tools.test_android_build`) also requires the folder
 and the LLVM tools of the link test.
+
+The release check also fails, on every system, when the APK's `libSDL3.so` is not the one
+`android/app/deps.cmake` names ([why](#dependency-sources)). Only for a nightly APK, which hosted Linux
+builds as an app of its own, is that test a `NOT_RUN` skip.
 
 Gradle signs the release APK itself only when the builder names all four settings below, from
 outside the repository; the APK is then `app-release.apk`. This is for the owner's own signing
@@ -565,9 +566,10 @@ arm64 library (`NK_SDL3_ANDROID_ARM64_SHA256`), which is v0.1.0's. `assembleRele
 when the library it built differs. The paths of the checkout, the sources and the build folder do not
 change the bytes; the SDL3 commit, its build options and the NDK do. The NDK for Linux gives the same
 code with another build ID and compiler comment, so a release build there warns instead, and its app
-refuses packages made for the released one. A debug build's library always differs. When you update
-SDL3 or the NDK, set the new hash and say in the release notes that Android games have to be built
-again.
+refuses packages made for the released one; the [release check](#the-release-apk) refuses that APK on
+every system. A debug build's library always differs. When you update SDL3 or the NDK, set the new hash
+and say in the release notes that Android games have to be built again. Hosted CI has no Windows build of
+the app, so `tools.test_android_build` fails when the SDL3 commit or the NDK changes without the hash.
 
 By default (`nk.depsFetch` unset or `true`) Gradle fetches the sources with Git into `nk.depsDir`
 before the build and reuses them after: no network once the fetch has completed. A fetch checks

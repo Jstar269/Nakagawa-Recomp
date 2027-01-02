@@ -1549,10 +1549,42 @@ class AndroidAppContractTests(unittest.TestCase):
         folder in certain places. The build gives it the pinned commit's, before SDL is added."""
         cmake = (ANDROID / "app" / "CMakeLists.txt").read_text(encoding="utf-8")
         commit = _android_sdl3_pin("NK_SDL3_COMMIT", "[0-9a-f]{40}")
-        self.assertEqual(_android_sdl3_pin("NK_SDL3_REVISION", r"\S+"), f"SDL-3.4.22-{commit[:7]}")
+        release = re.search(rf"(?m)^set\(NK_SDL3_COMMIT {commit}\) +# release-([0-9.]+)$",
+                            (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8"))
+        assert release is not None, "deps.cmake does not say which SDL3 release NK_SDL3_COMMIT is"
+        self.assertEqual(_android_sdl3_pin("NK_SDL3_REVISION", r"\S+"), f"SDL-{release.group(1)}-{commit[:7]}")
         given = 'set(SDL_REVISION "${NK_SDL3_REVISION}" CACHE STRING "" FORCE)'
         self.assertEqual(cmake.count(given), 1)
         self.assertLess(cmake.index(given), cmake.index('add_subdirectory("${NK_SDL3_DIR}"'))
+
+    def test_a_new_sdl3_or_ndk_names_its_library(self) -> None:
+        """#6457: hosted CI builds the app on Linux, where its libSDL3.so always differs from the
+        release's. Without this, a new SDL3 or NDK beside the old hash first stops a release."""
+        ndk = re.search(r'(?m)^    ndkVersion = "([0-9.]+)"$',
+                        (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8"))
+        assert ndk is not None, "build.gradle.kts names no ndkVersion"
+        self.assertEqual(
+            (_android_sdl3_pin("NK_SDL3_COMMIT", "[0-9a-f]{40}"), ndk.group(1),
+             _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}")),
+            ("4efb4a0d95e8187a77f2574d197e6843e483c5bf", "30.0.16248370",
+             "0c40192c6cbd0297786c969d2ff3bb61b972a980da60b20a88cee136df96ca97"),
+            "Another SDL3 or NDK makes another libSDL3.so, and then players have to build every Android "
+            "game again. If that is meant, run assembleRelease on Windows, set NK_SDL3_ANDROID_ARM64_SHA256 "
+            "to the hash it prints, say so in the release notes, and change these three values.")
+
+    def test_the_release_build_stops_for_another_sdl3_library(self) -> None:
+        """#6457: on Windows, where releases are built, assembleRelease compares the library it packages
+        and stops. Elsewhere it warns, because the Linux NDK never gives those bytes."""
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        check = re.search(r'(?s)if \("arm64-v8a" in abis\) tasks\.named\("stripReleaseDebugSymbols"\) '
+                          r"\{(.*?)\n    \}\n", gradle)
+        assert check is not None, "the release build does not look at the libSDL3.so it packages"
+        body = check.group(1)
+        steps = ('inputs.property("nkSdl3LibraryHash", sdl3LibraryHash)', "doLast {", '"/arm64-v8a/libSDL3.so"',
+                 "if (built == sdl3LibraryHash) {", 'System.getProperty("os.name").startsWith("Windows")) {',
+                 "throw GradleException(", "} else {", "logger.warn(")
+        self.assertEqual([body.count(step) for step in steps], [1] * len(steps))
+        self.assertEqual(sorted(steps, key=body.index), list(steps))
 
     def test_apk_ships_the_notices_of_the_sdl3_ttf_it_bundles(self) -> None:
         """libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), and plutosvg and
@@ -4830,7 +4862,8 @@ class AndroidReleaseSigningTests(unittest.TestCase):
         of the release's whole list twice: before the checksum file is signed, and with the
         signatures before anything is attached."""
         steps, block, guard = self._sign_the_apk()
-        self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its 16 KB check", steps)
+        self.assertIn("(ANDROID_DEVELOPMENT.md#the-release-apk), run its check of the 16 KB pages and of "
+                      "`libSDL3.so`, and check", " ".join(steps.split()))
         self.assertIn("(ANDROID_DEVELOPMENT.md#check-that-the-release-apk-is-reproducible)", steps)
         preview = (ROOT / "docs" / "PREVIEW_RELEASE.md").read_text(encoding="utf-8")
         recipe = re.search(r"(?m)^    \$AssetHash = (.+)\n    (\"\$AssetHash  .+)$", preview)
@@ -10275,6 +10308,8 @@ ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
 ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
 ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
 ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
+ANDROID_RELEASE_ID = "io.github.jstar269.nakagawa"
+ANDROID_NIGHTLY_ID = ANDROID_RELEASE_ID + ".nightly"
 _PT_PHDR_SIZE = 56
 # The extra-field ID zipalign pads a local header with, used by _stored_library_apk.
 _ZIP_ALIGNMENT_EXTRA = 0xD935
@@ -10609,18 +10644,24 @@ class AndroidPageAlignmentCheckTests(unittest.TestCase):
                                                     {ANDROID_ALIGNMENT_APK: str(apk)})
                     self.assertEqual(len(result.failures), 1)
 
-    def test_another_sdl3_library_fails_the_apk_check(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="nk-android-sdl3-") as tmp:
-            apk = _fake_apk(Path(tmp) / "app.apk", {"lib/arm64-v8a/libSDL3.so": b"another build"})
-            result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
-                                            "test_the_apk_has_the_sdl3_library_games_were_made_for",
-                                            {ANDROID_ALIGNMENT_APK: str(apk)})
-            self.assertEqual(result.errors, [])
-            if os.name == "nt":
-                self.assertEqual(len(result.failures), 1)
-                self.assertIn("is not the one android/app/deps.cmake names", result.failures[0][1])
-            else:
-                self.assertIn("NOT_RUN: only the NDK for Windows", result.skipped[0][1])
+    def test_another_sdl3_library_fails_the_release_apk_on_every_system(self) -> None:
+        library = b"a synthetic libSDL3.so"
+        for app, pinned, outcome in ((ANDROID_RELEASE_ID, library, None),
+                                     (ANDROID_RELEASE_ID, b"another build", "failures"),
+                                     (ANDROID_NIGHTLY_ID, b"another build", "skipped")):
+            with self.subTest(app=app, pinned=pinned), tempfile.TemporaryDirectory(prefix="nk-android-sdl3-") as tmp, \
+                    mock.patch.dict(globals(), {
+                        "_android_sdl3_pin": lambda name, form, data=pinned: hashlib.sha256(data).hexdigest()}):
+                apk = _fake_apk(Path(tmp) / "app.apk", {"AndroidManifest.xml": app.encode("utf-16le"),
+                                                        "lib/arm64-v8a/libSDL3.so": library})
+                result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
+                                                "test_the_apk_has_the_sdl3_library_games_were_made_for",
+                                                {ANDROID_ALIGNMENT_APK: str(apk), ANDROID_ALIGNMENT_REQUIRED: "1"})
+                self.assertEqual(result.errors, [])
+                self.assertEqual([name for name in ("failures", "skipped") if getattr(result, name)],
+                                 [outcome] if outcome else [])
+                if outcome == "failures":
+                    self.assertIn("is not the one android/app/deps.cmake names", result.failures[0][1])
 
     def test_the_release_guide_requires_the_apk_check(self) -> None:
         """The guide's release command runs the APK class in required mode, so a missing APK or tool,
@@ -10706,14 +10747,19 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
         _check_alignment_report(self, ANDROID_ALIGNMENT_APK, apk, android_apk_alignment_report(apk))
 
     def test_the_apk_has_the_sdl3_library_games_were_made_for(self) -> None:
-        """#6457: another libSDL3.so makes the app refuse every game package a player has."""
+        """#6457: another libSDL3.so makes the app refuse every game package a player has.
+
+        Only the NDK for Windows gives the right one, but any system can compare it. The nightly is an
+        app of its own, built on Linux."""
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
-        if os.name != "nt":
-            self.skipTest("NOT_RUN: only the NDK for Windows gives the released libSDL3.so")
         with zipfile.ZipFile(apk) as archive:
+            manifest = archive.read("AndroidManifest.xml")
             built = hashlib.sha256(archive.read("lib/arm64-v8a/libSDL3.so")).hexdigest()
+        if any(ANDROID_NIGHTLY_ID.encode(encoding) in manifest for encoding in ("ascii", "utf-16le")):
+            self.skipTest("NOT_RUN: a nightly app has the libSDL3.so of the NDK for Linux")
         self.assertEqual(built, _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}"),
-                         "the APK's libSDL3.so is not the one android/app/deps.cmake names")
+                         "the APK's libSDL3.so is not the one android/app/deps.cmake names, so this app would refuse "
+                         "every game package made for the released app; build the release APK on Windows")
 
     def test_no_picker_fixture_in_the_apk(self) -> None:
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
