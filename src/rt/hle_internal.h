@@ -866,6 +866,7 @@ typedef struct {
     int write_counted;           /* writable ordinary host stream has no deferred buffer */
     int writable;
     int append;                  /* 1 = opened with PSP_O_APPEND: every write lands at the end */
+    uint8_t reread;              /* 1 = another handle wrote to the file: reads skip the host's buffer */
     uint8_t *truncated_bytes;    /* what PSP_O_TRUNC cut, for a later write past them */
     uint32_t truncated_size;
     int flash0;                  /* 1 = served by the read-only flash0: font device */
@@ -1466,6 +1467,9 @@ int sr_wide_parent_alloc(const wchar_t *path, wchar_t **out);
 int sr_wide_basename_alloc(const wchar_t *path, wchar_t **out);
 int sr_wide_module_font_root(wchar_t **out);
 int sr_stream_size_u32(FILE *stream, uint32_t *size_out);
+/* Up to len bytes at offset, straight from the file, whatever the stream's buffer holds. The bytes read, short
+ * only at the end of the file, or -1. Don't read that stream with fread afterwards. */
+int32_t sr_stream_read_past_buffer(FILE *stream, uint32_t offset, uint8_t *dst, uint32_t len);
 int sr_ensure_directory_utf8(const char *path);
 #ifdef _WIN32
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode, Ms0OpenExistence existence);

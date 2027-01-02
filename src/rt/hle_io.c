@@ -386,6 +386,7 @@ static uint32_t h_IoOpen(CpuState *s) {
 }
 
 static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, uint64_t new_end);
+static void io_memstick_written(uint32_t writer);
 
 /* Writable append streams have no deferred output buffer, so a host error
  * after a prefix leaves a precise count and a suffix the guest can retry. */
@@ -471,6 +472,7 @@ uint32_t h_IoWrite(CpuState *s) {
                                  : write_at < f->truncated_size ? write_at : f->truncated_size;
         const uint32_t card_rc = io_memstick_write_admitted(f->guest_path, end, grow_to);
         if (card_rc != 0u) return card_rc;
+        io_memstick_written(fd);
     }
     if (f->append) return io_write_append(f, fd, write_at, src, count);
     if (f->truncated_bytes && !io_restore_truncated_gap(f)) return 0x80010005u;
@@ -608,11 +610,15 @@ static uint32_t io_read_payload(CpuState *s) {
     /* Read in chunks straight into guest memory, from the host file or the ISO. */
     uint8_t tmp[4096];
     uint32_t done = 0;
-    if (f->host && io_host_seek(f->host, f->off) != 0) return 0x80010005u;
+    if (f->host && !f->reread && io_host_seek(f->host, f->off) != 0) return 0x80010005u;
     if (f->host) clearerr(f->host);   /* an earlier write's error is not this read's */
     while (done < count) {
         uint32_t n = count - done; if (n > sizeof(tmp)) n = sizeof(tmp);
-        if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
+        if (f->reread) {
+            const int32_t got = sr_stream_read_past_buffer(f->host, f->off + done, tmp, n);
+            if (got < 0) return 0x80010005u;
+            n = (uint32_t)got;
+        } else if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
         else {
             int got = io_iso_read(f->lba, f->off + done, tmp, n);
             if (got < 0) return 0x80010005u;
@@ -2997,6 +3003,19 @@ int io_memstick_file_is_open(const char *guest, int to_read) {
         if (rest && !*rest && io_memstick_one_object(s_fds[fd].guest_path, guest)) return 1;
     }
     return 0;
+}
+
+/* writer is about to change its file. On a PSP-3000 (io-read-then-other-write, 2027-01-02, #6451) the next read
+ * through every other handle shows the new bytes, so no handle may keep old ones. A handle that can write has no
+ * buffer here (h_io_open_path_stock); the others read past theirs from now on. */
+static void io_memstick_written(uint32_t writer) {
+    const Fd *w = &s_fds[writer];
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        Fd *f = &s_fds[fd];
+        if (f->writable || f->reread || !io_fd_on_memstick(f)) continue;
+        const char *rest = io_memstick_below(f->guest_path, w->guest_path);
+        if (rest && !*rest && io_memstick_one_object(f->guest_path, w->guest_path)) f->reread = 1;
+    }
 }
 
 /* After a rename of old_guest to new_rel (from the root of the Memory Stick): the descriptors on

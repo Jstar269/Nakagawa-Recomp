@@ -3417,7 +3417,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         return io_open_trunc_boundary(path);
     /* PSP_O_TRUNC on a file that is still open is refused, and the file keeps its bytes. Measured on a
      * PSP-3000 with PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC beside a read-only descriptor
-     * (io-order-and-append, 2027-01-01, #6407) and a read/write one (PSP-HLE-IO-TRUNC-001 two-fd-view).
+     * (io-order-and-append, 2027-01-01, #6499) and a read/write one (PSP-HLE-IO-TRUNC-001 two-fd-view).
      * Other flags of the second open are inferred. Beside a descriptor that only writes or is being
      * closed, which no cell measures, the open still cuts the file. */
     if (memstick_device && (flags & 0x0400u) && !exclusive && io_memstick_file_is_open(path, 1))

@@ -13059,7 +13059,7 @@ enum {
     RULES_SET_CALLBACK = 0xa12a0514u
 };
 
-/* #6407: sceIoOpen with PSP_O_TRUNC on a file that is still open. */
+/* #6499: sceIoOpen with PSP_O_TRUNC on a file that is still open. */
 static void test_io_trunc_beside_open(void) {
     static const char file[] = "ms0:/SAVE.BIN", other[] = "fatms0:/save.bin";
     static const struct { uint32_t first, second; const char *path; int refused; const char *what; } rows[] = {
@@ -13190,6 +13190,123 @@ static void test_io_async_refusals(void) {
     (void)sr_callback_table_unregister(cb);
     expect(names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u && names_call(NAMES_REMOVE, file, 0u, 0u) == 0u,
            "the refusals' file goes");
+}
+
+/* #6451: what one handle writes is in the next read of every other handle, and each handle keeps the length from
+ * its own open. The rows of io-read-then-other-write (PSP-3000, 2027-01-02, two boots, equal), except where a
+ * name says inferred: A reads `first` bytes at `at`, B writes `write` letters B at `to`, A reads on. */
+enum { READS_B_FIRST = 1, READS_A_WRITES = 2, READS_B_CLOSES = 4, READS_LATE = 8, READS_ONE = 16, READS_NAMES = 32 };
+typedef struct {
+    const char *name;
+    uint32_t size, at, first, to, write, second, piece, back, third;
+    int flags;
+} ReadsRow;
+
+/* Reads count bytes, piece bytes a call. 1 when the handle gave what the file holds up to its own end, no more. */
+static int reads_match(uint32_t fd, uint32_t count, uint32_t piece, const uint8_t *file, uint32_t own, uint32_t *pos) {
+    enum { TO = 0x09100000u };
+    const uint32_t want = count < own - *pos ? count : own - *pos;
+    uint32_t got = 0u;
+    while (got < count) {
+        const uint32_t ask = piece && piece < count - got ? piece : count - got;
+        const uint32_t now = names_fd_call(NAMES_READ, fd, TO, ask);
+        if (now > ask || now > want - got || memcmp(SR_HOST_LINEAR(TO), file + *pos + got, now) != 0) return 0;
+        got += now;
+        if (now != ask) break;
+    }
+    *pos += got;
+    return got == want;
+}
+
+static void test_ms0_reads_show_other_writes(void) {
+    enum { LARGE = 70000u, FROM = 0x09120000u };
+    static const char path[] = "ms0:/READS.BIN", other[] = "fatms0:/reads.bin";
+#define BORDER(name, x) {name, LARGE, (x) - 8u, 1u, (x) - 4u, 8u, 15u, 0u, (x) - 8u, 16u, 0}
+#define ALL(name, at, first, piece, flags) \
+    {name, LARGE, at, first, 0u, LARGE, LARGE - (at) - (first), piece, 0u, LARGE, flags}
+    static const ReadsRow rows[] = {
+        {"small", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, 0},
+        {"large", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, 0},
+        {"small-no-write", 16u, 0u, 1u, 4u, 0u, 7u, 0u, 0u, 8u, 0},
+        {"small-b-first", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_B_FIRST},
+        {"large-b-first", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_B_FIRST},
+        {"small-a-writes", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_A_WRITES},
+        {"large-a-writes", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_A_WRITES},
+        {"small-b-closes", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_B_CLOSES},
+        {"large-b-closes", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_B_CLOSES},
+        {"small-late", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_LATE},
+        {"large-late", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_LATE},
+        {"small-one", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_ONE},
+        {"large-one", LARGE, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_ONE},
+        BORDER("border-512", 512u), BORDER("border-1024", 1024u), BORDER("border-2048", 2048u),
+        BORDER("border-4096", 4096u), BORDER("border-8192", 8192u), BORDER("border-16384", 16384u),
+        BORDER("border-32768", 32768u), BORDER("border-65536", 65536u),
+        ALL("all", 0u, 1u, 0u, 0), ALL("all-by-64", 0u, 1u, 64u, 0), ALL("all-by-512", 0u, 1u, 512u, 0),
+        ALL("all-by-4096", 0u, 1u, 4096u, 0),
+        {"all-by-1", LARGE, 0u, 1u, 0u, LARGE, 2047u, 1u, 0u, 2048u, 0},
+        ALL("all-after-600", 0u, 600u, 0u, 0), ALL("all-after-600-by-64", 0u, 600u, 64u, 0),
+        ALL("all-after-40000", 0u, 40000u, 0u, 0), ALL("all-from-33000", 33000u, 1u, 0u, 0),
+        ALL("all-from-33000-by-64", 33000u, 1u, 64u, 0), ALL("all-b-closes", 0u, 1u, 0u, READS_B_CLOSES),
+        {"longer", 16u, 0u, 1u, 16u, 8u, 23u, 0u, 0u, 24u, 0},
+        ALL("inferred: all, A may write", 0u, 1u, 64u, READS_A_WRITES),
+        {"inferred: B writes under the file's other name", 16u, 0u, 1u, 4u, 4u, 7u, 0u, 0u, 8u, READS_NAMES},
+    };
+#undef BORDER
+#undef ALL
+    static uint8_t file[LARGE + 8u];
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const ReadsRow *r = &rows[i];
+        const int one = (r->flags & READS_ONE) != 0, late = (r->flags & READS_LATE) != 0;
+        const char *const b_path = r->flags & READS_NAMES ? other : path;
+        uint32_t a = UINT32_MAX, b = UINT32_MAX, pos = r->at, size = r->size;
+        memset(file, 'A', sizeof(file));
+        fd_guest_copy(FROM, file, r->size);
+        const uint32_t made = names_call(NAMES_OPEN, path, NAMES_CREATE, 0777u);
+        int good = names_fd_call(NAMES_WRITE, made, FROM, r->size) == r->size &&
+                   names_fd_call(NAMES_CLOSE, made, 0u, 0u) == 0u;
+        if (r->flags & READS_B_FIRST) b = names_call(NAMES_OPEN, b_path, 3u, 0u);
+        for (int step = late; step < 2 + late; step++) {
+            if (step != 1) { /* A opens and reads: before B's write, or after it in the late rows */
+                a = names_call(NAMES_OPEN, path, r->flags & (READS_A_WRITES | READS_ONE) ? 3u : 1u, 0u);
+                if (!one && !late && b == UINT32_MAX) b = names_call(NAMES_OPEN, b_path, 3u, 0u);
+                good &= names_fd_call(RULES_SEEK32, a, r->at, 0u) == r->at &&
+                        reads_match(a, r->first, 0u, file, r->size, &pos);
+            } else {
+                if (late) b = names_call(NAMES_OPEN, b_path, 3u, 0u);
+                memset(file + r->to, 'B', r->write);
+                fd_guest_copy(FROM, file + r->to, r->write);
+                if (r->write && r->to + r->write > size) size = r->to + r->write;
+                good &= names_fd_call(RULES_SEEK32, one ? a : b, r->to, 0u) == r->to &&
+                        (!r->write || names_fd_call(NAMES_WRITE, one ? a : b, FROM, r->write) == r->write);
+                if (r->flags & READS_B_CLOSES) good &= names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u;
+            }
+        }
+        if (one) good &= names_fd_call(RULES_SEEK32, a, pos, 0u) == pos; /* its own write moved it */
+        expect(good, r->name);
+        good = reads_match(a, r->second, r->piece, file, r->size, &pos);
+        if (!good) fprintf(stderr, "%s: the second read differs\n", r->name);
+        expect(good, "#6451 the next read shows what the other handle wrote, up to this handle's own end");
+        pos = r->back;
+        expect(names_fd_call(RULES_SEEK32, a, r->back, 0u) == r->back &&
+                   reads_match(a, r->third, r->piece, file, r->size, &pos), "#6451 and so does a read after a seek");
+        expect((one || (r->flags & READS_B_CLOSES) || names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u) &&
+                   names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u, "#6451 the handles close");
+        a = names_call(NAMES_OPEN, path, 1u, 0u);
+        pos = 0u;
+        expect(reads_match(a, LARGE + 8u, 0u, file, size, &pos) && names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u,
+               "#6451 a new handle reads the whole file");
+    }
+    /* Inferred: a renamed file is still one file. */
+    expect(names_write(path, "AAAAAAAA"), "the renamed file's bytes");
+    const uint32_t a = names_call(NAMES_OPEN, path, 1u, 0u);
+    expect(names_fd_call(NAMES_READ, a, NAMES_DATA, 1u) == 1u && names_rename(path, "ms0:/READS2.BIN") == 0u,
+           "the file gets another name while a handle is open");
+    const uint32_t b = names_call(NAMES_OPEN, "ms0:/READS2.BIN", 3u, 0u);
+    fd_guest_copy(NAMES_DATA, "BBBBBBBB", 8u);
+    expect(names_fd_call(NAMES_WRITE, b, NAMES_DATA, 8u) == 8u && names_fd_call(NAMES_READ, a, NAMES_DATA, 8u) == 7u &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), "BBBBBBB", 7u), "#6451 a write under the new name shows too");
+    expect(names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/READS2.BIN", 0u, 0u) == 0u, "the renamed file goes");
 }
 
 /* PSP-HLE-IO-NAMES-001. The fixture contains just App/CONFIG.INI. */
@@ -13362,6 +13479,7 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     test_io_append_position();
     test_io_async_priority_order();
     test_io_async_refusals();
+    test_ms0_reads_show_other_writes();
     expect(names_read_is("ms0:/app/config.ini", "first"),
            "#5623 sceIoOpen finds a file whose name differs only in case");
     expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&
