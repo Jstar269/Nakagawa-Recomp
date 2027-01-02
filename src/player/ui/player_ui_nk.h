@@ -2795,6 +2795,12 @@ void player_ui_nk_drop_input(PlayerUiNk *player);
 /* What the player is on: a view, a wizard step, a page, a question or a text box. Another one has
    another key, which is never 0. */
 uint64_t player_ui_nk_page_key(const PlayerUiNk *player, const PlayerApp *app);
+#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Android sees one SDL surface. A debug build there tells the picker test which button would take
+   Enter (#4972). Called once the frame that shows it is on the screen, since a confirm made before
+   is not taken. */
+void player_ui_nk_log_android_focus(PlayerUiNk *player);
+#endif
 /* The key of the page the last frame drew, and when it was on the screen; 0 when it could not be shown. */
 uint64_t player_ui_nk_drawn_page(const PlayerUiNk *player, uint64_t *shown_ns);
 /* How long the host's loop may wait for input, at most idle_ms, before it

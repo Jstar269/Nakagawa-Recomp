@@ -2448,7 +2448,7 @@ static bool player_frame_acts(const PlayerUiNk *next_ui) {
 
 /* After it: a page the frame itself opened is also shown by the next one. A frame that could not
    be shown may have moved the focus, so nothing is confirmed until one is. */
-static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, bool acts) {
+static void player_note_seen(const PlayerApp *app, PlayerUiNk *next_ui, bool acts) {
     uint64_t shown_ns = 0u;
     const uint64_t page = player_ui_nk_drawn_page(next_ui, &shown_ns);
     if (page == 0u) {
@@ -2463,6 +2463,10 @@ static void player_note_seen(const PlayerApp *app, const PlayerUiNk *next_ui, bo
         s_seen.undrawn = false;
         s_seen.confirm_ns = shown_ns;
     }
+#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    /* Not before: until here Enter on this page does nothing (player_confirm_is_early). */
+    if (!s_seen.undrawn && page == player_ui_nk_page_key(next_ui, app)) player_ui_nk_log_android_focus(next_ui);
+#endif
 }
 
 /* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */

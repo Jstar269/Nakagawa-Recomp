@@ -281,6 +281,7 @@ static void xst_reset(void) {
         vkDestroySampler(s_dev, e->smp, NULL);
         if (e->set_af) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->set_af);
         if (e->smp_af) vkDestroySampler(s_dev, e->smp_af, NULL);
+        if (e->words) vkDestroyImageView(s_dev, e->words, NULL);
         vkDestroyImageView(s_dev, e->view, NULL);
         vkDestroyImage(s_dev, e->img, NULL);
         vkFreeMemory(s_dev, e->mem, NULL);

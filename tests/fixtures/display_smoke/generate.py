@@ -2756,14 +2756,20 @@ def run_vramdump(build_dir: Path) -> int:
                 raise RuntimeError(
                     "display-smoke SR_EXIT_AT_VBLANK did not save its pipeline cache: " + cold_output
                 )
+            # The renderer's file (vkpc), and since #6354 one for the title's small shaders (vkps).
             cache_folder = cache_root / "cache" / "gegpu"
-            cache_files = list(cache_folder.iterdir()) if cache_folder.is_dir() else []
-            if len(cache_files) != 1 or not cache_files[0].is_file() or cache_files[0].stat().st_size == 0:
-                raise RuntimeError("display-smoke SR_EXIT_AT_VBLANK did not leave one cache file")
+            cache_files = sorted(cache_folder.iterdir()) if cache_folder.is_dir() else []
+            kinds = sorted(path.suffix for path in cache_files)
+            if (kinds != [".vkpc", ".vkps"]
+                    or not all(path.is_file() and path.stat().st_size for path in cache_files)):
+                raise RuntimeError("display-smoke SR_EXIT_AT_VBLANK did not leave one cache file of each kind: "
+                                   + (", ".join(path.name for path in cache_files) or "none"))
 
             warm_output = cache_exit_run("pipeline-cache-warm-exit")
             if not re.search(r"gegpu: pipeline cache: loaded \d+ bytes \(", warm_output):
                 raise RuntimeError("display-smoke second orderly exit did not load the saved cache: " + warm_output)
+            if not re.search(r"gegpu: special pipelines: loaded \d+ bytes \(", warm_output):
+                raise RuntimeError("display-smoke second orderly exit did not load the saved small shaders: " + warm_output)
 
     print(vramdump_pass_line(captured_output, pipeline_cache_exit))
 
@@ -6057,6 +6063,9 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
         image_path.write_bytes(bytes(image))
         memory_stick = Path(temp_dir) / "memstick"
         memory_stick.mkdir()
+        # Without it the run also finds the fonts that whoever runs this has imported.
+        user_data = Path(temp_dir) / "user"
+        user_data.mkdir()
         return _offscreen_run(
             [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
              "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
@@ -6065,6 +6074,7 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
                               # Presses all through the run, so the pad's history differs from the boot's.
                               "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
                               "PSP_ISO": str(build_dir / "fixture" / "disc.iso"), "SR_MEMSTICK": str(memory_stick),
+                              "SR_USER_DATA_ROOT": str(user_data),
                               "SR_MODULE_DIR": str(build_dir / "fixture"),
                               **values}), limit)
 
