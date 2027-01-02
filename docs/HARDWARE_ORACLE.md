@@ -345,8 +345,11 @@ proposals. Each claim covers only the exact fixture named:
   and lit-normal triangles. It ran on a PSP-3000 on 2026-10-10 (`f6ccfb33`) and
   again on 2026-10-15 (`f2d6c91a`) with identical records, and the measured
   index publishes its words. It does not repeat the already measured VASIN
-  edge words, and its framebuffer hashes have not established a hardware
-  rasterization rule; this GE boundary is not established (#69 is closed). The out-of-domain arc-sine argument that can produce a
+  edge words. The ten `clip3d` and `litnormal` rows drew nothing because
+  `sceGum` matrices are never sent by `sceGuDrawArray`, while the `screen2d`
+  hashes match a PC calculation of a 2D corner at x 2048 (qNaN, +Inf),
+  x -2048 (-Inf), or x 0 (-0, denormal) (see #6500 for the 2D rule); no 3D
+  hardware rasterization rule is established (#69 is closed). The out-of-domain arc-sine argument that can produce a
   non-finite bone matrix remains a separate cell.
 - **Audio query and blocking-output semantics** (issue #311; `CASE=audio-query`):
   MEASURED in the index row above (2026-10-10, PSP-3000, 6.61 / ARK-5.1.0). The
@@ -1379,7 +1382,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-10-29) |
   | --- | --- | --- | --- |
-  | `PSP-DMAC-002` | `t-*`, `t2-*`, `a-*`, `b1-try-dest`, `b2-*`, `b3-*`, `b5-*`, `c1-*`, `c2-*`, `c3-*`, `c4-*` | `b4-*` (its 16-byte poll is below the bypass size, so it never saw the channel busy); single-call timings (they include the probe's cache maintenance) | MEASURED (`dma-timing`) |
+  | `PSP-DMAC-002` | `t-*`, `t2-*`, `a-*`, `b1-try-dest`, `b2-*`, `b3-*`, `b5-*`, `c1-*`, `c2-*`, `c3-*`, `c4-*` | `b4-*` (its 16-byte poll is below the bypass size, so it never saw the channel busy); single-call times are not cited here | MEASURED (`dma-timing`) |
 
   What the cells establish, for these exact spans only (issue #303). Spans are three probe-owned partition-2
   blocks in main RAM and the two 1 MiB halves of VRAM; every byte of every destination, and 64 bytes after it,
@@ -2567,9 +2570,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   | 131,072 | 8,303 | | | |
   | 262,144 | 15,987 | | | |
 
-  - Reads below 16 KiB come out of memory most of the time. One of the 24, mostly the first after the open, takes 6.8 to
-    7.5 ms, and all 24 of 512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes
-    again: 40 and 60.
+  - Most reads below 16 KiB come out of memory. The times fit the 16 KiB Memory Stick cache of this PSP's custom
+    firmware (ARK), and its settings file has that cache switched on. So they don't show how fast the card itself is.
+    One of the 24, mostly the first after the open, takes 6.8 to 7.5 ms, and all 24 of 512, 2,048 and
+    4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes again: 40 and 60.
   - An odd place in the file or an odd address costs more: 2,048 bytes 177 and 136, 65,536 bytes 10,359 and 10,405.
   - `sceIoOpen` 268, of a missing file 604; `sceIoLseek` 22; `sceIoClose` 78; `sceIoGetstat` 220. The new file's open
     took 7,536, its close after 2 MiB 13,432, its removal 10,666.
@@ -4328,7 +4332,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   descriptor returns `0x80020323` and leaves the file unchanged; `PSP_O_RDONLY|PSP_O_CREAT` on a missing file fails
   the open with `0x80010016` and creates nothing. No flash0 or disc0 byte was recorded.
 
-  `vfpu-unmodeled` (#326): no instruction raised an exception and every form executed; the two passes agree.
+  `vfpu-unmodeled` (#326): no instruction raised an exception and every form executed; all words agree in the two passes except the one of `vt4444.p`, which shows what the instruction before it left (0 in the first pass, `0x0000fc00` in the second).
   `vcrs.s`, `vcrs.p` and `vcrs.q` execute and write one, two and four words (lane 3 of `vcrs.q` is 0; VFPU_CC is
   unchanged). `vcmov` with imm3 7 (`0xd2a70000`, `0xd2a701ff`, `0xd2a7808f`) changed no register word at VFPU_CC
   `0x00`, `0x3f` or `0x15`, and `0xd2bfff00` moved three lanes unconditionally at all three: condition 7 is always
@@ -4363,7 +4367,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tools/test_codegen_fp_convert.py` through compiled generated scalar instructions. It pins the published rounding
   example and uses fixed result words derived from this rule for the remaining cases.
 
-  `vfpu-cc-cmov` (#326): VFPU_CC reads `0x20` at launch. Of the values written with `mtvc` only the low six bits are
+  `vfpu-cc-cmov` (#326): the `0x20` read of VFPU_CC is what the program's own last cell wrote, not a start value; a new thread starts with `0x3F` (`thread-and-memory-start`, two runs). Of the values written with `mtvc` only the low six bits are
   stored (bits 6 and up read back as 0). `vcmovt` and `vcmovf` with imm3 0-5 are all-or-nothing over the lanes of the
   width: `vcmovt` moves iff CC bit imm3 is set and `vcmovf` iff it is clear; lanes beyond the width keep their old
   value. imm3 6 is per lane: lane j moves for `vcmovt` iff CC bit j is set and for `vcmovf` iff it is clear. After
@@ -4744,7 +4748,7 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `0x80000000` (-0) | `0xA929B835` | `0x9DBEB5C5` | `0x9DBEB5C5` |
   | `0x00000001` (denormal) | `0xA929B835` | `0x9DBEB5C5` | `0x9DBEB5C5` |
 
-  In all fifteen draw records the changed-pixel count is `0x0001FBFE` (130,046 of the 480 x 272 = 130,560 scanned pixels) and the draw-state word is 0. These are probe observations. A hash is a function of the whole scanned frame: it shows that two draws left the same frame or different frames, and nothing about which pixels differ or why, and with almost every scanned pixel differing from the probe's background word the cells do not isolate the triangle either. No rasterization rule for a non-finite vertex follows from them, and that verdict stays NOT_MEASURED. The runtime's `vadd.s` and `vmul.s` (the generated code and `sr_vfpu_interp` alike) return the host IEEE result: the qNaN input stays `0x7FC00000` and the denormal stays `0x00000001`, where the console wrote `0x7F800001` and `0x00000000`. The other six words match. This entry does not change that.
+  In all fifteen draw records the changed-pixel count is `0x0001FBFE` (130,046 of the 480 x 272 = 130,560 scanned pixels) and the draw-state word is 0. The 514 pixels missing from the count are the start text of PSPLink in the unused top byte. The ten `clip3d` and `litnormal` rows drew nothing: the probe sets its matrices with `sceGum` and draws with `sceGuDrawArray`, which never sends them, so they stayed 0 and `0x9DBEB5C5` is the cleared frame with that PSPLink text. All four hashes were calculated again on a PC and match. In the three `screen2d` hashes, qNaN and +Inf put the corner at the right end (x 2048, `0x2B6647A7`), -Inf puts it at x -2048 (`0xA1F002BD`), and -0 and the smallest denormal put it at x 0 (`0xA929B835`); see #6500 for the 2D rule. A hash covers the whole scanned frame and by itself shows nothing about which pixels differ, and no rasterization rule for a non-finite 3D vertex follows from these cells, so the 3D verdict stays NOT_MEASURED. The runtime's `vadd.s` and `vmul.s` (the generated code and `sr_vfpu_interp` alike) return the host IEEE result: the qNaN input stays `0x7FC00000` and the denormal stays `0x00000001`, where the console wrote `0x7F800001` and `0x00000000`. The other six words match. This entry does not change that.
 
 ### PSP-VRAM-MIRROR-001 measured run 2026-10-16
 
@@ -7757,7 +7761,7 @@ directory.
 
 | Measurement | Result |
 | --- | --- |
-| Top of user RAM (game context) | `0x0a000000`: the last high-address allocator page ends there and the pages above answer `0x800200d9`. In the VSH context the top is not page-aligned and not usable as an edge. |
+| Top of user RAM (game context) | `0x0a000000` on 2 November 2026: the last high-address allocator page ended there and the pages above answered `0x800200d9`. Launches on the same PSP since late December have user memory above `0x0a000000`, with stacks just below `0x0bf00000`; the cause is not known yet. In the VSH context the top is not page-aligned and not usable as an edge. |
 | Bottom of user RAM | Not measurable from user mode: every non-allocatable page answers `0x800200d9`, so in-use and outside memory look alike. The `ramhead` placement and its 21 call cells are `SKIP` (reason 1). |
 | Scratchpad | Not a placement. A whole-scratchpad `sceIoWrite` from `0x00010000` wrote its step and never returned (first launch); the watchdog recovered the PSP. |
 | End of VRAM | `0x04200000` by the DMA engine: `sceDmacMemcpy` of the last VRAM page and of its last 64 bytes returned 0 and the page copied. A one-page `sceIoWrite` from the last VRAM page never returned (third launch), so no file call is handed a VRAM pointer; the 7 VRAM file cells are `SKIP` (reason 5). |
