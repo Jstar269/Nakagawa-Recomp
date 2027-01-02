@@ -8352,7 +8352,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("PICK_DROPPED", str(run["stderr"]))
 
     # settings.json's number for what the Online play card says (PLAYER_ONLINE_PLAY_CARD).
-    CARD_VERSION = 4
+    CARD_VERSION = 5
 
     # What the owner's report (#4758) is about: nothing that goes online, deletes or records is on
     # unless the player turned it on.
@@ -8394,9 +8394,10 @@ class NativePlayerUiTests(unittest.TestCase):
         # A question that earlier sessions saved unasked (online_play_ask_again) opens it too.
         off = {"online_play": False, "online_play_consent": ""}
         for card, extra, view in ((None, {}, "online_play_card"), (2, {}, "online_play_card"),
-                                  (2, {"online_play_asked_card": 4}, "online_play_settings"),
+                                  (2, {"online_play_asked_card": self.CARD_VERSION}, "online_play_settings"),
                                   (3, {}, "online_play_card"),
-                                  (4, {}, "online_play_settings"),
+                                  (4, {"online_play_asked_card": 4}, "online_play_card"),
+                                  (self.CARD_VERSION, {}, "online_play_settings"),
                                   (3, {**off, "online_play_ask_again": True}, "online_play_card"),
                                   (2, {**off, "online_play_ask_again": False}, "online_play_settings")):
             with self.subTest(card=card, extra=extra):
@@ -9024,12 +9025,9 @@ class NativePlayerUiTests(unittest.TestCase):
         return states
 
     def test_next_ui_online_play_without_a_transport_uses_the_shipped_list(self) -> None:
-        """#4954: a build with no HTTPS transport names no list host on the Online play card,
-        and its picker shows the shipped list and why without asking for the live one. The same
-        steps with a transport name the host and ask."""
+        """#6397: every card names the host. Only a current yes and HTTPS allow a request."""
         host = "metadata.ppsspp.org"
-        shipped = ("This version can't download the current server list, so it uses the list that "
-                   "came with Nakagawa.")
+        shipped = "This version can't download the current server list"
         reason = "Live list unavailable: this version has no secure web connection."
         settings = {"nickname": "Player", "nickname_asked": True}
         consented = {**settings, "online_play": True, "online_play_server": "socom.cc",
@@ -9050,7 +9048,12 @@ class NativePlayerUiTests(unittest.TestCase):
                                         settings=settings, env_extra=env)
                 self.assertEqual(self.screens(card)[-1][0], "online_play_card", card["stdout"])
                 self.assertEqual(shipped in drawn(card), not transport, drawn(card))
-                self.assertEqual(host in drawn(card), transport, drawn(card))
+                self.assertIn(host, drawn(card))
+                for asked in (4, self.CARD_VERSION):
+                    older = {**consented, "online_play_consent_card": 4, "online_play_asked_card": asked}
+                    blocked = self.next_ui_run("online-play-servers", ("WAIT_MS=300",),
+                                               settings=older, env_extra=env)
+                    self.assertNotIn("adhoc_list_request=", str(blocked["stdout"]))
                 picker = self.next_ui_run("online-play-servers", ("WAIT_MS=300",),
                                           settings=consented, env_extra=env)
                 self.assertEqual("adhoc_list_request=" in str(picker["stdout"]), transport,
@@ -13184,7 +13187,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          "WAIT_LAID_OUT=5000")
     # CHECK NOW, until the page has every answer (the player's own limit is 20 seconds); the rest
     # is for a request that should not come.
-    ONLINE_CHECK_NOW = ("WAIT_MS=1300", "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
+    ONLINE_CHECK_NOW = (FINAL_WAIT, "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
     ONLINE_CHECK_NAMES = ("Online play (Experimental)", "Cover art", "Cheat database",
                           "Achievements", "News", "Update check")
     ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
@@ -16570,7 +16573,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "ready", ("WAIT_MS=100",), post_build_ready=True,
                 env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "2500",
-                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "500",
+                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500",
                            "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "12000"})
             stdout = str(run["stdout"])
             before_pass = stdout[:stdout.index("wait_ms result=PASS")]
@@ -20532,6 +20535,27 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_focus_line_comes_once_the_button_takes_enter(self) -> None:
+        """#4972: the device test sends Enter as soon as the launcher names the button. The line came
+        before the frame was on the screen, and a confirm made that early is dropped, so on a slow
+        emulator the test lost its key and failed."""
+        picked = ROOT / "build" / "synthetic-exported.nkandroid"
+        for delay in ("0", "400"):
+            for focus, route, script in (("10000", "2", ("WAIT_MS=2500",)),
+                                         ("2025", "15", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=2000", "KEY_LEFT",
+                                                         "WAIT_MS=1500", f"PICK_FILE={picked}", "WAIT_MS=300"))):
+                with self.subTest(delay=delay, focus=focus):
+                    run = self.next_ui_run("library", script, library_titles=1, wait_background=True, timeout=120.0,
+                                           env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_FRAME_DELAY_MS": delay,
+                                                      "NK_UI_TEST_ENTER_AT_FOCUS": focus})
+                    self.assertEqual(run["frames"][-1]["next_route"], route,
+                                     "Enter opens the game's page, or the picker and then its question")
+        with self.subTest("the start picture goes first"):
+            _, _, _, saved = self.update_question_run(
+                "WAIT_MS=2500", env_extra={"NK_UI_TEST_START_PICTURE": "1", "NK_UI_TEST_ANDROID_TITLE": "1",
+                                           "NK_UI_TEST_ENTER_AT_FOCUS": "4418"})
+            self.assertEqual(saved, (True, True), "Enter says Yes; closing the window at the end would say No")
+
     def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
         """#4932: from the folder on disk to the words on the page, through the inspection the app
         uses: an empty import folder asks for the exported file, and folders copied without their
@@ -23210,7 +23234,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
 
     def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
-        """#5839/#4952: card 2 or 3 meets card 4 once at a game start. A newest-card
+        """#5839/#4952: card 2, 3 or 4 meets the current card once at a game start. A newest-card
         yes without HTTPS permission also meets it. NOT NOW preserves either yes and
         starts the game, including Play online; Back cancels without answering.
         GitHub is asked only after TURN ON. Failing before: an older yes saw no card.
@@ -23224,6 +23248,7 @@ class NativePlayerUiTests(unittest.TestCase):
                  [UPDATE_RELEASES_URL], True, True),
                 ("NOT NOW", 2, ("KEY_RETURN", *again), [], True, False),
                 ("NOT NOW", 3, ("KEY_RETURN", *again), [], True, False),
+                ("NOT NOW", 4, ("KEY_RETURN", *again), [], True, False),
                 ("Back", 2, ("KEY_ESCAPE", "WAIT_MS=1500"), [], True, False),
                 ("NOT NOW", self.CARD_VERSION, ("KEY_RETURN", *again), [], True, False)):
             with self.subTest(label, card=card):

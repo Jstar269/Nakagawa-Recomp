@@ -23,13 +23,16 @@ CC = shutil.which("gcc")
 def _code(path: str) -> str:
     """The file's C code without comments and string literals."""
     text = (ROOT / path).read_text(encoding="utf-8")
-    return re.sub(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', " ", text, flags=re.S)
+    return re.sub(r"""/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""", " ", text, flags=re.S)
+
+
+def _make_variables() -> dict[str, str]:
+    text = makefile_text.read_makefile() + (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
+    return dict(re.findall(r"^(\w+)\s*:?=\s*(.*)$", text.replace("\\\n", " "), flags=re.M))
 
 
 def _linked_sources() -> list[str]:
-    """The project's C files that mk/lite_3ds.mk links, with each list it names read where the Makefile has it."""
-    text = makefile_text.read_makefile() + (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
-    lists = dict(re.findall(r"^(\w+)\s*:?=\s*(.*)$", text.replace("\\\n", " "), flags=re.M))
+    lists = _make_variables()
     core = " ".join(f"src/core/{name}.c" for name in lists["LITE_CORE"].split())
     files = lists["LITE_SRCS"].replace("$(LITE_CORE)", core)
     while name := re.search(r"\$\((\w+)\)", files):
@@ -37,10 +40,138 @@ def _linked_sources() -> list[str]:
     return sorted(set(re.findall(r"\bsrc/[\w/]+\.c\b", files)))
 
 
+def _platform_gaps(sources: dict[str, str]) -> dict[tuple[str, str], set[str]]:
+    """Select Lite's branches without needing SDK headers on the PC."""
+    assert CC is not None
+    variables = _make_variables()
+    # The nightly builds use LITE_TITLE=0. vfs_contained.h selects the 3DS backend.
+
+    def defines(key: str) -> list[str]:
+        return [re.sub(r"\$\((\w+)\)", lambda m: variables[m[1]], flag)
+                for flag in variables[key].split() if flag.startswith("-D")]
+
+    common = defines("LITE_CFLAGS")
+    extra = {"src/rt/driver.c": defines("LITE_DRIVER_CFLAGS"), "src/rt/ge.c": defines("LITE_GE_CFLAGS")}
+    calls: dict[tuple[str, str], set[str]] = {}
+    defined = set()
+    for path, source in sources.items():
+        if "nk_platform_" not in source:
+            continue
+        # hle_io.c checks the cluster size against the shared header during preprocessing.
+        if path == "src/rt/hle_io.c":
+            source = _code("src/core/nk_memstick_layout.h") + "\n" + source
+        code = subprocess.check_output(
+            [CC, "-E", "-P", "-undef", *common, *extra.get(path, []), "-DSR_CD_BACKEND_3DS", "-x", "c", "-"],
+            input=re.sub(r"(?m)^[ \t]*#\s*include\b.*", "", source), text=True)
+        defined.update(re.findall(r"^(?!static\b)[A-Za-z_][\w \t*]*?\bnk_platform_(\w+)\s*\([^;{}]*\)\s*\{",
+                                  code, flags=re.M))
+        # Keep declarations and unmatched calls visible even outside a known function.
+        caller = ""
+        for token in re.finditer(r"^[A-Za-z_][\w \t*]*?\b(\w+)\s*\([^;{}]*\)\s*\{|"
+                                 r"^}|\b(nk_platform_\w+)\s*\(", code, flags=re.M):
+            if token[2]:
+                calls.setdefault((path, caller), set()).add(token[2].removeprefix("nk_platform_"))
+            else:
+                caller = token[1] or ""
+    return {site: names - defined for site, names in calls.items() if names - defined}
+
+
 class LiteLinkTests(unittest.TestCase):
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
+    def test_platform_link(self) -> None:
+        # --gc-sections drops these desktop paths. Keep each exception local to its caller.
+        font, profile, xb, archive = (f"src/core/nk_{name}.c" for name in ("font", "input_profile", "xb", "zip"))
+        discarded = {
+            # Importing fonts and editing input profiles belong to the player.
+            (font, "font_folder_has_pgf"): {"list_files"},
+            (font, "font_import"): {"file_lock_release", "list_files", "sync_dir"},
+            (font, "font_lock_cache"): {"file_lock_acquire"},
+            (font, "font_remove_file"): {"remove_empty_dir"},
+            (font, "font_replace_manifest"): {"sync_file"},
+            (font, "font_write_bytes"): {"sync_file"},
+            (font, "nk_font_find_psp_folder"): {"list_drive_roots"},
+            (font, "nk_font_remove_imports"): {"file_lock_release", "sync_dir"},
+            (profile, "nk_pad_mappings_path"): {"resolve_path"},
+            (profile, "nk_pad_mappings_save"): {"sync_file"},
+            (profile, "pad_mappings_read"): {"open_regular_file"},
+            (profile, "profile_document_write"): {"sync_file"},
+            # Lite reads archives in memory. It never extracts or backs them up on the host.
+            (xb, "nk_xb_unpack"): {"path_exceeds_limit"},
+            (xb, "parent_path_exceeds_limit"): {"path_exceeds_limit"},
+            (xb, "xb_check_host_names_distinct"): {"compare_file_names", "paths_fold_case"},
+            (xb, "xb_host_name_order"): {"compare_file_names"},
+            (archive, "nk_zip_reader_extract"): {"set_file_write_time"},
+            (archive, "nk_zip_reader_open_file_with"): {"last_stream_error"},
+            (archive, "nk_zip_reader_open_stream_with"): {"last_stream_error"},
+            (archive, "nk_zip_writer_open"): {"clear_stream_error"},
+            (archive, "zip_compare_entry"): {"open_regular_file"},
+            (archive, "zip_confirm_tree_entry"): {"last_os_error", "last_stream_error", "open_regular_file_shared"},
+            (archive, "zip_digest_tree_entry"): {"last_os_error", "last_stream_error", "open_regular_file_shared"},
+            (archive, "zip_list_folder"): {"list_dir_counted"},
+            (archive, "zip_output_fail"): {"last_stream_error", "os_error_is_disk_full"},
+            (archive, "zip_sync_file"): {"sync_file"},
+            (archive, "zip_sync_folders"): {"sync_dir"},
+            (archive, "zip_walk_tree"): {"last_os_error", "list_dir_report_skipped"},
+            (archive, "zip_writer_fail"): {"last_stream_error"},
+            # No texture dumping or scanning of replacement folders on Lite.
+            ("src/rt/fbcap.c", "cap_write_file"): {"process_id"},
+            ("src/rt/fbcap.c", "publish_new"): {"process_id"},
+            ("src/rt/fbcap.c", "sr_texdump_folder_problem"): {"path_is_absolute"},
+            ("src/rt/texrepl.c", "folder_look"): {"list_dir"},
+            ("src/rt/texrepl.c", "texrepl_open"): {"list_files"},
+        }
+        linked = _linked_sources()
+        self.assertIn("src/rt/hle_route.c", linked)
+        self.assertIn("src/core/nk_platform_n3ds.c", linked)
+        self.maxDiff = None
+        self.assertEqual(_platform_gaps({path: _code(path) for path in linked}), discarded)
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
+    def test_live_calls_in_the_same_file_and_recorder_branch(self) -> None:
+        path = "src/core/nk_input_profile.c"
+        source = _code(path)
+        for call in ("resolve_path", "missing"):
+            with self.subTest(call=call):
+                extra = f"\n#ifdef SR_FLIGHT_RECORDER_LINKED\nvoid live(void) {{ nk_platform_{call}(); }}\n#endif\n"
+                self.assertNotEqual(_platform_gaps({path: source + extra}), _platform_gaps({path: source}))
+
+    def test_nightly_cross_build(self) -> None:
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = ci.partition("\n  lite_3ds:\n")[2]
+        job = re.split(r"\n  \w+:", job, maxsplit=1)[0]
+        self.assertRegex(job, r"devkitpro/devkitarm@sha256:[0-9a-f]{64}\s")
+        self.assertIn('docker run --rm --network none -i ', job)
+        self.assertIn('echo "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427  '
+                      'build/sdl.tar.gz" | sha256sum --check --strict', job)
+        for command in ('-DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/3DS.cmake"', "-DSDL_STATIC=ON",
+                        "cmake --build", "cmake --install", "wheel/cmake/data:/opt/cmake:ro",
+                        'make -j"$(nproc)" -f mk/lite_3ds.mk lite-3ds',
+                        "homebrew_corpus.py build gu-cube", "homebrew_corpus.py build controller-basic",
+                        "production_smoke/generate.py generate", "build_lite gu-cube build/cube.elf",
+                        "build_lite minimal build/minimal/guest.prx", "build_lite controller build/controller.elf",
+                        'GAME_ELF="$2"', 'test -s "build/$1/lite-3ds/cube/$1.3dsx"'):
+            with self.subTest(command=command):
+                self.assertIn(command, job)
+
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: C compiler unavailable")
+    def test_missing_platform_link(self) -> None:
+        # #6225 hid mkdir_p behind NK_NEWLIB_DATA. A declaration cannot satisfy the link either.
+        for definition in ("", "bool nk_platform_mkdir_p(void);", "static bool nk_platform_mkdir_p(void) {}",
+                           "#ifdef NK_NEWLIB_DATA\nbool nk_platform_mkdir_p(void) {}\n#endif"):
+            with self.subTest(definition=definition):
+                gaps = _platform_gaps({
+                    "src/core/nk_platform_n3ds.c": definition,
+                    "src/rt/hle_route.c": "void open_log(void) { nk_platform_mkdir_p(); }",
+                })
+                self.assertEqual(gaps.get(("src/rt/hle_route.c", "open_log")), {"mkdir_p"})
+
+        # The fbcap.c exception cannot cover a live call in a different file.
+        self.assertEqual(_platform_gaps({
+            "src/rt/hle_route.c": "#ifdef __3DS__\nint f(void) { return nk_platform_path_is_absolute(0); }\n#endif",
+        }), {("src/rt/hle_route.c", "f"): {"path_is_absolute"}})
+
     def test_presenter_defines_every_gui_function_the_driver_uses(self) -> None:
-        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c, and no hosted
-        job builds that link."""
+        """mk/lite_3ds.mk links driver.c with lite_present.c in place of gui.c."""
         recipe = (ROOT / "mk/lite_3ds.mk").read_text(encoding="utf-8")
         self.assertIn("src/platform/n3ds/lite_present.c", recipe)
         self.assertNotIn("src/rt/gui.c", recipe)

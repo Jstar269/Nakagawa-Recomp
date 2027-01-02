@@ -2381,7 +2381,9 @@ static bool launch_stick_plan(const NkLaunchSession *session, const NkMemstickPa
     memset(out, 0, sizeof(*out));
     if (library && inventory) {
         nk_library_init(library);
-        if (nk_library_load(library, NULL) == NK_OK) {
+        /* A game left out for its long path counts like a removed one: the stock planner finds
+           its old folder by name. */
+        if (nk_library_load(library, NULL) == NK_OK || library->left_out) {
             launch_stick_add_game(inventory, paths, session->disc_id, session->title_id,
                                   session->iso_path);
             for (int i = 0; i < library->count; ++i) {

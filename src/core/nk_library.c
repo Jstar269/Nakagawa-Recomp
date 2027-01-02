@@ -21,6 +21,13 @@
 #include <unistd.h>
 #endif
 
+#ifdef NK_LIBRARY_TEST_SEAMS
+bool nk_library_test_fail(const char *step);
+#define library_fail(step) nk_library_test_fail(step)
+#else
+#define library_fail(step) false
+#endif
+
 void nk_library_init(NkLibrary *lib) {
     if (!lib) return;
     memset(lib, 0, sizeof(*lib));
@@ -294,8 +301,11 @@ static void write_json_string_field(FILE *f, const char *key, const char *src) {
     write_json_string_value(f, key, src, false);
 }
 
+static NkResult library_backup(const char *target, const char *backup);
+
 NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
     if (!lib) return NK_ERROR_GENERIC;
+    if (lib->read_error != NK_OK) return lib->read_error;
     if (lib->count < 0 || lib->count > NK_MAX_GAMES) return NK_ERROR_GENERIC;
     for (int i = 0; i < lib->count; i++) {
         if (!memchr(lib->entries[i].boot_executable, '\0',
@@ -331,14 +341,15 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
     if (backup > NK_LIBRARY_SCHEMA_VERSION) {
         return NK_ERROR_NEWER_SCHEMA;
     }
+    long version;
     NkResult guard = nk_user_data_prepare_replace(target, NK_LIBRARY_SCHEMA_VERSION,
-                                                  (size_t)NK_LIBRARY_MAX_BYTES, NULL);
+                                                  (size_t)NK_LIBRARY_MAX_BYTES, &version);
     if (guard != NK_OK) return guard;
 
     char tmp_path[NK_MAX_PATH + 8];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target);
 
-    FILE *f = nk_fopen_utf8(tmp_path, "wb");
+    FILE *f = library_fail("open") ? NULL : nk_fopen_utf8(tmp_path, "wb");
     if (!f) return NK_ERROR_IO;
 
     fprintf(f, "{\n  \"schema_version\": %d,\n  \"games\": [\n", NK_LIBRARY_SCHEMA_VERSION);
@@ -404,33 +415,28 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
        were. */
     const int64_t bytes = nk_ftell64(f);
     bool written_whole = bytes > 0 && bytes <= NK_LIBRARY_MAX_BYTES &&
-                         !ferror(f) && nk_platform_sync_file(f);
-    if (fclose(f) != 0) written_whole = false;
+                         !ferror(f) && !library_fail("write") && !library_fail("sync") &&
+                         nk_platform_sync_file(f);
+    if (fclose(f) != 0 || library_fail("close")) written_whole = false;
     if (!written_whole) {
         (void)nk_remove_utf8(tmp_path);
         return NK_ERROR_IO;
     }
 
-    /* Promote the temp file over the target, keeping the previous file as .bak. */
+    /* Never rotate damage over the last readable generation. */
+    if (version == NK_LIBRARY_SCHEMA_VERSION) guard = library_backup(target, bak_path);
+    if (guard != NK_OK || library_fail("replace")) {
+        (void)nk_remove_utf8(tmp_path);
+        return guard != NK_OK ? guard : NK_ERROR_IO;
+    }
 #if defined(_WIN32) || defined(_WIN64)
     WCHAR wtmp[32768];
     WCHAR wtarget[32768];
-    WCHAR wbak[32768];
-    if (!nk_win32_path(tmp_path, wtmp, 32768) ||
-        !nk_win32_path(target, wtarget, 32768) ||
-        !nk_win32_path(bak_path, wbak, 32768)) {
+    if (!nk_win32_path(tmp_path, wtmp, 32768) || !nk_win32_path(target, wtarget, 32768)) {
+        (void)nk_remove_utf8(tmp_path);
         return NK_ERROR_IO;
     }
-
     if (nk_platform_file_exists(target)) {
-        /* As below: the copy takes the backup's place only when it is whole. A copy that fails
-           leaves the last backup as it was, and the library is still saved. */
-        WCHAR copy[32768];
-        int n = swprintf(copy, 32768, L"%ls.new", wbak);
-        if (n > 0 && n < 32768 &&
-            (!CopyFileW(wtarget, copy, FALSE) ||
-             !MoveFileExW(copy, wbak, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)))
-            DeleteFileW(copy);
         if (!ReplaceFileW(wtarget, wtmp, NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL)) {
             if (!MoveFileExW(wtmp, wtarget, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
                 DeleteFileW(wtmp);
@@ -444,45 +450,6 @@ NkResult nk_library_save(const NkLibrary *lib, const char *file_path) {
         }
     }
 #else
-    if (nk_platform_file_exists(target)) {
-        /* Copy through a temporary file and promote it only after a complete,
-           verified copy. Opening bak_path directly would truncate the previous
-           backup before a single byte was written, and a short write, read error
-           or failed close would destroy the last recovery image while this
-           function still returned NK_OK, leaving nothing to fall back to if the
-           primary is later corrupted. A failed copy leaves the existing backup
-           exactly as it was. */
-        char bak_tmp[NK_MAX_PATH + 16];
-        int bak_tmp_len = snprintf(bak_tmp, sizeof(bak_tmp), "%s.new", bak_path);
-        if (bak_tmp_len > 0 && (size_t)bak_tmp_len < sizeof(bak_tmp)) {
-            FILE *src = nk_fopen_utf8(target, "rb");
-            if (src) {
-                FILE *dst = nk_fopen_utf8(bak_tmp, "wb");
-                bool copied = false;
-                if (dst) {
-                    char copy_buf[4096];
-                    size_t n;
-                    copied = true;
-                    while ((n = fread(copy_buf, 1, sizeof(copy_buf), src)) > 0) {
-                        if (fwrite(copy_buf, 1, n, dst) != n) {
-                            copied = false;
-                            break;
-                        }
-                    }
-                    if (ferror(src)) copied = false;
-                    if (fclose(dst) != 0) copied = false;
-                }
-                if (ferror(src)) copied = false;
-                fclose(src);
-                if (copied && nk_rename_utf8(bak_tmp, bak_path) == 0) {
-                    /* The new backup is in place. */
-                } else {
-                    (void)nk_remove_utf8(bak_tmp);
-                }
-            }
-        }
-    }
-
     if (nk_rename_utf8(tmp_path, target) != 0) {
         (void)nk_remove_utf8(tmp_path);
         return NK_ERROR_IO;
@@ -507,8 +474,8 @@ static const char *skip_whitespace(const char *p) {
  * parse. A value that does not fit the field ends at the last code point that
  * fits: it is never cut inside a UTF-8 sequence, and nothing after the first
  * code point that does not fit is kept, so a shorter one further on cannot
- * leave a hole in the middle of the value. */
-static const char *parse_string_val(const char *p, char *out_val, size_t max_len) {
+ * leave a hole in the middle of the value. Paths also ask whether any bytes were lost. */
+static const char *parse_string(const char *p, char *out_val, size_t max_len, bool *too_long) {
     if (!out_val || max_len == 0) return NULL;
     bool cut = false;
     out_val[0] = '\0';
@@ -554,6 +521,7 @@ static const char *parse_string_val(const char *p, char *out_val, size_t max_len
             cut = true;
         }
     }
+    if (too_long) *too_long = cut || memchr(out_val, '\0', idx) != NULL;
     out_val[idx] = '\0';
     if (*p != '\"') {
         /* Unterminated string: fail closed */
@@ -561,6 +529,10 @@ static const char *parse_string_val(const char *p, char *out_val, size_t max_len
     }
     p++; /* consume closing quote */
     return p;
+}
+
+static const char *parse_string_val(const char *p, char *out_val, size_t max_len) {
+    return parse_string(p, out_val, max_len, NULL);
 }
 
 /* Reads the literal `true` or `false` at p. Returns the text after it, or NULL
@@ -603,40 +575,40 @@ static LibraryFileState library_file_state(const char *path) {
     return nk_platform_path_missing(path) ? LIBRARY_FILE_MISSING : LIBRARY_FILE_UNKNOWN;
 }
 
-/* Reads a file its caller found there (library_file_state). *unreadable is set
- * when it could not be read at all (it could not be opened, or there was no
- * memory to read it into): its contents are unknown, not damaged. */
-static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
-                                          bool *unreadable) {
-    *unreadable = false;
-    if (!lib || !target) return NK_ERROR_GENERIC;
-
-    FILE *f = nk_fopen_utf8(target, "rb");
-    if (!f) {
-        *unreadable = true;
-        return NK_ERROR_IO;
-    }
-
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (file_size <= 0 || file_size > NK_LIBRARY_MAX_BYTES) {
+/* A failed read says nothing about the contents, even if the prefix parses. */
+static NkResult library_read(const char *target, char **out, size_t *length) {
+    FILE *f = library_fail("read open") ? NULL : nk_fopen_utf8(target, "rb");
+    if (!f) return NK_ERROR_IO;
+    long size = fseek(f, 0, SEEK_END) == 0 && !library_fail("seek end") ? ftell(f) : -1;
+    if (size < 0 || library_fail("tell") || fseek(f, 0, SEEK_SET) != 0 ||
+        library_fail("rewind") || size > NK_LIBRARY_MAX_BYTES) {
         fclose(f);
         return NK_ERROR_IO;
     }
-
-    char *buf = (char *)malloc((size_t)file_size + 1);
+    char *buf = library_fail("memory") ? NULL : (char *)malloc((size_t)size + 1u);
     if (!buf) {
         fclose(f);
-        *unreadable = true;
         return NK_ERROR_OUT_OF_MEMORY;
     }
+    size_t got = fread(buf, 1, (size_t)size - (size && library_fail("short")), f);
+    bool failed = got != (size_t)size || ferror(f) || library_fail("read error");
+    if (fclose(f) != 0 || library_fail("read close") || failed) {
+        free(buf);
+        return NK_ERROR_IO;
+    }
+    buf[got] = '\0';
+    *out = buf;
+    *length = got;
+    return NK_OK;
+}
 
-    size_t read_bytes = fread(buf, 1, (size_t)file_size, f);
-    fclose(f);
-    buf[read_bytes] = '\0';
-
+/* NULL lib validates a candidate backup without allocating a second library. */
+static NkResult library_parse(NkLibrary *lib, const char *buf, size_t length) {
+    if (!length) return NK_ERROR_IO;
+    if (memchr(buf, '\0', length)) return NK_ERROR_GENERIC;
+    int count = 0;
+    int left_out = 0;
+    NkResult result = NK_OK;
     /* The schema version is mandatory; an unknown one is refused, not guessed at.
        A version below this build's would be migrated forward here one step at a
        time (none exists yet: version 1 is the first); a newer one is refused by
@@ -644,48 +616,41 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
        save replace it. */
     const char *schema_pos = strstr(buf, "\"schema_version\"");
     if (!schema_pos) {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
     schema_pos = strchr(schema_pos, ':');
     if (!schema_pos) {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
     schema_pos = skip_whitespace(schema_pos + 1);
     char *schema_end = NULL;
     long version = strtol(schema_pos, &schema_end, 10);
     if (schema_end != schema_pos && version > NK_LIBRARY_SCHEMA_VERSION) {
-        free(buf);
-        lib->newer_schema_version = version;
+        if (lib) lib->newer_schema_version = version;
         return NK_ERROR_NEWER_SCHEMA;
     }
     if (schema_end == schema_pos || version != NK_LIBRARY_SCHEMA_VERSION) {
         /* Malformed or pre-version-1 schema: fail closed so the .bak is tried. */
-        free(buf);
         return NK_ERROR_GENERIC;
     }
 
     const char *p = strstr(buf, "\"games\"");
     if (!p) {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
 
     p = strchr(p, '[');
     if (!p) {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
     p++;
 
-    while (p && *p && lib->count < NK_MAX_GAMES) {
+    while (p && *p && count < NK_MAX_GAMES) {
         p = skip_whitespace(p);
         if (!p || !*p) break;
         if (*p == ']') break;
         if (*p == ',') { p++; continue; }
         if (*p != '{') {
-            free(buf);
             return NK_ERROR_GENERIC;
         }
         p++;
@@ -693,6 +658,7 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
         NkGameEntry entry;
         memset(&entry, 0, sizeof(entry));
         bool entry_failed = false;
+        NkResult unfit = NK_OK; /* a path this build has no room for */
 
         while (p && *p && *p != '}') {
             p = skip_whitespace(p);
@@ -700,6 +666,7 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
             if (*p == ',') { p++; continue; }
             if (*p == '\"') {
                 char key[64];
+                bool cut = false;
                 const char *next_p = parse_string_val(p, key, sizeof(key));
                 if (!next_p) { entry_failed = true; break; }
                 p = skip_whitespace(next_p);
@@ -720,17 +687,18 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "iso_path") == 0) {
-                    next_p = parse_string_val(p, entry.iso_path, sizeof(entry.iso_path));
+                    next_p = parse_string(p, entry.iso_path, sizeof(entry.iso_path), &cut);
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
+                    if (!next_p) { entry_failed = true; break; }
+                    p = next_p;
+                } else if (strcmp(key, "source_image_path") == 0) {
+                    next_p = parse_string(p, entry.source_image_path, sizeof(entry.source_image_path), &cut);
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "document_name") == 0) {
                     next_p = parse_string_val(p, entry.document_name, sizeof(entry.document_name));
                     if (!next_p || strpbrk(entry.document_name, "/\\")) { entry_failed = true; break; }
-                    p = next_p;
-                } else if (strcmp(key, "source_image_path") == 0) {
-                    next_p = parse_string_val(p, entry.source_image_path,
-                                              sizeof(entry.source_image_path));
-                    if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "content_sha1") == 0 ||
                            strcmp(key, "content_crc32") == 0) {
@@ -761,7 +729,8 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     entry.disc_verification = (uint32_t)tier;
                     p = next_p;
                 } else if (strcmp(key, "prepared_root") == 0) {
-                    next_p = parse_string_val(p, entry.prepared_root, sizeof(entry.prepared_root));
+                    next_p = parse_string(p, entry.prepared_root, sizeof(entry.prepared_root), &cut);
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "title_id") == 0) {
@@ -769,22 +738,13 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "boot_executable") == 0) {
-                    char parsed_boot_executable[NK_MAX_EXECUTABLE_PATH + 1u];
-                    next_p = parse_string_val(
-                        p, parsed_boot_executable, sizeof(parsed_boot_executable)
-                    );
+                    next_p = parse_string(p, entry.boot_executable, sizeof(entry.boot_executable), &cut);
+                    if (cut) unfit = NK_ERROR_INVALID_EXECUTABLE;
                     if (!next_p) { entry_failed = true; break; }
-                    size_t boot_length = strlen(parsed_boot_executable);
-                    if (boot_length >= sizeof(entry.boot_executable)) {
-                        free(buf);
-                        return NK_ERROR_INVALID_EXECUTABLE;
-                    }
-                    memcpy(entry.boot_executable, parsed_boot_executable,
-                           boot_length + 1u);
                     p = next_p;
                 } else if (strcmp(key, "selected_executable") == 0) {
-                    next_p = parse_string_val(p, entry.selected_executable,
-                                              sizeof(entry.selected_executable));
+                    next_p = parse_string(p, entry.selected_executable, sizeof(entry.selected_executable), &cut);
+                    if (cut) unfit = NK_ERROR_PATH_TOO_LONG;
                     if (!next_p) { entry_failed = true; break; }
                     p = next_p;
                 } else if (strcmp(key, "last_played") == 0) {
@@ -886,11 +846,15 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
                NK_OK with the game silently dropped, so nk_library_load would
                never reach its .bak recovery and the next save would make the
                loss permanent. Fail closed so the backup path runs. */
-            free(buf);
             return NK_ERROR_GENERIC;
         }
-        if (entry.disc_id[0] != '\0') {
-            lib->entries[lib->count++] = entry;
+        if (unfit != NK_OK) {
+            /* A path is a key, so this game can't be shown, or written back. The others can be shown. */
+            result = unfit;
+            ++left_out;
+        } else if (entry.disc_id[0] != '\0') {
+            if (lib) lib->entries[count] = entry;
+            ++count;
         }
 
         if (p && *p == '}') p++;
@@ -904,13 +868,11 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
        backup exists for. */
     p = skip_whitespace(p);
     if (*p != ']') {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
     p++;
     p = skip_whitespace(p);
     if (*p != '}') {
-        free(buf);
         return NK_ERROR_GENERIC;
     }
     p++;
@@ -918,12 +880,57 @@ static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
 
     if (p && *p != '\0') {
         /* Trailing corrupt garbage after closing brace */
-        free(buf);
         return NK_ERROR_GENERIC;
     }
 
+    if (lib) {
+        lib->count = count;
+        lib->left_out = left_out;
+    }
+    return result;
+}
+
+/* Write exactly the bytes we parsed. Reopening the primary to copy it could
+   pick up a different file or a short read. Both platforms use the same move. */
+static NkResult library_backup(const char *target, const char *backup) {
+    char *buf;
+    size_t length;
+    NkResult result = library_read(target, &buf, &length);
+    if (result != NK_OK) return result;
+    result = library_parse(NULL, buf, length);
+    if (result == NK_OK) {
+        char tmp[NK_MAX_PATH + 16];
+        snprintf(tmp, sizeof(tmp), "%s.new", backup);
+        FILE *copy = library_fail("backup open") ? NULL : nk_fopen_utf8(tmp, "wb");
+        /* A backup that can't be written stays as it was, and the library is still saved. */
+        if (copy) {
+            bool ok = !library_fail("backup write") && fwrite(buf, 1, length, copy) == length &&
+                      !ferror(copy) && !library_fail("backup sync") && nk_platform_sync_file(copy);
+            if (fclose(copy) != 0 || library_fail("backup close")) ok = false;
+            if (!ok || library_fail("backup replace") || nk_rename_utf8(tmp, backup) != 0) {
+                (void)nk_remove_utf8(tmp);
+            }
+        }
+    } else if (result == NK_ERROR_GENERIC) {
+        /* Fully read but damaged. Keep the existing backup. */
+        result = NK_OK;
+    }
     free(buf);
-    return NK_OK;
+    return result;
+}
+
+static NkResult nk_library_load_from_file(NkLibrary *lib, const char *target,
+                                          bool *unreadable) {
+    char *buf;
+    size_t length;
+    NkResult result = library_read(target, &buf, &length);
+    *unreadable = result != NK_OK;
+    if (result == NK_OK) {
+        result = library_parse(lib, buf, length);
+        free(buf);
+        *unreadable = result == NK_ERROR_PATH_TOO_LONG || result == NK_ERROR_INVALID_EXECUTABLE;
+    }
+    return result;
 }
 
 /* *primary_unreadable is set when what the library holds is unknown: the library
@@ -953,6 +960,10 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
         target = default_path;
     }
 
+    if (strlen(target) >= sizeof(lib->library_path)) {
+        lib->read_error = NK_ERROR_PATH_TOO_LONG;
+        return lib->read_error;
+    }
     snprintf(lib->library_path, sizeof(lib->library_path), "%s", target);
 
     char bak_path[NK_MAX_PATH + 8];
@@ -990,7 +1001,11 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
             *primary_unreadable = true;
         } else if (res != NK_OK && res != NK_ERROR_NEWER_SCHEMA) {
             /* Primary corrupted or invalid: attempt automatic recovery from .bak */
-            if (library_file_state(bak_path) == LIBRARY_FILE_THERE) {
+            const LibraryFileState backup = library_file_state(bak_path);
+            if (backup == LIBRARY_FILE_UNKNOWN) {
+                unreadable = true;
+                res = NK_ERROR_IO;
+            } else if (backup == LIBRARY_FILE_THERE) {
                 nk_library_init(lib);
                 NkResult bres = nk_library_load_from_file(lib, bak_path, &unreadable);
                 if (bres == NK_OK) {
@@ -998,7 +1013,7 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
                     *was_read = true;
                     return NK_OK;
                 }
-                if (bres == NK_ERROR_NEWER_SCHEMA) res = bres;
+                if (unreadable || bres == NK_ERROR_NEWER_SCHEMA) res = bres;
             }
         }
     }
@@ -1006,10 +1021,14 @@ static NkResult library_load(NkLibrary *lib, const char *file_path, bool *primar
         /* Neither the primary nor the backup loaded. A failed parse can still
            have accumulated the entries it read before giving up, and those are
            not a library a caller may act on -- saving them back would write the
-           truncation to disk. Hand back an empty library with the error. */
+           truncation to disk. Hand back an empty library with the error. A file
+           that was read to its end shows all it can, and read_error keeps the
+           rest of it from being written over. */
         long newer = lib->newer_schema_version;
-        nk_library_init(lib);
+        if (!lib->left_out) nk_library_init(lib);
         snprintf(lib->library_path, sizeof(lib->library_path), "%s", target);
+        if (unreadable) *primary_unreadable = true;
+        if (*primary_unreadable) lib->read_error = res;
         if (res == NK_ERROR_NEWER_SCHEMA) lib->newer_schema_version = newer;
     } else {
         snprintf(lib->library_path, sizeof(lib->library_path), "%s", target);
@@ -1049,7 +1068,10 @@ NkResult nk_library_load_primary(NkLibrary *lib, const char *file_path) {
     }
     if (!nk_platform_file_exists(target)) return NK_ERROR_FILE_NOT_FOUND;
     NkResult res = nk_library_load_from_file(lib, target, &unreadable);
-    if (res != NK_OK) nk_library_init(lib);
+    if (res != NK_OK) {
+        nk_library_init(lib);
+        if (unreadable) lib->read_error = res;
+    }
     return res;
 }
 
@@ -1120,16 +1142,22 @@ static void library_adopt(NkLibrary *lib, const NkLibrary *saved, const char *re
     lib->count = view->count;
 }
 
-static void library_apply_moves(NkLibrary *lib, const NkLibraryMove *moves, int count) {
+static bool library_apply_moves(NkLibrary *lib, const NkLibraryMove *moves, int count) {
     for (int m = 0; m < count; m++) {
+        bool found = false;
         for (int i = 0; i < lib->count; i++) {
             NkGameEntry *record = &lib->entries[i];
             if (strcmp(record->disc_id, moves[m].disc_id) != 0 ||
                 strcmp(record->iso_path, moves[m].was) != 0) continue;
+            if (strcmp(record->source_image_path, moves[m].source_was) != 0) return false;
+            found = true;
+            memcpy(record->source_image_path, moves[m].source_image_path, sizeof(record->source_image_path));
             memcpy(record->iso_path, moves[m].iso_path, sizeof(record->iso_path));
             memcpy(record->prepared_root, moves[m].prepared_root, sizeof(record->prepared_root));
         }
+        if (!found) return false;
     }
+    return true;
 }
 
 /* Puts entry (as a fresh add when fresh is set), or gives the records in moves
@@ -1141,6 +1169,7 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
                                const char *file_path) {
     char target[NK_MAX_PATH];
     if (file_path) {
+        if (strlen(file_path) >= sizeof(target)) return NK_ERROR_PATH_TOO_LONG;
         snprintf(target, sizeof(target), "%s", file_path);
     } else if (lib->library_path[0]) {
         snprintf(target, sizeof(target), "%s", lib->library_path);
@@ -1169,10 +1198,7 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
         res = library_load(disk, target, &unreadable, &was_read);
         if (res == NK_ERROR_NEWER_SCHEMA) {
             lib->newer_schema_version = disk->newer_schema_version;
-        } else if (res != NK_OK && unreadable) {
-            /* The file is there but cannot be read now: what it holds is
-               unknown, so nothing is written over it and the error stands. */
-        } else {
+        } else if (res == NK_OK || !unreadable) {
             if (res != NK_OK) {
                 /* Neither the file nor its .bak reads: nothing on disk can be kept,
                    so lib is the library, as nk_library_save would write it. */
@@ -1180,9 +1206,8 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
                        (size_t)lib->count * sizeof(lib->entries[0]));
                 disk->count = lib->count;
             }
-            if (moves) library_apply_moves(disk, moves, move_count);
             res = entry ? library_put(disk, entry, fresh)
-                  : moves ? NK_OK
+                  : moves ? (library_apply_moves(disk, moves, move_count) ? NK_OK : NK_ERROR_IO)
                   : iso_path ? nk_library_remove_by_file(disk, disc_id, iso_path)
                              : nk_library_remove_by_key(disk, disc_id, content_sha1);
             if (res == NK_OK) {
@@ -1192,6 +1217,9 @@ static NkResult library_commit(NkLibrary *lib, const NkGameEntry *entry, bool fr
             }
             if (res == NK_OK) {
                 library_adopt(lib, disk, disc_id, content_sha1, iso_path, view, taken);
+                /* lib now has every game of the file, also when an earlier read failed. */
+                lib->read_error = NK_OK;
+                lib->left_out = 0;
             }
         }
         nk_platform_file_lock_release(&lock);
@@ -1211,7 +1239,7 @@ NkResult nk_library_commit_entry(NkLibrary *lib, const NkGameEntry *entry,
 NkResult nk_library_commit_moves(NkLibrary *lib, const NkLibraryMove *moves, int count,
                                  const char *file_path) {
     if (!lib || !moves || count <= 0) return NK_ERROR_GENERIC;
-    library_apply_moves(lib, moves, count);
+    if (!library_apply_moves(lib, moves, count)) return NK_ERROR_IO;
     return library_commit(lib, NULL, false, NULL, NULL, NULL, moves, count, file_path);
 }
 

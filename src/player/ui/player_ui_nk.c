@@ -446,6 +446,10 @@ struct PlayerUiNk {
     int music_reported;              /* the last PlayerUiMusicState written to the log */
     int pending_sound;               /* a PlayerUiSound for this frame, or -1 */
     NkUiId sound_focus;              /* focus after the last frame, for the move sound */
+#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+    NkUiId logged_focus;             /* player_ui_nk_log_android_focus */
+    uint64_t logged_page;
+#endif
     /* Draw on change (#4027): the frame the window shows, whether the next one is presented
        whatever it shows, and whether the last one was presented. */
     PlayerLauncherShown shown;
@@ -1324,6 +1328,28 @@ static NkHostKind player_ui_host(void) {
 #endif
     return nk_platform_host_kind();
 }
+
+#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+void player_ui_nk_log_android_focus(PlayerUiNk *player) {
+    if (player == NULL || !player->ready || player_ui_host() != NK_HOST_ANDROID || player->opening.start) return;
+    const NkUiId focus = nk_ui_focused(player->ui);
+    if (focus == player->logged_focus && player->drawn_page == player->logged_page) return;
+    player->logged_focus = focus;
+    player->logged_page = player->drawn_page;
+    printf("[PLAYER] ANDROID_FOCUS %x\n", (unsigned)focus);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* Enter at the very moment the line is there, as the picker test may send it. */
+    const char *enter = getenv("NK_UI_TEST_ENTER_AT_FOCUS");
+    if (enter && strtoul(enter, NULL, 16) == focus) {
+        SDL_Event key = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_RETURN, .key = SDLK_RETURN, .down = true}};
+        (void)SDL_PushEvent(&key);
+        key.key.type = SDL_EVENT_KEY_UP;
+        key.key.down = false;
+        (void)SDL_PushEvent(&key);
+    }
+#endif
+}
+#endif
 
 /* The running copy of a picked file (#4917), or NULL. */
 static const char *player_ui_import_line(const PlayerApp *app) {
@@ -10142,12 +10168,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
 #endif
     {
         NkUiId focus_now = nk_ui_focused(player->ui);
-#if !defined(NDEBUG) || defined(NK_PLAYER_UI_REGRESSION_TEST)
-        /* Android sees one SDL surface. A debug build there tells the picker test which button
-           would take Enter (#4972). */
-        if (focus_now != player->sound_focus && player_ui_host() == NK_HOST_ANDROID)
-            printf("[PLAYER] ANDROID_FOCUS %x\n", (unsigned)focus_now);
-#endif
         if (player->pending_sound < 0 && player->sound_focus != 0u && focus_now != 0u &&
             focus_now != player->sound_focus) {
             player->pending_sound = PLAYER_UI_SOUND_MOVE;

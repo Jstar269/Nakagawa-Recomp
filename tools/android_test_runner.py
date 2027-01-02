@@ -576,6 +576,9 @@ class AppSmoke:
             self.app_log()
             self.keep_log(f"logcat-{case}")
             lines = result.splitlines()
+            taken = [line.split("=", 1)[1] for line in lines if line.startswith("INSTRUMENTATION_RESULT: repeated=")]
+            if any(taken):
+                say(f"picker: {case}: a window in front took the key of {taken[0]}; pressed again")
             if (f"INSTRUMENTATION_RESULT: passed={case}" not in lines or
                     lines[-1] != "INSTRUMENTATION_CODE: -1"):
                 raise RunnerError(f"picker {case} failed: {result.strip()}")

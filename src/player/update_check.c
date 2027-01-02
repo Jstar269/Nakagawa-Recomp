@@ -1139,11 +1139,7 @@ static bool download_release(PackageHttpOpen transport, void *transport_context,
         download_error("DESTINATION_WRITE_FAILED", error);
         return false;
     }
-    /* An earlier download of the same version is replaced, never trusted. */
-    if (nk_platform_file_exists(destination) && nk_remove_utf8(destination) != 0) {
-        download_error("DESTINATION_WRITE_FAILED", error);
-        return false;
-    }
+    /* The shared downloader replaces the previous file only after verifying the new one. */
     snprintf(item.id, sizeof(item.id), "nakagawa-update");
     snprintf(item.name, sizeof(item.name), "%s", release->zip_name);
     snprintf(item.version, sizeof(item.version), "%.47s", release->version);

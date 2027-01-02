@@ -738,7 +738,8 @@ the real file size with overflow-safe arithmetic before it reserves memory or wr
 `.unpack` folder inside the inbox while checking each entry's SHA-256, asks the inbox's own reader whether both
 records are there, and only then moves the two folders into place (a folder already there for that disc is
 replaced, and put back if anything fails). A file that fails any check adds nothing and leaves nothing behind.
-If the app is killed while it unpacks, or while it removes such a copy, the next start removes what it left.
+If the app stops during replacement, the next start puts the old folders back unless both new folders
+are in place. If it cannot put them back, it keeps the files for another try.
 
 A copy the app unpacked this way is its own: `unpacked-packages/<DISC_ID>.json` in the inbox holds the SHA-256 of
 its completion record. When **Import and play** or **Replace and play** has checked that build and put it in place,
@@ -1081,7 +1082,7 @@ image runs through its ARM translation layer: a functional check of the arm64 bu
 measurement of a real device. An APK built for arm64-v8a alone, such as the `nk.demos` APK,
 installs with plain `adb install` and runs the same way.
 
-A nightly job in hosted CI is written to play a source-owned game this way; it has no green run yet
+A nightly job in hosted CI plays a source-owned game this way
 ([Android emulator smoke](CI.md#android-emulator-smoke)).
 Use a fresh English Google APIs emulator for each command below that installs the app. Build both APKs
 together so their debug signatures match. From the repository root with the NDK installed:
@@ -1101,7 +1102,8 @@ python tools/android_test_runner.py picker-smoke --apk "$apk/debug/app-debug.apk
 
 `picker-smoke` gives the single-file export only to the test APK. Android's own picker opens over
 the game's page. The test checks Cancel, a file that cannot be read, a withdrawn read grant and Add.
-The launcher must play the result after a restart. This test has no green emulator or device run yet.
+The launcher must play the result after a restart. An earlier form passed on a Windows PC's
+emulator. This one has no green emulator, hosted or device run yet.
 The [release APK check](#the-release-apk) also checks for the test provider, instrumentation, file and
 debug focus log. Only [the test manifest](../android/app/src/androidTest/AndroidManifest.xml)
 registers the provider.

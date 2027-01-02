@@ -306,18 +306,19 @@ static bool file_digest(const char *path, char out[65]) {
     return ok;
 }
 
-static bool record_matches(const char *record_path, const char *digest) {
-    char recorded[65] = "";
+/* Only the player's exact 64 bytes count. A checksum with a file name may be the user's. */
+static bool read_record(const char *record_path, char recorded[65]) {
     FILE *f = nk_fopen_utf8(record_path, "rb");
     if (!f) return false;
-    const size_t got = fread(recorded, 1u, 64u, f);
-    fclose(f);
-    return got == 64u && strcmp(recorded, digest) == 0;
+    const size_t got = fread(recorded, 1u, 65u, f);
+    const bool ok = got == 64u && feof(f) && !ferror(f);
+    recorded[64] = '\0';
+    return fclose(f) == 0 && ok && strspn(recorded, "0123456789abcdef") == 64u;
 }
 
 /* A picture is there, and it is not the one the record names. */
 static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lock) {
-    char record_path[NK_MAX_PATH + 8], digest[65];
+    char record_path[NK_MAX_PATH + 8], digest[65], recorded[65];
     uint64_t size = 0u;
     const bool locked = lock && lock->lock && lock->unlock;
     snprintf(record_path, sizeof(record_path), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
@@ -325,7 +326,7 @@ static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lo
     const NkEntryKind there = nk_platform_inspect_entry(path, &size);
     const bool other = there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && size == 0u) &&
                        !(there == NK_ENTRY_FILE && file_digest(path, digest) &&
-                         record_matches(record_path, digest));
+                         read_record(record_path, recorded) && strcmp(recorded, digest) == 0);
     if (locked) lock->unlock(lock->context);
     return other;
 }
@@ -345,21 +346,26 @@ static NkCoverArtStatus install_picture(const char *dest_path, const uint8_t *by
     nk_sha256_update(&sha, bytes, size);
     digest_hex(&sha, digest);
 
+    char recorded[65] = "";
+    uint64_t record_size;
+    const NkEntryKind record = nk_platform_inspect_entry(record_path, &record_size);
+    if (record != NK_ENTRY_MISSING &&
+        (record != NK_ENTRY_FILE || record_size != 64u || !read_record(record_path, recorded))) {
+        return NK_COVER_ART_OWN_PICTURE;
+    }
     const NkEntryKind there = nk_platform_inspect_entry(dest_path, &old_size);
     /* An empty file is no picture: a write cut off by a power loss leaves one. */
     if (there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && old_size == 0u)) {
         if (there != NK_ENTRY_FILE || !file_digest(dest_path, old_digest)) {
             return NK_COVER_ART_OWN_PICTURE;
         }
-        const bool recorded = record_matches(record_path, old_digest);
+        if (recorded[0] && strcmp(recorded, old_digest) != 0) return NK_COVER_ART_OWN_PICTURE;
         if (strcmp(old_digest, digest) == 0) {
-            /* A different recorded digest means the player replaced this picture. */
-            if (!recorded && !nk_platform_path_missing(record_path)) return NK_COVER_ART_OWN_PICTURE;
             /* Downloaded by a version that kept no record: it has one from now on. */
-            if (!recorded) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
+            if (!recorded[0]) (void)write_file_atomic(record_path, (const uint8_t *)digest, 64u);
             return NK_COVER_ART_UNCHANGED;
         }
-        if (!recorded) return NK_COVER_ART_OWN_PICTURE;
+        if (!recorded[0]) return NK_COVER_ART_OWN_PICTURE;
     }
     (void)nk_remove_utf8(record_path);
     if (!write_file_atomic(dest_path, bytes, size)) {

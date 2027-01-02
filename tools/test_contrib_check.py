@@ -5097,6 +5097,8 @@ class TestStrictCompileOnUnchangedMain(unittest.TestCase):
         "tests/native/texrepl_selftest.c",
         "src/rt/ge_vram_cli.c",
         "src/rt/h264_ffmpeg_sub/nk_h264_api.c",
+        "android/toolchain/nk_ld_launcher.c",
+        "tests/native/heap_selftest.c",
     )
 
     def test_no_unchanged_source_fails_the_strict_compile(self) -> None:

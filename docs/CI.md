@@ -33,10 +33,10 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries and the release prerequisites route | Static analysis |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite, the release prerequisites route and the [static analysis](#static-analysis-on-request), regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite and the release prerequisites route | Static analysis |
 | Dev build every night (`nightly.yml`, `20 6 * * *` UTC, or by hand on `main`) | builds, checks and publishes the [nightly dev build](#nightly-dev-build) | everything else; it is no check of a pull request |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, the release prerequisites route and static analysis |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full required matrix regardless of paths. Every required check reports on the group commit | C coverage, the Windows drawing job, the two Linux canaries, New 3DS Lite, the release prerequisites route and static analysis |
 
 ### A manual run on a pull request's branch blocks its commit
 
@@ -80,7 +80,8 @@ Windows-runtime changes add one path-gated Windows installer job. The nightly sc
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
 makes 28, the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29, and the static analysis of a
-manual run (`static_analysis`, #2575) 30. Since 28 December 2026 the two
+manual run (`static_analysis`, #2575) 30. New 3DS Lite (`lite_3ds`, #6226) adds one nightly and manual job.
+Since 28 December 2026 the two
 Linux canaries run on the nightly schedule and a manual run only. A pull request that routes every gate uses 25 jobs.
 Nothing was dropped and no command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
@@ -108,7 +109,8 @@ The jobs:
 | `hygiene` ("Hygiene and security") | 3 jobs: `hygiene` 2.2 min, `markdown` 0.4 min, `main_smoke` (pushes to `main` and full-matrix events only) | 1 job, about 2.5 min: hygiene's steps, then the main smoke steps, then the Markdown lint |
 | `public_export` ("Public export audit") | 2 jobs: `public_export` 0.2 min, `profile_zero_fixture` 0.4 min | 1 job: the export audit. The fixture builds were its later steps (the merged job's median 0.7 min) until they became `guest_fixtures` again |
 | `guest_fixtures` ("Guest fixtures built from source") | the `profile_zero_fixture` job above | 1 job again, on the Python, Windows and installer routes: the profile-zero, Nakagawa Font Copy and homebrew builds |
-| `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, a container job on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
+| `lite_3ds` ([New 3DS Lite](#new-3ds-lite)) | not present | 1 hosted job on nightly and manual runs only (not required) |
+| `linux_gcc16` ("Linux GCC 16 canary") | 1 job, 3.3 min | 1 job, on the nightly schedule and a manual run only (not required, Docker on a hosted runner; [GCC 16 canary](#gcc-16-canary)) |
 | `linux_arm64` ("Linux arm64 canary") | not present | 1 job, added later, on the nightly schedule and a manual run only: `linux_gcc16`'s container on a hosted arm64 runner (not required; [Linux arm64 canary](#linux-arm64-canary)) |
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
@@ -137,8 +139,9 @@ The jobs:
   classifier routes `security_publication` (a path output) or on a manual dispatch. From
   #2198 the profile-zero steps followed it in the same job; they are the `guest_fixtures` job
   again, so that no gate waits for the export audit (see
-  [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)). Its limit is
-  its former 15 minutes again.
+  [Hygiene beside the substantive gates](#hygiene-beside-the-substantive-gates)). Its 30-minute limit is twice the
+  longest completed run on the shared machine in #6268 (893 seconds). Each check logs its start
+  and elapsed time.
 - **Guest fixtures.** The job runs under the former job's condition (`allow_substantive` and
   `run_python` or `run_windows`) plus `run_installer`, the condition its steps carried in
   `public_export` as `BUILD_PROFILE_ZERO` and still carry. It builds the profile-zero fixture
@@ -423,7 +426,7 @@ settings.
 | --- | --- | --- |
 | `plan` | names the build, and ends the run when the newest nightly already is `main`'s head | read |
 | `windows`, `linux` | build the player with the steps of the release's candidate jobs and write the package | read |
-| `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it | read |
+| `check_windows`, `check_linux` | unpack the finished package on a fresh machine, scan it, start it and build a title with it. Linux also runs the title under Xvfb with Mesa and checks for eight presented frames | read |
 | `android` | builds the unsigned arm64 APK and checks its libraries and alignment | read |
 | `sign_android` | checks the app ID, labels and version, signs the APK and checks its certificate and alignment | `nightly-android` environment only |
 | `attest` | GitHub's build attestation of the checked files | `attestations` and `id-token: write` |
@@ -706,7 +709,10 @@ gate runs in exactly one part with the command it had in the serial job:
   capture selftest, the coherence and VRAM view identity selftests, texture scaling, the Ace
   and mip chain selftests and their mutants, the utility dialog renderer selftest
   (`hle-dialog-render-selftest`, #3507), the FSR 3 pass selftest and frame generation's
-  refusal. The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
+  refusal. The FSR 1 and Anime4K checks (`display-smoke-fsr1` and `display-smoke-anime4k`)
+  run offscreen on lavapipe. Both must print PASS. A local run without a Vulkan window or
+  compute queue reports `NOT_RUN`.
+  The OpenGL tests use the pinned SDL3 offscreen driver and Mesa llvmpipe: the presenter
   (#3612), and the GE's own shader against the software GE (#3493). The step
   runs `python3 -m unittest discover -s tools -p 'test_gl_*.py' -v` and prints the harness output.
   Changes to those test modules route the native matrix on a full pull request run. The step
@@ -940,8 +946,8 @@ as a flag or setting, a `trusted` source option with any value, or an `AllowInse
 
 ### The pinned CMake
 
-The hosted images ship different CMake releases, so the eight Linux jobs of `ci.yml` that run CMake
-(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `c_coverage`,
+The hosted images ship different CMake releases, so the nine Linux jobs of `ci.yml` that run CMake
+(`quick_c_compile`, `quick_python`, `quick_player_ui`, `python_tools`, `native_tools`, `lite_3ds`, `c_coverage`,
 `android_build` and `static_analysis`) first install one exact release and put it first on `PATH`
 ([#5440](https://github.com/Jstar269/nakagawa-recomp/issues/5440)). The two Python jobs need it because
 some of their tests configure and build with CMake, and the Android job because Gradle's `fetchNativeDeps`
@@ -1184,8 +1190,8 @@ absent from the Ubuntu 26.04 package archive
 ([Ubuntu 24.04 package](https://packages.ubuntu.com/noble/gcc-mipsel-linux-gnu)).
 `quick_c_compile`, `quick_player_ui` and `c_coverage` share its setup, apt archives and SDL caches.
 `quick_checks` uses the same compiler for its 32-bit format check as the full gate. The Linux
-release bundle build and startup check in the provenance workflow use Ubuntu 24.04 for the glibc
-2.39 baseline. The `native_tools` job builds
+release and nightly packages build and start on Ubuntu 22.04. Both jobs check every staged ELF
+against the [glibc 2.35 and compiler library limits](LINUX_DEVELOPMENT.md#building-for-glibc-235-5866). The `native_tools` job builds
 SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop OpenGL and OpenGL ES enabled,
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
@@ -1449,8 +1455,9 @@ no `continue-on-error`, so a failure shows red on the job and on the nightly run
 play step's own 35 and the picker step's 60, so the logs of a run that hangs are kept. Its
 [first run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/51866814523), on 2026-12-26, failed in the play step: the
 game's page offered no build. Until then, Android had started within half a minute, and the packages took about
-9 GB of 86 free. It has no green run yet, so the times of its later steps, and whether it is steady enough to be
-more than informational, are unmeasured. The install step prints the free space before and after.
+9 GB of 86 free. Since 2026-12-29 the play step has passed every night, in about two minutes
+([first green run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/52507482881)). The job stays informational
+until the picker step is as steady. The install step prints the free space before and after.
 
 **Document picker.** After a clean game exit the next step removes the app from the throwaway emulator
 and runs `python tools/android_test_runner.py picker-smoke --apk APP --test-apk TEST --payload GAME --artifacts DIR`.
@@ -1458,13 +1465,24 @@ The [local commands](ANDROID_DEVELOPMENT.md#run-in-the-emulator) build both debu
 Only the test APK provides the export. Android's `UiAutomation` selects it in DocumentsUI. Cancel,
 an unreadable file and a grant revoked before Add must leave the library unchanged. After Add the
 launcher must import the unpacked build on a fresh start, draw a game frame and see exit code 0.
-The same artifact holds the picker logs and screens under `picker/`. No green run has been recorded.
+The same artifact holds the picker logs and screens under `picker/`. The hosted step
+has no green run yet. On its first three nights it ended twice at the click on the file and once at the first key. The list
+was drawn again just then, and the key came before the launcher's page was on the screen. The test now looks for the file
+again, and a debug build names a button only once it takes Enter.
 
 [The December 28 run](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52322792329) reached
 Add but never started the game. The payload now includes the data folder the test title requires.
 
 **What it doesn't cover.** Touch controls, sound, a controller, saves, the pause menu, a real device
 and a real game.
+
+### New 3DS Lite
+
+Nightly and manual runs build static SDL3 with a digest-pinned devkitARM image. The `lite_3ds` job links
+the PSPSDK cube, the project's minimal production smoke guest and the PSPSDK controller sample into separate
+`.3dsx` files. It checks the ARM ABI and memory budget. It runs no guest and publishes no packages.
+On a PC, `python -m unittest tools.test_lite_3ds` checks platform calls against the 3DS definitions and
+lists the exceptions for code the linker discards.
 
 ### GCC 16 canary
 
@@ -1483,12 +1501,10 @@ three. That took 8 minutes on the arm64 runner and more than 11 on this one on 2
 75 minutes.
 
 - **Image and packages.** No hosted Ubuntu image ships GCC 16, so the job runs in the
-  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. The image comes
-  from Docker's own official-image mirror on Amazon ECR Public
-  (`public.ecr.aws/docker/library/fedora`), which serves the same digest as Docker Hub: on
-  2026-12-16 Docker Hub refused anonymous pulls ("authentication required") and failed both
-  canaries in five landing batches. The digest pin makes the registry irrelevant to what runs. A container job
-  needs Docker on the runner, so it does not use the self-hosted pool. `dnf --repo=fedora`
+  `fedora:45` container, pinned by digest, on a hosted `ubuntu-26.04` runner. Both canaries try Amazon ECR Public and
+  then Docker Hub, twice at most, with the same digest. If neither pull works, the job fails.
+  The runner checks out the source. Each shell step after the pull runs once in the same Fedora
+  container through `docker exec`. `dnf --repo=fedora`
   installs from Fedora 45's GA repository only. That repository never changes after release,
   and the `updates` repository is never enabled.
   - Every package the job names is pinned to an exact version: `gcc-16.2.1-2.fc45.1` (Red Hat's
@@ -1511,8 +1527,8 @@ three. That took 8 minutes on the arm64 runner and more than 11 on this one on 2
     `test_player_state`'s #511 git-clean check can run `git status` on it. That test points
     `HOME` at its own temporary folder, so a user (`--global`) entry would not reach it. Without
     the entry the check could not run, the test exits 77, and `native-core-tests` fails.
-  - The job needs network access to the image registry and Fedora's mirrors. A registry or
-    mirror outage can fail it without any code change.
+  - The job needs network access to the image registry and Fedora's mirrors. It fails if both
+    registries refuse the pull or Fedora cannot supply the packages.
 - **Not required.** `ci_required` does not need the job, so `CI required` never reads it, and the
   Trusted CI verdict, which judges `CI required`, does not judge the job either. A failure shows red
   on this job and on the nightly run without blocking a merge. The job has no `continue-on-error`, so a
@@ -2227,8 +2243,8 @@ whenever their jobs run; neither can change a gate's result.
   - The OpenGL presenter test, whose Python harness compiles the presenter in a temporary directory.
   - The utility dialog renderer self-test, `hle-thread-selftest` rebuilt with the GUI dialog fixture;
     the HLE thread step measures that self-test without the fixture.
-  - End-to-end routes: the CMake player build, test and smokes, the showcase, the installed
-    player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
+  - End-to-end routes: the FSR 1 and Anime4K display smokes, the CMake player build, test and smokes,
+    the showcase, the installed player smoke, the profile-zero route, and the codegen gates (run_elf, the MIPS
     microtests, their golden traces and the framebuffer parity checks).
   - The nightly selftest repeat, which reruns binaries already measured.
 
@@ -2887,9 +2903,9 @@ though it is not a required check. `GateCodeTests` in `tools/test_ci_trust_verdi
 of those tools gains a local
 import or a `tools/` script it runs that is not protected, or pre-commit gains a hook that is not.
 `tools/verify_sbom.py`, which the public-export job runs to check the SBOM, is exempt: it does not decide
-which files may be published, and it loads the analyzer and code generator. That step accepts its expected
-`PROVENANCE_UNVERIFIED` failure only when the tool printed no `[FAILED CLOSED]` line and no gate's `[FAIL]`
-line, and the token follows the tool's last `[ALL GATES PASSED]` line. So a gate's printed output cannot
+which files may be published, and it loads the analyzer and code generator. That step accepts only exit status 3
+of `tools/build_public_export.py`. The tool returns it when no gate blocked the export, `PROVENANCE_UNVERIFIED`
+was the candidate audit's only finding, and nothing is at the requested path. So a gate's printed output cannot
 turn a failed gate into the expected result. Code that runs in the pull request's own job could still change
 files on disk, which no output check sees; the control against a changed audit is the trusted attestation's
 own run of the default branch's audit.
@@ -3646,7 +3662,7 @@ developer runs locally, without private inputs:
   runs the publication gates, generates the public-safe candidate, and audits
   the candidate-tree staging bytes. Hosted CI holds no trusted ledger, so the
   export must fail closed with `PROVENANCE_UNVERIFIED` and promote nothing; the
-  step asserts that named boundary and the #293 immutability rule (no candidate
+  step asserts that named boundary (exit status 3) and the #293 immutability rule (no candidate
   at the requested path). Clearing a candidate belongs to the release flow and
   requires the release-controlled trusted ledger.
 

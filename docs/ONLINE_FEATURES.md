@@ -128,11 +128,11 @@ already are.
   game for less than two seconds, and Back cancels the launch meanwhile. No newer version, no answer in time, a
   failure or a release whose files were refused: the game starts as always. An answer that comes later is used
   at the next start. Online play's card names this check, and only its **TURN ON** allows it
-  (`online_play_update_check` in `settings.json`). A yes to an older card (2 or 3) meets the
+  (`online_play_update_check` in `settings.json`). A yes to an older card (2 to 4) meets the
   newest card once, at the next game start or on the Online play page, whichever comes first.
   After that one time it asks nothing at a game's start. A yes to the newest card from a build
   without a secure web client meets it at a game's start until answered. **TURN ON** agrees to
-  the newest card, allowing the build ID, version check and player counts. **NOT NOW** keeps the
+  the newest card, allowing the build ID, version check, server list and player counts. **NOT NOW** keeps the
   existing Online play yes and server consent, grants no GitHub permission, remembers the answer
   and starts the game, including after **Play online**. Back cancels the launch without changing
   the answer. A build with no secure web connection neither names nor makes the check. Local play
@@ -143,7 +143,8 @@ already are.
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
   ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md)); both must hold. The release file for this system (the
   Windows ZIP, Linux archive or Android APK) is fetched only after that, and kept only if its SHA-256 matches
-  the signed checksum and GitHub's digest when present. On desktop, Install unpacks it into a new folder. Nothing is
+  the signed checksum and GitHub's digest when present. A cancelled or failed download leaves the previous
+  download in place. On desktop, Install unpacks it into a new folder. Nothing is
   replaced and nothing runs on its own. Install hashes the file again first; on Windows it holds the ZIP open
   so that nothing can change it until it is unpacked.
 - **INSTALL on Linux** (x86-64, Experimental until it has run on a real Linux desktop,
@@ -359,9 +360,9 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   format version (2), a 32-bit record count, the owner's 32-character tag (thirty-two `0` when the queue is
   empty), then 44-byte records: 32 characters of game hash, a 32-bit achievement ID and a 64-bit unlock
   time in seconds since 1970 UTC. A file the player cannot read (damaged, cut short, from another
-  version) is renamed beside itself with the ending `.unreadable`, never loaded and never written over;
-  when it cannot even be renamed, nothing is saved over it in that run, which the **RetroAchievements**
-  account line says.
+  version) is kept beside the queue as `unlock-queue.bin.unreadable`, then `.unreadable.2` and so on.
+  The account line names the copy. If the folder is unavailable at load or the file cannot be set aside,
+  the launcher leaves the queue alone for the rest of that run.
 - **RetroAchievements' data.** The achievement set the server sends is RetroAchievements' data. Its
   titles, descriptions and badges are shown; its trigger logic (the memory addresses and conditions
   that decide each unlock) belongs to the RetroAchievements community, whose terms forbid reusing or
@@ -488,8 +489,9 @@ The plan below is the later in-player report.
 Status: Experimental on every platform, opt-in,
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
-that says on without it is read as off. A consent card older than version 2 reads as off; version
-2 or 3 keeps its existing yes, with the newer permissions withheld until **TURN ON** on card 4.
+that says on without it is read as off. A consent card older than version 2 reads as off. Versions
+2 to 4 keep the chosen server. Only **TURN ON** on card 5 allows the live server list.
+Earlier cards could omit the list host on systems without HTTPS.
 `online_play_ask_again` keeps that question in the file until the card was shown once. With Online play and
 [Local play](#local-play) both off, games open no host sockets. Lone-console `sceNetAdhocctl` follows PSP measurements and
 strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
@@ -741,7 +743,7 @@ server may be asked) and `src/player/main.c` (the worker).
 - **What is said.** Only a count above zero. When nobody plays, the game is not in the table or the server gives no
   answer, the page has no line about it.
 - **Consent.** The current card names the status HTTPS host when it differs from the game server. Counts are
-  fetched only after **TURN ON** on that card (version 4 of `online_play_consent_card`).
+  fetched only after **TURN ON** on the current card (version 5 of `online_play_consent_card`).
 
 ### Nakagawa's mark on the name
 

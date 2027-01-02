@@ -1995,6 +1995,68 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
                                 out_bytes, NULL, err);
 }
 
+/* Compare in writer order so a new, missing or renamed file also stops a removal. */
+typedef struct {
+    NkZipReader *reader;
+    size_t next;
+} ZipComparison;
+
+static bool zip_compare_bytes(void *ctx, const uint8_t *data, size_t size) {
+    uint8_t block[4096];
+    while (size) {
+        size_t n = size < sizeof(block) ? size : sizeof(block);
+        if (fread(block, 1, n, (FILE *)ctx) != n || memcmp(block, data, n)) return false;
+        data += n;
+        size -= n;
+    }
+    return true;
+}
+
+static NkZipStatus zip_compare_entry(void *ctx, const char *name, const char *path,
+                                      bool folder, NkZipError *err) {
+    ZipComparison *walk = ctx;
+    if (walk->next >= walk->reader->count) return NK_ZIP_ERR_CHANGED;
+    const ZipEntry *entry = &walk->reader->entries[walk->next++];
+    size_t length = strlen(name);
+    if (folder != entry->folder || entry->name_size != length + (folder ? 1u : 0u) ||
+        memcmp(entry->name, name, length)) return NK_ZIP_ERR_CHANGED;
+    if (folder) return NK_ZIP_OK;
+    FILE *file = nk_platform_open_regular_file(path);
+    if (!file) return NK_ZIP_ERR_IO;
+    NkZipStatus status = zip_stream_entry(walk->reader, entry, zip_compare_bytes, file, err);
+    if (fgetc(file) != EOF || ferror(file)) status = NK_ZIP_ERR_CHANGED;
+    if (fclose(file) != 0) status = NK_ZIP_ERR_IO;
+    return status;
+}
+
+bool nk_zip_reader_matches_path(NkZipReader *reader, size_t *next, const char *name,
+                                const char *path) {
+    if (!reader || !next || !path) return false;
+    ZipComparison walk = {reader, *next};
+    NkZipError err;
+    size_t length = name ? strlen(name) : 0u;
+    if (name) {
+        /* A shared stick's backup also holds parent folders and units that stay. */
+        while (walk.next < reader->count) {
+            const char *at = reader->entries[walk.next].name;
+            if (!strncmp(at, name, length) && (!at[length] || at[length] == '/')) break;
+            ++walk.next;
+        }
+        if (zip_compare_entry(&walk, name, path, nk_platform_dir_exists(path), &err) != NK_ZIP_OK)
+            return false;
+    }
+    if (!name || reader->entries[walk.next - 1u].folder) {
+        if (zip_walk_tree(path, name ? name : "", 1u, zip_compare_entry, &walk, &err) != NK_ZIP_OK)
+            return false;
+        if (walk.next < reader->count) {
+            const char *at = reader->entries[walk.next].name;
+            if (!name || (!strncmp(at, name, length) && at[length] == '/')) return false;
+        }
+    }
+    *next = walk.next;
+    return true;
+}
+
 /* Both streams use the writer's traversal order. A NUL-terminated ZIP path
    (with a trailing slash for directories) and a fixed-width content digest
    frame each entry independently of timestamps, file sizes and chunking. */

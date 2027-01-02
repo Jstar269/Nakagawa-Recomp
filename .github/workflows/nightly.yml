@@ -291,6 +291,12 @@ env:
     fi
     grep -Fq "PREPARE_RESULT status=PASS disc_id=$disc" prepare.log
     test -s "$package/bin/data/packages/$disc/package.json"
+    if [ "$kind" = linux-x64 ]; then
+      # The display guest has eight frames. Exercise PLAY with X11 and Mesa's software Vulkan driver.
+      timeout 120s "${clean[@]}" SDL_VIDEODRIVER=x11 xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+        "$player" "--launch-title=$disc" --headless-launch --headless-accept-presented-frames=8 | tee play.log
+      grep -Fxq '[PLAYER] HEADLESS_ACCEPTANCE status=PASS presented_frames=8 child_exit=42' play.log
+    fi
     if [ -f "$package/source.zip" ]; then
       # Where the player unpacks the two archives (docs/RUNTIME_PACKAGING_ARCHITECTURE.md).
       ls "$package"/bin/data/tools/*/source/tools/nk_cli.py
@@ -596,13 +602,13 @@ jobs:
     name: Linux package
     needs: [plan]
     if: ${{ needs.plan.outputs.build == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 75
     permissions:
       contents: read
     env:
       SR_SOURCE_COMMIT: ${{ github.sha }}
-      NK_LINUX_GLIBC: "2.39"
+      NK_LINUX_GLIBC: "2.35"
       SDL3_VERSION: "3.4.22"
       SDL3_COMMIT: 4efb4a0d95e8187a77f2574d197e6843e483c5bf
       SDL3_TTF_VERSION: "3.2.2"
@@ -653,6 +659,7 @@ jobs:
           git -C "$RUNNER_TEMP/SDL" checkout --detach FETCH_HEAD
           test "$(git -C "$RUNNER_TEMP/SDL" rev-parse HEAD)" = "$SDL3_COMMIT"
           cmake -S "$RUNNER_TEMP/SDL" -B "$RUNNER_TEMP/SDL/build" -G Ninja \
+            -DCMAKE_C_FLAGS="-ffile-prefix-map=$RUNNER_TEMP/SDL=SDL" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
             -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_INSTALL_TESTS=OFF \
             -DSDL_VULKAN=ON -DSDL_OPENGL=ON -DSDL_OPENGLES=ON -DSDL_OFFSCREEN=ON \
@@ -717,7 +724,7 @@ jobs:
           python tools/stage_runtime_dlls.py --target "$bundle/bin" --verify-desktop-backends
           cmp "$(readlink -f /usr/local/lib/libSDL3.so.0)" "$bundle/bin/libSDL3.so.0"
           cmp "$(readlink -f /usr/local/lib/libSDL3_ttf.so.0)" "$bundle/bin/libSDL3_ttf.so.0"
-          # Ubuntu 24.04 packages no SDL3: a game's build there needs the headers the package carries.
+          # Ubuntu 22.04 packages no SDL3: a game's build there needs the headers the package carries.
           mkdir -p "$bundle/bin/include"
           cp -r /usr/local/include/SDL3 "$bundle/bin/include/SDL3"
           test -s "$bundle/bin/include/SDL3/SDL.h"
@@ -725,21 +732,9 @@ jobs:
           cp "$NAKAGAWA_TOOLCHAIN_JSON" "$bundle/toolchain.json"
           : > "$bundle/bin/portable.txt"
 
-      - name: Check the glibc symbol versions the bundle needs
+      - name: Check the symbol versions the bundle needs
         run: |
-          set -euo pipefail
-          status=0
-          while IFS= read -r -d '' file; do
-            if [ "$(head -c 4 "$file" | od -An -tx1 | tr -d ' \n')" != 7f454c46 ]; then
-              continue
-            fi
-            newest="$(objdump -T "$file" 2>/dev/null | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
-            if [ -n "$newest" ] && [ "$(printf '%s\n%s\n' "$newest" "$NK_LINUX_GLIBC" | sort -V | tail -n 1)" != "$NK_LINUX_GLIBC" ]; then
-              echo "LINUX_GLIBC_BASELINE_EXCEEDED: $file needs GLIBC_$newest, newer than $NK_LINUX_GLIBC" >&2
-              status=1
-            fi
-          done < <(find "$RUNNER_TEMP/bundle/bin" -type f -print0)
-          exit "$status"
+          python tools/linux_portable.py --check-bin "$RUNNER_TEMP/bundle/bin"
 
       # As for the ZIP. No prereqs/: as in the release, a Linux build uses the system's compiler and Make.
       - name: Write the Linux archive
@@ -796,7 +791,7 @@ jobs:
     name: Check the Linux package
     needs: [plan, linux]
     if: ${{ needs.plan.outputs.build == 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
       contents: read
@@ -809,9 +804,11 @@ jobs:
           python-version: "3.15.3"
 
       # What docs/SETUP.md asks of a Linux player for building a game, besides CPython.
-      - name: Install the compiler and the Vulkan development files
+      - name: Install the compiler, Vulkan and a virtual display
         timeout-minutes: 30
-        run: bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends build-essential libvulkan-dev
+        run: |
+          bash -c "$NK_APT_INSTALL" nk-apt-install --no-install-recommends \
+            build-essential libvulkan-dev mesa-vulkan-drivers xvfb xauth
 
       - name: Download the finished package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

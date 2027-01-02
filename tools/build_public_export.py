@@ -36,16 +36,19 @@ Usage:
 
 import argparse
 import fnmatch
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -209,6 +212,23 @@ def run_publish_audit(repo_root: Path = ROOT) -> GateResult:
     return GateResult("Publication Audit", False, res.stdout.strip() or res.stderr.strip())
 
 
+class HistoryFindings(GateResult):
+    """A finished scan found sensitive history. A scan that failed gives a plain :class:`GateResult`."""
+
+
+class UnattestedCandidate(GateResult):
+    """The candidate audit's only finding is that no trusted ledger was supplied."""
+
+
+#: The exit status for an :class:`UnattestedCandidate` and nothing at the requested path. Hosted CI holds no
+#: trusted ledger, so it expects exactly this; every other failure is 1, and argparse's own is 2.
+EXIT_NOT_ATTESTED = 3
+#: publish_audit's whole output for that one finding.
+_UNATTESTED = re.compile(
+    r"PROVENANCE_UNVERIFIED: assets/public_provenance_ledger\.json: [^\n]+\n"
+    r"publication audit: FAIL \(1 findings across [1-9][0-9]* candidate files, candidate content\)")
+
+
 def history_audit_gate_result(data: dict) -> GateResult:
     """Map a ``history_audit --json`` report to the publication-gate verdict.
 
@@ -217,24 +237,37 @@ def history_audit_gate_result(data: dict) -> GateResult:
     finding (including a single legacy dirty commit) fails closed.  A sanitized
     multi-commit public history legitimately passes; a fresh single-commit
     candidate with a finding must still fail.
+
+    What is checked here is that this is a whole report of a finished scan: its parts, its
+    counts and its verdict fit its list of findings. Whether its rows are true is not checked:
+    the export starts the audit itself, from its own tree, and to check them is to scan again.
     """
     # A report without the counts (schema drift, an error object) is not a clean history.
-    summary = data.get("summary") if isinstance(data, dict) else None
-    categories = summary.get("category_counts") if isinstance(summary, dict) else None
-    total = summary.get("total_findings") if isinstance(summary, dict) else None
-    if (not isinstance(categories, dict) or type(total) is not int
-            or any(type(count) is not int for count in categories.values())):
+    report = data if isinstance(data, dict) else {}
+    summary, baseline, findings = report.get("summary"), report.get("baseline"), report.get("findings")
+    if not isinstance(summary, dict) or not isinstance(baseline, dict) or not isinstance(findings, list):
+        return GateResult("Full-History Audit", False, "history_audit report has no summary, baseline or findings")
+    categories, total = summary.get("category_counts"), summary.get("total_findings")
+    commits, objects = baseline.get("total_commits"), baseline.get("total_objects")
+    if (not isinstance(categories, dict) or any(type(count) is not int for count in categories.values())
+            or type(total) is not int or type(commits) is not int or type(objects) is not int):
         return GateResult("Full-History Audit", False,
-                          "history_audit report has no summary.total_findings and category_counts")
+                          "history_audit report has no counts of its findings, commits and objects")
+    if (report.get("complete") is not True  # written after the last pass
+            or not isinstance(report.get("reviewed_findings"), list) or not isinstance(report.get("large_blobs"), list)
+            or commits < 1 or objects < 1 or len(findings) != total or report.get("status") != ("FAIL" if total else "OK")
+            or any(not isinstance(row, dict) or not isinstance(row.get("category"), str) for row in findings)
+            or dict(Counter(row["category"] for row in findings)) != categories):
+        return GateResult("Full-History Audit", False, "history_audit report is unfinished or does not fit its findings")
     definite = categories.get("DEFINITE_SECRET", 0)
     credentials = categories.get("POSSIBLE_CREDENTIAL", 0)
-    if total == 0 and definite == 0 and credentials == 0:
+    if total == 0:
         return GateResult(
             "Full-History Audit",
             True,
-            f"0 sensitive findings across {data.get('baseline', {}).get('total_commits', 0)} commits and {data.get('baseline', {}).get('total_objects', 0)} objects",
+            f"0 sensitive findings across {commits} commits and {objects} objects",
         )
-    return GateResult(
+    return HistoryFindings(
         "Full-History Audit",
         False,
         f"SENSITIVE FINDINGS DETECTED: {total} findings; {definite} secrets, {credentials} credentials",
@@ -262,8 +295,8 @@ def run_history_audit(repo_root: Path = ROOT) -> GateResult:
         result = history_audit_gate_result(data)
     except Exception as exc:
         return GateResult("Full-History Audit", False, f"failed to parse history_audit output: {exc}")
-    if result.passed and res.returncode != 0:
-        # A clean-looking report from a run that failed is not a pass.
+    # The audit exits with 1 for findings. So does a Python program that crashed, but it leaves no report.
+    if res.returncode != (1 if isinstance(result, HistoryFindings) else 0):
         return GateResult("Full-History Audit", False,
                           f"history_audit exited {res.returncode}: {res.stderr.strip() or 'no detail'}")
     return result
@@ -288,13 +321,21 @@ def run_sbom_verification(repo_root: Path = ROOT) -> GateResult:
     return GateResult("SBOM Verification", False, res.stdout.strip() or res.stderr.strip())
 
 
-def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path = ROOT) -> list[GateResult]:
-    """Execute all public-export verification gates."""
+def _timed_gate(name: str, check: Callable[[], GateResult]) -> GateResult:
+    print(f"[START] {name}", flush=True)
+    start = time.monotonic()
+    result = check()
+    status = "PASS" if result.passed else ("INFO" if not result.blocking else "FAIL")
+    print(f"[{status}] {result.name} elapsed={time.monotonic() - start:.2f}s: {result.detail}", flush=True)
+    return result
+
+
+def _history_gate(repo_root: Path, public_safe_profile: bool) -> GateResult:
     history = run_history_audit(repo_root)
     if (
         public_safe_profile
         and repo_root.resolve() == ROOT.resolve()
-        and not history.passed
+        and isinstance(history, HistoryFindings)
     ):
         history = GateResult(
             "Source-History Audit (not exported)",
@@ -306,13 +347,17 @@ def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path
             ),
             blocking=False,
         )
-    results = [
-        check_unresolved_legal_blockers(public_safe_profile),
-        run_publish_audit(repo_root),
-        history,
-        run_sbom_verification(repo_root),
+    return history
+
+
+def run_all_publication_gates(public_safe_profile: bool = False, repo_root: Path = ROOT) -> list[GateResult]:
+    """Execute all public-export verification gates."""
+    return [
+        _timed_gate("Legal Blockers", lambda: check_unresolved_legal_blockers(public_safe_profile)),
+        _timed_gate("Publication Audit", lambda: run_publish_audit(repo_root)),
+        _timed_gate("Full-History Audit", lambda: _history_gate(repo_root, public_safe_profile)),
+        _timed_gate("SBOM Verification", lambda: run_sbom_verification(repo_root)),
     ]
-    return results
 
 
 def load_public_safe_profile() -> tuple[dict, Path]:
@@ -336,7 +381,8 @@ def run_candidate_audit(candidate_root: Path, trusted_ledger: Path | None = None
     candidate-controlled evidence and can never be the attestation anchor.
     ``--provenance-ledger`` therefore must supply the release-controlled ledger
     regenerated from the private detailed development ledger; without it the
-    candidate-tree audit fails closed with PROVENANCE_UNVERIFIED.
+    candidate-tree audit fails closed with PROVENANCE_UNVERIFIED, an
+    :class:`UnattestedCandidate` when that is all it found.
     """
     audit_script = ROOT / "tools" / "publish_audit.py"
     if not audit_script.is_file():
@@ -363,9 +409,12 @@ def run_candidate_audit(candidate_root: Path, trusted_ledger: Path | None = None
 
     if res.returncode == 0:
         return GateResult("Candidate-Tree Audit", True, res.stdout.strip() or "candidate-tree audit: OK")
+    if res.returncode != 1:
+        return GateResult("Candidate-Tree Audit", False, f"publish_audit exited {res.returncode}")
     detail = (res.stdout.strip() or res.stderr.strip()).splitlines()
     detail = detail[-3:] if detail else ["candidate-tree audit failed"]
-    return GateResult("Candidate-Tree Audit", False, "\n".join(detail))
+    unattested = trusted_ledger is None and _UNATTESTED.fullmatch((res.stdout + res.stderr).strip())
+    return (UnattestedCandidate if unattested else GateResult)("Candidate-Tree Audit", False, "\n".join(detail))
 
 
 def _index_snapshot(repo_root: Path) -> tuple[str, list[tuple[str, str, bytes]]]:
@@ -705,8 +754,7 @@ def export_sanitized_public_tree(
         # the staging tree to a *.not-cleared sibling of the requested path
         # (or removes it), so the requested path stays absent.
         if audit_candidate is not None:
-            gate = audit_candidate(staging)
-            print(f"[{'PASS' if gate.passed else 'FAIL'}] {gate.name}: {gate.detail}")
+            gate = _timed_gate("Candidate-Tree Audit", lambda: audit_candidate(staging))
             if not gate.passed:
                 try:
                     quarantined = _quarantine_failed_export(staging, export_dir)
@@ -798,22 +846,23 @@ def main() -> int:
     print("=== Nakagawa Recomp Public-Export Gate Verifier ===", flush=True)
     results = run_all_publication_gates(public_safe_profile=args.public_safe_profile)
 
-    all_passed = True
-    for res in results:
-        status_str = "[PASS]" if res.passed else ("[INFO]" if not res.blocking else "[FAIL]")
-        print(f"{status_str} {res.name}: {res.detail}")
-        if not res.passed and res.blocking:
-            all_passed = False
-
-    if not all_passed:
+    if any(not res.passed and res.blocking for res in results):
         print("\n[FAILED CLOSED] Public-export gates failed. Cannot proceed to public export.")
         return 1
 
-    print("\n[ALL GATES PASSED] Public-export gates verified.")
+    print("\n[ALL GATES PASSED] Public-export gates verified.", flush=True)
 
     if args.verify_only or not args.export_dir:
         return 0
 
+    audits: list[GateResult] = []
+
+    def audit_candidate(root: Path) -> GateResult:
+        audits.append(run_candidate_audit(root, trusted_ledger=args.trusted_ledger))
+        return audits[-1]
+
+    print("[START] Public export", flush=True)
+    start = time.monotonic()
     success = export_sanitized_public_tree(
         export_dir=args.export_dir,
         public_safe_profile=args.public_safe_profile,
@@ -822,11 +871,13 @@ def main() -> int:
         # BEFORE promotion (export_sanitized_public_tree promotes only on
         # audit pass), so an uncleared candidate never occupies the release
         # path and nothing has to be quarantined out of it afterwards.
-        audit_candidate=lambda root: run_candidate_audit(
-            root, trusted_ledger=args.trusted_ledger
-        ),
+        audit_candidate=audit_candidate,
     )
+    print(f"[END] Public export elapsed={time.monotonic() - start:.2f}s", flush=True)
     if not success:
+        # lexists: a link to nothing at the requested path is something there too.
+        if audits and isinstance(audits[-1], UnattestedCandidate) and not os.path.lexists(args.export_dir):
+            return EXIT_NOT_ATTESTED
         return 1
 
     if args.dry_run:
