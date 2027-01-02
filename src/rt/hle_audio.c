@@ -208,6 +208,7 @@ static uint32_t h_AudioChangeChannelVolume(CpuState *s) {
  * slightly slower than the device every iteration (sleep + decode time), so streams drifted
  * behind (voice lagging subtitles) and underran (crackle). */
 extern int sr_audio_queued(int ch);
+extern int sr_audio_is_active(void);
 extern int sr_audio_load_silent(void);
 extern int sr_audio_load_pending_sound(int ch);
 extern void sr_audio_replace_silent_queue(int ch, int frames, int hold);
@@ -228,7 +229,13 @@ extern void sr_audio_replace_silent_queue(int ch, int frames, int hold);
  * an output device, none, or a mixer that is full or starved: a run on a headless runner and a
  * run on a desktop give the guest the same queue depth, the same blocking waits and the same
  * sample counters, at any host speed. Only a run without the deterministic clock reads the host
- * mixer's depth, and there -1 (no output) still gives open-loop pacing. */
+ * mixer's depth.
+ *
+ * With no output device (none on the computer, an open that failed, or SR_AUDIO_BACKEND=null) the model
+ * answers without the deterministic clock too: a PSP plays what it is handed whether anybody listens or
+ * not. A game that hands its buffers over without blocking paces itself on the busy answer and the rest
+ * length alone. Told that nothing ever plays, its sound thread never waited and no thread below it ran:
+ * Prinny: Can I Really Be the Hero? (ULUS10407) stayed black. */
 static uint32_t s_vq_frames[9];
 static uint64_t s_vq_last_us[9];
 static uint64_t s_vq_carry[9];   /* microsecond-frames not yet a whole frame, denominator 1e6 */
@@ -418,8 +425,8 @@ static uint32_t audio_host_hold_fill(uint32_t ch, uint32_t period, uint32_t over
 }
 
 /* The frames of `ch` the host has not played yet: what a listener is still to hear. Under the
- * deterministic clock and in fast forward it is the guest-time model's; otherwise the host
- * mixer's whole queue, the hold included, or -1 when the host has no output for it. The model
+ * deterministic clock, with no output device and in fast forward it is the guest-time model's;
+ * otherwise the host mixer's whole queue, the hold included, or -1 when it cannot say. The model
  * is seeded with the guest's view (the queue less the hold, audio_vq_on), so a lead read here
  * drops by the hold when fast forward starts and rises by it when fast forward ends. Nothing
  * plays from the host while fast forward runs, so no listener hears the difference. */
@@ -429,9 +436,9 @@ int hle_audio_play_lead(int ch) {
     return s_vq_frames[ch] > (uint32_t)INT_MAX ? INT_MAX : (int)s_vq_frames[ch];
 }
 
-/* The queue depth in frames the guest sees on `ch`. Under the deterministic clock and in fast
- * forward it is the guest-time model's, whatever the host has; otherwise the host mixer's beyond
- * what it holds for its device (above), or -1 when the host has no output for it. Less the frames
+/* The queue depth in frames the guest sees on `ch`. Under the deterministic clock, with no output
+ * device and in fast forward it is the guest-time model's, whatever the host has; otherwise the host
+ * mixer's beyond what it holds for its device (above), or -1 when it cannot say. Less the frames
  * the hardware has taken (audio_taken_frames). */
 static int audio_unplayed(int ch) {   /* the same, the taken frames included */
     const int lead = hle_audio_play_lead(ch);
@@ -446,11 +453,11 @@ int hle_audio_queued(int ch) {
     return (uint32_t)unplayed > taken ? (int)((uint32_t)unplayed - taken) : 0;
 }
 
-/* The model answers on `ch` (0 to 8) under the deterministic clock and while fast forward runs.
- * Any other channel has no model slot, so the arrays below are never indexed with it. */
+/* The model answers on `ch` (0 to 8) under the deterministic clock, with no output device and while
+ * fast forward runs. Any other channel has no model slot, so the arrays below are never indexed with it. */
 static int audio_vq_on(int ch) {
     if (ch < 0 || ch > 8) return 0;
-    if (sched_clock_deterministic()) return 1;
+    if (sched_clock_deterministic() || !sr_audio_is_active()) return 1;
     if (!sched_fast_forward_on()) return 0;
     const uint32_t epoch = sched_fast_forward_epoch();
     if (s_vq_ff_epoch[ch] != epoch) {
@@ -551,6 +558,8 @@ static uint32_t s_lead_peak_ch;
 static long s_lead_last_ms;
 
 static void audio_lead_note(uint32_t vbl, int ch, int queued) {
+    /* With no output device the lead is the model's, which is no measurement of a host queue. */
+    if (!sched_clock_deterministic() && !sr_audio_is_active()) queued = -1;
     s_lead_outputs++;
     if (queued < 0) {
         s_lead_noqueue++;
@@ -746,7 +755,7 @@ static int audio_wait(uint32_t ch, uint32_t us, SrParkWait park, uint64_t word0,
     s_audio_wait_late_us = 0u;
 #endif
     if (!audio_wait_is_mine(ch)) return 0;
-    if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(ch, now - due);
+    if (now > due && !audio_vq_on((int)ch)) audio_note_late_wake(ch, now - due);   /* the model has no hold to widen */
     return 1;
 }
 
@@ -770,7 +779,7 @@ static int audio_wait_moved_nothing(uint32_t ch, uint64_t before_us, int before,
 }
 
 /* A blocking output's wait, after its frames were pushed: until the queue the guest sees is
- * back down to one period (`period` mixer frames). With no host queue (-1) or no period it
+ * back down to one period (`period` mixer frames). With a queue that cannot be read (-1) or no period it
  * paces open-loop, waiting out the `pushed` mixer frames it handed over (1 ms when none).
  * audio_block_until_one_period() below records the caller as the channel's waiting thread. */
 /* In a parked wait's first word, over the channel and the period: the wait is the only one. */
@@ -888,8 +897,8 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
      * still plays (corroborative only: PSPAutotests tests/audio/sceaudio/output.expected at
      * ea71108f00933712c4662276261b39cd42249b1e records 0x80260002 for a second non-blocking
      * sceAudioOutput straight after the first). Here that is the queue the guest sees
-     * (hle_audio_queued: the guest-time model, or the host mixer's less its device hold). With no
-     * host queue at all (-1) nothing is known to be playing, so the buffer is taken. */
+     * (hle_audio_queued: the guest-time model, or the host mixer's less its device hold). When the
+     * host mixer cannot say (-1) nothing is known to be playing, so the buffer is taken. */
     if (!blocking && hle_audio_queued((int)ch) > 0) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
 
     if (ch < AUDIO_OUTPUT2_CHANNEL) audio_regular_volume(ch, &voll, &volr);
@@ -1254,8 +1263,8 @@ static uint32_t audio_src_reserve(int owner, uint32_t samples, uint32_t freq, ui
     s_audio_src_freq = freq;
     return 0;
 }
-/* Both callers prevent new output while the guest's queue drains. With no host queue
- * (-1), each output already waited for its own block. */
+/* Both callers prevent new output while the guest's queue drains. With a queue that cannot be
+ * read (-1), each output already waited for its own block. */
 static uint32_t audio_src_drain(void) {
     const uint32_t ch = AUDIO_OUTPUT2_CHANNEL;
     int q = hle_audio_queued(ch);
