@@ -131,7 +131,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      that there is space to copy its files.
    - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
      and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
-     Nakagawa can't read an encrypted PSP save yet, so it refuses one.
+     **Add a save** refuses an encrypted PSP save.
 8. **Copy a game's saves out.** Stop the game, open its **Saves** page, choose **Copy to a folder**, and pick
    a place in Android's folder picker. Nakagawa makes one new folder there, named for the game, its disc ID, the
    date and the time, and writes one ZIP file into it, the same ZIP **Back up saves** makes. It reads the file
