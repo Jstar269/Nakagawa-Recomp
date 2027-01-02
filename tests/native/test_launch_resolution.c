@@ -32,6 +32,7 @@
 #include "nk_title_manifest.h"
 #include "nk_types.h"
 #include "native_test_isolation.h"
+#include "picture_controls.h"
 #include "recomp.h"   /* the runtime's SR_LAUNCHER_DISPLAY_BOUNDS reader */
 
 /* The per-run root setup and its recursive cleanup run inside assert(); keep
@@ -360,6 +361,7 @@ static int write_launch_environment_probe(void) {
     const char *movie_upscale = getenv("SR_MOVIE_UPSCALE");
     const char *low_latency = getenv("SR_LOW_LATENCY");
     const char *hdr = getenv("SR_HDR");
+    const char *picture = getenv("SR_PICTURE");
     const char *fullscreen = getenv("SR_FULLSCREEN");
     const char *launcher_display = getenv("SR_LAUNCHER_DISPLAY_BOUNDS");
     const char *volume = getenv("SR_MASTER_VOLUME");
@@ -417,6 +419,7 @@ static int write_launch_environment_probe(void) {
                      "SR_MOVIE_UPSCALE=%s\n"
                      "SR_LOW_LATENCY=%s\n"
                      "SR_HDR=%s\n"
+                     "SR_PICTURE=%s\n"
                      "SR_FULLSCREEN=%s\n"
                      "SR_LAUNCHER_DISPLAY_BOUNDS=%s\n"
                      "SR_MASTER_VOLUME=%s\n"
@@ -470,6 +473,7 @@ static int write_launch_environment_probe(void) {
                      movie_upscale ? movie_upscale : "<unset>",
                      low_latency ? low_latency : "<unset>",
                      hdr ? hdr : "<unset>",
+                     picture ? picture : "<unset>",
                      fullscreen ? fullscreen : "<unset>",
                      launcher_display ? launcher_display : "<unset>",
                      volume ? volume : "<unset>",
@@ -778,6 +782,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_hdr;
     char *old_hdr = capture_environment_value("SR_HDR", &had_hdr);
     set_environment_value("SR_HDR", "400");
+    bool had_picture;
+    char *old_picture = capture_environment_value("SR_PICTURE", &had_picture);   /* #2580, the same */
+    set_environment_value("SR_PICTURE", "brightness=150");
     bool had_latency;
     char *old_latency = capture_environment_value("SR_LOW_LATENCY", &had_latency);
     set_environment_value("SR_LOW_LATENCY", "on");
@@ -914,6 +921,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(session.config.master_volume == 100);
     assert(session.config.present_upscale == NK_PRESENT_UPSCALE_OFF);
     assert(!session.config.low_latency && session.config.hdr_nits == 0);
+    assert(session.config.picture_brightness == 100 && session.config.picture_contrast == 100 &&
+           session.config.picture_saturation == 100 && session.config.picture_gamma == 100 &&
+           session.config.picture_glow == 0);
     /* Apply settings the way the player does (apply_settings_to_session)
        before spawning, so every setting reaches the child environment. */
     session.config.resolution_scale = 2;
@@ -923,6 +933,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.movie_upscale = NK_MOVIE_UPSCALE_FSR1;      /* likewise */
     session.config.low_latency = true;                         /* the same */
     session.config.hdr_nits = 200;
+    session.config.picture_brightness = 110;
+    session.config.picture_contrast = 95;
+    session.config.picture_saturation = 0;
+    session.config.picture_gamma = 120;
+    session.config.picture_glow = 25;
     session.config.fps_cap = 30;
     session.config.vsync = false;
     assert(!session.config.pause_in_background);
@@ -1021,6 +1036,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_MOVIE_UPSCALE=off\n") != NULL);
     assert(session.config.low_latency && strstr(observed, "SR_LOW_LATENCY=off\n") != NULL);
     assert(session.config.hdr_nits == 200 && strstr(observed, "SR_HDR=off\n") != NULL);
+    assert(session.config.picture_brightness == 110 && strstr(observed, "SR_PICTURE=off\n") != NULL);
     assert(strstr(observed, "SR_FULLSCREEN=1\n") != NULL);
     assert(strstr(observed, "SR_MASTER_VOLUME=55\n") != NULL);
     /* The launcher's display reaches the child, windowed or fullscreen, and the
@@ -1495,6 +1511,15 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_PRESENT_UPSCALE=fsr1\n") != NULL);
     assert(strstr(observed, "SR_MOVIE_UPSCALE=fsr1\n") != NULL);
     assert(strstr(observed, "SR_HDR=200\n") != NULL);
+    {
+        /* The line the runtime gets is one its own parser takes, value for value. */
+        static const char want[] = "brightness=110,contrast=95,saturation=0,gamma=120,glow=25";
+        PictureControls got;
+        char why[96];
+        assert(strstr(observed, "SR_PICTURE=brightness=110,contrast=95,saturation=0,gamma=120,glow=25\n") != NULL);
+        assert(picture_parse(want, &got, why, sizeof(why)) && got.brightness == 110 && got.contrast == 95 &&
+               got.saturation == 0 && got.gamma == 120 && got.glow == 25);
+    }
     assert(strstr(observed, "SR_LOW_LATENCY=on\n") != NULL);
     {
         char expected_report[1200];
@@ -1506,7 +1531,11 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "7,7,7,7") == NULL);
     assert(strstr(observed, "SR_CODE_CAPTURE=user-named-capture-folder\n") != NULL);
     session.learn_from_play = true;
+    session.config.picture_brightness = session.config.picture_contrast = 100;   /* all neutral */
+    session.config.picture_saturation = session.config.picture_gamma = 100;
+    session.config.picture_glow = 0;
     run_probe(&session, report_path, observed, sizeof(observed));
+    assert(strstr(observed, "SR_PICTURE=off\n") != NULL);
     char seed_prefix[NK_MAX_PATH * 2];
     snprintf(seed_prefix, sizeof(seed_prefix), "SR_MISS_SEEDS=%s%ccache%cbringup%cTEST00006%cmiss-",
              per_user_root, sep, sep, sep, sep);
@@ -2340,6 +2369,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_upscale);
     restore_environment_value("SR_HDR", old_hdr, had_hdr);
     free(old_hdr);
+    restore_environment_value("SR_PICTURE", old_picture, had_picture);
+    free(old_picture);
     restore_environment_value("SR_LOW_LATENCY", old_latency, had_latency);
     free(old_latency);
     restore_environment_value("SR_MOVIE_UPSCALE", old_movie, had_movie);

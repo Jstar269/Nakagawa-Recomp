@@ -2070,6 +2070,47 @@ static const int k_part_hdr_values[] = {200, 300, 400, 0};
 static const char *const k_part_hdr_labels[] = {"200 nits", "300 nits", "400 nits", "Off"};
 static const char *const k_part_hdr_words[] = {"200", "300", "400", "off"};
 
+/* The picture controls (contract 10.30): from neutral up, then round to the lowest, so a step right
+   raises the value, and on a game's page Library's neighbors are the values next to neutral. 0 is the
+   neutral 100%: a settings file without the key reads as 0. The words are SR_PICTURE's. */
+static const int k_part_light_values[] = {
+    0, 105, 110, 115, 120, 125, 130, 135, 140, 145, 150, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95
+};
+static const char *const k_part_light_labels[] = {
+    "100%", "105%", "110%", "115%", "120%", "125%", "130%", "135%", "140%", "145%", "150%",
+    "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"
+};
+static const char *const k_part_light_words[] = {
+    "100", "105", "110", "115", "120", "125", "130", "135", "140", "145", "150", "50", "55",
+    "60", "65", "70", "75", "80", "85", "90", "95"
+};
+static const int k_part_saturation_values[] = {
+    0, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, PLAYER_SATURATION_NONE, 10, 20, 30, 40,
+    50, 60, 70, 80, 90
+};
+static const char *const k_part_saturation_labels[] = {
+    "100%", "110%", "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "200%", "0%",
+    "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%"
+};
+static const char *const k_part_saturation_words[] = {
+    "100", "110", "120", "130", "140", "150", "160", "170", "180", "190", "200", "0", "10", "20",
+    "30", "40", "50", "60", "70", "80", "90"
+};
+static const int k_part_gamma_values[] = {
+    0, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 50, 60, 70, 80, 90
+};
+static const char *const k_part_gamma_labels[] = {
+    "1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0", "0.5", "0.6",
+    "0.7", "0.8", "0.9"
+};
+static const char *const k_part_gamma_words[] = {
+    "100", "110", "120", "130", "140", "150", "160", "170", "180", "190", "200", "50", "60",
+    "70", "80", "90"
+};
+static const int k_part_glow_values[] = {25, 50, 75, 100, 0};
+static const char *const k_part_glow_labels[] = {"25%", "50%", "75%", "100%", "Off"};
+static const char *const k_part_glow_words[] = {"25", "50", "75", "100", "0"};
+
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
      "Keeps slanted surfaces sharp. Save pictures keep the filtering.",
@@ -2215,7 +2256,29 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"captions", "Movie captions",
      "Shows captions from captions.txt in your data folder.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* Host presentation only (contract 10.30, #2580): how the window shows the picture's colors;
+       the game, captures and recordings keep the game's own. Neutral by default and in every preset. */
+    {"brightness", NK_UI_STR(ADAPTER_BRIGHTNESS), NK_UI_STR(ADAPTER_BRIGHTNESS_DESCRIPTION),
+     21, k_part_light_values, k_part_light_labels, k_part_light_words, 0, false},
+    {"contrast", NK_UI_STR(ADAPTER_CONTRAST), NK_UI_STR(ADAPTER_CONTRAST_DESCRIPTION),
+     21, k_part_light_values, k_part_light_labels, k_part_light_words, 0, false},
+    {"saturation", NK_UI_STR(ADAPTER_SATURATION), NK_UI_STR(ADAPTER_SATURATION_DESCRIPTION),
+     21, k_part_saturation_values, k_part_saturation_labels, k_part_saturation_words, 0, false},
+    {"gamma", NK_UI_STR(ADAPTER_GAMMA), NK_UI_STR(ADAPTER_GAMMA_DESCRIPTION),
+     16, k_part_gamma_values, k_part_gamma_labels, k_part_gamma_words, 0, false},
+    {"glow", NK_UI_STR(ADAPTER_GLOW), NK_UI_STR(ADAPTER_GLOW_DESCRIPTION),
+     5, k_part_glow_values, k_part_glow_labels, k_part_glow_words, 0, false},
 };
+
+bool player_part_is_picture(int part) {
+    return part >= PLAYER_PART_BRIGHTNESS && part <= PLAYER_PART_GLOW;
+}
+
+int player_picture_percent(int part, int value) {
+    if (part == PLAYER_PART_GLOW) return value;
+    if (part == PLAYER_PART_SATURATION && value == PLAYER_SATURATION_NONE) return 0;
+    return value ? value : 100;
+}
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
     return part >= 0 && part < PLAYER_PART_COUNT ? &k_enhanced_parts[part] : NULL;
@@ -2522,28 +2585,56 @@ static const char *play_mode_word(PlayerPlayMode mode) {
     }
 }
 
+/* The picture controls' values that settings.json has and the player does not (#2580). */
+typedef struct {
+    int count;
+    char first[64];   /* the first one: brightness "900" (library) */
+} PlayPictureRefused;
+
 /* Unknown values read as off. Only Loading speed keeps its fresh default when
    missing from an existing library block (enhancement contract 10.9). */
-static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles);
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles,
+                                      PlayPictureRefused *refused);
+
+/* A value read from settings.json for a part, 0 for one it does not have. A picture control's
+   refused value is counted and the first one named, `who` being the library's or a game's. */
+static int play_settings_read_part(int part, const NkJsonNode *node, const char *who,
+                                   PlayPictureRefused *refused) {
+    const char *word = nk_json_get_string(node);
+    const int value = enhanced_part_value_from_word(part, word);
+    if (value >= 0) return value;
+    if (node && player_part_is_picture(part) && refused->count++ == 0) {
+        /* The file's bytes reach the notice only as a short plain word. */
+        char shown[16] = "";
+        for (size_t i = 0; word && word[i] && i + 1u < sizeof(shown); i++) {
+            const unsigned char c = (unsigned char)word[i];
+            shown[i] = c > 0x20u && c < 0x7Fu && c != '%' ? (char)c : '?';
+            shown[i + 1u] = '\0';
+        }
+        snprintf(refused->first, sizeof(refused->first), "%s \"%s\" (%s)", k_enhanced_parts[part].key,
+                 word ? shown : "?", who);
+    }
+    return 0;
+}
 
 static void play_settings_read(PlayerSettings *settings, const NkJsonNode *enhanced,
-                               const NkJsonNode *titles) {
+                               const NkJsonNode *titles, PlayPictureRefused *refused) {
     const char *library = nk_json_get_string(nk_json_obj_get(enhanced, "default"));
     settings->enhanced.library = library && strcmp(library, "enhanced") == 0
         ? PLAYER_PLAY_ENHANCED : PLAYER_PLAY_AUTHENTIC;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         const NkJsonNode *node = nk_json_obj_get(enhanced, k_enhanced_parts[p].key);
         if (!node && p == PLAYER_PART_LOAD) continue;
-        int value = enhanced_part_value_from_word(p, nk_json_get_string(node));
-        settings->enhanced.part[p] = value >= 0 ? value : 0;
+        settings->enhanced.part[p] = play_settings_read_part(p, node, "library", refused);
     }
-    play_settings_read_titles(settings, titles);
+    play_settings_read_titles(settings, titles, refused);
 }
 
 /* Reads the "title_play" map, with or without an "enhanced" block: a file that names a title's
    mode but not the library's keeps the library's fresh defaults and still honours the title's
    choice (a launcher that writes only "title_play/<ID>/mode" relies on it). */
-static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles) {
+static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode *titles,
+                                      PlayPictureRefused *refused) {
     if (!titles || !nk_json_is_object(titles)) return;
     for (size_t i = 0; i < titles->u.obj.count; i++) {
         const NkJsonMember *member = &titles->u.obj.members[i];
@@ -2560,8 +2651,7 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
         for (int p = 0; p < PLAYER_PART_COUNT; p++) {
             const NkJsonNode *node = nk_json_obj_get(member->val, k_enhanced_parts[p].key);
             if (!node) continue;
-            int value = enhanced_part_value_from_word(p, nk_json_get_string(node));
-            entry.part[p] = value >= 0 ? value : 0;
+            entry.part[p] = play_settings_read_part(p, node, entry.key, refused);
         }
         {
             const NkJsonNode *node = nk_json_obj_get(member->val, "logic_60");
@@ -2961,7 +3051,7 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             settings->enhanced.library == PLAYER_PLAY_ENHANCED ? "enhanced" : "authentic");
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* Keep existing settings files unchanged until the library opts in. */
-        if (p == PLAYER_PART_CAPTIONS && !settings->enhanced.part[p]) continue;
+        if ((p == PLAYER_PART_CAPTIONS || player_part_is_picture(p)) && !settings->enhanced.part[p]) continue;
         fprintf(f, ", \"%s\": \"%s\"", k_enhanced_parts[p].key,
                 enhanced_part_word(p, settings->enhanced.part[p]));
     }
@@ -3087,6 +3177,7 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
     app->settings_unreadable = false;
     app->settings_save_failed = false;
     int packs_dropped = 0;   /* "texture_packs" members not kept (texture_packs_read) */
+    PlayPictureRefused picture_refused = {0, ""};
     int font_notes_dropped = 0; /* "font_note_hidden" members not kept (font_note_hidden_read) */
 
     char resolved_path[MAX_PATH_LEN];
@@ -3336,13 +3427,16 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         NkJsonNode *enhanced = nk_json_obj_get(root, "enhanced");
         if (enhanced) {
             if (nk_json_is_object(enhanced)) {
-                play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"));
+                play_settings_read(&app->settings, enhanced, nk_json_obj_get(root, "title_play"),
+                                   &picture_refused);
             } else {
-                play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
+                play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"),
+                                          &picture_refused);
             }
         } else {
             play_settings_read_legacy(&app->settings, root);
-            play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"));
+            play_settings_read_titles(&app->settings, nk_json_obj_get(root, "title_play"),
+                                      &picture_refused);
         }
         packs_dropped = texture_packs_read(&app->settings, nk_json_obj_get(root, "texture_packs"));
         font_notes_dropped = font_note_hidden_read(&app->settings,
@@ -3714,6 +3808,21 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
         player_dev_log_add(app, "settings", "texture_packs: %d entr%s not kept (not a disc ID, "
                            "or a folder that is not a full UTF-8 path under 512 bytes)",
                            packs_dropped, packs_dropped == 1 ? "y" : "ies");
+    }
+    if (picture_refused.count > 0) {
+        const size_t used = strlen(app->settings_notice);
+        char *const at = app->settings_notice + used;
+        const size_t left = sizeof(app->settings_notice) - used;
+        const char *const gap = used ? " " : "";
+        if (picture_refused.count == 1) {
+            snprintf(at, left, NK_UI_STR(ADAPTER_COLOR_VALUE_REFUSED), gap, picture_refused.first);
+        } else {
+            snprintf(at, left, NK_UI_STR(ADAPTER_COLOR_VALUES_REFUSED), gap, picture_refused.count,
+                     picture_refused.first);
+        }
+        player_dev_log_add(app, "settings", "%d color setting%s in settings.json not used, the first: %s",
+                           picture_refused.count, picture_refused.count == 1 ? "" : "s",
+                           picture_refused.first);
     }
     if (font_notes_dropped > 0) {
         /* Nothing is lost but a hidden note, which shows again on that game's page. */
@@ -4113,7 +4222,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    the weakest GPUs (Medium's and Handheld's frame passes it too on 1440p and 4K); High
    turns it off as Ultra without it, the plain 4x picture. Full 32-bit colour (the host twin,
    section 10.11, #2280) is on in Ultra and left to the library in every other preset. No row
-   sets frame pacing, Low latency, HDR output, Smooth motion, Widescreen, texture filtering, sound, the readout, the
+   sets frame pacing, the picture controls (the player's own taste, 10.30), Low latency, HDR output, Smooth motion, Widescreen, texture filtering, sound, the readout, the
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
    guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
@@ -4128,7 +4237,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
     X(WIDE_SHAPE, -1) X(LATENCY, -1) X(HDR, -1) X(FF_SPEED, -1) X(LINES, -1) X(GLYPHS, -1) X(MOVIE, -1) \
-    X(CAPTIONS, -1)
+    X(CAPTIONS, -1) X(BRIGHTNESS, -1) X(CONTRAST, -1) X(SATURATION, -1) X(GAMMA, -1) X(GLOW, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4345,6 +4454,10 @@ PlayerPerformanceSaving player_performance_part_saving(int part) {
         case PLAYER_PART_NOTICE:     /* a few seconds at the start */
         case PLAYER_PART_WIDE_SHAPE: /* a shape for Widescreen, which is held itself */
         case PLAYER_PART_LOAD:       /* takes time away from loading */
+        case PLAYER_PART_BRIGHTNESS: /* one small pass; holding it would change how games look */
+        case PLAYER_PART_CONTRAST:
+        case PLAYER_PART_SATURATION:
+        case PLAYER_PART_GAMMA:
             return PLAYER_SPARES_NOTHING;
         case PLAYER_PART_TWIN:
         case PLAYER_PART_TEXPACK:
@@ -5896,6 +6009,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         if (p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR) continue;
         /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
         if (p == PLAYER_PART_FF_SPEED) continue;
+        /* The picture controls travel as SR_PICTURE (player_play_config_session). */
+        if (player_part_is_picture(p)) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -6041,6 +6156,13 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     config->movie_upscale = player_play_movie_upscale(&play);
     /* HDR output (#2298): SR_HDR. */
     config->hdr_nits = play.on ? play.part[PLAYER_PART_HDR] : 0;
+    /* The picture controls (#2580): SR_PICTURE. */
+    {
+        int *const to[] = {&config->picture_brightness, &config->picture_contrast,
+                           &config->picture_saturation, &config->picture_gamma, &config->picture_glow};
+        for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++)
+            *to[p - PLAYER_PART_BRIGHTNESS] = player_picture_percent(p, play.on ? play.part[p] : 0);
+    }
     /* Low latency (#2299): SR_LOW_LATENCY. */
     config->low_latency = play.on && play.part[PLAYER_PART_LATENCY] == 1;
     config->fast_forward_speed = player_play_fast_forward_speed(&play);
@@ -6884,6 +7006,34 @@ void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index
         maybe_persist_settings(app);
         if (part == PLAYER_PART_CULL) player_app_select_package_variants(app);
     }
+}
+
+/* The choice Reset colors puts back: neutral for the library, the library's for a title. */
+bool player_app_enhanced_page_picture_changed(const PlayerApp *app) {
+    const int title = player_app_enhanced_page_title(app);
+    if (!app || (title < 0 && player_app_enhanced_page_is_title(app))) return false;
+    for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++) {
+        if (title >= 0 ? player_app_title_part(app, title, p) >= 0 : app->settings.enhanced.part[p] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void player_app_enhanced_page_reset_picture(PlayerApp *app) {
+    const int title = player_app_enhanced_page_title(app);
+    if (!player_app_enhanced_page_picture_changed(app)) return;
+    if (title >= 0) {
+        PlayerTitlePlay entry;
+        if (!title_play_entry(app, title, &entry)) return;
+        for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++) entry.part[p] = -1;
+        if (!player_app_title_play_store(app, &entry)) return;
+        player_dev_log_add(app, "settings", "colors for %s: library default", entry.key);
+    } else {
+        for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++) app->settings.enhanced.part[p] = 0;
+        player_dev_log_add(app, "settings", "colors for the library: reset");
+    }
+    maybe_persist_settings(app);
 }
 
 void player_app_open_title_enhanced(PlayerApp *app, int game_index) {

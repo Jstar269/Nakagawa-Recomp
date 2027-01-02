@@ -807,6 +807,7 @@ static const struct { const char *name, *value; } k_ace_lite_fixed[] = {
     {"SR_MOVIE_UPSCALE", "off"},
     {"SR_HDR", "off"},                 /* the window is SDR (10.27) */
     {"SR_LOW_LATENCY", "off"},         /* every presented frame is shown in turn (10.26) */
+    {"SR_PICTURE", "off"},             /* the window shows the game's own colors (10.30) */
     {"SR_GPU_GE", "1"},                /* the GPU GE, which every launch asks for (gui.c) */
     {"SR_GPU_SCALE", ""},              /* native resolution: SR_GPU_SCALE is read first */
     {"SR_RESOLUTION_SCALE", "1"},

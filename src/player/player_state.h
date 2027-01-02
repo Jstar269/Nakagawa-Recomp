@@ -582,8 +582,20 @@ typedef enum {
                                   the runtime as SR_MOVIE_UPSCALE (NkRuntimeConfig.movie_upscale), not in
                                   the SR_ACE line */
     PLAYER_PART_CAPTIONS,      /* movie captions (section 10.28), off by default */
+    /* The picture controls (#2580, section 10.30): 0 leaves the color as the game drew it, else a
+       percentage. Host presentation only; neutral in a fresh file and in every preset. They reach
+       the runtime as SR_PICTURE (NkRuntimeConfig.picture_*), not in the SR_ACE line. Together, in
+       this order: player_part_is_picture. */
+    PLAYER_PART_BRIGHTNESS,
+    PLAYER_PART_CONTRAST,
+    PLAYER_PART_SATURATION,    /* PLAYER_SATURATION_NONE is 0%, black and white */
+    PLAYER_PART_GAMMA,
+    PLAYER_PART_GLOW,
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
+
+/* Saturation's 0%: 0 itself is every part's "nothing changed". */
+#define PLAYER_SATURATION_NONE 1
 
 typedef struct {
     const char *key;            /* the settings.json and SR_ACE key */
@@ -4180,6 +4192,15 @@ int player_settings_title_render_scale(const PlayerSettings *settings, const cha
 /* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
  * 4x and round, below 0 the other way. Does nothing on the library's page. */
 void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step);
+/* One of the five picture controls (PLAYER_PART_BRIGHTNESS to PLAYER_PART_GLOW). */
+bool player_part_is_picture(int part);
+/* A picture control's value in percent, as NkRuntimeConfig.picture_* and SR_PICTURE have it. */
+int player_picture_percent(int part, int value);
+/* Whether the page's Reset colors has something to put back: on the library's page a picture
+ * control that is not neutral, on a title's page one of its own. */
+bool player_app_enhanced_page_picture_changed(const PlayerApp *app);
+/* Reset colors: the library's picture controls become neutral; a title's go back to the library's. */
+void player_app_enhanced_page_reset_picture(PlayerApp *app);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
  * graphics work of the render scale alone; on an RTX 3080 at 4x it stuttered); PLAYER_SSAA_4_ANYWAY

@@ -1498,7 +1498,7 @@ static void settings_performance(NkUi *ui, const PlayerUiSettingsModel *model, f
 }
 
 /* Settings > Enhanced (#2055; src/rt/ace.h): the global graphics preset and the play mode above
-   six category tabs, the active tab's options as one compact row each, and one panel for the
+   seven category tabs, the active tab's options as one compact row each, and one panel for the
    focused option's name, value, help and caveats. The library's page sets the defaults; a
    title's page sets that game's choices, where a part on Library default follows the library.
    A row is one focus stop: Left and Right step its value, the select button takes the next
@@ -1922,7 +1922,7 @@ static bool settings_enhanced_part_row(NkUi *ui, const PlayerUiSettingsModel *mo
     return focused;
 }
 
-/* A game's texture pack rows: the name, what is chosen, and the action in its own box. */
+/* The texture pack rows and Reset colors: the name, what is chosen, and the action in its own box. */
 static bool settings_enhanced_action_row(NkUi *ui, NkUiId id, const char *name,
                                          const char *value, const char *action, float width, float height,
                                          NkUiId up, bool blank, PlayerUiAction *result,
@@ -2586,6 +2586,7 @@ static bool settings_enhanced_row_blank(NkUi *ui, const SettingsEnhancedWindow *
 const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group) {
     switch (group) {
     case PLAYER_UI_ENHANCED_GROUP_PICTURE: return NK_UI_STR(SETTINGS_PICTURE);
+    case PLAYER_UI_ENHANCED_GROUP_COLOR: return NK_UI_STR(SETTINGS_COLOR);
     case PLAYER_UI_ENHANCED_GROUP_MOTION: return NK_UI_STR(SETTINGS_MOTION);
     case PLAYER_UI_ENHANCED_GROUP_SOUND: return NK_UI_STR(SETTINGS_SOUND);
     case PLAYER_UI_ENHANCED_GROUP_CONTROLS: return NK_UI_STR(SETTINGS_CONTROLS);
@@ -2616,7 +2617,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                          PlayerUiAction *result) {
     static const NkUiId tab_ids[PLAYER_UI_ENHANCED_GROUP_COUNT] = {
         SET_ID(0x000500u), SET_ID(0x000504u), SET_ID(0x000508u), SET_ID(0x00050Cu),
-        SET_ID(0x000510u), SET_ID(0x000514u)
+        SET_ID(0x000510u), SET_ID(0x000514u), SET_ID(0x000518u)
     };
     const char *const mode = safe_text(model->enhanced_mode, NK_UI_STR(ADAPTER_MODE_AUTHENTIC));
     const char *const preset = safe_text(model->preset, NK_UI_STR(SETTINGS_PRESET_CUSTOM));
@@ -2644,6 +2645,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     int visible_rows;
     float box_width;
     float page_room;
+    float tab_pad = nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3;
     bool have_detail = false;
     bool have_first = false;
     NkUiId active_tab_id;
@@ -2654,25 +2656,34 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
     if (active_group < 0 || active_group >= PLAYER_UI_ENHANCED_GROUP_COUNT) {
         active_group = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     }
-    /* The panel has a third of the width, and less where the six tabs need more than the rest
-       (a larger text size): the strip is never cut. Rows whose values no longer fit beside the
-       name show "< value >" instead. */
+    /* The panel has a third of the width. Where the seven tabs need more than the rest (a larger
+       text size) they stand closer, and then the panel gives way: the strip is never cut. Rows
+       whose values no longer fit beside the name show "< value >" instead. */
     detail_width = floorf(inner * 0.34f);
     {
         NkUiTextStyle tab = nk_ui_type(NK_UI_TYPE_LABEL, 0u);
         float strip = 2.0f * ENHANCED_BOX_PAD + ENHANCED_LIST_PAD + NK_UI_SPACE_2;
-        tab.letter_spacing = 1.2f; /* as nk_ui_section_tabs draws its labels */
+        const float least_detail = nk_ui_bar_status(ui)->compact ? 0.0f : floorf(inner * 0.24f);
+        tab.letter_spacing = 1.2f; /* as nk_ui_section_tabs_padded draws its labels */
         for (int i = 0; i < PLAYER_UI_ENHANCED_GROUP_COUNT; ++i) {
             const char *label = player_ui_enhanced_group_label((PlayerUiEnhancedGroup)i);
             strip += ceilf(nk_ui_text_width(ui, nk_ui_caps(ui, label), &tab)) +
-                     2.0f * (nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3) +
-                     (i > 0 ? NK_UI_SPACE_1 : 0.0f);
+                     2.0f * tab_pad + (i > 0 ? NK_UI_SPACE_1 : 0.0f);
+        }
+        {
+            const float sides = 2.0f * (float)PLAYER_UI_ENHANCED_GROUP_COUNT;
+            const float closest = 1.5f * NK_UI_SPACE_1; /* the words still read as words apart */
+            float closer = ceilf((strip - (inner - detail_width - NK_UI_SPACE_4)) / sides);
+            if (closer > tab_pad - closest) closer = tab_pad - closest;
+            if (closer > 0.0f) {
+                tab_pad -= closer;
+                strip -= closer * sides;
+            }
         }
         if (inner - detail_width - NK_UI_SPACE_4 < strip) {
             detail_width = floorf(inner - NK_UI_SPACE_4 - strip);
         }
-        if (!nk_ui_bar_status(ui)->compact && detail_width < floorf(inner * 0.24f))
-            detail_width = floorf(inner * 0.24f);
+        if (detail_width < least_detail) detail_width = least_detail;
     }
     left_width = inner - detail_width - NK_UI_SPACE_4;
     row_width = left_width - 2.0f * ENHANCED_BOX_PAD - 2.0f * ENHANCED_LIST_PAD -
@@ -2712,6 +2723,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                                                      : PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP;
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
+    ++tab_rows[PLAYER_UI_ENHANCED_GROUP_COLOR];
     if (model->render_scale_value != NULL) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
     if (model->texpack_row) {
         tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] +=
@@ -2840,9 +2852,9 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                 int chosen = -1;
                 strip.padding_left = ENHANCED_LIST_PAD;
                 if (nk_ui_begin_container(ui, SET_ID_ENHANCED_TABS + 2u, &strip, NULL)) {
-                    chosen = nk_ui_section_tabs(ui, SET_ID_ENHANCED_TABS, active_tabs,
-                                                PLAYER_UI_ENHANCED_GROUP_COUNT,
-                                                ENHANCED_TABS_HEIGHT);
+                    chosen = nk_ui_section_tabs_padded(ui, SET_ID_ENHANCED_TABS, active_tabs,
+                                                       PLAYER_UI_ENHANCED_GROUP_COUNT,
+                                                       ENHANCED_TABS_HEIGHT, tab_pad);
                     nk_ui_end_container(ui);
                 }
                 nk_ui_divider(ui, SET_ID_ENHANCED_TABS + 1u, true);
@@ -2910,6 +2922,29 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             }
                             if (step != 0 || activated) {
                                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PACING);
+                            }
+                            settings_enhanced_list_added(&placed, id, focused);
+                        }
+                        if (active_group == PLAYER_UI_ENHANCED_GROUP_COLOR) {
+                            const NkUiId id = PLAYER_UI_ID_SETTINGS_RESET_COLORS;
+                            const char *state = model->colors_changed
+                                                    ? NULL : NK_UI_STR(SETTINGS_RESET_COLORS_NOTHING);
+                            bool focused;
+                            settings_enhanced_list_divider(ui, &placed);
+                            focused = settings_enhanced_action_row(
+                                ui, id, NK_UI_STR(SETTINGS_RESET_COLORS), state,
+                                NK_UI_STR(SETTINGS_RESET_COLORS_ACTION), row_width, row_height,
+                                placed.listed == 0 ? active_tab_id : 0u,
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id, -1),
+                                result, PLAYER_UI_SETTINGS_RESET_COLORS);
+                            nk_ui_focus_changes(ui, id);
+                            if (focused) {
+                                settings_enhanced_control_detail(
+                                    &detail, NK_UI_STR(SETTINGS_RESET_COLORS), state,
+                                    title ? NK_UI_STR(SETTINGS_RESET_COLORS_GAME)
+                                          : NK_UI_STR(SETTINGS_RESET_COLORS_LIBRARY),
+                                    NULL, title ? NK_UI_STR(SETTINGS_THIS_GAME) : NULL);
+                                have_detail = true;
                             }
                             settings_enhanced_list_added(&placed, id, focused);
                         }

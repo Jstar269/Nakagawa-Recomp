@@ -69,6 +69,11 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Sharper movies", "Off",
      "Uses Anime4K or FSR 1 to make movies sharper."},
     {"Movie captions", "Off", "Shows captions from captions.txt in your data folder."},
+    {"Brightness", "100%", NK_UI_STR(ADAPTER_BRIGHTNESS_DESCRIPTION)},
+    {"Contrast", "100%", NK_UI_STR(ADAPTER_CONTRAST_DESCRIPTION)},
+    {"Saturation", "100%", NK_UI_STR(ADAPTER_SATURATION_DESCRIPTION)},
+    {"Gamma", "1.0", NK_UI_STR(ADAPTER_GAMMA_DESCRIPTION)},
+    {"Glow", "Off", NK_UI_STR(ADAPTER_GLOW_DESCRIPTION)},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

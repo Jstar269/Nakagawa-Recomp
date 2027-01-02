@@ -8,6 +8,9 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 
 - **PSP Recompilation Project — sal063 / psp-recomp authors** — GPL-2.0-or-later. Immediate upstream and original basis of this repository. The upstream attribution document is preserved at [`third_party/licenses/SAL063_CREDITS.txt`](third_party/licenses/SAL063_CREDITS.txt). sal063 is also credited for the ideas of reading DDS images from texture packs ([`src/rt/texrepl_dds.c`](src/rt/texrepl_dds.c)) and of drawing pack images of any size with their mip levels. No code is taken for either: the DDS decoder is written from Microsoft's published format description.
   The idea of comparing two traces at function entries is also sal063's; no code was taken for it.
+  So is the idea of brightness, contrast, saturation and glow as settings of the shown picture, from
+  [Ace Combat X Recompilation](https://github.com/sal063/Ace-Combat-X-Recompilation) at
+  `f6268e959cac75481989077a94305b22e55ec8ad`. We wrote the arithmetic and the shader ourselves and took no line.
 - **PPSSPP — Henrik Rydgård and contributors** — GPL-2.0-or-later plus its own third-party notices. A significant part of the immediate upstream itself derives from, ports, or models PPSSPP subsystems; Nakagawa also retains and extends some of that downstream lineage. The per-file lineage is in [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
 
 ## Other upstreams

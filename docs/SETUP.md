@@ -89,8 +89,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   override to 1–8. `nk_cli.py build-package` accepts the same speeds with `--build-speed`.
   A finished build's log (`logs/build_<disc ID>.log`) says in its `PACKAGE_BUILD_TIMES` line how long each step took,
   and which limit set the job count.
-- **Enhanced options page.** The shared Graphics preset and Play mode stay above six tabs: Picture, Motion, Sound,
-  Controls, On-screen and Advanced. The same tabs appear on the library and each game's Enhanced options page. Each
+- **Enhanced options page.** The shared Graphics preset and Play mode stay above seven tabs: Picture, Color, Motion,
+  Sound, Controls, On-screen and Advanced. The same tabs appear on the library and each game's Enhanced options page. Each
   option is one row with all of its values. Up and Down move from row to row, Left and Right change the focused
   row's value, and a click picks a value; Q and E, or a controller's shoulder buttons, change tabs. A panel on the
   right shows the focused option's value, description and caveats, and the graphics preset's note. On a game's page,
@@ -2091,6 +2091,17 @@ present HDR10, the game uses SDR and logs why.
 With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
 Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
 Screenshots and recordings stay SDR ([contract](ENHANCEMENT_CONTRACT.md#1027-hdr-output)).
+
+### Picture controls (`SR_PICTURE`)
+
+In the player these are **Brightness**, **Contrast**, **Saturation**, **Gamma** and **Glow** on Settings > Enhanced > Color,
+for the library or for one game. They change the colours of the game's picture in the window. **Reset colors** is the tab's last row.
+The pause menu, the performance HUD, screenshots and recordings keep their own colours.
+
+`SR_PICTURE` takes `name=percent` parts with commas between them, for example `brightness=110,gamma=120,glow=25`, or `off`, the
+default. It acts only in an Enhanced or Ace run. Brightness and contrast go from 50 to 150, saturation from 0 to 200,
+gamma from 50 to 200 and glow from 0 to 100. A value with anything else in it is refused as a whole and the log names the bad part
+([contract](ENHANCEMENT_CONTRACT.md#1030-picture-controls-brightness-contrast-saturation-gamma-glow)).
 
 Runtime logs are written under `logs/`. The developer-only `SR_DEBUG=0xFF` enables every category.
 See [targeted runtime logging](DEBUGGING.md) for individual categories.

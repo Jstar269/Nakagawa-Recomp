@@ -44,6 +44,7 @@
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
 #include "nk_zip.h"
+#include "picture_controls.h"
 #include "texrepl.h"
 /* ace.c is included below and calls setenv (ace_lite_setenv): glibc hides it under strict C99 unless a
  * POSIX feature level is selected before the first system header, and the guard inside ace.c is too late
@@ -47583,7 +47584,8 @@ static void test_performance_mode(void) {
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         const bool left = player_enhanced_part(p)->ace_only || p == PLAYER_PART_TEXT ||
                           p == PLAYER_PART_READOUT || p == PLAYER_PART_NOTICE ||
-                          p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LOAD;
+                          p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LOAD ||
+                          (player_part_is_picture(p) && p != PLAYER_PART_GLOW);
         int listed = 0;
         assert((player_performance_part_saving(p) == PLAYER_SPARES_NOTHING) == left);
         for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; s++) {
@@ -48708,6 +48710,152 @@ static void test_play_mode_hdr_settings(void) {
     free(back);
     free(app);
     printf("[PLAYER_STATE_TEST] HDR output settings, launch and row sentence PASSED\n");
+}
+
+/* The picture controls (#2580, contract 10.30): five Enhanced parts that reach the runtime as SR_PICTURE
+ * (NkRuntimeConfig.picture_*, test_launch_resolution). Every value is one the runtime's own parser takes;
+ * neutral in a fresh file, in every preset, in Authentic and for the acceptance checkpoint; never in the
+ * SR_ACE line; not written to settings.json while neutral. A value settings.json has and the player does
+ * not reads as neutral and the Settings pages name it. Reset puts the library's at neutral and a game's
+ * back to the library's, and nothing else. */
+static void test_play_mode_picture_settings(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800], line[192];
+    NkRuntimeConfig config;
+    PlayerPlayResolved r;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
+        size_t key = 0;
+        if (!player_part_is_picture(p)) continue;
+        while (key < PICTURE_KEYS && strcmp(k_picture_keys[key].name, info->key) != 0) key++;
+        assert(key < PICTURE_KEYS && info->fresh == 0 && !info->ace_only);
+        for (int i = 0; i < info->value_count; i++) {
+            const int percent = player_picture_percent(p, info->values[i]);
+            char word[16], label[16];
+            snprintf(word, sizeof(word), "%d", percent);
+            assert(strcmp(info->words[i], word) == 0);
+            assert(percent >= k_picture_keys[key].min && percent <= k_picture_keys[key].max);
+            if (p == PLAYER_PART_GAMMA) snprintf(label, sizeof(label), "%d.%d", percent / 100, percent / 10 % 10);
+            else snprintf(label, sizeof(label), "%d%%", percent);
+            assert(strcmp(info->labels[i], p == PLAYER_PART_GLOW && percent == 0 ? "Off" : label) == 0);
+            /* A step right raises the value, but for the one that goes round to the lowest. */
+            if (i > 0 && p != PLAYER_PART_GLOW && percent != k_picture_keys[key].min)
+                assert(percent > player_picture_percent(p, info->values[i - 1]));
+        }
+        assert(player_picture_percent(p, 0) == (p == PLAYER_PART_GLOW ? 0 : 100));
+        assert(player_performance_part_saving(p) ==
+               (p == PLAYER_PART_GLOW ? PLAYER_SPARES_GPU : PLAYER_SPARES_NOTHING));
+        for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; preset++)
+            assert(player_graphics_preset_row(preset)->part[p] == -1);
+    }
+    assert(!player_part_is_picture(PLAYER_PART_BRIGHTNESS - 1) && !player_part_is_picture(PLAYER_PART_COUNT));
+
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_picture_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app && back);
+    write_text_file(path,
+        "{\"schema_version\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\", \"brightness\": \"110\", \"gamma\": \"120\", \"glow\": \"50\"},"
+        " \"title_play\": {\"TEST94001\": {\"brightness\": \"100\", \"saturation\": \"0\", \"glow\": \"0\"},"
+        " \"TEST94002\": {\"mode\": \"authentic\", \"contrast\": \"150\"}}}");
+    assert(player_app_load_settings(app, path) == NK_OK && app->settings_notice[0] == '\0');
+    player_play_config_session(&app->settings, "TEST94003", false, false, &config, &r);
+    assert(r.on && config.picture_brightness == 110 && config.picture_contrast == 100 &&
+           config.picture_saturation == 100 && config.picture_gamma == 120 && config.picture_glow == 50);
+    assert(player_play_launch_line(&r, line, sizeof(line)));
+    for (size_t k = 0; k < PICTURE_KEYS; k++) assert(strstr(line, k_picture_keys[k].name) == NULL);
+    expect_line_parses_in_runtime(&r);
+    /* A game's own values win, the neutral one too. */
+    player_play_config_session(&app->settings, "TEST94001", false, false, &config, NULL);
+    assert(config.picture_brightness == 100 && config.picture_saturation == 0 && config.picture_gamma == 120 &&
+           config.picture_glow == 0);
+    for (int refused = 0; refused < 2; refused++) {   /* Authentic, then the acceptance checkpoint */
+        player_play_config_session(&app->settings, refused ? "TEST94003" : "TEST94002", false, refused == 1,
+                                   &config, NULL);
+        assert(config.picture_brightness == 100 && config.picture_contrast == 100 &&
+               config.picture_saturation == 100 && config.picture_gamma == 100 && config.picture_glow == 0);
+    }
+    /* Performance mode spares the glow and leaves the colors. */
+    app->settings.performance_mode = true;
+    player_play_config_session(&app->settings, "TEST94003", false, false, &config, NULL);
+    assert(config.picture_brightness == 110 && config.picture_gamma == 120 && config.picture_glow == 0);
+    app->settings.performance_mode = false;
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(memcmp(back->settings.enhanced.part, app->settings.enhanced.part, sizeof(back->settings.enhanced.part)) == 0);
+    {
+        char *text = read_text_file(path);
+        assert(text && strstr(text, "\"brightness\": \"110\"") && strstr(text, "\"saturation\": \"0\""));
+        free(text);
+    }
+
+    /* Reset: the library's page, then a game's. */
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "TEST94001");
+    memcpy(app->settings_path, path, strlen(path) + 1u);
+    app->settings.enhanced.part[PLAYER_PART_SSAA] = 2;
+    player_app_set_view(app, VIEW_ACE_SETTINGS);
+    assert(player_app_enhanced_page_picture_changed(app));
+    player_app_enhanced_page_reset_picture(app);
+    assert(!player_app_enhanced_page_picture_changed(app));
+    for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++) assert(app->settings.enhanced.part[p] == 0);
+    assert(app->settings.enhanced.part[PLAYER_PART_SSAA] == 2);
+    assert(player_app_title_part(app, 0, PLAYER_PART_SATURATION) == PLAYER_SATURATION_NONE);
+    player_app_open_title_enhanced(app, 0);
+    assert(player_app_enhanced_page_picture_changed(app));
+    player_app_enhanced_page_set_part(app, PLAYER_PART_TWIN, 0);
+    player_app_enhanced_page_reset_picture(app);
+    assert(!player_app_enhanced_page_picture_changed(app));
+    for (int p = PLAYER_PART_BRIGHTNESS; p <= PLAYER_PART_GLOW; p++) assert(player_app_title_part(app, 0, p) == -1);
+    assert(player_app_title_part(app, 0, PLAYER_PART_TWIN) == 1);
+    {
+        /* All neutral: the file has no key of theirs, as before they existed. */
+        char *text = read_text_file(path);
+        assert(text);
+        for (size_t k = 0; k < PICTURE_KEYS; k++) {
+            /* TEST94002's own contrast is not this game's nor the library's. */
+            const char *at = strstr(text, k_picture_keys[k].name);
+            assert(strcmp(k_picture_keys[k].name, "contrast") == 0 ? at != NULL : at == NULL);
+        }
+        free(text);
+    }
+
+    /* Values it does not have: neutral, and named. */
+    static const struct { const char *file, *notice; } bad[] = {
+        {"{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"brightness\": \"900\"}}",
+         "settings.json: brightness \"900\" (library) is not a value Nakagawa has, so it isn't used."},
+        {"{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"glow\": 50}}",
+         "settings.json: glow \"?\" (library) is not a value Nakagawa has, so it isn't used."},
+        {"{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"gamma\": \"1.2\", \"contrast\": \"%s\"},"
+         " \"title_play\": {\"TEST94001\": {\"saturation\": \"a very long word\"}}}",
+         "settings.json: 3 color settings have values Nakagawa doesn't have, so they aren't used. "
+         "The first is contrast \"?s\" (library)."},
+        {"{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\"},"
+         " \"title_play\": {\"TEST94001\": {\"saturation\": \"a very long word\"}}}",
+         "settings.json: saturation \"a?very?long?wor\" (TEST94001) is not a value Nakagawa has, so it isn't used."},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        write_text_file(path, bad[i].file);
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        if (strcmp(app->settings_notice, bad[i].notice) != 0) {
+            fprintf(stderr, "FAIL: the notice reads '%s'\n", app->settings_notice);
+            assert(0);
+        }
+        player_play_config_session(&app->settings, "TEST94001", false, false, &config, NULL);
+        assert(config.picture_brightness == 100 && config.picture_contrast == 100 &&
+               config.picture_saturation == 100 && config.picture_gamma == 100 && config.picture_glow == 0);
+    }
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(back);
+    free(app);
+    printf("[PLAYER_STATE_TEST] picture controls settings, launch, reset and refused values PASSED\n");
 }
 
 /* Sharper enlarging (#2122): the FSR 1 presentation upscaler as an Enhanced part. Off in a fresh
@@ -63648,6 +63796,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_status_host_card_stays_pending();
     test_play_mode_latency_settings();
     test_play_mode_hdr_settings();
+    test_play_mode_picture_settings();
     test_play_mode_texpack_settings();
     test_texture_pack_zip();
     test_texture_pack_portable();

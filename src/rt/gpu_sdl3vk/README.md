@@ -356,6 +356,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   (`present_canvas`), and `present_canvas_finish` encodes it with `shaders/hdr10.comp`, embedded as
   `hdr10_comp.inc`, into the texels of a 10-bit HDR10 image and copies them to the swapchain. `s_swap_fmt` is
   then the picture's format, so nothing drawn into the window knows of HDR.
+- `picture_pass.h` / `picture_pass.c` — brightness, contrast, saturation, gamma and glow (`SR_PICTURE`, #2580) on a copy
+  of the picture, before the presenter scales it into the window (`picture_show`). `shaders/picture.comp`, embedded as
+  `picture_comp.inc`, is the arithmetic of `../picture_controls.h` line for line, so a change to one is a change to both.
 - `fsr1_pass.h` / `fsr1_pass.c` — the presentation upscaler (#1273), AMD FSR 1 EASU then RCAS;
   shaders `shaders/fsr1_{easu,rcas}.comp` bind the algorithm of `third_party/fidelityfx_sdk`
   (MIT) and are embedded as `fsr1_{easu,rcas}_comp.inc`. In the player (`SR_PRESENT_UPSCALE`, and

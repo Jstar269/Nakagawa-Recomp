@@ -976,8 +976,13 @@ static int section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t
 
 int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
                        float height) {
-    return section_tabs(ui, id, sections, count, height, NK_UI_TYPE_LABEL,
-                        nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
+    return nk_ui_section_tabs_padded(ui, id, sections, count, height,
+                                     nk_ui_bar_status(ui)->compact ? NK_UI_SPACE_1 : NK_UI_SPACE_3);
+}
+
+int nk_ui_section_tabs_padded(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
+                              float height, float pad) {
+    return section_tabs(ui, id, sections, count, height, NK_UI_TYPE_LABEL, pad);
 }
 
 /* The input chip names the pad the way a player would: by the family its button

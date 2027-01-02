@@ -38,6 +38,7 @@
 #include "osk_overlay_paint.h"
 #include "dialog_ui.h"          /* the in-window message dialog and save list: keys in, drawn by the UI pass */
 #include "ace.h"             /* Ace Mode: crisp keyboard; refused by the acceptance checkpoint */
+#include "picture_controls.h" /* brightness, contrast, saturation, gamma and glow (SR_PICTURE) */
 #include "cheats.h"          /* the user's cheats: read at start, their marker drawn (#2639) */
 #include "replay_checkpoint.h" /* save states: F2, and who paces the run (#2146) */
 #include "../ui/nk_ui_text.h"  /* the words drawn over the game (#2953) */
@@ -184,6 +185,46 @@ static BITMAPINFO s_bmi;
 #if !defined(SR_GUI_PRESENT_SELFTEST) || defined(_WIN32)
 static uint32_t *s_px;                 /* PSP_W*PSP_H BGRA for every presenter, including offscreen */
 #endif
+/* ---- the picture controls (SR_PICTURE, #2580, docs/ENHANCEMENT_CONTRACT.md 10.30) --------------
+ * The Vulkan presenter applies them to what its window shows. Here they are applied to a copy of the
+ * frame for the GDI window and for the still picture under the pause menu, so opening the menu does
+ * not change the colours. The frame itself goes on to captures and recordings as it is. */
+#if defined(SR_SDL3VK) || defined(_WIN32)
+static int          s_picture_on;
+static PictureTerms s_picture_terms;
+
+/* Reads SR_PICTURE, which acts only in an Enhanced or Ace run. A value it cannot take is named and
+ * leaves the picture as the game drew it. */
+static void gui_picture_init(void) {
+    const char *value = getenv("SR_PICTURE");
+    PictureControls c;
+    char why[128];
+    if (!picture_parse(value, &c, why, sizeof(why)))
+        fprintf(stderr, "gui_init: SR_PICTURE refused: %s; the picture stays as the game draws it\n", why);
+    if (!picture_is_neutral(&c) && !g_ace_on) {
+        fprintf(stderr, "gui_init: SR_PICTURE ignored: it is an Enhanced part (SR_ACE)\n");
+        picture_parse(NULL, &c, why, sizeof(why));
+    }
+    s_picture_on = !picture_is_neutral(&c);
+#ifdef SR_SDL3VK
+    sdl3vk_set_picture(&c);
+#endif
+    if (!s_picture_on) return;
+    s_picture_terms = picture_terms(&c);
+    fprintf(stderr, "gui_init: picture controls on: brightness %d%%, contrast %d%%, saturation %d%%, gamma "
+                    "%d.%02d, glow %d%% (the window only; captures and recordings hold the guest's frame)\n",
+            c.brightness, c.contrast, c.saturation, c.gamma / 100, c.gamma % 100, c.glow);
+}
+
+/* The PSP_W x PSP_H frame `px` as the window shows it: `px` itself with neutral controls. */
+static const uint32_t *gui_picture_px(const uint32_t *px) {
+    static uint32_t shown[PSP_W * PSP_H], grid[2 * PICTURE_GRID_CELLS];
+    if (!s_picture_on) return px;
+    picture_apply(&s_picture_terms, px, shown, PSP_W, PSP_H, grid);
+    return shown;
+}
+#endif
+
 static uint64_t s_present_next_ns;      /* host output cap; never delays guest execution */
 static int      s_present_cap = PRESENT_CAP_ENV_UNRESOLVED;
 
@@ -1894,7 +1935,8 @@ static void gdi_dialog_done(int asked, const DialogUiReport *dialog) {
     sr_dialog_ui_drawn(0);
 }
 
-/* Blit the converted frame (s_px) into the GDI window. 1 = the frame was drawn. */
+/* Blit the converted frame (s_px), under the picture controls, into the GDI window. 1 = the frame was
+ * drawn. */
 static int gdi_blit(void) {
     if (!s_hwnd) return 0;
     HDC dc = GetDC(s_hwnd);
@@ -1920,7 +1962,7 @@ static int gdi_blit(void) {
     int band_h = gdi_notice_begin(dc, (int)cr.right, (int)cr.bottom, &s_render_notice, &s_gdi_band);
     gdi_dialog_begin(dc, &s_gdi_dialog);
     int scanlines = StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, PSP_W, PSP_H,
-                                  s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
+                                  gui_picture_px(s_px), &s_bmi, DIB_RGB_COLORS, SRCCOPY);
     gdi_notice_end(dc, (int)cr.right, (int)cr.bottom, band_h, &s_gdi_band);
     if (!gdi_dialog_end(dc, &s_gdi_dialog)) dialog.result = DIALOG_UI_FAILED;
     ReleaseDC(s_hwnd, dc);
@@ -3470,6 +3512,9 @@ void gui_init(const char *title) {
         sr_gui_boot_event("BOOT_EVENT phase=window_ready backend=offscreen");
         return;
     }
+#if defined(SR_SDL3VK) || defined(_WIN32)
+    gui_picture_init();
+#endif
     /* The GPU GE renderer is asked for by SR_GPU_GE (the player always sets it). */
     const char *gpu_ge_env = getenv("SR_GPU_GE");
     bool gpu_ge_asked = gpu_ge_env && gpu_ge_env[0] && strcmp(gpu_ge_env, "0") != 0;
@@ -4391,7 +4436,7 @@ static int gui_pause_compose_base(int cw, int ch, SDL_PixelFormat format, int w,
     if (s_pause_have_frame) {
         SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STATIC,
                                              PSP_W, PSP_H);
-        if (!tex || !SDL_UpdateTexture(tex, NULL, s_px, PSP_W * 4)) {
+        if (!tex || !SDL_UpdateTexture(tex, NULL, gui_picture_px(s_px), PSP_W * 4)) {
             ok = 0;
         } else {
             Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, w, h);
@@ -12024,6 +12069,8 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     return 1;
 }
 void sdl3vk_set_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_upscale = pass; }
+static PictureControls s_stub_picture;
+void sdl3vk_set_picture(const PictureControls *controls) { s_stub_picture = *controls; }
 void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass) { s_stub_record_upscale = pass; }
 void sr_movie_set_tracking(int on) { (void)on; }
 #if defined(SR_FLIGHT_RECORDER_LINKED) && !defined(SR_FLIGHT_RECORDER_STANDALONE)
@@ -12394,6 +12441,89 @@ static void selftest_display_unsupported_is_a_named_stop(const char *self) {
 }
 #endif
 
+#if defined(SR_SDL3VK) || defined(_WIN32)
+/* #2580: SR_PICTURE acts only in an Enhanced or Ace run, a bad value is refused by name and changes
+ * nothing, and the software presenter and the pause menu's still picture show a copy: the frame that
+ * goes on to captures and recordings is never written. */
+static void selftest_picture_controls(void) {
+    static const struct { const char *value, *why; } bad[] = {
+        { "brightness", "'brightness' is not brightness from 50 to 150" },
+        { "brightness=", "'brightness=' is not brightness from 50 to 150" },
+        { "brightness=49", "'brightness=49' is not brightness from 50 to 150" },
+        { "contrast=151", "'contrast=151' is not contrast from 50 to 150" },
+        { "saturation=201", "'saturation=201' is not saturation from 0 to 200" },
+        { "gamma=2.2", "'gamma=2.2' is not gamma from 50 to 200" },
+        { "gamma=-90", "'gamma=-90' is not gamma from 50 to 200" },
+        { "glow=99999999999999999999", "'glow=99999999999999999999' is not glow from 0 to 100" },
+        { "glow=50,glow=50", "glow is named twice" },
+        { "sharpness=50", "'sharpness=50' is not brightness, contrast, saturation, gamma or glow" },
+        { "on", "'on' is not brightness, contrast, saturation, gamma or glow" },
+        { "brightness=120,", "'' is not brightness, contrast, saturation, gamma or glow" },
+        { "brightness=120 ,glow=50", "'brightness=120 ' is not brightness from 50 to 150" },
+    };
+    static const char asked[] = "brightness=120,contrast=105,saturation=110,gamma=90,glow=25";
+    static uint32_t frame[PSP_W * PSP_H], kept[PSP_W * PSP_H], want[PSP_W * PSP_H];
+    static uint32_t grid[2 * PICTURE_GRID_CELLS];
+    PictureControls c;
+    char why[128];
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        assert(!picture_parse(bad[i].value, &c, why, sizeof(why)));
+        assert(picture_is_neutral(&c) && strcmp(why, bad[i].why) == 0);
+    }
+    for (int i = 0; i < 3; i++)
+        assert(picture_parse(i == 0 ? NULL : i == 1 ? "" : "off", &c, why, sizeof(why)) && !why[0] &&
+               picture_is_neutral(&c));
+    assert(picture_parse("glow=0,gamma=100", &c, why, sizeof(why)) && picture_is_neutral(&c));
+    assert(picture_parse(asked, &c, why, sizeof(why)) && c.brightness == 120 && c.contrast == 105 &&
+           c.saturation == 110 && c.gamma == 90 && c.glow == 25);
+
+    for (int i = 0; i < PSP_W * PSP_H; i++) kept[i] = frame[i] = 0x12000000u | (uint32_t)(i * 2654435761u) >> 8;
+    const PictureTerms terms = picture_terms(&c);
+    picture_apply(&terms, frame, want, PSP_W, PSP_H, grid);
+    const int ace = g_ace_on;
+    for (int i = 0; i < 4; i++) {
+        /* Unset, asked for in Authentic, a bad value, and asked for in Enhanced. */
+        selftest_dialog_env("SR_PICTURE", i == 0 ? NULL : i == 2 ? "brightness=900" : asked);
+        g_ace_on = i >= 2;
+        gui_picture_init();
+        const uint32_t *shown = gui_picture_px(frame);
+        assert(i < 3 ? shown == frame : shown != frame && memcmp(shown, want, sizeof(want)) == 0);
+#ifdef SR_SDL3VK
+        assert(picture_is_neutral(&s_stub_picture) == (i < 3) &&
+               (i < 3 || memcmp(&s_stub_picture, &c, sizeof(c)) == 0));
+#endif
+    }
+    assert(memcmp(frame, kept, sizeof(kept)) == 0);
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+    /* The pause menu's base, with the controls on, is the base of the changed picture without them. */
+    SDL_Surface *base[2];
+    s_pause_have_frame = 1;
+    for (int k = 0; k < 2; k++) {
+        s_px = k ? want : frame;
+        s_picture_on = !k;
+        base[k] = pause_base_fresh(960, 544, 960, 544);
+    }
+    assert(pause_base_same(base[0], base[1]));
+    s_px = frame;
+    SDL_Surface *plain = pause_base_fresh(960, 544, 960, 544);
+    assert(!pause_base_same(base[0], plain));
+    SDL_DestroySurface(plain);
+    SDL_DestroySurface(base[0]);
+    SDL_DestroySurface(base[1]);
+    SDL_DestroySurface(s_pause_base);
+    s_pause_base = NULL;
+    s_pause_have_frame = 0;
+    s_px = s_pause_test_px;
+#endif
+    selftest_dialog_env("SR_PICTURE", NULL);
+    g_ace_on = 0;
+    gui_picture_init();
+    g_ace_on = ace;
+    printf("gui-present-selftest: picture controls OK (%u bad values refused by name)\n",
+           (unsigned)(sizeof(bad) / sizeof(bad[0])));
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--pacing-bench") == 0) return selftest_pacing_bench();
     (void)argc;
@@ -12446,6 +12576,9 @@ int main(int argc, char **argv) {
     selftest_pause_vram_decode();
     selftest_pause_profile();
     selftest_pause_base_follows_the_cutout();
+#endif
+#if defined(SR_SDL3VK) || defined(_WIN32)
+    selftest_picture_controls();
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();

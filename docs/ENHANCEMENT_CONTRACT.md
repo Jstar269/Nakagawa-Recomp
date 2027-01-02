@@ -1257,7 +1257,7 @@ What each mode may change (#6091):
 | --- | --- | --- | --- |
 | The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x, and 8x (3840x2176) | As Enhanced |
 | How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
-| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Brightness, Contrast, Saturation, Gamma, Glow, Crisp system text, Unclipped sound, Speed readout, Game badge, Movie captions | No | Each can be on | As Enhanced |
 | Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
 | The game's own program and files | No | No | Its 60 FPS game logic, Wider culling and patched files, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
@@ -1339,6 +1339,8 @@ Enhanced or Ace run with the part on, `off` otherwise and always for Authentic. 
 Low latency (`"latency"`, section 10.26) travels the same way, as `SR_LOW_LATENCY`: `on` for an Enhanced or Ace run
 with the part on, `off` otherwise and always `off` for Authentic. So does HDR output (`"hdr"`, section 10.27), as
 `SR_HDR`, the brightness of white or `off`. No preset sets either.
+The five picture controls (`"brightness"`, `"contrast"`, `"saturation"`, `"gamma"` and `"glow"`, section 10.30) travel
+the same way, together, as `SR_PICTURE`: `off` when all five are neutral and always for Authentic. No preset sets one.
 
 Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
 `player_performance_part_saving` names is resolved to off, whoever set it, and the session starts at render scale 1x in
@@ -1889,7 +1891,9 @@ Ace sessions draw at in place of the library's (section 10.25; any other value f
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 In an `"enhanced"` block, a missing `"load"` means `"auto"`, even in older files. Other missing parts and unknown
-values are off. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
+values are off. The picture controls (section 10.30) are percentages written as names (`"brightness": "110"`). The
+library's are in the file only while they are not neutral. An unknown one reads as neutral, and the settings notice
+names it. A saved `"off"`, `"fast"` or `"auto"` still applies. A library mode other than `enhanced` is Authentic.
 A title's unknown mode follows the library. A file with no `"enhanced"` block starts in Authentic, with
 16x filtering, crisp text, the game badge and Automatic loading ready for Enhanced. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
@@ -1940,7 +1944,8 @@ checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds t
 back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
 or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
 reads it back; `test_play_mode_glyphs_settings` checks the same of sharp game text (`"glyphs"`: `on` or `off`) and the
-`glyphs=on` it adds after `peak` and before `texpack`.
+`glyphs=on` it adds after `peak` and before `texpack`; `test_play_mode_picture_settings` checks the five picture
+controls, their reset and what a file with unknown values gives.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -3347,6 +3352,36 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
   a forced largest side. `ace-selftest` checks the key's parsing,
   order, report and words; `test_player_state` the setting, its presets, its launch line and the 4x guard.
 
+- **Why there is no FXAA, SMAA or MSAA** (#2580, measured 2027-01-01). One synthetic scene (slanted edges and thin
+  poles, an alpha-tested fence, a textured floor, text drawn texel for pixel) was drawn at each render scale, treated
+  with FXAA 3.11, SMAA 1x or 4x MSAA, scaled to 1920x1088 as Sharp scaling does, and compared with the same scene at 16
+  samples a pixel. Lower is better; the time is llvmpipe's for the scene drawn four times over, and compares the rows
+  with each other only:
+
+  | Method | Edges | Fence | Floor | Text | Time (ms) |
+  | --- | --- | --- | --- | --- | --- |
+  | 1x | 18.4 | 21.8 | 18.9 | 0.0 | 4.3 |
+  | 1x and FXAA | 16.3 | 20.2 | 20.0 | 19.4 | 6.1 |
+  | 1x and SMAA | 15.4 | 19.4 | 19.3 | 10.5 | 7.9 |
+  | 1x and 4x MSAA | 14.6 | 21.7 | 18.9 | 0.0 | 6.5 |
+  | 2x | 11.7 | 13.9 | 10.5 | 0.0 | 12.3 |
+  | 2x and FXAA | 9.5 | 11.4 | 12.0 | 10.8 | 17.4 |
+  | 2x and SMAA | 8.8 | 11.5 | 11.0 | 3.1 | 23.4 |
+  | 2x and 4x MSAA | 8.7 | 13.8 | 10.5 | 0.0 | 20.1 |
+  | 3x | 7.4 | 8.1 | 7.6 | 0.0 | 25.5 |
+  | 4x | 6.0 | 6.8 | 1.0 | 0.0 | 44.1 |
+  | 4x and SMAA | 2.0 | 3.6 | 1.8 | 2.0 | 81.5 |
+  | 4x and 4x MSAA | 1.3 | 6.7 | 1.0 | 0.0 | 78.2 |
+  | 8x | 2.9 | 2.3 | 0.3 | 0.0 | 178.1 |
+
+  At 1x and 2x, where a weak chip plays, the next render scale gives smoother edges than any of the three, sharpens the
+  fence and the floor as well, and leaves text alone. FXAA and SMAA see only the finished picture, so they soften the
+  game's text and its HUD with the edges. MSAA leaves text alone but does nothing for alpha-tested cut-outs, and here it
+  needs the twin: the authentic image must keep one sample a pixel, because the game reads it back, and a draw that
+  reads its destination would need the samples resolved first. At 4x, SMAA and MSAA do smooth edges for less than half
+  the time of 8x. That helps a fast PC with a screen of 1080p or more, which Supersampling already serves, and no weak
+  chip. Real phone and handheld chips have not been measured.
+
 ### 10.22. Unclipped SAS Mixes Through a True-Peak Limiter (`peak=limit`)
 
 The PSP's SAS core adds a grain's voices, and with `__sceSasCoreWithMix` the caller's own PCM, then stores the sum
@@ -3815,6 +3850,52 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   pixel, chains (eight of them random) by counting draws per pixel, the values along a line, and that each state above
   draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
   checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
+
+### 10.30. Picture Controls (Brightness, Contrast, Saturation, Gamma, Glow)
+
+Five Enhanced parts ([#2580](https://github.com/Jstar269/nakagawa-recomp/issues/2580)) change the colours of the game's
+picture in the window, and nothing else. They reach the runtime together as `SR_PICTURE`, which acts only in a run whose
+`SR_ACE` line is on, so an Authentic window always shows the game's own colours.
+
+| Part | Key | Values (the first is neutral) | `SR_PICTURE` takes |
+| --- | --- | --- | --- |
+| Brightness | `"brightness"` | `100`, and 50 to 150 in steps of 5 | `brightness=50` to `150` |
+| Contrast | `"contrast"` | `100`, and 50 to 150 in steps of 5 | `contrast=50` to `150` |
+| Saturation | `"saturation"` | `100`, and 0 to 200 in steps of 10 | `saturation=0` to `200` |
+| Gamma | `"gamma"` | `100`, and 50 to 200 in steps of 10, shown as 0.5 to 2.0 | `gamma=50` to `200` |
+| Glow | `"glow"` | `0` (Off), `25`, `50`, `75`, `100` | `glow=0` to `100` |
+
+- **The value.** `SR_PICTURE` is `off`, the default, or `name=percent` parts with commas between them, in any order. A
+  part left out is neutral. Anything else (an unknown name, a name twice, a number out of range or with a sign or a
+  point) refuses the whole value: one line names the bad part and the picture stays as the game draws it.
+- **The arithmetic** is `src/rt/picture_controls.h`, on the sRGB-encoded values the game drew. Gamma, brightness and
+  contrast are one table: `((c / 255) ^ (1 / gamma) * brightness - 1/2) * contrast + 1/2`, kept between 0 and 1. The
+  glow takes the part of the picture whose brightest channel is above 160, averages it over cells of 4 x 4 PSP pixels,
+  blurs it with nine binomial weights each way and adds it as a screen blend, which never passes white. Saturation
+  scales each channel's distance from the pixel's luma (0.213, 0.715, 0.072). The table holds 1/256 of a level, the
+  result is rounded once, and all after the table is integer arithmetic, so `shaders/picture.comp` and the C code give
+  the same bytes.
+- **Where.** The Vulkan presenter runs the pass (`src/rt/gpu_sdl3vk/picture_pass.c`) on a copy of the picture it is
+  about to show, before scaling, FSR 1, the HUD, the in-game UI and the HDR pass: those keep their own colours, and HDR
+  output encodes the changed picture like any other. The GDI window and the still picture under the pause menu use the C
+  code on a copy of the frame. Smooth motion, Widescreen and Supersampling come first and need nothing of their own.
+- **Neutral is off.** With all five neutral no pass, image or table is made and the presenter records the commands it
+  always did. The pass itself also gives every 8-bit value back unchanged under neutral terms.
+- **What it never changes.** Guest memory, the GE's targets, captures, save pictures, run recordings and the flight
+  recorder: they are read before the pass or from the game's own picture.
+- **Settings.** They are the Color tab of Settings > Enhanced and of a game's page. Its last row, Reset colors, puts the
+  library's five back to neutral, or makes a game follow the library again. No preset sets one. Performance mode holds
+  Glow, the only one with a cost that grows, and leaves the other four.
+- **When it can't run.** Without a compute queue, or when its image cannot be made, one log line says so and the window
+  shows the game as it drew.
+- **Cost.** One pass over the picture at its render scale, three more over at most 256 x 68 cells with Glow. No GPU has
+  been measured.
+- **Tests.** `gpu-capture-selftest` presents colour ramps as CPU and GE frames through the production path, reads the
+  window back and compares every pixel with the C code at 12 settings, and that code with the formula above within its
+  one rounding; it checks the HDR10 picture, that off and neutral give the same window bytes, and that a capture and a
+  recording hold what they hold without the controls. `gui-present-selftest` checks the software presenter, the pause
+  picture, Authentic and the refused values; `test_player_state`, `test_launch_resolution`, `test_player_screens` and
+  `test_player_ui.py` the settings, the exported value, the tab and its reset by controller.
 
 ## 11. Guest-Visible Items
 

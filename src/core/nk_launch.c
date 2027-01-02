@@ -1846,6 +1846,9 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.movie_upscale = NK_MOVIE_UPSCALE_OFF;
     session->config.low_latency = false;
     session->config.hdr_nits = 0;
+    session->config.picture_brightness = session->config.picture_contrast = 100;
+    session->config.picture_saturation = session->config.picture_gamma = 100;
+    session->config.picture_glow = 0;
     session->config.fast_forward_speed = 3;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
@@ -3665,6 +3668,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_present_scaling[48];
     char env_vsync[32];
     char env_hdr[32];
+    char env_picture[112];
     char env_dataroot[NK_MAX_PATH + 16];
     char env_loose_content_roots[NK_LAUNCH_LOOSE_ROOTS_ENV_CAPACITY + 32];
     char env_font[NK_MAX_PATH + 16];
@@ -3759,7 +3763,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[98];
+    const char *envp[99];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3862,6 +3866,17 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         if (authentic || session->config.hdr_nits <= 0) snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=off");
         else snprintf(env_hdr, sizeof(env_hdr), "SR_HDR=%d", session->config.hdr_nits);
         envp[env_count++] = env_hdr;
+        /* The picture controls (#2580): the same rule. All neutral is "off", not a line of 100s. */
+        const NkRuntimeConfig *c = &session->config;
+        if (authentic || (c->picture_brightness == 100 && c->picture_contrast == 100 &&
+                          c->picture_saturation == 100 && c->picture_gamma == 100 && c->picture_glow == 0))
+            snprintf(env_picture, sizeof(env_picture), "SR_PICTURE=off");
+        else
+            snprintf(env_picture, sizeof(env_picture),
+                     "SR_PICTURE=brightness=%d,contrast=%d,saturation=%d,gamma=%d,glow=%d",
+                     c->picture_brightness, c->picture_contrast, c->picture_saturation, c->picture_gamma,
+                     c->picture_glow);
+        envp[env_count++] = env_picture;
         const char *latency = getenv("SR_LOW_LATENCY");
         if (authentic) envp[env_count++] = "SR_LOW_LATENCY=off";
         else if (latency && strcmp(latency, "measure") == 0) envp[env_count++] = "SR_LOW_LATENCY=measure";

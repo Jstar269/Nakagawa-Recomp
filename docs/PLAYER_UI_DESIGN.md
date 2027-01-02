@@ -1237,11 +1237,15 @@ and Android's Remove animations,
 read every frame, so a change there applies at once). The buttons share one column. At a larger text size it is
 as wide as the widest label, and the sentences go under the buttons when beside it a sentence would be cut.
 PLAY MODE opens Settings > Enhanced (the play modes, docs/ENHANCEMENT_CONTRACT.md section 10). The library's global
-GRAPHICS PRESET and PLAY MODE remain pinned above six category tabs: PICTURE, MOTION, SOUND, CONTROLS, ON-SCREEN and
-ADVANCED. L and R on a controller, or Q and E on a keyboard, switch tabs; clicking a tab selects it. The explicit
+GRAPHICS PRESET and PLAY MODE remain pinned above seven category tabs: PICTURE, COLOR, MOTION, SOUND, CONTROLS,
+ON-SCREEN and ADVANCED. L and R on a controller, or Q and E on a keyboard, switch tabs; clicking a tab selects it. The explicit
 part-group table covers every PlayerEnhancedPart once, with the existing part IDs, values and settings keys intact.
 PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK; FULL 32-BIT COLOUR; SUPERSAMPLING;
 SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT; HDR OUTPUT.
+COLOR (#2580) contains BRIGHTNESS, CONTRAST, SATURATION, GAMMA and GLOW. Their values run from neutral upwards and then
+on from the lowest, so Right from a fresh row or from LIBRARY is the next value up and Left the next one down. The last
+row, RESET COLORS, puts the library's five back to neutral, or makes a game follow the library again. With nothing to
+put back its value is NOTHING TO RESET, and pressing it does nothing.
 MOTION contains SMOOTH MOTION, LOW LATENCY and the existing global FRAME PACING control.
 SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT, GAME BADGE and MOVIE CAPTIONS. ADVANCED contains FINER PATCHES, WIDER CULLING,
@@ -1293,7 +1297,7 @@ and inert, with the reason in the panel. Under SMOOTH MOTION, the library WIDESC
 position while the panel explains why Widescreen is inactive. The per-game value boxes show the effective choice. The list shows as many whole rows as the window leaves (four at
 1280 x 720, a whole tab at 1920 x 1080), the same number on every tab so that changing tabs moves nothing. A longer
 tab scrolls inside the list, with a thin thumb at the list's right edge, and the panel and BACK stay on screen. At a
-larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
+larger text size the tabs stand closer and the panel narrows so that the seven tabs stay whole, and a page taller than the window scrolls as a
 whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
 and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
 card otherwise. Its button always names the mode. Where the longest label has no room beside PLAY, the button has a row of its own in
@@ -1362,7 +1366,7 @@ second draw of each render op and its GPU memory stay off unless asked for. Wher
 (`docs/SETUP.md`). No preset sets frame pacing, the play mode, SMOOTH MOTION, WIDESCREEN, TEXTURE FILTERING, CLEAN
 PITCHED SOUND, FINER PATCHES, STICK DEAD ZONE, LOADING SPEED, WIDER CULLING, LATE PAD SAMPLING, SOFT SHADOWS, UNCLIPPED
 SOUND, TEXTURE SCALING, the SMART 2D FILTER, 32-BIT DEPTH, SMOOTH LINES, SHARP GAME TEXT,
-SHARPER MOVIES, the SPEED READOUT or
+SHARPER MOVIES, the COLOR tab's five, the SPEED READOUT or
 the GAME BADGE: they change timing, framing, input, sound, guest-visible output or the HUD, or have no measured cost on
 low-end GPUs, so they stay the library's and each game's. FULL 32-BIT COLOUR stays out of every preset but ULTRA for
 the same reason: its cost (a second draw of each render op and the twin's GPU memory) is not measured on any GPU, so

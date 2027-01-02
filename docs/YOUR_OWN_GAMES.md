@@ -330,10 +330,10 @@ chosen a graphics preset and only one game moves, that game also takes the prese
 fullscreen**. In Enhanced, Tab and F9 fast-forward a game, which they don't do in Authentic. To play the original, choose
 Authentic again.
 
-The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
+The Graphics preset and Play mode stay above seven tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
 Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text, Sharp game text, Sharper
-movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
+movies and HDR output), **Color** (Brightness, Contrast, Saturation, Gamma and Glow), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
 **Controls** (Stick dead zone), **On-screen** (Speed readout and Game badge), and **Advanced** (Finer patches, Wider
 culling, Loading speed, Late pad sampling, Soft shadows and Fast forward speed). Each option is one row: move between
 rows with Up and Down, change the focused row's value with Left and Right, or click the value you want. A panel on the
@@ -353,6 +353,10 @@ software, it enlarges the whole game's picture instead.
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
 
 If your device can't keep up with **Smooth motion**, the game goes on without it for a while and tells you once.
+
+**Color** changes how a game's colours look on your screen: brightness, contrast, saturation, gamma and a soft glow
+around bright areas. Screenshots and recordings keep the game's own colours. **Reset colors**, the tab's last row, puts all
+five back.
 
 **HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
 choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
