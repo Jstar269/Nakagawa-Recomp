@@ -3352,6 +3352,36 @@ what the guest draws into, reads or waits for. The code is the comment at `s_ssa
   a forced largest side. `ace-selftest` checks the key's parsing,
   order, report and words; `test_player_state` the setting, its presets, its launch line and the 4x guard.
 
+- **Why there is no FXAA, SMAA or MSAA** (#2580, measured 2027-01-01). One synthetic scene (slanted edges and thin
+  poles, an alpha-tested fence, a textured floor, text drawn texel for pixel) was drawn at each render scale, treated
+  with FXAA 3.11, SMAA 1x or 4x MSAA, scaled to 1920x1088 as Sharp scaling does, and compared with the same scene at 16
+  samples a pixel. Lower is better; the time is llvmpipe's for the scene drawn four times over, and compares the rows
+  with each other only:
+
+  | Method | Edges | Fence | Floor | Text | Time (ms) |
+  | --- | --- | --- | --- | --- | --- |
+  | 1x | 18.4 | 21.8 | 18.9 | 0.0 | 4.3 |
+  | 1x and FXAA | 16.3 | 20.2 | 20.0 | 19.4 | 6.1 |
+  | 1x and SMAA | 15.4 | 19.4 | 19.3 | 10.5 | 7.9 |
+  | 1x and 4x MSAA | 14.6 | 21.7 | 18.9 | 0.0 | 6.5 |
+  | 2x | 11.7 | 13.9 | 10.5 | 0.0 | 12.3 |
+  | 2x and FXAA | 9.5 | 11.4 | 12.0 | 10.8 | 17.4 |
+  | 2x and SMAA | 8.8 | 11.5 | 11.0 | 3.1 | 23.4 |
+  | 2x and 4x MSAA | 8.7 | 13.8 | 10.5 | 0.0 | 20.1 |
+  | 3x | 7.4 | 8.1 | 7.6 | 0.0 | 25.5 |
+  | 4x | 6.0 | 6.8 | 1.0 | 0.0 | 44.1 |
+  | 4x and SMAA | 2.0 | 3.6 | 1.8 | 2.0 | 81.5 |
+  | 4x and 4x MSAA | 1.3 | 6.7 | 1.0 | 0.0 | 78.2 |
+  | 8x | 2.9 | 2.3 | 0.3 | 0.0 | 178.1 |
+
+  At 1x and 2x, where a weak chip plays, the next render scale gives smoother edges than any of the three, sharpens the
+  fence and the floor as well, and leaves text alone. FXAA and SMAA see only the finished picture, so they soften the
+  game's text and its HUD with the edges. MSAA leaves text alone but does nothing for alpha-tested cut-outs, and here it
+  needs the twin: the authentic image must keep one sample a pixel, because the game reads it back, and a draw that
+  reads its destination would need the samples resolved first. At 4x, SMAA and MSAA do smooth edges for less than half
+  the time of 8x. That helps a fast PC with a screen of 1080p or more, which Supersampling already serves, and no weak
+  chip. Real phone and handheld chips have not been measured.
+
 ### 10.22. Unclipped SAS Mixes Through a True-Peak Limiter (`peak=limit`)
 
 The PSP's SAS core adds a grain's voices, and with `__sceSasCoreWithMix` the caller's own PCM, then stores the sum
