@@ -33596,6 +33596,91 @@ static void test_library_scrolls_past_focus(void) {
     }
 }
 
+/* In Find, the box with its keys, and above it a notice, scroll with the games. The games under them are
+   drawn where the screen shows them, without a gap, and Down and Up take one row after the other. */
+static void test_library_find_rows(void) {
+    enum { GAMES = 40 };
+    static const int sizes[][2] = {{1920, 1080}, {1280, 720}, {1170, 540}, {412, 915}};
+    static PlayerUiTitle games[GAMES];
+    static char query[8];
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    for (size_t i = 0; i < GAMES; ++i) games[i] = k_titles[0];
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int kind = 0; kind < 6; ++kind) {
+            const bool list = kind & 1, large = kind & 2, find = kind < 4, notice = !find || list == large;
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create a context for Find's games");
+            if (!ui) return;
+            NkUiViewport window = {sizes[s][0], sizes[s][1], 1.0f, 100, large ? 200 : 100, 0.0f, 0.0f};
+            nk_ui_set_viewport(ui, &window);
+            UiKeyboard keyboard;
+            ui_keyboard_init(&keyboard, query, sizeof(query) - 1, player_ui_find_accepts, NULL);
+            size_t at = 0, columns = 1;
+            int wheel = 0;
+            bool moved = false;
+            char message[200];
+            nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(0));
+            /* Down to the last row, Up to the first, then the wheel to the end. */
+            for (int frame = 0; frame < 1200; ++frame) {
+                const int step = frame / 4, last = (int)((GAMES - 1) / columns);
+                const bool down = step > 0 && step <= last, up = step > last && step <= 2 * last;
+                moved = frame % 4 == 0 && (down || up);
+                if (moved) {
+                    NkUiEvent move = {.type = NK_UI_EV_NAV, .dir = down ? NK_UI_DIR_DOWN : NK_UI_DIR_UP};
+                    nk_ui_push_event(ui, &move);
+                    at = down ? at + columns : at - columns;
+                }
+                if (frame > 8 * last + 8) {
+                    NkUiEvent turn = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .8f,
+                                      .dir = NK_UI_DIR_DOWN, .down = true};
+                    nk_ui_push_event(ui, &turn);
+                    ++wheel;
+                }
+                PlayerUiLibraryModel model = {.titles = games, .title_count = GAMES, .list = list,
+                    .find_open = find, .find_query = query, .find_keyboard = find ? &keyboard : NULL, .game_total = GAMES,
+                    .library_notice = notice ? "One game's file is missing. Choose its disc image again." : NULL,
+                    .logical_width = sizes[s][0], .logical_height = sizes[s][1]};
+                nk_ui_begin(ui, 1 + .016 * frame);
+                player_ui_library_window(ui, &model, false);
+                player_ui_library_window(ui, &model, false);
+                columns = model.columns;
+                (void)player_ui_screen_library(ui, &model);
+                CHECK(end_frame(ui) != NULL && g_ended_ok, "draw Find's games");
+                NkUiRect view, card;
+                NkUiScrollState scroll = {0};
+                (void)nk_ui_scroll_state(ui, body, &scroll);
+                if (frame < 4 || !nk_ui_element_rect(ui, body, &view)) continue;
+                if (frame % 4 == 3 && !wheel) {
+                    (void)snprintf(message, sizeof(message), "%d x %d, kind %d, move %d: game %u has the focus, not %u",
+                                   sizes[s][0], sizes[s][1], kind, step,
+                                   (unsigned)(nk_ui_focused(ui) - PLAYER_UI_ID_LIBRARY_ITEM(0)), (unsigned)at);
+                    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(at) &&
+                          nk_ui_element_rect(ui, nk_ui_focused(ui), &card) && card.y < view.y + view.h &&
+                          card.y + fminf(card.h, view.h) <= view.y + view.h + 1 && card.y + card.h > view.y, message);
+                }
+                /* The rows that are drawn reach over both edges of the screen, or to the ends. */
+                size_t first = GAMES, end = 0;
+                float top = 0, bottom = 0;
+                for (size_t i = 0; i < GAMES; ++i) {
+                    if (!nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_ITEM(i), &card)) continue;
+                    if (first == GAMES) first = i, top = card.y;
+                    end = i + 1;
+                    bottom = card.y + card.h;
+                }
+                (void)snprintf(message, sizeof(message),
+                               "%d x %d, kind %d, frame %d: games %u to %u from %.0f to %.0f on a screen from %.0f to %.0f",
+                               sizes[s][0], sizes[s][1], kind, frame, (unsigned)first, (unsigned)end, top, bottom, view.y,
+                               view.y + view.h);
+                CHECK((!first || top <= view.y) && (end == GAMES || bottom >= view.y + view.h), message);
+                if (wheel && scroll.offset >= scroll.max_offset - 1) break;
+            }
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
 /* A page with the arrow has no second Back, and the arrow works from the keyboard. */
 static void test_one_back_on_each_page(void) {
     static const int sizes[][2] = {{1280, 800}, {412, 915}};
@@ -33734,6 +33819,7 @@ int main(int argc, char **argv) {
         test_no_focus_on_removal();
         test_library_icons_grow();
         test_library_scrolls_past_focus();
+        test_library_find_rows();
         test_one_back_on_each_page();
         test_game_page_hints();
         test_small_buttons_on_touch();
@@ -33996,6 +34082,7 @@ int main(int argc, char **argv) {
     test_no_focus_on_removal();
     test_library_icons_grow();
     test_library_scrolls_past_focus();
+    test_library_find_rows();
     test_one_back_on_each_page();
     test_game_page_hints();
     test_small_buttons_on_touch();

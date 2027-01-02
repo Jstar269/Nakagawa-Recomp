@@ -390,11 +390,27 @@ static ShelfEntry *library_rows(NkUi *ui, const PlayerUiLibraryModel *m, Shelf s
     return rows->entry;
 }
 
-/* A game with the focus is always drawn, and so is the next row each way, for a move to find. When the player scrolls away from it, a game in the middle
-   of the screen takes the focus: the toolkit would pull the page back to the nearest. When the
-   window or the text size changes, the page goes to it. Returns whether `offset` changed. */
+/* How far the notice and the Find box push the games down in the page that scrolls. */
+static float library_above(NkUi *ui) {
+    static const NkUiId parts[] = {FLOW_ID_IMPORT, LIBRARY_ID_VERIFY, LIBRARY_ID_REBUILD, LIBRARY_ID_FIND};
+    NkUiRect grid, part;
+    if (!nk_ui_element_rect(ui, LIBRARY_ID_GRID, &grid)) return 0;
+    float top = grid.y;
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i)
+        if (nk_ui_element_rect(ui, parts[i], &part)) top = fminf(top, part.y);
+    return grid.y - top;
+}
+
+static void library_scroll_to(NkUi *ui, const ShelfEntry *entry, size_t row, float above) {
+    nk_ui_scroll_to(ui, LIBRARY_ID_BODY, row ? entry[row].top + above : 0);
+}
+
+/* A game with the focus is always drawn, at least in part on the screen, and so is the next row each
+   way, for a move to find. When the player scrolls away from it, a game in the middle of the screen takes the focus: the toolkit
+   would pull the page back to the nearest. When the window or the text size changes, the page goes
+   to it. Returns whether `offset`, which counts from the first row, changed. */
 static bool library_keep_focus(NkUi *ui, const PlayerUiLibraryModel *model, Shelf s, const ShelfEntry *entry,
-                               size_t rows, float *offset) {
+                               size_t rows, float above, float *offset) {
     const NkUiId focus = nk_ui_focused(ui);
     if (focus < PLAYER_UI_ID_LIBRARY_ITEM(0) || focus - PLAYER_UI_ID_LIBRARY_ITEM(0) >= model->title_count)
         return false;
@@ -402,10 +418,11 @@ static bool library_keep_focus(NkUi *ui, const PlayerUiLibraryModel *model, Shel
     size_t at = player_ui_library_grid_position(model, focus - PLAYER_UI_ID_LIBRARY_ITEM(0));
     if (at >= games) return false;
     const size_t line = at / s.columns, from = model->first / s.columns, to = from + model->visible / s.columns;
-    if (line >= from + (from > 0) && line + (to < rows) < to) return false;
+    /* One row is drawn above the screen, and two are below it. */
+    if (line >= from + (from > 0) && line + 2 * (to < rows) < to) return false;
     if (!scr_scrolled_away(ui, LIBRARY_ID_BODY, focus)) {
-        *offset = entry[at / s.columns].top;
-        nk_ui_scroll_to(ui, LIBRARY_ID_BODY, *offset);
+        *offset = entry[line].top;
+        library_scroll_to(ui, entry, line, above);
         nk_ui_focus_on_page(ui, focus);
         return true;
     }
@@ -429,6 +446,8 @@ void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) 
     if (!model->performance && entry) {
         NkUiScrollState scroll = {0};
         nk_ui_scroll_state(ui, LIBRARY_ID_BODY, &scroll);
+        const float above = library_above(ui), shown = fmaxf(s.available, scroll.viewport);
+        float offset = scroll.offset - above;
         size_t row = jump ? model->page_index * s.rows : 0;
         /* At End, the last page may have only one game. Include the rows
            above it that the scroll container will pull into view. */
@@ -436,16 +455,17 @@ void player_ui_library_window(NkUi *ui, PlayerUiLibraryModel *model, bool jump) 
         if (jump) {
             if (row >= rows) row = rows - 1;
             while (row && entry[rows].top - entry[row].top < s.available) --row;
-            nk_ui_scroll_to(ui, LIBRARY_ID_BODY, entry[row].top);
+            library_scroll_to(ui, entry, row, above);
+            offset = entry[row].top;
         }
         do {
-            if (!jump) for (row = 0; row + 1 < rows && entry[row + 1].top <= scroll.offset;) ++row;
+            for (row = 0; row + 1 < rows && entry[row + 1].top <= offset;) ++row;
             model->first_visible = row * s.columns;
             model->first = (row > 0 ? row - 1 : 0) * s.columns;
             size_t end = row + s.rows;
-            while (end < rows && entry[end].top < entry[row].top + s.available) ++end;
+            while (end < rows && entry[end].top < fmaxf(offset, 0) + shown) ++end;
             model->visible = (end - row + 3) * s.columns;
-        } while (!jump && library_keep_focus(ui, model, s, entry, rows, &scroll.offset));
+        } while (!jump && library_keep_focus(ui, model, s, entry, rows, above, &offset));
     } else if (jump) {
         nk_ui_scroll_to(ui, LIBRARY_ID_BODY, 0);
     }
