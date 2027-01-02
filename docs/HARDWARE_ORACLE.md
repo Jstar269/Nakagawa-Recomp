@@ -2570,9 +2570,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   | 131,072 | 8,303 | | | |
   | 262,144 | 15,987 | | | |
 
-  - Reads below 16 KiB come out of memory most of the time. One of the 24, mostly the first after the open, takes 6.8 to
-    7.5 ms, and all 24 of 512, 2,048 and 4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes
-    again: 40 and 60.
+  - Most reads below 16 KiB come out of memory. The times fit the 16 KiB Memory Stick cache of this PSP's custom
+    firmware (ARK), and its settings file has that cache switched on. So they don't show how fast the card itself is.
+    One of the 24, mostly the first after the open, takes 6.8 to 7.5 ms, and all 24 of 512, 2,048 and
+    4,096 bytes take 7.8, 9.6 and 15.2 ms together. The same 512 or 4,096 bytes again: 40 and 60.
   - An odd place in the file or an odd address costs more: 2,048 bytes 177 and 136, 65,536 bytes 10,359 and 10,405.
   - `sceIoOpen` 268, of a missing file 604; `sceIoLseek` 22; `sceIoClose` 78; `sceIoGetstat` 220. The new file's open
     took 7,536, its close after 2 MiB 13,432, its removal 10,666.
