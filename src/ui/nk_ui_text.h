@@ -603,6 +603,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_COLLECTION_ONE "Added 1 game."
 #define NK_UI_EN_COLLECTION_COPIES " Duplicates: %zu."
 #define NK_UI_EN_COLLECTION_SKIPS " Couldn't read: %zu."
+#define NK_UI_EN_COLLECTION_NO_ROOM " Library full. Not added: %zu."
 #define NK_UI_EN_COLLECTION_COPY "Another copy"
 #define NK_UI_EN_COLLECTION_OWNED "Already in the library"
 #define NK_UI_EN_COLLECTION_LONG "Path too long"

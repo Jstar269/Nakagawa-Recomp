@@ -21,6 +21,7 @@ typedef struct Result {
 /* Only the worker reads the file system. It publishes whole rows. Once Add
    starts the worker owns the rows until the single library write finishes. */
 struct PlayerCollectionWork {
+    PlayerCollectionWork *next; /* in PlayerCollection.ended */
     NkThread *thread;
     atomic_bool cancel, done;
     _Atomic(Result *) pending;
@@ -34,6 +35,7 @@ struct PlayerCollectionWork {
     NkLibrary *library;
     PlayerCollection *saving;
     bool setup;
+    uint64_t saved[3]; /* the library file as this worker left it */
     char root[NK_MAX_PATH];
 };
 
@@ -103,7 +105,10 @@ static bool child(const NkDirSizedEntry *entry, void *ctx) {
     return publish(work, path, NULL, NULL);
 }
 
+/* The listing gives no kind here. A name without an ending may be a folder, so it counts. */
 static bool skipped(const char *name, void *ctx) {
+    const char *ext = strrchr(name, '.');
+    if (ext && ext != name && strlen(ext) <= 5 && !player_collection_candidate(name)) return !stopped(ctx);
     return publish(ctx, NULL, name, NK_UI_STR(COLLECTION_UNREAD));
 }
 
@@ -115,9 +120,13 @@ static void look(void *ctx) {
         const char *name = path->name;
         bool tree = player_stage_is_content_uri(name);
         if (tree || (!nk_platform_path_is_device(name) && nk_platform_dir_exists(name))) {
-            work->folder = name;
-            bool ok = tree ? work->documents && work->documents(name, document, work)
-                           : nk_platform_list_dir_sized(name, child, skipped, work);
+            /* Links in a folder are left out, so this one is the player's own choice. */
+            char target[NK_MAX_PATH];
+            bool link = !tree && nk_platform_inspect_entry(name, &(uint64_t){0}) != NK_ENTRY_DIRECTORY;
+            bool ok = !link || nk_platform_real_path(name, target, sizeof(target));
+            work->folder = link ? target : name;
+            if (ok) ok = tree ? work->documents && work->documents(name, document, work)
+                              : nk_platform_list_dir_sized(work->folder, child, skipped, work);
             if (!ok) publish(work, NULL, name, NK_UI_STR(COLLECTION_FOLDER_ERROR));
             else if (!work->again[0] && (!tree || !work->multiple) && strlen(name) < sizeof(work->again))
                 strcpy(work->again, name);
@@ -147,10 +156,18 @@ static void summary(PlayerCollection *list) {
         snprintf(line + strlen(line), cap - strlen(line), NK_UI_STR(COLLECTION_COPIES), list->duplicates);
     if (list->skipped)
         snprintf(line + strlen(line), cap - strlen(line), NK_UI_STR(COLLECTION_SKIPS), list->skipped);
+    if (list->no_room)
+        snprintf(line + strlen(line), cap - strlen(line), NK_UI_STR(COLLECTION_NO_ROOM), list->no_room);
     snprintf(list->button, sizeof(list->button),
              result ? (list->selected == 1 ? NK_UI_STR(COLLECTION_SETUP_ONE) : NK_UI_STR(COLLECTION_SETUP))
                     : (list->selected == 1 ? NK_UI_STR(COLLECTION_ADD_ONE) : NK_UI_STR(COLLECTION_ADD)),
              list->selected);
+}
+
+/* A game that was added but not set up, and whose file is now somewhere else. */
+static bool moved(const GameRecord *old, const GameRecord *found) {
+    return old->needs_disc_setup && strcmp(old->iso_path, found->iso_path) &&
+           nk_platform_path_missing(old->iso_path);
 }
 
 static void receive(PlayerApp *app, Result *item) {
@@ -158,7 +175,8 @@ static void receive(PlayerApp *app, Result *item) {
     PlayerCollectionRow *row = &item->row;
     const char *id = row->game.disc_id;
     if (!row->reason) {
-        if (player_app_find_game_by_disc_id(app, id) >= 0)
+        int owned = player_app_find_game_by_disc_id(app, id);
+        if (owned >= 0 && !moved(&app->games[owned], &row->game))
             row->reason = NK_UI_STR(COLLECTION_OWNED);
         /* Until setup there is no content hash. Keep one candidate and one note per ID. */
         for (size_t i = 0; i < list->count; i++) {
@@ -310,16 +328,20 @@ static bool prepare(PlayerCollectionWork *work, PlayerCollectionRow *row) {
     return true;
 }
 
+static void replace(GameRecord *record, const GameRecord *ready) {
+    GameRecord copy = *ready;
+    copy.learn_from_play = record->learn_from_play;
+    strcpy(copy.last_played, record->last_played);
+    *record = copy;
+}
+
 static bool replace_preview(NkLibrary *lib, const GameRecord *ready) {
     const char *source = *ready->source_image_path ? ready->source_image_path : ready->iso_path;
     for (int i = 0; i < lib->count; i++) {
         GameRecord *record = &lib->entries[i];
         if (!record->needs_disc_setup || strcmp(record->disc_id, ready->disc_id) ||
             strcmp(record->iso_path, source)) continue;
-        GameRecord copy = *ready;
-        copy.learn_from_play = record->learn_from_play;
-        strcpy(copy.last_played, record->last_played);
-        *record = copy;
+        replace(record, ready);
         return true;
     }
     return false;
@@ -356,20 +378,32 @@ static void save(void *ctx) {
                     }
                     row->reason = NK_UI_STR(COLLECTION_CHANGED);
                     list->skipped++;
-                } else if (nk_library_find_by_disc_id(lib, row->game.disc_id)) {
-                    row->reason = NK_UI_STR(COLLECTION_OWNED);
-                    list->duplicates++;
-                } else if (nk_library_add_fresh(lib, &row->game) != NK_OK) {
-                    row->reason = lib->count == NK_MAX_GAMES ? NK_UI_STR(COLLECTION_FULL) :
-                                                             NK_UI_STR(COLLECTION_UNREAD);
-                    list->skipped++;
                 } else {
-                    list->added++;
-                    continue;
+                    const GameRecord *owned = nk_library_find_by_disc_id(lib, row->game.disc_id);
+                    if (owned && moved(owned, &row->game)) {
+                        replace(&lib->entries[owned - lib->entries], &row->game);
+                        list->added++;
+                        continue;
+                    }
+                    if (!owned && nk_library_add_fresh(lib, &row->game) == NK_OK) {
+                        list->added++;
+                        continue;
+                    }
+                    if (owned) {
+                        row->reason = NK_UI_STR(COLLECTION_OWNED);
+                        list->duplicates++;
+                    } else if (lib->count == NK_MAX_GAMES) {
+                        row->reason = NK_UI_STR(COLLECTION_FULL);
+                        list->no_room++;
+                    } else {
+                        row->reason = NK_UI_STR(COLLECTION_UNREAD);
+                        list->skipped++;
+                    }
                 }
                 row->ticked = false;
             }
             work->failed = atomic_load(&work->cancel) || (list->added && nk_library_save(lib, path) != NK_OK);
+            nk_platform_file_change_identity(path, &work->saved[0], &work->saved[1], &work->saved[2]);
         }
         nk_platform_file_lock_release(&lock);
     }
@@ -413,9 +447,30 @@ bool player_collection_setup(PlayerApp *app) {
     return app->collection.phase == PLAYER_COLLECTION_RESULT && write_selection(app, true);
 }
 
+/* A disc check can save its result after the worker did. The file then has both. */
+static void take_library(PlayerApp *app, PlayerCollectionWork *work) {
+    char path[NK_MAX_PATH];
+    uint64_t now[3];
+    strcpy(path, work->library->library_path);
+    nk_platform_file_change_identity(path, &now[0], &now[1], &now[2]);
+    if (!memcmp(now, work->saved, sizeof(now)) || nk_library_load(work->library, path) == NK_OK)
+        app->library = *work->library;
+    player_app_sync_library(app);
+    player_app_note_library_load(app, NK_OK);
+}
+
 void player_collection_poll(PlayerApp *app) {
     PlayerCollection *list = &app->collection;
     PlayerCollectionWork *work = list->work;
+    for (PlayerCollectionWork **at = &list->ended; *at;) {
+        PlayerCollectionWork *old = *at;
+        if (!atomic_load(&old->done)) {
+            at = &old->next;
+            continue;
+        }
+        *at = old->next;
+        release(old);
+    }
     if (!work) return;
     bool done = atomic_load(&work->done);
     if (list->phase == PLAYER_COLLECTION_LOOKING) {
@@ -448,9 +503,7 @@ void player_collection_poll(PlayerApp *app) {
         }
     } else if (done && work->saving) {
         if (!work->failed) {
-            app->library = *work->library;
-            player_app_sync_library(app);
-            player_app_note_library_load(app, NK_OK);
+            take_library(app, work);
             if (!work->setup && list->folder[0]) {
                 strcpy(app->settings.collection_folder, list->folder);
                 (void)player_app_persist_settings(app);
@@ -511,10 +564,15 @@ void player_collection_close(PlayerApp *app) {
         atomic_store(&list->work->cancel, true);
         return;
     }
-    if (list->work) atomic_store(&list->work->cancel, true);
+    PlayerCollectionWork *ended = list->ended;
+    if (list->work) {
+        atomic_store(&list->work->cancel, true);
+        list->work->next = ended;
+        ended = list->work;
+    }
     for (size_t i = 0; i < list->count; i++) free(list->rows[i]);
     free(list->rows);
-    *list = (PlayerCollection){.work = list->work};
+    *list = (PlayerCollection){.ended = ended};
     player_app_set_view(app, VIEW_LIBRARY);
 }
 
@@ -524,6 +582,11 @@ void player_collection_shutdown(PlayerApp *app) {
         atomic_store(&list->work->cancel, true);
         release(list->work);
         list->work = NULL;
+    }
+    while (list->ended) {
+        PlayerCollectionWork *next = list->ended->next;
+        release(list->ended);
+        list->ended = next;
     }
     for (size_t i = 0; i < list->count; i++) free(list->rows[i]);
     free(list->rows);

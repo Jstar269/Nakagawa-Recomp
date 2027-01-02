@@ -25802,10 +25802,17 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
 
 bool player_game_play_time(const GameRecord *game, bool reset, uint64_t *ms) {
     char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    uint64_t before = 0;
     *ms = 0;
     if (!nk_platform_get_app_data_dir(root, sizeof(root)) ||
         !nk_play_time_path(path, root, game->disc_id, game->content_sha1, reset)) return false;
-    return reset ? nk_play_time_store(path, 0, true) : nk_play_time_read(path, ms);
+    if (!(reset ? nk_play_time_store(path, 0, true) : nk_play_time_read(path, ms))) return false;
+    if (!game->content_sha1[0]) return true;
+    /* Time played before the image had its checksum is in the file without one. */
+    if (!nk_play_time_path(path, root, game->disc_id, "", false) || !nk_play_time_read(path, &before) ||
+        (reset && before && !nk_play_time_store(path, 0, true))) return false;
+    if (!reset) *ms += before;
+    return true;
 }
 
 bool player_copy_save_size(PlayerApp *worker, int index, PlayerSavesWatch *watch, uint64_t *bytes) {

@@ -1829,9 +1829,10 @@ typedef enum {
 
 typedef struct {
     PlayerCollectionWork *work;
+    PlayerCollectionWork *ended; /* cancelled searches that still wait for a slow drive */
     PlayerCollectionPhase phase;
     PlayerCollectionRow **rows;
-    size_t count, capacity, found, selected, skipped, duplicates, added;
+    size_t count, capacity, found, selected, skipped, duplicates, added, no_room;
     char folder[NK_MAX_PATH];
     char line[192], button[64];
 } PlayerCollection;

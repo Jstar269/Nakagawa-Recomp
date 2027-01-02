@@ -38366,8 +38366,17 @@ static void test_copy_facts(void) {
         assert(player_game_play_time(&game, false, &ms) && ms == 30000 + 1234u * (i + 1));
     }
     strcpy(game.content_sha1, "0123456789abcdef0123456789abcdef01234567");
+    /* The disc check came after the first hours of play: they still count, and Reset clears both. */
+    assert(player_game_play_time(&game, false, &ms) && ms == 33702);
+    assert(nk_play_time_path(other, root, game.disc_id, game.content_sha1, true));
+    assert(nk_play_time_store(other, 11, false));
+    assert(player_game_play_time(&game, false, &ms) && ms == 33713);
+    assert(player_game_play_time(&game, true, &ms));
     assert(player_game_play_time(&game, false, &ms) && !ms);
+    assert(nk_play_time_read(path, &ms) && !ms && nk_play_time_store(path, 9, false));
+    assert(nk_remove_utf8(other) == 0);
     game.content_sha1[0] = 0;
+    assert(player_game_play_time(&game, false, &ms) && ms == 9);
     assert(nk_play_time_path(other, root, "TEST06222", "", true));
     assert(nk_play_time_store(other, 7, false));
     assert(player_game_play_time(&game, true, &ms));
@@ -64328,6 +64337,40 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         puts("AUTO_SAVE_BACKUP shared stick: a refused layout record fails visibly PASS");
     }
 
+#if defined(NK_SAVES_TEST_SEAMS) && !defined(__ANDROID__)
+    /* #6344: an ordinary start goes on without its backup. The first start of the earlier
+       build after Go back does not: that build may write the saves in its own way. */
+    {
+        char rollback[NK_MAX_PATH * 2], folder[NK_MAX_PATH * 3], record[NK_MAX_PATH * 3], line[192];
+        snprintf(rollback, sizeof(rollback), "%s/cache/packages/%s/rollback", scratch, entry.disc_id);
+        snprintf(folder, sizeof(folder), "%s/packages", rollback);
+        snprintf(record, sizeof(record), "%s/%s.state", rollback, entry.disc_id);
+        assert(nk_platform_mkdir_p(folder));
+        snprintf(line, sizeof(line), "NK1 %064d %064d B 0\n", 1, 2);
+        for (int back = 0; back < 2; back++) {
+            if (back) write_text_file(record, line);
+            stick_test_file(paths.stick, own_file, back ? "before the earlier build" : "ordinary");
+            size_t started_before = dev_log_count(app, "started ");
+            size_t backups_before = saves_test_entries_containing(backups, "-before-launch");
+            player_saves_test_fail_rename(1);
+            if (!back) {
+                saves_test_launch(app, paths.stick);
+            } else {
+                assert(!player_app_launch_game(app, index) && !app->is_game_running);
+                assert(!strcmp(app->last_error.boundary_text, NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR)));
+            }
+            player_saves_test_fail_rename(0);
+            assert(dev_log_count(app, "started ") == started_before + (back ? 0u : 1u));
+            assert(saves_test_entries_containing(backups, "-before-launch") == backups_before);
+            assert(stick_test_has_text(paths.stick, own_file, back ? "before the earlier build" : "ordinary"));
+        }
+        saves_test_launch(app, paths.stick);   /* and with its backup it starts */
+        assert(!app->save_backup_failed);
+        assert(nk_remove_utf8(record) == 0);
+        puts("AUTO_SAVE_BACKUP shared stick: the earlier build waits for its backup PASS");
+    }
+#endif
+
     /* #5625 review: a homebrew program keeps its saves in its PSP/GAME folder, so the backup
        before play takes that folder, and one it can't hold is a failed backup the library shows,
        not a line in the log alone. */
@@ -64911,6 +64954,41 @@ static void collection_wait(PlayerApp *app) {
     while (app->collection.work) player_collection_poll(app);
 }
 
+/* Whether a folder link could be made. Windows makes a junction, which needs no rights. */
+static bool collection_link(const char *link, const char *target) {
+#ifdef _WIN32
+    char command[2 * NK_MAX_PATH + 64];
+    snprintf(command, sizeof(command), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", link, target);
+    return system(command) == 0;
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+static void collection_unlink(const char *link) {
+#ifdef _WIN32
+    assert(test_rmdir(link) == 0);   /* the junction, not its target */
+#else
+    assert(unlink(link) == 0);
+#endif
+}
+
+/* A drive that answers nothing until the search is told to stop. */
+static atomic_bool collection_told;
+
+static bool collection_slow_documents(const char *uri, PlayerDocumentVisit visit, void *ctx) {
+    (void)uri;
+    for (int i = 0; i < 20000; i++) {
+        if (!visit(ctx, NULL, NULL)) {
+            atomic_store(&collection_told, true);
+            nk_platform_sleep_ms(200u);   /* and then it takes its time */
+            return false;
+        }
+        nk_platform_sleep_ms(1u);
+    }
+    return true;
+}
+
 static bool collection_documents(const char *uri, PlayerDocumentVisit visit, void *ctx) {
     char path[NK_MAX_PATH];
     assert(!strcmp(uri, "content://test/tree"));
@@ -64983,9 +65061,210 @@ static void test_collection_formats(PlayerApp *app) {
     player_collection_close(app);
 }
 
+static PlayerApp *collection_app(const char *library) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    char settings[64];
+    assert(app);
+    player_app_settings_init_default(&app->settings);
+    test_content_uri_path(app->library.library_path, native_test_get_root(), library);
+    snprintf(settings, sizeof(settings), "settings-%s", library);
+    test_content_uri_path(app->settings_path, native_test_get_root(), settings);
+    return app;
+}
+
+static void collection_add_all(PlayerApp *app, const char *folder) {
+    assert(player_collection_start(app, &folder, 1));
+    collection_wait(app);
+    assert(player_collection_add(app));
+    collection_wait(app);
+}
+
+/* What can happen between the search, Add and setup (review of #6316). */
+static void test_collection_changes(void) {
+    char root[NK_MAX_PATH], sub[NK_MAX_PATH], file[NK_MAX_PATH], now[NK_MAX_PATH], id[16], name[32];
+    test_content_uri_path(root, native_test_get_root(), "changes");
+    test_content_uri_path(sub, root, "more");
+    assert(nk_platform_mkdir_p(sub));
+    test_content_uri_path(file, root, "Moves.iso");
+    write_player_package_preflight_iso(file, "TEST03000", "Moves", false);
+    PlayerApp *app = collection_app("changes.json");
+    PlayerCollection *list = &app->collection;
+    collection_add_all(app, root);
+    assert(list->added == 1 && app->games[0].needs_disc_setup);
+    player_collection_close(app);
+
+    /* The file moves before setup. Setup says so, and looking again repairs the entry. */
+    test_content_uri_path(now, sub, "Moves.iso");
+    assert(nk_rename_utf8(file, now) == 0);
+    strcpy(app->library.entries[0].last_played, "2027-01-01");
+    assert(nk_library_commit_entry(&app->library, &app->library.entries[0], NULL) == NK_OK);
+    assert(player_collection_pending(app, -1) && player_collection_setup(app));
+    collection_wait(app);
+    assert(!list->added && list->skipped == 1);
+    assert(!strcmp(list->rows[0]->reason, NK_UI_STR(COLLECTION_CHANGED)));
+    player_collection_close(app);
+    collection_add_all(app, root);
+    assert(list->added == 1 && !list->duplicates && app->game_count == 1);
+    assert(!strcmp(app->games[0].iso_path, now) && !strcmp(app->games[0].last_played, "2027-01-01"));
+    assert(player_collection_setup(app));
+    collection_wait(app);
+    assert(list->added == 1 && !app->games[0].needs_disc_setup);
+    player_collection_close(app);
+    /* A second copy is a duplicate while the first is there, set up or not. */
+    test_content_uri_path(file, root, "Copy.iso");
+    write_player_package_preflight_iso(file, "TEST03000", "Moves", false);
+    const char *one[] = {file};
+    assert(player_collection_start(app, one, 1));
+    collection_wait(app);
+    assert(!list->found && list->duplicates == 1);
+    player_collection_close(app);
+    app->games[0].needs_disc_setup = true;
+    assert(player_collection_start(app, one, 1));
+    collection_wait(app);
+    assert(!list->found && list->duplicates == 1);
+    player_collection_close(app);
+    app->games[0].needs_disc_setup = false;
+
+    /* Another window adds the same game between the search and Add. */
+    test_content_uri_path(file, root, "Twice.iso");
+    write_player_package_preflight_iso(file, "TEST03001", "Twice", false);
+    assert(player_collection_start(app, one, 1));
+    collection_wait(app);
+    NkGameEntry entry = list->rows[0]->game;
+    strcpy(entry.title_name, "From the other window");
+    NkLibrary *disk = calloc(1, sizeof(*disk));
+    assert(disk && nk_library_load(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_commit_fresh(disk, &entry, NULL) == NK_OK);
+    assert(player_collection_add(app));
+    collection_wait(app);
+    assert(!list->added && list->duplicates == 1);
+    assert(!strcmp(list->rows[0]->reason, NK_UI_STR(COLLECTION_OWNED)));
+    assert(app->game_count == 2);
+    const NkGameEntry *kept = nk_library_find_by_disc_id(&app->library, "TEST03001");
+    assert(kept && !strcmp(kept->title_name, "From the other window"));
+    player_collection_close(app);
+
+    /* A disc check saves its result after the worker's save and before the page takes it. */
+    test_content_uri_path(file, root, "Late.iso");
+    write_player_package_preflight_iso(file, "TEST03002", "Late", false);
+    assert(player_collection_start(app, one, 1));
+    collection_wait(app);
+    assert(player_collection_add(app));
+    do {
+        nk_platform_sleep_ms(2u);
+        assert(nk_library_load(disk, app->library.library_path) == NK_OK);
+    } while (disk->count < 3);
+    entry = app->library.entries[0];
+    strcpy(entry.last_played, "2027-01-02");
+    assert(nk_library_commit_entry(&app->library, &entry, NULL) == NK_OK);
+    collection_wait(app);
+    assert(list->added == 1 && app->game_count == 3);
+    assert(!strcmp(app->library.entries[0].last_played, "2027-01-02"));
+    assert(!strcmp(app->games[0].last_played, "2027-01-02"));
+    player_collection_close(app);
+
+    /* A link in the folder leads back to it, and is left out. A link the player chose is opened. */
+    char link[NK_MAX_PATH], outside[NK_MAX_PATH];
+    test_content_uri_path(link, sub, "back");
+    test_content_uri_path(outside, native_test_get_root(), "chosen");
+    if (collection_link(link, root) && collection_link(outside, root)) {
+        const char *folder[] = {root};
+        assert(player_collection_start(app, folder, 1));
+        collection_wait(app);
+        assert(list->count == 3 && !list->found);
+        player_collection_close(app);
+        PlayerApp *fresh = collection_app("link.json");
+        collection_add_all(fresh, outside);
+        assert(fresh->collection.added == 3 && !strcmp(fresh->settings.collection_folder, outside));
+        player_collection_shutdown(fresh);
+        free(fresh);
+        collection_unlink(link);
+        collection_unlink(outside);
+        assert(nk_platform_file_exists(now));
+    } else {
+        note_case_not_run("links among the games: this drive takes none");
+    }
+
+    /* Only names that can be games, or folders, count as unread. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32)
+    test_content_uri_path(file, root, "pipe.txt");
+    assert(mkfifo(file, 0600) == 0);
+    test_content_uri_path(file, root, "pipe.iso");
+    assert(mkfifo(file, 0600) == 0);
+    const char *pipes[] = {root};
+    assert(player_collection_start(app, pipes, 1));
+    collection_wait(app);
+    assert(list->skipped == 1);
+    player_collection_close(app);
+    assert(unlink(file) == 0);
+    test_content_uri_path(file, root, "pipe.txt");
+    assert(unlink(file) == 0);
+#endif
+
+    /* Cancel, then another folder at once: the new search does not wait for the slow drive. */
+    NkHostKind host = nk_platform_host_kind();
+    nk_platform_test_set_host_kind(NK_HOST_ANDROID);
+    app->walk_documents = collection_slow_documents;
+    const char *slow[] = {"content://test/slow"}, *quick[] = {sub};
+    for (int i = 0; i < 2; i++) {
+        atomic_store(&collection_told, false);
+        assert(player_collection_start(app, slow, 1));
+        nk_platform_sleep_ms(20u);
+        player_collection_close(app);
+        assert(!list->work && list->ended && list->phase == PLAYER_COLLECTION_CLOSED);
+        assert(player_collection_start(app, quick, 1));
+        collection_wait(app);
+        assert(list->phase == PLAYER_COLLECTION_REVIEW && list->count == 1);
+        player_collection_close(app);
+        if (i == 0) {
+            while (list->ended) player_collection_poll(app);
+        } else {
+            player_collection_shutdown(app);   /* quit while one is still ending */
+            assert(!list->ended);
+        }
+        assert(atomic_load(&collection_told));
+    }
+    nk_platform_test_set_host_kind(host);
+    free(app);
+
+    /* A library with room for three more, and five games to add. */
+    app = collection_app("full.json");
+    list = &app->collection;
+    nk_library_init(disk);
+    for (int i = 0; i < NK_MAX_GAMES - 3; i++) {
+        memset(&entry, 0, sizeof(entry));
+        snprintf(entry.disc_id, sizeof(entry.disc_id), "ULUS%05d", 10000 + i);
+        snprintf(entry.title_id, sizeof(entry.title_id), "exp-%d", i);
+        snprintf(name, sizeof(name), "owned%d.iso", i);
+        test_content_uri_path(entry.iso_path, root, name);
+        assert(nk_library_add_fresh(disk, &entry) == NK_OK);
+    }
+    strcpy(disk->library_path, app->library.library_path);
+    assert(nk_library_save(disk, app->library.library_path) == NK_OK);
+    assert(nk_library_load(&app->library, disk->library_path) == NK_OK);
+    player_app_sync_library(app);
+    test_content_uri_path(sub, native_test_get_root(), "five");
+    assert(nk_platform_mkdir_p(sub));
+    for (int i = 0; i < 5; i++) {
+        snprintf(id, sizeof(id), "TEST0310%d", i);
+        snprintf(name, sizeof(name), "Five %d.iso", i);
+        test_content_uri_path(file, sub, name);
+        write_player_package_preflight_iso(file, id, name, false);
+    }
+    collection_add_all(app, sub);
+    assert(list->added == 3 && list->no_room == 2 && !list->skipped);
+    assert(!strcmp(list->line, "Added 3 games. Library full. Not added: 2."));
+    assert(app->game_count == NK_MAX_GAMES);
+    player_collection_shutdown(app);
+    free(disk);
+    free(app);
+    puts("[PLAYER_STATE_TEST] collection: changes between the steps PASS");
+}
+
 /* #6316. Synthetic PSP_GAME/PARAM.SFO and EBOOT.BIN, as in docs/CODE_TOUR.md,
    "The user adds a disc". No game data. */
 static void test_collection(void) {
+    test_collection_changes();
     PlayerApp *app = calloc(1, sizeof(*app));
     char root[NK_MAX_PATH], sub[NK_MAX_PATH], file[NK_MAX_PATH], id[16], name[32];
     assert(app);

@@ -13983,7 +13983,7 @@ static void player_run_stop_storage(PlayerRun *run) {
 /* Whether a job that can take minutes works in the folders a factory reset moves: the reset
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
-    return run->app.collection.work || run->launch_job || run->removal_job || run->app.saves_job.running ||
+    return run->app.collection.work || run->app.collection.ended || run->launch_job || run->removal_job || run->app.saves_job.running ||
            s_update_job || run->disc_check_job ||
            s_report_job || s_unpack_job || s_cheat_db_job || s_content_import || s_import_discard ||
            s_android_file ||
