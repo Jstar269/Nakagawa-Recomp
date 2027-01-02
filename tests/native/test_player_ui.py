@@ -13178,7 +13178,7 @@ class NativePlayerUiTests(unittest.TestCase):
                          "WAIT_LAID_OUT=5000")
     # CHECK NOW, until the page has every answer (the player's own limit is 20 seconds); the rest
     # is for a request that should not come.
-    ONLINE_CHECK_NOW = ("WAIT_MS=1300", "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
+    ONLINE_CHECK_NOW = (FINAL_WAIT, "KEY_RETURN", "WAIT_ONLINE_CHECK=60000", "WAIT_MS=300")
     ONLINE_CHECK_NAMES = ("Online play (Experimental)", "Cover art", "Cheat database",
                           "Achievements", "News", "Update check")
     ONLINE_CHECK_ALL_ON = {"download_cover_art": True, "cheats": True,
@@ -16564,7 +16564,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "ready", ("WAIT_MS=100",), post_build_ready=True,
                 env_extra={"NK_UI_TEST_FRAME_DELAY_MS": "2500",
-                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "500",
+                           "NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS": "1500",
                            "NK_UI_TEST_WAIT_LATE_LIMIT_MS": "12000"})
             stdout = str(run["stdout"])
             before_pass = stdout[:stdout.index("wait_ms result=PASS")]
@@ -20490,6 +20490,27 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertRegex(" ".join(buttons), r"2003 .*2025 .*4416 .*4417", buttons)
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
+
+    def test_android_focus_line_comes_once_the_button_takes_enter(self) -> None:
+        """#4972: the device test sends Enter as soon as the launcher names the button. The line came
+        before the frame was on the screen, and a confirm made that early is dropped, so on a slow
+        emulator the test lost its key and failed."""
+        picked = ROOT / "build" / "synthetic-exported.nkandroid"
+        for delay in ("0", "400"):
+            for focus, route, script in (("10000", "2", ("WAIT_MS=2500",)),
+                                         ("2025", "15", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=2000", "KEY_LEFT",
+                                                         "WAIT_MS=1500", f"PICK_FILE={picked}", "WAIT_MS=300"))):
+                with self.subTest(delay=delay, focus=focus):
+                    run = self.next_ui_run("library", script, library_titles=1, wait_background=True, timeout=120.0,
+                                           env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_FRAME_DELAY_MS": delay,
+                                                      "NK_UI_TEST_ENTER_AT_FOCUS": focus})
+                    self.assertEqual(run["frames"][-1]["next_route"], route,
+                                     "Enter opens the game's page, or the picker and then its question")
+        with self.subTest("the start picture goes first"):
+            _, _, _, saved = self.update_question_run(
+                "WAIT_MS=2500", env_extra={"NK_UI_TEST_START_PICTURE": "1", "NK_UI_TEST_ANDROID_TITLE": "1",
+                                           "NK_UI_TEST_ENTER_AT_FOCUS": "4418"})
+            self.assertEqual(saved, (True, True), "Enter says Yes; closing the window at the end would say No")
 
     def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
         """#4932: from the folder on disk to the words on the page, through the inspection the app

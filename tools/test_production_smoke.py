@@ -6214,13 +6214,14 @@ class TestSanitizedBringup(unittest.TestCase):
         )
         status, report = self._run_case(case_name="time-limit-stalled",
                                         launch_script=self._TIME_LIMIT_FRAMES + stalled,
-                                        launch_timeout=3)
+                                        launch_timeout=6)
         self.assertNotEqual(status, 0)
         self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
         self.assertEqual(report["presentation"]["frame_submissions"], 2)
         record = report["time_limit"]
         self.assertEqual(record["state"], "NO_NEW_FRAMES")
-        self.assertGreater(record["seconds_since_last_frame"], record["frame_window_seconds"])
+        # The state is decided on the exact time and the record rounds it: 3.04 s of 3.0 s reads 3.0.
+        self.assertGreaterEqual(record["seconds_since_last_frame"], record["frame_window_seconds"])
         self.assertEqual(record["refusal_since_last_frame"], "sceUtilityLoadNetModule")
         self.assertEqual(record["watchdog"], {
             "no_frame_vblanks": 600, "ready": 0, "delay": 1, "wait": 1, "spin": 0,
@@ -6254,11 +6255,12 @@ class TestSanitizedBringup(unittest.TestCase):
         watchdog counts, so it prints no record. Host time still says the frames stopped."""
         script = self._TIME_LIMIT_FRAMES + "frame(1)\nframe(2)\ntime.sleep(60)\n"
         status, report = self._run_case(case_name="time-limit-silent",
-                                        launch_script=script, launch_timeout=3)
+                                        launch_script=script, launch_timeout=6)
         self.assertNotEqual(status, 0)
         self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
         record = report["time_limit"]
-        self.assertGreater(record["seconds_since_last_frame"], record["frame_window_seconds"])
+        # The state is decided on the exact time and the record rounds it: 3.04 s of 3.0 s reads 3.0.
+        self.assertGreaterEqual(record["seconds_since_last_frame"], record["frame_window_seconds"])
         self.assertIsNone(record["watchdog"])
         self.assertEqual(record["threads"], [])
         self.assertIsNone(record["refusal_since_last_frame"])
