@@ -1808,6 +1808,14 @@
       }
     },
     {
+      "path": "docs/FAQ.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/FIRST_GAME.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1825,6 +1833,14 @@
     },
     {
       "path": "docs/GHIDRA_WORKFLOW.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/GLOSSARY.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",

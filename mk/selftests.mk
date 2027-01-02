@@ -836,9 +836,8 @@ endif
 
 # ge-raster-ref-selftest — project-authored GE triangle setup and rasterization
 # reference model (issue #696): 12.4 snapping, top-left coverage with a tiling
-# oracle, leftmost-anchored affine planes over the 256-segment setup reciprocal
-# framework, and the integer colour-factor product, under every SPEC_AMBIGUITY
-# reading.  Strict C99; not wired into the renderer.  No game inputs.
+# oracle, affine planes anchored on the long edge, the 256-segment setup reciprocal
+# framework and signed colour products. Strict C99. No game inputs.
 ge-raster-ref-selftest:
 	$(CC) -std=c99 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc/rt \
 		-o $(BUILD_DIR)/ge_raster_ref_selftest.exe tests/native/ge_raster_ref_selftest.c src/rt/ge_raster_ref.c -lm
@@ -1512,9 +1511,9 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
 # writing the depth readback's hash that the key-on run must match (`--depth-ref`), then the
 # whole suite with the key on, and host-depth once more with the native twin. live-scale (#3391)
-# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x: an
+# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x and 8x: an
 # Authentic run's references for a plain Enhanced run on each destination-read path, supersampling's
-# (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
+# (4x at 1x and 2x, lowered to 2x from 3x up; from starts at 1x and at 2x, which has no vertices of the
 # twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
 # that 4x does not fit, where the change must be refused. live-scale-owed changes it between the steps of
@@ -1733,10 +1732,14 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	@for scale in 2 3 4; do for cell in psp-raster psp-dxt; do \
+		$(GPU_COHERENCE_LEG) --scale "$$scale" --case "$$cell" || exit $$?; \
+	done; done
 	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 4 --case primitives
+	$(GPU_COHERENCE_RUN) --scale 8 --case primitives
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
@@ -1788,17 +1791,23 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 3 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 4 --case sprite-scaled
+	$(GPU_COHERENCE_RUN) --scale 8 --case sprite-scaled
 	$(GPU_COHERENCE_RUN) --scale 2 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 3 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 4 --case uv-edge-clamp
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 3 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 8 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
@@ -1854,6 +1863,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-owed
@@ -1862,6 +1872,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --case live-scale
@@ -1869,6 +1880,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 4 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 8 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow off --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow on --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
@@ -1941,6 +1953,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 2 --ssaa-budget-mb 8 --ssaa-expect 1 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 4 --ssaa-max-dim 4096 --ssaa-expect 2 --case ssaa-limit
+	$(GPU_COHERENCE_RUN) --ssaa 4 --scale 8 --ssaa-max-dim 8192 --ssaa-expect 2 --case ssaa-limit
 	$(GPU_COHERENCE_RUN) --depth 32 --ssaa 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key off --case twin-key
 	$(GPU_COHERENCE_RUN) --ssaa 2 --twin-key on --case twin-key
@@ -2017,6 +2030,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --special 1 --case device-lost
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --scale 2 --case kill-variants
+	$(GPU_COHERENCE_RUN) --scale 2 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --validation --kill-variants 1 --dst-read snapshot --case kill-variants
 	$(GPU_COHERENCE_RUN) --startup-check 1 --dst-read snapshot --case startup-check
 	$(GPU_COHERENCE_RUN) --startup-check 1 --depth 32 --kill-variants 1 --case startup-check
@@ -2054,6 +2068,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --validation --scale 2 --twin native --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --case device-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-lost
+	$(GPU_COHERENCE_RUN) --validation --twin 1 --case live-scale-submit
+	$(GPU_COHERENCE_RUN) --validation --scale 8 --case live-scale-fill
 	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --dst-read snapshot --case live-scale-lost
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-heavy
 	$(GPU_COHERENCE_RUN) --validation --case live-scale-slow
@@ -2757,7 +2773,7 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 	@$(MAKE) --no-print-directory texrepl-mutant gpu-texrepl-mutant gpu-glyph-selftest gpu-glyph-mutant
 
 # gpu-glyph-selftest - sharp game text (glyph_recon.h, glyph_gpu.inc, #2110) on the Vulkan GE renderer's
-# production path, at render scales 2, 3 and 4 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
+# production path, at render scales 2, 3, 4 and 8 (the renderer's most): a 1:1 sprite over a glyph cell draws the rebuilt tile
 # and nothing beside it changes it; a page in VRAM, a hard-edged or two-colour page, a magnified sprite
 # and a too-small or off-page rectangle draw exactly as without the feature and make no image; fade bars of
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
@@ -2775,7 +2791,7 @@ GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_
 gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	$(NK_REQUIRE_POSIX_SHELL)
 	$(GPU_GLYPH_BUILD) -o $(BUILD_DIR)/gpu_glyph_selftest.exe
-	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 1"; do \
+	@for args in "--scale 4" "--scale 2" "--scale 3" "--scale 8" "--scale 1"; do \
 		rc=0; $(BUILD_DIR)/gpu_glyph_selftest.exe $$args || rc=$$?; \
 		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest $$args (exit 77; the reason is printed above)"; exit 0; \
 		elif [ $$rc -ne 0 ]; then echo "FAIL gpu-glyph-selftest $$args (exit $$rc)"; exit $$rc; fi; \
@@ -2969,10 +2985,8 @@ ge-thread-replay-selftest: ge-replay
 # overlap and nothing else. On the interlock path the capture must be NO_DIFFERENCE; a device
 # without the interlock refuses that path (sdl3vk prints the reason) and the leg is a SKIP.
 # The wide capture (a 512 scissor on a 512 stride) must compare clean, and so must the narrow one
-# (its draws on a 256 stride under a 480 scissor: both renderers stop at the stride, #2193). Then
-# fail-closed cells: a
-# scissor past 512 columns (the past capture: x2 600 on a 512 stride; both renderers draw up to
-# the stride, 512 at most), 33 targets
+# (a 480 scissor on a 256 stride reaches row 272, #6300). A scissor past 512 columns
+# (the past capture: x2 600 on a 512 stride), 33 targets
 # (one past the limit) and a stride past 1024 are INCOMPLETE (exit 5), and a capture with no
 # draw is NO_DRAWS (exit 6); none is ever NO_DIFFERENCE.
 # Before any of that, and with no Vulkan device: the stall capture (#3476), a list the runtime's
@@ -3148,7 +3162,7 @@ ge-first-bad-draw-selftest: ge-replay
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest narrow (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \
 	if test $$result -ne 0 || ! grep -Fq "result=NO_DIFFERENCE draws=4 " $$log; then \
 		cat $$log; echo "FAIL ge-first-bad-draw-selftest: the narrow capture (scissor 480 on a 256 stride) was not compared as NO_DIFFERENCE" >&2; exit 1; fi; \
-	echo "ge-first-bad-draw-selftest: the narrow capture is compared up to its stride, NO_DIFFERENCE"
+	echo "ge-first-bad-draw-selftest: the narrow capture includes row 272, NO_DIFFERENCE"
 	@log=$(GE_FBD_DIR)/stall-fbd.log; result=0; \
 	$(BUILD_DIR)/ge_replay.exe $(GE_FBD_DIR)/stall.ngef --first-bad-draw --report $(GE_FBD_DIR)/stall-fbd > $$log 2>&1 || result=$$?; \
 	if test $$result -eq 77; then cat $$log; echo "SKIP ge-first-bad-draw-selftest stall (no Vulkan device)"; exit $(GE_FBD_SKIP_STATUS); fi; \

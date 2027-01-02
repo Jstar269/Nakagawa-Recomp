@@ -1380,9 +1380,10 @@ game keeps the preset, since the game's own value wins over it. A settings file 
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
 LOW LATENCY (#2299) and HDR OUTPUT (#2298) are presentation parts too, and no preset sets them: they need a driver
-extension or an HDR display, and neither has been measured on a real display. When a session finds that this display or
-graphics driver cannot do one, its row's description says that it has no effect (`player_display_part_sentence`)
-until a session finds that it can; the choice stays as it is.
+extension or an HDR display. When a session finds that the display or driver cannot do one, its row says so
+(`player_display_part_sentence`). HDR OUTPUT stays dimmed on both pages until a session reports success.
+Before the first report, the launcher checks its SDL window or Android's HDR10 display modes.
+A dimmed row keeps its value and takes focus for the explanation. Its controls cannot change the choice.
 The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
 failures name the missing compute queue or failed startup; later image-limit or allocation failures
 say affected frames used normal scaling, since another size can still work. Full 32-bit colour
@@ -1681,7 +1682,7 @@ and the control in focus whole at every step.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
   control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Render scale is a segmented control
-  (1X to 4X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
+  (1X to 4X, or 8X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
   it for the game where it does, or what to do after a refused change
   ([contract 10.25](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)). Frame pacing is a segmented control
   with the library's two choices (PSP TIMING, NO EXTRA CAP), shown only when one of them is in force, so a

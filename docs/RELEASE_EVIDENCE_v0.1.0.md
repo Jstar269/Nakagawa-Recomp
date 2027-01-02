@@ -3,10 +3,11 @@
 
 # v0.1.0 release evidence
 
-Status: DRAFT. This is a form to fill, not a report of tests that passed. It claims no result.
+Status: DRAFT. v0.1.0 came out on 2026-12-24 with this form unfilled. It is a form to fill, not a report of tests
+that passed, and it claims no result.
 
 The form was written from `main` at `e1922648b40c`, read on 2026-12-10 (America/New_York). That is the source the
-"what the source establishes" statements below were checked against, not the commit of the future release. Recheck
+"what the source establishes" statements below were checked against, not the v0.1.0 commit (`0034d3ef5af5`). Recheck
 each of them against the release commit before filling the form, and replace the release fields below with the exact
 candidate that was tested. See the separate [v0.1.0 release notes](RELEASE_NOTES_v0.1.0.md).
 

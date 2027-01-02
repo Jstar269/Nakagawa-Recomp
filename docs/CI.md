@@ -1363,8 +1363,8 @@ capture holds one PRIM of two overlapping translucent sprites on a 16-bit target
 find exactly its overlap as the first bad draw on the snapshot destination-read path (the known
 shader-blend batch-order difference, #2109), and report `NO_DIFFERENCE` on the interlock path. On a
 device that refuses the interlock, the interlock leg is a `SKIP`. Four more generated captures check that the
-tool fails closed: a scissor past 512 columns (both renderers draw up to the stride, 512 at most;
-a 512 scissor on a 512 stride is compared), 33 targets or a stride of
+tool fails closed: a scissor past 512 columns (the comparison covers columns through 511,
+including writes into later rows on a narrow stride), 33 targets or a stride of
 1088 are `INCOMPLETE`, and a capture with no draw is `NO_DRAWS`. The same step then runs
 `vram-view-identity-selftest` (#314): the sources and decode the pause menu's VRAM viewer runs,
 called at a paused VBLANK with the arguments `gui.c` passes, must name the expected surfaces and
