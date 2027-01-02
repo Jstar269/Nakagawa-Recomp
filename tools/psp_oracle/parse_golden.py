@@ -2318,6 +2318,46 @@ HLE_DISC_STAT_ROWS = (
 )
 _register_campaign_probe("hle-disc-stat", "PSP-HLE-DISC-STAT-001", HLE_DISC_STAT_ROWS)
 
+# hle-sound-codecs (351, probe_hle_measure.c): #286's sceAudiocodec parameter words and #2807's sceMp3 songs. The program's
+# comment names every word; t- rows hold times and counts, everything else repeats.
+HLE_SOUND_CODECS_ROWS = (
+    ("control", 10), ("old-begin", 3), ("old-44100-open", 46), ("old-44100-00", 60), ("old-48000-open", 46),
+    ("old-48000-00", 60), ("old-32000-open", 46), ("old-32000-00", 60), ("old-end", 4), ("sdk", 3), ("p-2822", 37),
+    ("p-282e", 37), ("p-2845", 37), ("p-285c", 37), ("p-2874", 37), ("p-288b", 37), ("p-28b9", 37), ("p-28e8", 37),
+    ("p-28ff", 37), ("p-2417", 37), ("p-2422", 37), ("p-242e", 37), ("p-2445", 37), ("p-245c", 37), ("p-482e", 37),
+    ("p-485c", 37), ("p-48ff", 37), ("p-4422", 37), ("p-085c", 37), ("p-285c-header", 37), ("a-00", 37),
+    ("a-01", 37), ("a-02", 37), ("a-03", 37), ("a-04", 37), ("a-05", 37), ("a-06", 37), ("a-07", 37), ("a-08", 37),
+    ("a-09", 37), ("a-0a", 37), ("a-0b", 37), ("a-0c", 37), ("a-0d", 37), ("a-0e", 37), ("a-0f", 37), ("m-tone", 37),
+    ("p-pcm-stereo", 65), ("p-pcm-mono", 65), ("a-pcm-04", 65), ("a-pcm-0b", 65), ("a-pcm-0e", 65), ("m-pcm", 65),
+    ("mp3-begin", 1), ("song-open", 46), ("song-00", 60), ("song-01", 60), ("song-02", 60), ("song-03", 60),
+    ("song-04", 60), ("song-05", 60), ("song-06", 60), ("song-07", 60), ("song-08", 60), ("song-09", 60),
+    ("song-10", 60), ("song-11", 60), ("song-12", 60), ("song-13", 60), ("song-14", 60), ("song-15", 60),
+    ("song-16", 60), ("song-17", 60), ("song-pcm-0", 65), ("song-pcm-1", 65), ("song-pcm-50", 65), ("loop-open", 46),
+    ("loop-00", 60), ("loop-01", 60), ("loop-02", 60), ("loop-03", 60), ("loop-04", 60), ("loop2-open", 46),
+    ("loop2-00", 60), ("loop2-01", 60), ("loop2-02", 60), ("loop2-03", 60), ("loop2-04", 60), ("loop2-05", 60),
+    ("loop2-06", 60), ("loop2-07", 60), ("loop2-08", 60), ("loop2-09", 60), ("loop2-10", 60), ("loop2-11", 60),
+    ("under-open", 46), ("under-00", 60), ("under-01", 60), ("under-02", 60), ("under-feed", 18), ("under-03", 60),
+    ("under-04", 60), ("broken-open", 46), ("broken-00", 60), ("broken-01", 60), ("broken-02", 60),
+    ("broken-03", 60), ("broken-04", 60), ("broken-05", 60), ("reset-open", 46), ("reset-play", 60), ("reset-0", 18),
+    ("reset-0-play", 60), ("reset-10", 18), ("reset-10-play", 60), ("reset-39", 18), ("reset-39-play", 60),
+    ("reset-40", 18), ("reset-40-play", 60), ("reset-minus", 18), ("reset-minus-play", 60), ("big-open", 46),
+    ("big-00", 60), ("big-01", 60), ("start-open", 46), ("start-00", 60), ("start-01", 60), ("start-02", 60),
+    ("id3-open", 46), ("id3-00", 60), ("id3-01", 60), ("fmt-48000-open", 46), ("fmt-48000-00", 60),
+    ("fmt-32000-open", 46), ("fmt-32000-00", 60), ("fmt-320k-open", 46), ("fmt-320k-00", 60), ("fmt-22050-open", 46),
+    ("fmt-22050-00", 60), ("fmt-mono-open", 46), ("fmt-mono-00", 60), ("songs-released", 14), ("t-control-own", 27),
+    ("t-p-282e-own", 13), ("t-p-285c-own", 13), ("t-p-28ff-own", 13), ("t-p-242e-own", 13), ("t-a-04-own", 13),
+    ("t-a-0b-own", 13), ("t-a-0e-own", 13), ("t-m-tone-own", 13), ("t-mp3-own", 13), ("clock-333", 3),
+    ("t-control-333", 27), ("t-p-282e-333", 13), ("t-p-285c-333", 13), ("t-p-28ff-333", 13), ("t-p-242e-333", 13),
+    ("t-a-04-333", 13), ("t-a-0b-333", 13), ("t-a-0e-333", 13), ("t-m-tone-333", 13), ("t-mp3-333", 13),
+    ("clock-back", 3), ("p-broken", 30), ("a-broken", 30), ("p-285c-zero20", 37), ("p-2800", 37), ("p-2801", 37),
+    ("p-2900", 37), ("p-2a00", 37), ("p-2bff", 37), ("p-205c", 37), ("p-2c5c", 37), ("p-305c", 37), ("p-345c", 37),
+    ("p-385c", 37), ("p-3c5c", 37), ("p-5c5c", 37), ("p-685c", 37), ("p-e85c", 37), ("p-0000", 37), ("p-5c28", 37),
+    ("p-ffff", 37), ("a-10", 37), ("a-20", 37), ("a-5c28", 37), ("a-ffff", 37), ("early", 17),
+    ("reserve-refused", 6), ("handles-full", 4), ("low", 26), ("bad-1", 17), ("bad-0", 17), ("bad-2", 17),
+    ("bad-minus", 17), ("bad-max", 17), ("mp3-end", 7), ("unload", 3),
+)
+_register_campaign_probe("hle-sound-codecs", "PSP-HLE-SOUND-CODECS-001", HLE_SOUND_CODECS_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),

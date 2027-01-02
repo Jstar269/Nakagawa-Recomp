@@ -132,6 +132,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_FIRST_CALLS 348
 #define HLE_CASE_NET_TEARDOWN 349
 #define HLE_CASE_DISC_STAT 350
+#define HLE_CASE_SOUND_CODECS 351
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -349,6 +350,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-disc-stat"
 #define HLE_TEST_ID "PSP-HLE-DISC-STAT-001"
 #define HLE_LOG "host0:/hle_disc_stat_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+#define HLE_CAMPAIGN_ID "hle-sound-codecs"
+#define HLE_TEST_ID "PSP-HLE-SOUND-CODECS-001"
+#define HLE_LOG "host0:/hle_sound_codecs_log.txt"
 #elif defined(HLE_PENDING)
 /* The Makefile supplies the case, test and host0 log names. */
 #else
@@ -9780,7 +9785,7 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
     PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || \
-    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT
+    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9933,7 +9938,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 }
 
 #if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && PSP_ORACLE_CASE != HLE_CASE_NET_TEARDOWN && \
-    PSP_ORACLE_CASE != HLE_CASE_DISC_STAT && \
+    PSP_ORACLE_CASE != HLE_CASE_DISC_STAT && PSP_ORACLE_CASE != HLE_CASE_SOUND_CODECS && \
     (!defined(HLE_PENDING) || PENDING_MOVIE)
 #if PSP_ORACLE_CASE == 310
 #define MV_REST_STUBS \
@@ -12316,7 +12321,8 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
     PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || \
-    PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || PSP_ORACLE_CASE == HLE_CASE_DISC_STAT
+    PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || \
+    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -16931,6 +16937,1320 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_DISC_STAT */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+
+/* #286, #2807: the sound decoder that games and the PSP's own libraries share (sceAudiocodec), and the MP3 library
+   (sceMp3) over whole songs. Every sound is this project's own: the tone frames of tests/fixtures/mp3_tone, the ATRAC units
+   of tests/native/hle_thread_selftest.c, and frames of silence. Nothing is played, and no file is read.
+
+   All parts share one deadline, and no single call may take longer than two seconds (a module load ten). A late worker is
+   never ended and starts nothing new (sc_go); the program then stays loaded and asks for a restart. The CPU runs at the
+   clock it was started with and, between clock-333 and clock-back, at 333 MHz; afterwards the first clock is set again.
+
+   A word is HLE_SENTINEL when its call was not made or did not write it. Output buffers hold 0x5A before a call, and
+   "written" is the number of 16-bit values up to the last one that changed. A hash is FNV-1a over 16-bit values. +n is the
+   word at byte n of the decoder's work area, which is zero before the first call. Rows:
+
+   - control (10): the loads of AVCODEC, MPEGBASE and MP3; whether the five decoder calls are linked (a bit each), then the
+     eighteen of sceMp3 and the two SDK calls; CheckNeedMem of codec 0x1006 and of 0xFFF, both of which must fail; the CPU
+     and the bus clock in MHz; the SDK version. FAIL, and nothing after it, when a stub is not linked or a bad codec gets 0.
+   - sdk (3): the version before, the answer to declaring 0x06060010, the version after. Rows old-... stand before it, asked
+     by a program that declares none; every other row is asked with 6.06.
+
+   Decoder cells. Each is CheckNeedMem, GetEDRAM, Init, three Decode, ReleaseEDRAM on a work area of its own:
+   - p-XXYY (37): ATRAC3+ (codec 0x1000); XX and YY are the bytes at +40 and +41. Big-endian they hold the rate in bits
+     13-15, the channels in 10-12 and the frame's bytes / 8 - 1 in 0-9. +20 is 1. -zero20 has 0 there; -header has 1
+     at +48 and the frame's 8-byte header before it.
+   - a-NN (37): ATRAC3 (0x1001); NN is the word at +40. m-tone (37): MP3 (0x1002), the control: its tone is known.
+     Words: 0 the halfword at +40; 1 CheckNeedMem, 2 a bit for each of the 32 words that it changed, 3-8 six words after it
+     (ATRAC3+ +8 +16 +52 +60 +64 +72; the others +8 +16 +44 +48 +52 +56); 9 GetEDRAM, 10 whether +12 is +104 rounded up to
+     64; 11 Init, 12 the words it changed, 13-19 seven words (ATRAC3+ +8 +44 +52 +60 +64 +68 +72; the others
+     +8 +40 +44 +48 +52 +56 +60); 20-34 three times Decode, +8, +28, +36, written; 35 ReleaseEDRAM; 36 what was harmed: bit 0
+     behind the work area, 1 behind the output, 2 +12 or +104 not cleared by the release. When CheckNeedMem refuses, GetEDRAM is
+     asked for the largest size there is, 0x1F6C0, and Init still runs. ATRAC3+ decodes only with one or two channels.
+     The first two frames have sound, the third is silence; for that one +28 and +36 hold HLE_SENTINEL before the call.
+     The cells whose word is wrong or might be, and -broken, stand near the end, in case the decoder does not come back.
+   - p-pcm-stereo, p-pcm-mono, a-pcm-04, a-pcm-0b, a-pcm-0e, m-pcm (65): the second frame's hash over what was written (p-285c,
+     p-2422, a-04, a-0b, a-0e, m-tone), then the 32-bit words 256 to 319 of the output.
+   - p-broken, a-broken (30): six Decode with five words each, as above: sound, zeros, sound, 0xFF, sound, sound.
+
+   sceMp3. "State" is 13 words: CheckStreamDataNeeded; GetInfoToAddStreamData, the place it names as an offset in the stream
+   buffer (0xFFFFFFFF for NULL), the bytes, the place in the file; then the getters SumDecodedSample, LoopNum,
+   MaxOutputSample, SamplingRate, BitRate, Mp3ChannelNum, FrameNum, MPEGVersion, and CheckStreamDataNeeded again.
+   - old-begin (3): ReserveMp3Handle before InitResource; InitResource; InitResource again. mp3-begin (1): InitResource.
+   - <song>-open (46): ReserveMp3Handle; state; the feeds until nothing more was needed (four at most), their bytes, the last
+     Notify's answer; state; Init; state; the answer to setting the loops.
+   - <song>-NN, -play (60): six Decode, ten words each: its answer; the place of the samples as an offset in the PCM buffer; written
+     from there, bit 31 when something before it changed; the hash of as many bytes as it answered (of half the buffer when that
+     is no such number); after it CheckStreamDataNeeded, the three words of GetInfo, SumDecodedSample, LoopNum. Then the
+     program feeds once if data is needed, except in under-00 to under-02.
+     Each frame has a level of its own, in steps that repeat after 16 frames, so a hash tells which frame was played.
+   - song: 100 stereo frames of 104 bytes, loops set to 0. loop: 20 frames, loops not set. loop2: 20 frames, loops 2.
+     under: 100 frames of which only 1040 bytes are added at first; under-feed adds more. broken: 30 frames; frame 10
+     has no header, frame 15 an impossible length of its spectrum, frame 20 only its first half. big: buffers twice as large.
+     start: the stream starts at byte 1040. id3: an empty ID3 tag first. fmt-...: another rate (48, 32 and, MPEG-2 and silent,
+     22.05 kHz), 320 kbit/s, mono.
+   - song-pcm-0, -1, -50 (65): hash and first 64 words of those halves.
+   - reset-N (18), reset-N-play: in a song of 40 frames ResetPlayPosition (N 0), then ResetPlayPositionByFrame 10, 39, 40 and
+     -1: the answer; state; feeds, bytes, Notify's answer, CheckStreamDataNeeded. under-feed (18) has the same words without a call.
+   - old-end (4), songs-released (14): the answers of ReleaseMp3Handle; old-end's last is TermResource.
+
+   Times. <clock> is own, the clock the program was started with, or 333. A weaker thread counts all the while;
+   its count during a call tells how much of the processor the call leaves.
+   - t-control-<clock> (27): nine words each for an empty call, a wait of 3000 us and a loop of 3000 us: rounds, answers
+     below 0, least, middle and most time in us, least, middle and most count, the last answer.
+   - t-<cell>-<clock> (13): the same nine words for 30 Decode after three that don't count, then +28, +36, written, hash.
+     t-mp3-...: the same for sceMp3's Decode without any getter; the last words are SumDecodedSample, LoopNum, written, hash.
+     The frames are nearly empty: a game's fuller frames can take longer.
+   - clock-333, clock-back (3): the answer to setting the clock, the CPU and the bus clock.
+
+   Last, with the odd decoder cells, because a library might not check them:
+   - early (17): after ReserveMp3Handle Decode, both resets and Init without data; 100 bytes added, Init; up to 1040 bytes, Init;
+     Decode; ReleaseMp3Handle. Words 11-16 are 1040 zero bytes: reserve, Notify, Init, SamplingRate, Decode, release.
+   - reserve-refused (6): a stream buffer of 8191, a PCM buffer of 9215, an empty and a reversed stream, no stream buffer,
+     no PCM buffer. Each handle that came anyway is released at once.
+   - handles-full (4): ReserveMp3Handle three times while none is held, the releases that failed.
+   - low (26): ReserveMp3Handle(NULL), LowLevelInit, then six LowLevelDecode: answer, bytes used, bytes of sound, written.
+   - bad-... (17): every call with handle 1 while only 0 is held, 0 after its release, 2, -1 and 0x7FFFFFFF, in the order of sc_ask.
+   - mp3-end (7): TermResource while a handle is held, again, ReserveMp3Handle after it, the release of that handle and of
+     the first one, InitResource, TermResource.
+   - unload (3): MP3, MPEGBASE, AVCODEC.
+
+   Two runs have to agree in every word but the times and counts of the t- rows (2-7, and in t-control 11-16 and 20-25 as
+   well). No other word is a time or an address; handles of sceMp3 are numbers of its own. */
+
+#include "../mp3_tone/mp3_tone.h"
+
+__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
+        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
+__asm__(MV_LIBRARY_AS("nk_power", "scePower", "0x40010000")
+        MV_STUB("nk_power", 0x737486F2, nkClockSet)
+        MV_STUB("nk_power", 0xFDB5BFE9, nkClockCpu)
+        MV_STUB("nk_power", 0xBD681969, nkClockBus) ".text\n");
+__asm__(MV_LIBRARY_AS("nk_codec", "sceAudiocodec", "0x40090000")
+        MV_STUB("nk_codec", 0x9D3F790C, nkCodecNeed)
+        MV_STUB("nk_codec", 0x3A20A200, nkCodecMemory)
+        MV_STUB("nk_codec", 0x5B37EB1D, nkCodecInit)
+        MV_STUB("nk_codec", 0x70A703F8, nkCodecDecode)
+        MV_STUB("nk_codec", 0x29681260, nkCodecRelease) ".text\n");
+__asm__(MV_LIBRARY("nk_mp3", "sceMp3")
+        MV_STUB("nk_mp3", 0x35750070, nkMp3InitResource)
+        MV_STUB("nk_mp3", 0x3C2FA058, nkMp3TermResource)
+        MV_STUB("nk_mp3", 0x07EC321A, nkMp3Reserve)
+        MV_STUB("nk_mp3", 0xF5478233, nkMp3Release)
+        MV_STUB("nk_mp3", 0x44E07129, nkMp3Init)
+        MV_STUB("nk_mp3", 0xD021C0FB, nkMp3Decode)
+        MV_STUB("nk_mp3", 0xD0A56296, nkMp3Needed)
+        MV_STUB("nk_mp3", 0xA703FE0F, nkMp3Info)
+        MV_STUB("nk_mp3", 0x0DB149F4, nkMp3Notify)
+        MV_STUB("nk_mp3", 0x2A368661, nkMp3Rewind)
+        MV_STUB("nk_mp3", 0x0840E808, nkMp3Seek)
+        MV_STUB("nk_mp3", 0x354D27EA, nkMp3Sum)
+        MV_STUB("nk_mp3", 0xD8F54A51, nkMp3Loops)
+        MV_STUB("nk_mp3", 0x3CEF484F, nkMp3LoopsSet)
+        MV_STUB("nk_mp3", 0x87C263D1, nkMp3Max)
+        MV_STUB("nk_mp3", 0x7F696782, nkMp3Channels)
+        MV_STUB("nk_mp3", 0x87677E40, nkMp3BitRate)
+        MV_STUB("nk_mp3", 0x8F450998, nkMp3Rate)
+        MV_STUB("nk_mp3", 0x3548AEC8, nkMp3Frames)
+        MV_STUB("nk_mp3", 0xAE6D2027, nkMp3Version)
+        MV_STUB("nk_mp3", 0x1B839B83, nkMp3LowInit)
+        MV_STUB("nk_mp3", 0xE3EE2C81, nkMp3LowDecode) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare606(int version);
+int nkClockSet(int pll, int cpu, int bus);
+int nkClockCpu(void);
+int nkClockBus(void);
+int nkCodecNeed(uint32_t *work, int codec);
+int nkCodecMemory(uint32_t *work, int codec);
+int nkCodecInit(uint32_t *work, int codec);
+int nkCodecDecode(uint32_t *work, int codec);
+int nkCodecRelease(uint32_t *work);
+int nkMp3InitResource(void);
+int nkMp3TermResource(void);
+int nkMp3Reserve(const void *argument);
+int nkMp3Release(int handle);
+int nkMp3Init(int handle);
+int nkMp3Decode(int handle, int16_t **pcm);
+int nkMp3Needed(int handle);
+int nkMp3Info(int handle, uint8_t **to, int *bytes, int *from);
+int nkMp3Notify(int handle, int bytes);
+int nkMp3Rewind(int handle);
+int nkMp3Seek(int handle, uint32_t frame);
+int nkMp3Sum(int handle);
+int nkMp3Loops(int handle);
+int nkMp3LoopsSet(int handle, int loops);
+int nkMp3Max(int handle);
+int nkMp3Channels(int handle);
+int nkMp3BitRate(int handle);
+int nkMp3Rate(int handle);
+int nkMp3Frames(int handle);
+int nkMp3Version(int handle);
+int nkMp3LowInit(int handle, const uint8_t *source);
+int nkMp3LowDecode(int handle, const uint8_t *source, uint32_t *used, int16_t *pcm, uint32_t *bytes);
+
+#define SC_LIMIT_US 200000000u    /* for all parts together */
+#define SC_CALL_US 2000000u       /* for one call */
+#define SC_LOAD_US 10000000u      /* for a module */
+#define SC_LOOK_US 200000u        /* how often main looks at the worker */
+#define SC_ROUNDS 30u
+#define SC_WAIT_US 3000u
+#define SC_WORK 32u               /* the decoder's work area in words; it uses 27 */
+#define SC_GUARD 16u
+#define SC_MARK 0x5A5A5A5Au
+#define SC_LARGEST 0x1F6C0u       /* what CheckNeedMem gives for eight channels (boot 414) */
+#define SC_IN 0x2400u
+#define SC_OUT 0x8000u
+#define SC_FILE 16384u
+#define SC_STREAM 8192u           /* the smallest buffers the library takes */
+#define SC_PCM 9216u
+#define SC_STATE 13u
+#define SC_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+static const HleArgRow k_sc_rows[] = {
+    {"control", 10u}, {"old-begin", 3u}, {"old-44100-open", 46u}, {"old-44100-00", 60u}, {"old-48000-open", 46u},
+    {"old-48000-00", 60u}, {"old-32000-open", 46u}, {"old-32000-00", 60u}, {"old-end", 4u}, {"sdk", 3u}, {"p-2822", 37u},
+    {"p-282e", 37u}, {"p-2845", 37u}, {"p-285c", 37u}, {"p-2874", 37u}, {"p-288b", 37u}, {"p-28b9", 37u}, {"p-28e8", 37u},
+    {"p-28ff", 37u}, {"p-2417", 37u}, {"p-2422", 37u}, {"p-242e", 37u}, {"p-2445", 37u}, {"p-245c", 37u}, {"p-482e", 37u},
+    {"p-485c", 37u}, {"p-48ff", 37u}, {"p-4422", 37u}, {"p-085c", 37u}, {"p-285c-header", 37u}, {"a-00", 37u},
+    {"a-01", 37u}, {"a-02", 37u}, {"a-03", 37u}, {"a-04", 37u}, {"a-05", 37u}, {"a-06", 37u}, {"a-07", 37u}, {"a-08", 37u},
+    {"a-09", 37u}, {"a-0a", 37u}, {"a-0b", 37u}, {"a-0c", 37u}, {"a-0d", 37u}, {"a-0e", 37u}, {"a-0f", 37u},
+    {"m-tone", 37u}, {"p-pcm-stereo", 65u}, {"p-pcm-mono", 65u}, {"a-pcm-04", 65u}, {"a-pcm-0b", 65u}, {"a-pcm-0e", 65u},
+    {"m-pcm", 65u}, {"mp3-begin", 1u}, {"song-open", 46u}, {"song-00", 60u}, {"song-01", 60u}, {"song-02", 60u},
+    {"song-03", 60u}, {"song-04", 60u}, {"song-05", 60u}, {"song-06", 60u}, {"song-07", 60u}, {"song-08", 60u},
+    {"song-09", 60u}, {"song-10", 60u}, {"song-11", 60u}, {"song-12", 60u}, {"song-13", 60u}, {"song-14", 60u},
+    {"song-15", 60u}, {"song-16", 60u}, {"song-17", 60u}, {"song-pcm-0", 65u}, {"song-pcm-1", 65u}, {"song-pcm-50", 65u},
+    {"loop-open", 46u}, {"loop-00", 60u}, {"loop-01", 60u}, {"loop-02", 60u}, {"loop-03", 60u}, {"loop-04", 60u},
+    {"loop2-open", 46u}, {"loop2-00", 60u}, {"loop2-01", 60u}, {"loop2-02", 60u}, {"loop2-03", 60u}, {"loop2-04", 60u},
+    {"loop2-05", 60u}, {"loop2-06", 60u}, {"loop2-07", 60u}, {"loop2-08", 60u}, {"loop2-09", 60u}, {"loop2-10", 60u},
+    {"loop2-11", 60u}, {"under-open", 46u}, {"under-00", 60u}, {"under-01", 60u}, {"under-02", 60u}, {"under-feed", 18u},
+    {"under-03", 60u}, {"under-04", 60u}, {"broken-open", 46u}, {"broken-00", 60u}, {"broken-01", 60u}, {"broken-02", 60u},
+    {"broken-03", 60u}, {"broken-04", 60u}, {"broken-05", 60u}, {"reset-open", 46u}, {"reset-play", 60u}, {"reset-0", 18u},
+    {"reset-0-play", 60u}, {"reset-10", 18u}, {"reset-10-play", 60u}, {"reset-39", 18u}, {"reset-39-play", 60u},
+    {"reset-40", 18u}, {"reset-40-play", 60u}, {"reset-minus", 18u}, {"reset-minus-play", 60u}, {"big-open", 46u},
+    {"big-00", 60u}, {"big-01", 60u}, {"start-open", 46u}, {"start-00", 60u}, {"start-01", 60u}, {"start-02", 60u},
+    {"id3-open", 46u}, {"id3-00", 60u}, {"id3-01", 60u}, {"fmt-48000-open", 46u}, {"fmt-48000-00", 60u},
+    {"fmt-32000-open", 46u}, {"fmt-32000-00", 60u}, {"fmt-320k-open", 46u}, {"fmt-320k-00", 60u}, {"fmt-22050-open", 46u},
+    {"fmt-22050-00", 60u}, {"fmt-mono-open", 46u}, {"fmt-mono-00", 60u}, {"songs-released", 14u}, {"t-control-own", 27u},
+    {"t-p-282e-own", 13u}, {"t-p-285c-own", 13u}, {"t-p-28ff-own", 13u}, {"t-p-242e-own", 13u}, {"t-a-04-own", 13u},
+    {"t-a-0b-own", 13u}, {"t-a-0e-own", 13u}, {"t-m-tone-own", 13u}, {"t-mp3-own", 13u}, {"clock-333", 3u},
+    {"t-control-333", 27u}, {"t-p-282e-333", 13u}, {"t-p-285c-333", 13u}, {"t-p-28ff-333", 13u}, {"t-p-242e-333", 13u},
+    {"t-a-04-333", 13u}, {"t-a-0b-333", 13u}, {"t-a-0e-333", 13u}, {"t-m-tone-333", 13u}, {"t-mp3-333", 13u},
+    {"clock-back", 3u}, {"p-broken", 30u}, {"a-broken", 30u}, {"p-285c-zero20", 37u}, {"p-2800", 37u}, {"p-2801", 37u},
+    {"p-2900", 37u}, {"p-2a00", 37u}, {"p-2bff", 37u}, {"p-205c", 37u}, {"p-2c5c", 37u}, {"p-305c", 37u}, {"p-345c", 37u},
+    {"p-385c", 37u}, {"p-3c5c", 37u}, {"p-5c5c", 37u}, {"p-685c", 37u}, {"p-e85c", 37u}, {"p-0000", 37u}, {"p-5c28", 37u},
+    {"p-ffff", 37u}, {"a-10", 37u}, {"a-20", 37u}, {"a-5c28", 37u}, {"a-ffff", 37u}, {"early", 17u},
+    {"reserve-refused", 6u}, {"handles-full", 4u}, {"low", 26u}, {"bad-1", 17u}, {"bad-0", 17u}, {"bad-2", 17u},
+    {"bad-minus", 17u}, {"bad-max", 17u}, {"mp3-end", 7u}, {"unload", 3u},
+};
+
+/* ---- one worker, and a limit for each of its calls ---- */
+
+static volatile uint32_t s_sc_calling, s_sc_began, s_sc_allowed;
+
+static uint32_t sc_now(void) { return sceKernelGetSystemTimeLow(); }
+
+/* Before every call and every row. A late worker starts nothing new. */
+static void sc_go(void)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+}
+
+static void sc_begin(uint32_t allowed)
+{
+    sc_go();
+    s_sc_allowed = allowed;
+    s_sc_began = sc_now();
+    s_sc_calling = 1;
+}
+
+static uint32_t sc_end(uint32_t answer)
+{
+    s_sc_calling = 0;
+    sc_go();
+    return answer;
+}
+
+#define SC_CALL(call) (sc_begin(SC_CALL_US), sc_end((uint32_t)(call)))
+#define SC_LOAD(call) (sc_begin(SC_LOAD_US), sc_end((uint32_t)(call)))
+
+/* The step names the row that the next calls belong to. */
+static void sc_step(void)
+{
+    sc_go();
+    hle_step(k_sc_rows[s_arg_next].case_id);
+    sc_go();
+}
+
+static void sc_row(uint32_t result, const uint32_t *w)
+{
+    sc_go();
+    hle_arg_row(k_sc_rows, result, w);
+}
+
+static uint32_t sc_hash(const void *from, uint32_t bytes)
+{
+    const uint16_t *p = (const uint16_t *)from;
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < bytes / 2u; i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h;
+}
+
+/* 16-bit values up to the last one that isn't the mark any more. */
+static uint32_t sc_written(const void *from, uint32_t bytes)
+{
+    const uint16_t *p = (const uint16_t *)from;
+    uint32_t n = bytes / 2u;
+    for (; n > 0u && p[n - 1u] == (uint16_t)SC_MARK; n--) {
+    }
+    return n;
+}
+
+static uint32_t sc_marked(const uint32_t *p, uint32_t words)
+{
+    uint32_t same = 1;
+    for (uint32_t i = 0; i < words; i++) {
+        same &= p[i] == SC_MARK;
+    }
+    return same;
+}
+
+/* ---- sceAudiocodec ---- */
+
+enum { SC_AT3P = 0x1000, SC_AT3 = 0x1001, SC_MP3 = 0x1002 };
+enum { SC_SOUND, SC_OTHER, SC_SILENT, SC_ZEROS, SC_JUNK };
+
+typedef struct ScCell {
+    uint16_t codec, param;      /* ATRAC3+: the bytes at +40 and +41, big-endian */
+    uint8_t zero20, header;
+} ScCell;
+
+#define SC_COMMON 37u    /* the cells that a game could ask for */
+static const ScCell k_sc_cells[] = {
+    {SC_AT3P, 0x2822, 0, 0}, {SC_AT3P, 0x282E, 0, 0}, {SC_AT3P, 0x2845, 0, 0}, {SC_AT3P, 0x285C, 0, 0},
+    {SC_AT3P, 0x2874, 0, 0}, {SC_AT3P, 0x288B, 0, 0}, {SC_AT3P, 0x28B9, 0, 0}, {SC_AT3P, 0x28E8, 0, 0},
+    {SC_AT3P, 0x28FF, 0, 0}, {SC_AT3P, 0x2417, 0, 0}, {SC_AT3P, 0x2422, 0, 0}, {SC_AT3P, 0x242E, 0, 0},
+    {SC_AT3P, 0x2445, 0, 0}, {SC_AT3P, 0x245C, 0, 0}, {SC_AT3P, 0x482E, 0, 0}, {SC_AT3P, 0x485C, 0, 0},
+    {SC_AT3P, 0x48FF, 0, 0}, {SC_AT3P, 0x4422, 0, 0}, {SC_AT3P, 0x085C, 0, 0}, {SC_AT3P, 0x285C, 0, 1},
+    {SC_AT3, 0x0000, 0, 0}, {SC_AT3, 0x0001, 0, 0}, {SC_AT3, 0x0002, 0, 0}, {SC_AT3, 0x0003, 0, 0}, {SC_AT3, 0x0004, 0, 0},
+    {SC_AT3, 0x0005, 0, 0}, {SC_AT3, 0x0006, 0, 0}, {SC_AT3, 0x0007, 0, 0}, {SC_AT3, 0x0008, 0, 0}, {SC_AT3, 0x0009, 0, 0},
+    {SC_AT3, 0x000A, 0, 0}, {SC_AT3, 0x000B, 0, 0}, {SC_AT3, 0x000C, 0, 0}, {SC_AT3, 0x000D, 0, 0}, {SC_AT3, 0x000E, 0, 0},
+    {SC_AT3, 0x000F, 0, 0}, {SC_MP3, 0x0068, 0, 0},
+    /* From here on the word itself is wrong, or may be: asked near the end, because the decoder might not come back. */
+    {SC_AT3P, 0x285C, 1, 0}, {SC_AT3P, 0x2800, 0, 0}, {SC_AT3P, 0x2801, 0, 0}, {SC_AT3P, 0x2900, 0, 0},
+    {SC_AT3P, 0x2A00, 0, 0}, {SC_AT3P, 0x2BFF, 0, 0}, {SC_AT3P, 0x205C, 0, 0}, {SC_AT3P, 0x2C5C, 0, 0},
+    {SC_AT3P, 0x305C, 0, 0}, {SC_AT3P, 0x345C, 0, 0}, {SC_AT3P, 0x385C, 0, 0}, {SC_AT3P, 0x3C5C, 0, 0},
+    {SC_AT3P, 0x5C5C, 0, 0}, {SC_AT3P, 0x685C, 0, 0}, {SC_AT3P, 0xE85C, 0, 0}, {SC_AT3P, 0x0000, 0, 0},
+    {SC_AT3P, 0x5C28, 0, 0}, {SC_AT3P, 0xFFFF, 0, 0}, {SC_AT3, 0x0010, 0, 0}, {SC_AT3, 0x0020, 0, 0},
+    {SC_AT3, 0x5C28, 0, 0}, {SC_AT3, 0xFFFF, 0, 0},
+};
+
+static uint32_t s_sc_work[SC_WORK + SC_GUARD] __attribute__((aligned(64)));
+static uint8_t s_sc_in[SC_IN] __attribute__((aligned(64)));
+static uint32_t s_sc_out[SC_OUT / 4u + SC_GUARD] __attribute__((aligned(64)));
+static uint32_t s_sc_kept[6][65];    /* the -pcm rows */
+
+static void sc_put(uint8_t *to, uint32_t *at, uint32_t value, uint32_t bits)
+{
+    for (uint32_t i = bits; i-- > 0u; (*at)++) {
+        const uint8_t bit = (uint8_t)(0x80u >> (*at & 7u));
+        to[*at >> 3] = (uint8_t)((value >> i & 1u) ? to[*at >> 3] | bit : to[*at >> 3] & ~bit);
+    }
+}
+
+/* One ATRAC3 sound unit with a low tone, in the order the decoder reads it (td_put_at3_mono_tone in
+   tests/native/hle_thread_selftest.c): id 0x28, one band, no gain points, no tones, one subband, fixed-length codes,
+   selector 2, the level, eight times 3. */
+static void sc_at3_unit(uint8_t *to, uint32_t level)
+{
+    static const uint8_t k_bits[7] = {6u, 2u, 3u, 5u, 5u, 1u, 3u}, k_values[7] = {0x28u, 0u, 0u, 0u, 0u, 1u, 2u};
+    uint32_t at = 0;
+    for (uint32_t i = 0; i < SC_COUNT(k_bits); i++) {
+        sc_put(to, &at, k_values[i], k_bits[i]);
+    }
+    sc_put(to, &at, level, 6u);
+    for (uint32_t i = 0; i < 8u; i++) {
+        sc_put(to, &at, 3u, 3u);
+    }
+}
+
+/* ATRAC3+ units: random bits that src/rt/atrac3p decodes to a moderate sound, each with the end mark 11 behind its last
+   bit, so that zeros may follow up to the frame's end. The second stereo one is the selftest's and sounds on the left only. */
+static const uint8_t k_sc_mono[] = {
+    0x02, 0x15, 0xA2, 0x9B, 0xDB, 0xBB, 0xAB, 0x70, 0xB6, 0x67, 0x89, 0x1F, 0x92, 0xB0, 0xAE, 0x29, 0x4C, 0x0A, 0xCD, 0x61, 0x51, 0xC0,
+};
+static const uint8_t k_sc_stereo[2][24] = {
+    {0x20, 0x06, 0x80, 0xDD, 0x81, 0xD1, 0x19, 0x21, 0x54, 0x6C, 0x39, 0xD1, 0x67, 0x35, 0x5A, 0x80, 0xE8, 0xB9, 0x79, 0x0C},
+    {0x37, 0x55, 0x3C, 0x62, 0x40, 0x17, 0x21, 0x8C, 0x95, 0x94, 0xAB, 0x2C,
+     0x13, 0xEE, 0x79, 0xF3, 0xAD, 0x3A, 0xED, 0xF0, 0x60, 0x60, 0x20, 0x6F},
+};
+
+/* Bytes of one channel, and 0 stereo, 1 joint stereo, 2 mono, for ATRAC3's word at +40. They only shape the input here
+   (PPSSPP 1.19's table in Core/HLE/sceAudiocodec.cpp); whether a PSP takes the frame is what the rows say. */
+static const uint16_t k_sc_at3[16][2] = {
+    {0x100, 0}, {0x100, 1}, {0xD4, 0}, {0xD4, 1}, {0xC0, 0}, {0xC0, 1}, {0x98, 0}, {0x98, 1},
+    {0x88, 0}, {0x88, 1}, {0x60, 0}, {0x60, 1}, {0x44, 1}, {0x30, 1}, {0xC0, 2}, {0x98, 2},
+};
+
+static uint32_t sc_channels(const ScCell *c) { return (uint32_t)c->param >> 10 & 7u; }
+
+/* The next frame for a cell, in s_sc_in. */
+static void sc_frame(const ScCell *c, uint32_t kind)
+{
+    uint8_t *to = s_sc_in;
+    memset(s_sc_in, kind == SC_JUNK ? 0xFF : 0, sizeof(s_sc_in));
+    if (c->codec == SC_AT3P) {
+        const uint32_t bytes = ((c->param & 0x3FFu) + 1u) * 8u, mono = sc_channels(c) == 1u;
+        const uint8_t *unit = mono ? k_sc_mono : k_sc_stereo[kind == SC_OTHER];
+        const uint32_t size = mono ? sizeof(k_sc_mono) : sizeof(k_sc_stereo[0]);
+        if (c->header) {
+            const uint8_t k_header[8] = {0x0F, 0xD0, (uint8_t)(c->param >> 8), (uint8_t)c->param};
+            memcpy(to, k_header, sizeof(k_header));
+            to += sizeof(k_header);
+        }
+        if (kind <= SC_OTHER) memcpy(to, unit, size < bytes ? size : bytes);
+        if (kind == SC_SILENT) to[0] = 0x60;    /* the end mark alone */
+    } else if (c->codec == SC_AT3) {
+        const uint32_t layout = c->param < 16u ? c->param : 4u;
+        const uint32_t half = k_sc_at3[layout][0], mode = k_sc_at3[layout][1];
+        if (kind <= SC_OTHER) {
+            sc_at3_unit(to, kind == SC_OTHER ? 33u : 39u);
+            if (mode == 0u) sc_at3_unit(to + half, kind == SC_OTHER ? 39u : 36u);
+        } else if (kind == SC_SILENT) {
+            to[0] = 0xA0;
+            if (mode == 0u) to[half] = 0xA0;
+        }
+        if (kind <= SC_SILENT && mode == 1u) to[2u * half - 2u] = 0x0C;    /* the second unit is read backwards */
+    } else {
+        if (kind <= SC_OTHER) memcpy(to, k_mp3_tone_stereo_frame, MP3_TONE_FRAME_BYTES);
+        if (kind == SC_SILENT) memcpy(to, k_mp3_tone_stereo_frame, 4u);    /* a header; all lengths are 0 */
+    }
+}
+
+/* One Decode: its answer, +8, +28, +36, written. */
+static uint32_t sc_decode(const ScCell *c, uint32_t *w)
+{
+    memset(s_sc_out, (int)(SC_MARK & 0xFFu), sizeof(s_sc_out));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[0] = SC_CALL(nkCodecDecode(s_sc_work, c->codec));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[1] = s_sc_work[2];
+    w[2] = s_sc_work[7];
+    w[3] = s_sc_work[9];
+    w[4] = sc_written(s_sc_out, SC_OUT);
+    return w[0];
+}
+
+static uint32_t sc_changed(const uint32_t *before)
+{
+    uint32_t bits = 0;
+    for (uint32_t i = 0; i < SC_WORK; i++) {
+        bits |= (uint32_t)(s_sc_work[i] != before[i]) << i;
+    }
+    return bits;
+}
+
+/* Words 0-19 of a cell. 1 when Init answered 0. */
+static int sc_open(const ScCell *c, uint32_t *w)
+{
+    static const uint8_t k_at3p[13] = {2, 4, 13, 15, 16, 18, 2, 11, 13, 15, 16, 17, 18};
+    static const uint8_t k_others[13] = {2, 4, 11, 12, 13, 14, 2, 10, 11, 12, 13, 14, 15};
+    const uint8_t *look = c->codec == SC_AT3P ? k_at3p : k_others;
+    uint32_t before[SC_WORK];
+    memset(s_sc_work, 0, SC_WORK * 4u);
+    memset(s_sc_work + SC_WORK, (int)(SC_MARK & 0xFFu), SC_GUARD * 4u);
+    s_sc_work[5] = c->zero20 ? 0u : 1u;
+    s_sc_work[6] = (uint32_t)(uintptr_t)s_sc_in;
+    s_sc_work[8] = (uint32_t)(uintptr_t)s_sc_out;
+    s_sc_work[10] = c->codec == SC_AT3P ? (uint32_t)c->param >> 8 | (c->param & 0xFFu) << 8 : c->param;
+    s_sc_work[12] = c->header;
+    w[0] = s_sc_work[10];
+    sc_frame(c, SC_SOUND);
+    memcpy(before, s_sc_work, sizeof(before));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[1] = SC_CALL(nkCodecNeed(s_sc_work, c->codec));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[2] = sc_changed(before);
+    for (uint32_t i = 0; i < 6u; i++) {
+        w[3u + i] = s_sc_work[look[i]];
+    }
+    if (w[1] != 0u || s_sc_work[4] == 0u || s_sc_work[4] > SC_LARGEST) {
+        s_sc_work[4] = SC_LARGEST;
+    }
+    w[9] = SC_CALL(nkCodecMemory(s_sc_work, c->codec));
+    if (w[9] != 0u) {
+        return 0;
+    }
+    w[10] = s_sc_work[3] != 0u && s_sc_work[3] == ((s_sc_work[26] + 63u) & ~63u);
+    memcpy(before, s_sc_work, sizeof(before));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[11] = SC_CALL(nkCodecInit(s_sc_work, c->codec));
+    sceKernelDcacheWritebackInvalidateAll();
+    w[12] = sc_changed(before);
+    for (uint32_t i = 0; i < 7u; i++) {
+        w[13u + i] = s_sc_work[look[6u + i]];
+    }
+    return w[11] == 0u;
+}
+
+/* Words 35 and 36. 0 when the decoder's memory was not given back. */
+static int sc_close(uint32_t *w)
+{
+    int ok = 1;
+    if (w[9] == 0u) {
+        w[35] = SC_CALL(nkCodecRelease(s_sc_work));
+        ok = w[35] == 0u;
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+    w[36] = (uint32_t)!sc_marked(s_sc_work + SC_WORK, SC_GUARD) | (uint32_t)!sc_marked(s_sc_out + SC_OUT / 4u, SC_GUARD) << 1 |
+            (uint32_t)(s_sc_work[3] != 0u || s_sc_work[26] != 0u) << 2;
+    return ok;
+}
+
+static void sc_keep(uint32_t *to, const uint32_t *from, uint32_t hash)
+{
+    to[0] = hash;
+    memcpy(to + 1, from, 64u * 4u);
+}
+
+/* Which -pcm row a cell's second frame fills. */
+static uint32_t sc_kept_row(const ScCell *c)
+{
+    static const ScCell k_kept[6] = {{SC_AT3P, 0x285C, 0, 0}, {SC_AT3P, 0x2422, 0, 0}, {SC_AT3, 0x04, 0, 0},
+                                     {SC_AT3, 0x0B, 0, 0}, {SC_AT3, 0x0E, 0, 0}, {SC_MP3, MP3_TONE_FRAME_BYTES, 0, 0}};
+    uint32_t i = 0;
+    for (; i < 6u && (k_kept[i].codec != c->codec || k_kept[i].param != c->param || c->zero20 || c->header); i++) {
+    }
+    return i;
+}
+
+static int sc_cell(const ScCell *c)
+{
+    uint32_t w[37];
+    hle_arg_fill(w, 37u);
+    sc_step();
+    if (sc_open(c, w) && (c->codec != SC_AT3P || sc_channels(c) == 1u || sc_channels(c) == 2u)) {
+        const uint32_t kept = sc_kept_row(c);
+        for (uint32_t i = 0; i < 3u; i++) {
+            sc_frame(c, i < 2u ? SC_SOUND : SC_SILENT);
+            if (i == 2u) s_sc_work[7] = s_sc_work[9] = HLE_SENTINEL;
+            (void)sc_decode(c, w + 20u + i * 5u);
+            if (i == 1u && kept < 6u) sc_keep(s_sc_kept[kept], s_sc_out + 256, sc_hash(s_sc_out, w[29] * 2u));
+        }
+    }
+    const int ok = sc_close(w);
+    sc_row(w[11], w);
+    return ok;
+}
+
+static int sc_broken(uint32_t codec, uint32_t param)
+{
+    static const uint8_t k_kinds[6] = {SC_SOUND, SC_ZEROS, SC_SOUND, SC_JUNK, SC_SOUND, SC_OTHER};
+    const ScCell c = {(uint16_t)codec, (uint16_t)param, 0, 0};
+    uint32_t w[37], d[30];
+    hle_arg_fill(w, 37u);
+    hle_arg_fill(d, 30u);
+    sc_step();
+    if (sc_open(&c, w)) {
+        for (uint32_t i = 0; i < 6u; i++) {
+            sc_frame(&c, k_kinds[i]);
+            (void)sc_decode(&c, d + i * 5u);
+        }
+    }
+    const int ok = sc_close(w);
+    sc_row(w[11], d);
+    return ok;
+}
+
+static int sc_codecs(void)
+{
+    int ok = 1;
+    hle_arg_fill(&s_sc_kept[0][0], 6u * 65u);
+    for (uint32_t i = 0; i < SC_COMMON; i++) {
+        ok = sc_cell(&k_sc_cells[i]) && ok;
+    }
+    for (uint32_t i = 0; i < 6u; i++) {
+        sc_row(0u, s_sc_kept[i]);
+    }
+    return ok;
+}
+
+static int sc_odd_codecs(void)
+{
+    int ok = sc_broken(SC_AT3P, 0x285Cu);
+    ok = sc_broken(SC_AT3, 0x04u) && ok;
+    for (uint32_t i = SC_COMMON; i < SC_COUNT(k_sc_cells); i++) {
+        ok = sc_cell(&k_sc_cells[i]) && ok;
+    }
+    return ok;
+}
+
+/* ---- sceMp3 ---- */
+
+enum { SC_TONE, SC_MONO, SC_48000, SC_32000, SC_320K, SC_22050, SC_ID3, SC_BROKEN };
+
+typedef struct ScSong {
+    uint32_t kind, frames, start, larger;    /* larger: how often the smallest buffers */
+    uint32_t first;                          /* bytes to add at first, 0: all that is asked for */
+    int loops;                               /* -2: not set */
+} ScSong;
+
+typedef struct ScArgument {
+    uint64_t start, end;
+    uint8_t *stream;
+    int32_t stream_bytes;
+    void *pcm;
+    int32_t pcm_bytes;
+} ScArgument;
+_Static_assert(sizeof(ScArgument) == 32u || sizeof(void *) != 4u, "the library's argument block");
+
+static uint8_t s_sc_file[SC_FILE] __attribute__((aligned(64)));
+static uint32_t s_sc_file_bytes;
+static uint8_t s_sc_stream[2u * SC_STREAM] __attribute__((aligned(64)));
+static uint32_t s_sc_pcm[2u * SC_PCM / 4u] __attribute__((aligned(64)));
+static uint32_t s_sc_song_kept[3][65];
+static uint32_t s_sc_released[16], s_sc_songs;
+static uint32_t s_sc_decodes;    /* of the song so far */
+static int s_sc_handle = -1, s_sc_ready;
+
+static uint32_t sc_song_kept(uint32_t decode) { return decode < 2u ? decode : decode == 50u ? 2u : 3u; }
+
+/* One frame. `level` lowers it by steps of 1.5 dB. The place of global_gain: four header bytes, 20 bits of side information
+   (18 in mono), and 21 bits into each granule's 59 (generate.py beside the tone). */
+static uint32_t sc_mp3_frame(uint8_t *to, uint32_t kind, uint32_t level)
+{
+    /* bytes, header byte 1, header byte 2 */
+    static const uint16_t k_forms[6][3] = {{104, 0xFB, 0x10}, {104, 0xFB, 0x10}, {96, 0xFB, 0x14}, {144, 0xFB, 0x18},
+                                           {1044, 0xFB, 0xE0}, {208, 0xF3, 0x80}};
+    const uint16_t *form = k_forms[kind < SC_ID3 ? kind : SC_TONE];
+    const uint32_t mono = kind == SC_MONO;
+    const uint8_t *tone = mono ? k_mp3_tone_mono_frame : k_mp3_tone_stereo_frame;
+    memset(to, 0, form[0]);
+    memcpy(to, tone, kind == SC_22050 ? 4u : form[0] < MP3_TONE_FRAME_BYTES ? form[0] : MP3_TONE_FRAME_BYTES);
+    to[1] = (uint8_t)form[1];
+    to[2] = (uint8_t)form[2];
+    for (uint32_t i = 0; kind != SC_22050 && i < (mono ? 2u : 4u); i++) {
+        uint32_t at = 32u + (mono ? 18u : 20u) + 59u * i + 21u;
+        sc_put(to, &at, (!mono && (i & 1u) ? 194u : 198u) - level, 8u);
+    }
+    return form[0];
+}
+
+static void sc_build(const ScSong *song)
+{
+    uint32_t at = 0;
+    memset(s_sc_file, 0, sizeof(s_sc_file));
+    if (song->kind == SC_ID3) {
+        memcpy(s_sc_file, k_mp3_tone_id3_prefix, sizeof(k_mp3_tone_id3_prefix));
+        at = sizeof(k_mp3_tone_id3_prefix);
+    }
+    for (uint32_t i = 0; i < song->frames; i++) {
+        uint8_t *to = s_sc_file + at;
+        uint32_t bytes = sc_mp3_frame(to, song->kind, i % 16u);
+        if (song->kind == SC_BROKEN) {
+            uint32_t length = 32u + 20u + 12u;
+            if (i == 10u) memset(to, 0, 4u);
+            if (i == 15u) sc_put(to, &length, 511u, 9u);
+            if (i == 20u) {
+                bytes /= 2u;
+                memset(to + bytes, 0, bytes);
+            }
+        }
+        at += bytes;
+    }
+    s_sc_file_bytes = at;
+}
+
+/* Every call with a handle, in the order of the bad- rows. */
+static uint32_t sc_ask(uint32_t op, int handle)
+{
+    static uint8_t *to;
+    static int16_t *pcm;
+    static int bytes, from;
+    switch (op) {
+    case 0: return SC_CALL(nkMp3Needed(handle));
+    case 1: return SC_CALL(nkMp3Info(handle, &to, &bytes, &from));
+    case 2: return SC_CALL(nkMp3Sum(handle));
+    case 3: return SC_CALL(nkMp3Loops(handle));
+    case 4: return SC_CALL(nkMp3Max(handle));
+    case 5: return SC_CALL(nkMp3Rate(handle));
+    case 6: return SC_CALL(nkMp3BitRate(handle));
+    case 7: return SC_CALL(nkMp3Channels(handle));
+    case 8: return SC_CALL(nkMp3Frames(handle));
+    case 9: return SC_CALL(nkMp3Version(handle));
+    case 10: return SC_CALL(nkMp3Notify(handle, 0));
+    case 11: return SC_CALL(nkMp3LoopsSet(handle, 0));
+    case 12: return SC_CALL(nkMp3Rewind(handle));
+    case 13: return SC_CALL(nkMp3Seek(handle, 0u));
+    case 14: return SC_CALL(nkMp3Init(handle));
+    case 15: return SC_CALL(nkMp3Decode(handle, &pcm));
+    default: return SC_CALL(nkMp3Release(handle));
+    }
+}
+
+typedef struct ScInfo {
+    uint32_t answer, place, bytes, from;    /* place: an offset in the stream buffer, all ones for NULL */
+} ScInfo;
+
+static ScInfo sc_info(void)
+{
+    uint8_t *to = (uint8_t *)(uintptr_t)HLE_SENTINEL;
+    int bytes = (int)HLE_SENTINEL, from = (int)HLE_SENTINEL;
+    ScInfo f;
+    f.answer = SC_CALL(nkMp3Info(s_sc_handle, &to, &bytes, &from));
+    f.place = to == NULL ? 0xFFFFFFFFu
+              : (uintptr_t)to == HLE_SENTINEL ? HLE_SENTINEL : (uint32_t)((uintptr_t)to - (uintptr_t)s_sc_stream);
+    f.bytes = (uint32_t)bytes;
+    f.from = (uint32_t)from;
+    return f;
+}
+
+static void sc_state(uint32_t *w)
+{
+    w[0] = sc_ask(0u, s_sc_handle);
+    const ScInfo f = sc_info();
+    w[1] = f.place;
+    w[2] = f.bytes;
+    w[3] = f.from;
+    for (uint32_t op = 2u; op < 10u; op++) {
+        w[2u + op] = sc_ask(op, s_sc_handle);
+    }
+    w[12] = sc_ask(0u, s_sc_handle);
+}
+
+/* Adds what the library asks for, `cap` bytes at most, and never outside the file or the buffer. The bytes it added. */
+static uint32_t sc_feed(uint32_t cap, uint32_t *notified)
+{
+    const ScInfo f = sc_info();
+    uint32_t n = f.bytes;
+    if (f.answer != 0u || f.place >= sizeof(s_sc_stream) || f.from >= s_sc_file_bytes || (int)n <= 0) {
+        return 0u;
+    }
+    if (n > sizeof(s_sc_stream) - f.place) n = sizeof(s_sc_stream) - f.place;
+    if (n > s_sc_file_bytes - f.from) n = s_sc_file_bytes - f.from;
+    if (n > cap) n = cap;
+    memcpy(s_sc_stream + f.place, s_sc_file + f.from, n);
+    sceKernelDcacheWritebackInvalidateAll();
+    *notified = SC_CALL(nkMp3Notify(s_sc_handle, (int)n));
+    return n;
+}
+
+/* Feeds, bytes, the last Notify's answer. With a cap there is one feed. */
+static void sc_feeds(uint32_t cap, uint32_t *w)
+{
+    w[0] = w[1] = 0u;
+    for (; w[0] < (cap ? 1u : 4u) && sc_ask(0u, s_sc_handle) == 1u;) {
+        const uint32_t n = sc_feed(cap ? cap : SC_FILE, &w[2]);
+        if (n == 0u) {
+            break;
+        }
+        w[0]++;
+        w[1] += n;
+    }
+}
+
+static uint32_t sc_reserve(uint32_t start, uint32_t end, uint8_t *stream, uint32_t stream_bytes, void *pcm, uint32_t pcm_bytes)
+{
+    static ScArgument a;
+    a = (ScArgument){start, end, stream, (int32_t)stream_bytes, pcm, (int32_t)pcm_bytes};
+    return SC_CALL(nkMp3Reserve(&a));
+}
+
+static uint32_t sc_reserve_song(uint32_t start, uint32_t larger)
+{
+    memset(s_sc_stream, 0, sizeof(s_sc_stream));
+    memset(s_sc_pcm, (int)(SC_MARK & 0xFFu), sizeof(s_sc_pcm));
+    sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t handle = sc_reserve(start, s_sc_file_bytes, s_sc_stream, larger * SC_STREAM, s_sc_pcm, larger * SC_PCM);
+    s_sc_handle = (int)handle;
+    s_sc_ready = 0;
+    s_sc_decodes = 0;
+    return handle;
+}
+
+static void sc_song_open(const ScSong *song)
+{
+    uint32_t w[46];
+    hle_arg_fill(w, 46u);
+    sc_step();
+    sc_build(song);
+    w[0] = sc_reserve_song(song->start, song->larger);
+    if (s_sc_handle >= 0) {
+        sc_state(w + 1);
+        sc_feeds(song->first, w + 14);
+        sc_state(w + 17);
+        w[30] = SC_CALL(nkMp3Init(s_sc_handle));
+        s_sc_ready = w[30] == 0u;
+        sc_state(w + 31);
+        if (song->loops != -2) w[44] = SC_CALL(nkMp3LoopsSet(s_sc_handle, song->loops));
+        w[45] = sc_ask(3u, s_sc_handle);
+    }
+    sc_row(w[30], w);
+}
+
+static void sc_play(uint32_t feed)
+{
+    uint32_t w[60];
+    hle_arg_fill(w, 60u);
+    sc_step();
+    for (uint32_t i = 0; s_sc_ready && i < 6u; i++, s_sc_decodes++) {
+        uint32_t *d = w + i * 10u;
+        int16_t *pcm = (int16_t *)(uintptr_t)HLE_SENTINEL;
+        memset(s_sc_pcm, (int)(SC_MARK & 0xFFu), sizeof(s_sc_pcm));
+        sceKernelDcacheWritebackInvalidateAll();
+        d[0] = SC_CALL(nkMp3Decode(s_sc_handle, &pcm));
+        sceKernelDcacheWritebackInvalidateAll();
+        d[1] = (uintptr_t)pcm == HLE_SENTINEL ? HLE_SENTINEL : (uint32_t)((uintptr_t)pcm - (uintptr_t)s_sc_pcm);
+        if (d[1] < sizeof(s_sc_pcm) && (d[1] & 3u) == 0u) {
+            const uint32_t left = sizeof(s_sc_pcm) - d[1];
+            const uint32_t *from = s_sc_pcm + d[1] / 4u;
+            d[2] = sc_written(from, left) | (uint32_t)(sc_written(s_sc_pcm, d[1]) != 0u) << 31;
+            d[3] = sc_hash(from, (int)d[0] > 0 && d[0] <= left ? d[0] : left < SC_PCM / 2u ? left : SC_PCM / 2u);
+            if (sc_song_kept(s_sc_decodes) < 3u && left >= 256u) sc_keep(s_sc_song_kept[sc_song_kept(s_sc_decodes)], from, d[3]);
+        }
+        d[4] = sc_ask(0u, s_sc_handle);
+        const ScInfo f = sc_info();
+        d[5] = f.place;
+        d[6] = f.bytes;
+        d[7] = f.from;
+        d[8] = sc_ask(2u, s_sc_handle);
+        d[9] = sc_ask(3u, s_sc_handle);
+        if (feed && d[4] == 1u) {
+            uint32_t notified;
+            (void)sc_feed(SC_FILE, &notified);
+        }
+    }
+    sc_row(w[0], w);
+}
+
+static void sc_song_close(void)
+{
+    uint32_t answer = HLE_SENTINEL;
+    if (s_sc_handle >= 0) answer = SC_CALL(nkMp3Release(s_sc_handle));
+    if (s_sc_songs < SC_COUNT(s_sc_released)) s_sc_released[s_sc_songs++] = answer;
+    s_sc_handle = -1;
+    s_sc_ready = 0;
+}
+
+static void sc_song(const ScSong *song, uint32_t rows)
+{
+    sc_song_open(song);
+    for (uint32_t i = 0; i < rows; i++) {
+        sc_play(1u);
+    }
+    sc_song_close();
+}
+
+/* `call`: 0 ResetPlayPosition, 1 the one by frame, 2 none. Then the song is fed again. */
+static void sc_reset(uint32_t call, uint32_t frame)
+{
+    uint32_t w[18];
+    hle_arg_fill(w, 18u);
+    sc_step();
+    if (s_sc_ready) {
+        if (call == 0u) w[0] = SC_CALL(nkMp3Rewind(s_sc_handle));
+        if (call == 1u) w[0] = SC_CALL(nkMp3Seek(s_sc_handle, frame));
+        sc_state(w + 1);
+        sc_feeds(0u, w + 14);
+        w[17] = sc_ask(0u, s_sc_handle);
+    }
+    sc_row(w[0], w);
+}
+
+/* A program that declares no SDK version: which rates it gets. */
+static int sc_old_songs(void)
+{
+    static const ScSong k_songs[3] = {{SC_TONE, 10, 0, 1, 0, 0}, {SC_48000, 10, 0, 1, 0, 0}, {SC_32000, 10, 0, 1, 0, 0}};
+    uint32_t w[4];
+    sc_step();
+    sc_build(&k_songs[0]);
+    w[0] = sc_reserve_song(0u, 1u);
+    if (s_sc_handle >= 0) (void)sc_ask(16u, s_sc_handle);
+    w[1] = SC_CALL(nkMp3InitResource());
+    w[2] = SC_CALL(nkMp3InitResource());
+    sc_row(w[1], w);
+    s_sc_songs = 0;
+    hle_arg_fill(s_sc_released, SC_COUNT(s_sc_released));
+    for (uint32_t i = 0; i < SC_COUNT(k_songs); i++) {
+        sc_song(&k_songs[i], 1u);
+    }
+    sc_step();
+    memcpy(w, s_sc_released, 3u * 4u);
+    w[3] = SC_CALL(nkMp3TermResource());
+    sc_row(w[3], w);
+    sc_step();
+    w[0] = (uint32_t)nkSdkVersion();
+    w[1] = (uint32_t)nkSdkDeclare606(0x06060010);
+    w[2] = (uint32_t)nkSdkVersion();
+    sc_row(w[1], w);
+    return 1;
+}
+
+static int sc_songs(void)
+{
+    static const ScSong k_song = {SC_TONE, 100, 0, 1, 0, 0}, k_loop = {SC_TONE, 20, 0, 1, 0, -2},
+                        k_loop2 = {SC_TONE, 20, 0, 1, 0, 2}, k_under = {SC_TONE, 100, 0, 1, 1040, 0},
+                        k_broken = {SC_BROKEN, 30, 0, 1, 0, 0}, k_reset = {SC_TONE, 40, 0, 1, 0, 0},
+                        k_big = {SC_TONE, 100, 0, 2, 0, 0}, k_start = {SC_TONE, 20, 1040, 1, 0, -2},
+                        k_id3 = {SC_ID3, 10, 0, 1, 0, 0};
+    static const uint32_t k_resets[5] = {0u, 10u, 39u, 40u, 0xFFFFFFFFu};
+    uint32_t w[1];
+    sc_step();
+    w[0] = SC_CALL(nkMp3InitResource());
+    sc_row(w[0], w);
+    s_sc_songs = 0;
+    hle_arg_fill(s_sc_released, SC_COUNT(s_sc_released));
+    hle_arg_fill(&s_sc_song_kept[0][0], 3u * 65u);
+    sc_song(&k_song, 18u);
+    for (uint32_t i = 0; i < 3u; i++) {
+        sc_row(0u, s_sc_song_kept[i]);
+    }
+    sc_song(&k_loop, 5u);
+    sc_song(&k_loop2, 12u);
+
+    sc_song_open(&k_under);
+    for (uint32_t i = 0; i < 3u; i++) {
+        sc_play(0u);
+    }
+    sc_reset(2u, 0u);
+    sc_play(1u);
+    sc_play(1u);
+    sc_song_close();
+
+    sc_song(&k_broken, 6u);
+
+    sc_song_open(&k_reset);
+    sc_play(1u);
+    for (uint32_t i = 0; i < SC_COUNT(k_resets); i++) {
+        sc_reset(i != 0u, k_resets[i]);
+        sc_play(1u);
+    }
+    sc_song_close();
+
+    sc_song(&k_big, 2u);
+    sc_song(&k_start, 3u);
+    sc_song(&k_id3, 2u);
+    for (uint32_t kind = SC_48000; kind <= SC_22050; kind++) {
+        const ScSong song = {kind, 10, 0, 1, 0, 0};
+        sc_song(&song, 1u);
+    }
+    const ScSong mono = {SC_MONO, 10, 0, 1, 0, 0};
+    sc_song(&mono, 1u);
+    sc_row(0u, s_sc_released);
+    return 1;
+}
+
+/* ---- times ---- */
+
+static volatile uint32_t s_sc_count, s_sc_quit;
+
+/* The weaker thread. It runs whenever the worker and the system leave it the processor. */
+static int sc_witness(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (; !s_sc_quit;) {
+        sc_go();
+        s_sc_count++;
+    }
+    return 0;
+}
+
+static ScCell s_sc_timed;
+
+static int sc_time_empty(void) { return 0; }
+static int sc_time_wait(void) { return sceKernelDelayThread(SC_WAIT_US); }
+static int sc_time_loop(void)
+{
+    for (const uint32_t from = sc_now(); sc_now() - from < SC_WAIT_US;) {
+    }
+    return 0;
+}
+static int sc_time_codec(void) { return nkCodecDecode(s_sc_work, s_sc_timed.codec); }
+static int16_t *s_sc_half;
+static int sc_time_mp3(void) { return nkMp3Decode(s_sc_handle, &s_sc_half); }
+
+static void sc_sorted(uint32_t *list, uint32_t used, uint32_t value)
+{
+    for (; used > 0u && list[used - 1u] > value; used--) {
+        list[used] = list[used - 1u];
+    }
+    list[used] = value;
+}
+
+/* Nine words. Nothing is written to the log, and nothing is fed, between the two looks at the clock. */
+static void sc_time(int (*call)(void), uint32_t *w)
+{
+    uint32_t us[SC_ROUNDS], counts[SC_ROUNDS], notified;
+    w[1] = 0u;
+    for (uint32_t i = 0; i < SC_ROUNDS + 3u; i++) {
+        if (call == sc_time_mp3 && sc_ask(0u, s_sc_handle) == 1u) (void)sc_feed(SC_FILE, &notified);
+        memset(s_sc_out, (int)(SC_MARK & 0xFFu), sizeof(s_sc_out));
+        memset(s_sc_pcm, (int)(SC_MARK & 0xFFu), sizeof(s_sc_pcm));
+        sceKernelDcacheWritebackInvalidateAll();
+        sc_begin(SC_CALL_US);
+        const uint32_t count = s_sc_count, from = sc_now();
+        const int answer = call();
+        const uint32_t to = sc_now(), counted = s_sc_count;
+        w[8] = sc_end((uint32_t)answer);
+        if (i < 3u) {
+            continue;
+        }
+        w[1] += answer < 0;
+        sc_sorted(us, i - 3u, to - from);
+        sc_sorted(counts, i - 3u, counted - count);
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+    w[0] = SC_ROUNDS;
+    for (uint32_t k = 0; k < 3u; k++) {
+        const uint32_t at = k * (SC_ROUNDS - 1u) / 2u;
+        w[2u + k] = us[at];
+        w[5u + k] = counts[at];
+    }
+}
+
+static int sc_time_rows(void)
+{
+    static const ScCell k_cells[] = {{SC_AT3P, 0x282E, 0, 0}, {SC_AT3P, 0x285C, 0, 0}, {SC_AT3P, 0x28FF, 0, 0},
+                                     {SC_AT3P, 0x242E, 0, 0}, {SC_AT3, 0x04, 0, 0}, {SC_AT3, 0x0B, 0, 0},
+                                     {SC_AT3, 0x0E, 0, 0}, {SC_MP3, MP3_TONE_FRAME_BYTES, 0, 0}};
+    static const ScSong k_song = {SC_TONE, 100, 0, 1, 0, -1};
+    uint32_t w[37];
+    int ok = 1;
+    sc_step();
+    sc_time(sc_time_empty, w);
+    sc_time(sc_time_wait, w + 9);
+    sc_time(sc_time_loop, w + 18);
+    sc_row(0u, w);
+    for (uint32_t i = 0; i < SC_COUNT(k_cells); i++) {
+        uint32_t t[13];
+        hle_arg_fill(w, 37u);
+        hle_arg_fill(t, 13u);
+        sc_step();
+        s_sc_timed = k_cells[i];
+        if (sc_open(&s_sc_timed, w)) {
+            sc_time(sc_time_codec, t);
+            t[9] = s_sc_work[7];
+            t[10] = s_sc_work[9];
+            t[11] = sc_written(s_sc_out, SC_OUT);
+            t[12] = sc_hash(s_sc_out, t[11] * 2u);
+        }
+        ok = sc_close(w) && ok;
+        sc_row(w[11], t);
+    }
+    hle_arg_fill(w, 13u);
+    sc_step();
+    sc_build(&k_song);
+    if ((int)sc_reserve_song(0u, 1u) >= 0) {
+        sc_feeds(0u, w);
+        hle_arg_fill(w, 3u);
+        if (SC_CALL(nkMp3Init(s_sc_handle)) == 0u) {
+            sc_time(sc_time_mp3, w);
+            w[9] = sc_ask(2u, s_sc_handle);
+            w[10] = sc_ask(3u, s_sc_handle);
+            w[11] = sc_written(s_sc_pcm, sizeof(s_sc_pcm));
+            w[12] = sc_hash(s_sc_pcm, sizeof(s_sc_pcm));
+        }
+    }
+    sc_row(w[8], w);
+    sc_song_close();
+    return ok;
+}
+
+static uint32_t sc_clock_row(int cpu, int bus)
+{
+    uint32_t w[3];
+    sc_step();
+    w[0] = SC_CALL(nkClockSet(cpu, cpu, bus));
+    w[1] = (uint32_t)nkClockCpu();
+    w[2] = (uint32_t)nkClockBus();
+    sc_row(w[0], w);
+    return w[0];
+}
+
+static int sc_times(void)
+{
+    const int cpu = nkClockCpu(), bus = nkClockBus();
+    s_sc_quit = 0;
+    const SceUID witness = sceKernelCreateThread("nk-witness", sc_witness, 0x50, 0x1000, THREAD_ATTR_USER, NULL);
+    if (witness < 0 || sceKernelStartThread(witness, 0, NULL) < 0) {
+        return 0;
+    }
+    int ok = sc_time_rows();
+    (void)sc_clock_row(333, 166);
+    ok = sc_time_rows() && ok;
+    ok = sc_clock_row(cpu, bus) == 0u && ok;
+    s_sc_quit = 1;
+    SceUInt wait = SC_CALL_US;
+    return sceKernelWaitThreadEnd(witness, &wait) >= 0 && sceKernelDeleteThread(witness) >= 0 && ok;
+}
+
+/* ---- the calls a library might not check ---- */
+
+static void sc_bad_row(int handle)
+{
+    uint32_t w[17];
+    sc_step();
+    for (uint32_t op = 0; op < 17u; op++) {
+        w[op] = sc_ask(op, handle);
+    }
+    sc_row(w[0], w);
+}
+
+static int sc_early(void)
+{
+    static const ScSong k_song = {SC_TONE, 20, 0, 1, 0, 0};
+    uint32_t w[17];
+    hle_arg_fill(w, 17u);
+    sc_step();
+    sc_build(&k_song);
+    w[0] = sc_reserve_song(0u, 1u);
+    if (s_sc_handle < 0) {
+        return 0;
+    }
+    w[1] = sc_ask(15u, s_sc_handle);
+    w[2] = sc_ask(12u, s_sc_handle);
+    w[3] = sc_ask(13u, s_sc_handle);
+    w[4] = sc_ask(14u, s_sc_handle);
+    (void)sc_feed(100u, &w[5]);
+    w[6] = sc_ask(14u, s_sc_handle);
+    (void)sc_feed(940u, &w[7]);
+    w[8] = sc_ask(14u, s_sc_handle);
+    w[9] = sc_ask(15u, s_sc_handle);
+    w[10] = sc_ask(16u, s_sc_handle);
+    memset(s_sc_file, 0, sizeof(s_sc_file));
+    w[11] = sc_reserve_song(0u, 1u);
+    if (s_sc_handle < 0) {
+        return 0;
+    }
+    (void)sc_feed(1040u, &w[12]);
+    w[13] = sc_ask(14u, s_sc_handle);
+    w[14] = sc_ask(5u, s_sc_handle);
+    w[15] = sc_ask(15u, s_sc_handle);
+    w[16] = sc_ask(16u, s_sc_handle);
+    sc_row(w[8], w);
+    return 1;
+}
+
+static int sc_edges(void)
+{
+    static const ScSong k_song = {SC_TONE, 20, 0, 1, 0, 0};
+    uint32_t w[26], failed = 0;
+    if (!sc_early()) {
+        return 0;
+    }
+
+    sc_step();
+    w[0] = sc_reserve(0u, 1040u, s_sc_stream, SC_STREAM - 1u, s_sc_pcm, SC_PCM);
+    w[1] = sc_reserve(0u, 1040u, s_sc_stream, SC_STREAM, s_sc_pcm, SC_PCM - 1u);
+    w[2] = sc_reserve(1040u, 1040u, s_sc_stream, SC_STREAM, s_sc_pcm, SC_PCM);
+    w[3] = sc_reserve(1040u, 0u, s_sc_stream, SC_STREAM, s_sc_pcm, SC_PCM);
+    w[4] = sc_reserve(0u, 1040u, NULL, SC_STREAM, s_sc_pcm, SC_PCM);
+    w[5] = sc_reserve(0u, 1040u, s_sc_stream, SC_STREAM, NULL, SC_PCM);
+    for (uint32_t i = 0; i < 6u; i++) {
+        if ((int)w[i] >= 0) (void)sc_ask(16u, (int)w[i]);
+    }
+    sc_row(w[0], w);
+
+    sc_step();
+    for (uint32_t i = 0; i < 3u; i++) {
+        w[i] = sc_reserve_song(0u, 1u);
+    }
+    for (uint32_t i = 0; i < 3u; i++) {
+        if ((int)w[i] >= 0) failed += sc_ask(16u, (int)w[i]) != 0u;
+    }
+    w[3] = failed;
+    sc_row(w[2], w);
+
+    hle_arg_fill(w, 26u);
+    sc_step();
+    sc_build(&k_song);
+    w[0] = SC_CALL(nkMp3Reserve(NULL));
+    if ((int)w[0] >= 0) {
+        uint32_t at = 0;
+        sceKernelDcacheWritebackInvalidateAll();
+        w[1] = SC_CALL(nkMp3LowInit((int)w[0], s_sc_file));
+        for (uint32_t i = 0; w[1] == 0u && i < 6u; i++) {
+            static uint32_t used, bytes;
+            uint32_t *d = w + 2u + i * 4u;
+            used = bytes = HLE_SENTINEL;
+            memset(s_sc_pcm, (int)(SC_MARK & 0xFFu), sizeof(s_sc_pcm));
+            sceKernelDcacheWritebackInvalidateAll();
+            d[0] = SC_CALL(nkMp3LowDecode((int)w[0], s_sc_file + at, &used, (int16_t *)s_sc_pcm, &bytes));
+            sceKernelDcacheWritebackInvalidateAll();
+            d[1] = used;
+            d[2] = bytes;
+            d[3] = sc_written(s_sc_pcm, sizeof(s_sc_pcm));
+            at += MP3_TONE_FRAME_BYTES;
+        }
+        (void)sc_ask(16u, (int)w[0]);
+    }
+    sc_row(w[1], w);
+
+    /* Handle 0 is held and plays; 1 is asked. */
+    (void)sc_reserve_song(0u, 1u);
+    if (s_sc_handle != 0) {
+        return 0;
+    }
+    sc_feeds(0u, w);
+    (void)sc_ask(14u, 0);
+    sc_bad_row(1);
+    (void)sc_ask(16u, 0);
+    sc_bad_row(0);
+    sc_bad_row(2);
+    sc_bad_row(-1);
+    sc_bad_row(0x7FFFFFFF);
+
+    hle_arg_fill(w, 7u);
+    sc_step();
+    const int held = (int)sc_reserve_song(0u, 1u);
+    w[0] = SC_CALL(nkMp3TermResource());
+    w[1] = SC_CALL(nkMp3TermResource());
+    w[2] = sc_reserve_song(0u, 1u);
+    if (s_sc_handle >= 0) w[3] = sc_ask(16u, s_sc_handle);
+    w[4] = sc_ask(16u, held);
+    w[5] = SC_CALL(nkMp3InitResource());
+    w[6] = SC_CALL(nkMp3TermResource());
+    sc_row(w[0], w);
+    return 1;
+}
+
+/* ---- the run ---- */
+
+static const int k_sc_modules[3] = {PSP_AV_MODULE_AVCODEC, PSP_AV_MODULE_MPEGBASE, PSP_AV_MODULE_MP3};
+static uint32_t s_sc_loads[3];
+
+static int sc_control(void)
+{
+    static const struct {
+        const void *stub;
+        uint32_t nid;
+    } k_codec[] = {{(const void *)nkCodecNeed, 0x9D3F790Cu}, {(const void *)nkCodecMemory, 0x3A20A200u},
+                   {(const void *)nkCodecInit, 0x5B37EB1Du}, {(const void *)nkCodecDecode, 0x70A703F8u},
+                   {(const void *)nkCodecRelease, 0x29681260u}},
+      k_mp3[] = {{(const void *)nkMp3InitResource, 0x35750070u}, {(const void *)nkMp3TermResource, 0x3C2FA058u},
+                 {(const void *)nkMp3Reserve, 0x07EC321Au}, {(const void *)nkMp3Release, 0xF5478233u},
+                 {(const void *)nkMp3Init, 0x44E07129u}, {(const void *)nkMp3Decode, 0xD021C0FBu},
+                 {(const void *)nkMp3Needed, 0xD0A56296u}, {(const void *)nkMp3Info, 0xA703FE0Fu},
+                 {(const void *)nkMp3Notify, 0x0DB149F4u}, {(const void *)nkMp3Rewind, 0x2A368661u},
+                 {(const void *)nkMp3Seek, 0x0840E808u}, {(const void *)nkMp3Sum, 0x354D27EAu},
+                 {(const void *)nkMp3Loops, 0xD8F54A51u}, {(const void *)nkMp3LoopsSet, 0x3CEF484Fu},
+                 {(const void *)nkMp3Max, 0x87C263D1u}, {(const void *)nkMp3Channels, 0x7F696782u},
+                 {(const void *)nkMp3BitRate, 0x87677E40u}, {(const void *)nkMp3Rate, 0x8F450998u},
+                 {(const void *)nkMp3Frames, 0x3548AEC8u}, {(const void *)nkMp3Version, 0xAE6D2027u},
+                 {(const void *)nkMp3LowInit, 0x1B839B83u}, {(const void *)nkMp3LowDecode, 0xE3EE2C81u},
+                 {(const void *)nkSdkVersion, 0xFC114573u}, {(const void *)nkSdkDeclare606, 0x358CA1BBu}};
+    uint32_t w[10];
+    hle_arg_fill(w, 10u);
+    sc_step();
+    for (uint32_t i = 0; i < 3u; i++) {
+        w[i] = s_sc_loads[i] = SC_LOAD(sceUtilityLoadAvModule(k_sc_modules[i]));
+    }
+    w[3] = w[4] = 0u;
+    for (uint32_t i = 0; i < SC_COUNT(k_codec); i++) {
+        w[3] |= (uint32_t)(mv_linked(k_codec[i].stub, k_codec[i].nid) == 1u) << i;
+    }
+    for (uint32_t i = 0; i < SC_COUNT(k_mp3); i++) {
+        w[4] |= (uint32_t)(mv_linked(k_mp3[i].stub, k_mp3[i].nid) == 1u) << i;
+    }
+    if (w[3] & 1u) {
+        memset(s_sc_work, 0, sizeof(s_sc_work));
+        w[5] = SC_CALL(nkCodecNeed(s_sc_work, 0x1006));
+        w[6] = SC_CALL(nkCodecNeed(s_sc_work, 0xFFF));
+    }
+    w[7] = (uint32_t)nkClockCpu();
+    w[8] = (uint32_t)nkClockBus();
+    w[9] = (w[4] >> 22 & 1u) ? (uint32_t)nkSdkVersion() : HLE_SENTINEL;
+    const int ok = w[3] == 0x1Fu && w[4] == 0xFFFFFFu && (int)w[5] < 0 && (int)w[6] < 0;
+    sc_go();
+    s_arg_next++;
+    hle_record("control", ok ? "PASS" : "FAIL", w[3], w, 10u);
+    return ok;
+}
+
+static int sc_unload(void)
+{
+    uint32_t w[3];
+    int ok = 1;
+    hle_arg_fill(w, 3u);
+    hle_arg_skip_to(k_sc_rows, SC_COUNT(k_sc_rows) - 1u);
+    sc_step();
+    for (uint32_t i = 3u; i-- > 0u;) {
+        if (s_sc_loads[i] == 0u) {
+            w[2u - i] = SC_LOAD(sceUtilityUnloadAvModule(k_sc_modules[i]));
+            ok = w[2u - i] == 0u && ok;
+        }
+    }
+    sc_row(w[0], w);
+    return ok;
+}
+
+static struct {
+    int (*part)(void);
+    volatile int answer;
+} s_sc_part;
+
+static int sc_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_sc_part.answer = s_sc_part.part();
+    return 0;
+}
+
+/* A part's answer, or 0 when its thread could not be made. Main is stronger than the worker, so it can look at any time. */
+static int sc_within_time(int (*part)(void), uint32_t started)
+{
+    const SceUID worker = sceKernelCreateThread("nk-sound-codecs", sc_worker, 0x28, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    s_sc_part.part = part;
+    s_sc_part.answer = 0;
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    for (;;) {
+        SceUInt look = SC_LOOK_US;
+        const uint32_t ended = (uint32_t)sceKernelWaitThreadEnd(worker, &look);
+        if ((int)ended >= 0) {
+            break;
+        }
+        const uint32_t now = sc_now();
+        if (ended != MV_WAIT_TIMEOUT || now - started >= SC_LIMIT_US ||
+            (s_sc_calling && now - s_sc_began >= s_sc_allowed)) {
+            hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+            return 0;
+        }
+    }
+    return sceKernelDeleteThread(worker) < 0 ? 0 : s_sc_part.answer;
+}
+
+/* A part that fails ends the run, but the modules are unloaded. */
+static int hle_run(void)
+{
+    static int (*const parts[])(void) = {sc_control, sc_old_songs, sc_codecs, sc_songs, sc_times, sc_odd_codecs,
+                                        sc_edges};
+    const uint32_t started = sc_now();
+    int ok = 1;
+    for (uint32_t i = 0; ok && i < SC_COUNT(parts); i++) {
+        ok = sc_within_time(parts[i], started);
+    }
+    if (s_hle_restart_needed) {
+        return 0;    /* no row after it: the run has failed */
+    }
+    return sc_within_time(sc_unload, started) && ok;
+}
+
+#endif /* HLE_CASE_SOUND_CODECS */
 
 #ifdef HLE_PENDING
 /* #6301. PSPSDK declares the print and cache calls void. Read $v0 as

@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8485,6 +8485,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #6331, #6326: HleDiscStatProbeTests checks its rows.
         ("hle-disc-stat", 350, "hle_disc_stat", None,
          "HLE_CASE_DISC_STAT", "PSP-HLE-DISC-STAT-001"),
+        # #286, #2807: HleSoundCodecsProbeTests checks its rows.
+        ("hle-sound-codecs", 351, "hle_sound_codecs", None,
+         "HLE_CASE_SOUND_CODECS", "PSP-HLE-SOUND-CODECS-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -9277,6 +9280,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         ds_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n")
         ds_lines = (probe.count("\n", 0, ds_start),
                     probe.count("\n", 0, probe.index("static int hle_run(void)", ds_start)))
+        # hle-sound-codecs' waits stand in the run of its control row; HleSoundCodecsProbeTests checks the steps.
+        sc_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS\n")
+        sc_lines = (probe.count("\n", 0, sc_start),
+                    probe.count("\n", 0, probe.index("static int hle_run(void)", sc_start)))
         # hle-async-pools' alarm handler calls the pools from interrupt context, where nothing can be
         # written; the step is written right before the alarm is set.
         alarm_start = probe.index("static SceUInt hle_ap_alarm(")
@@ -9296,6 +9303,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # inside a row that has written its step (above)
             if ds_lines[0] <= index <= ds_lines[1]:
                 continue  # the same, for hle-disc-stat
+            if sc_lines[0] <= index <= sc_lines[1]:
+                continue  # the same, for hle-sound-codecs
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
             if alarm_lines[0] <= index <= alarm_lines[1]:
@@ -23629,6 +23638,337 @@ int main(int argc, char **argv) {
         for name in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):
             self.assertNotIn(nids[name], pins["IoFileMgrForUser"], name)
         limit = int(re.search(r"#define DS_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+
+
+class HleSoundCodecsProbeTests(unittest.TestCase):
+    """CASE=hle-sound-codecs (351, PSP-HLE-SOUND-CODECS-001): #286's decoder words and #2807's MP3 songs. Its parts run here
+    against a made-up decoder and MP3 library. They show which calls are made, that every handle and every memory is given
+    back, and what reaches a row. What a PSP answers is the run's business alone."""
+
+    CASE = "hle-sound-codecs"
+    HOST = r"""
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize;
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define HLE_STEP_LINE(step) step " "
+#define THREAD_ATTR_USER 0x80000000u
+#define MV_WAIT_TIMEOUT 0x800201a8u
+enum { PSP_AV_MODULE_AVCODEC = 0, PSP_AV_MODULE_MPEGBASE = 3, PSP_AV_MODULE_MP3 = 4 };
+static char s_mode[64]; static int s_hle_restart_needed, s_gone, s_hang; static jmp_buf s_worker;
+static uint32_t s_time; static volatile uint32_t s_sc_count;
+static int mode(const char *m) { return !strcmp(s_mode, m); }
+typedef struct HleArgRow { const char *case_id; uint32_t words; } HleArgRow;
+static uint32_t s_arg_next;
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("row %s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts("");
+}
+static void hle_arg_row(const HleArgRow *rows, uint32_t rc, const uint32_t *w) {
+    const HleArgRow *row = &rows[s_arg_next++];
+    hle_record(row->case_id, "PASS", rc, w, row->words);
+}
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end) {
+    for (; s_arg_next < end; s_arg_next++) printf("row %s SKIP\n", rows[s_arg_next].case_id);
+}
+static void hle_arg_fill(uint32_t *w, uint32_t n) { while (n--) *w++ = HLE_SENTINEL; }
+/* "hang STEP": the next library call after that step never comes back. */
+static void hle_step(const char *step) {
+    if (s_gone) exit(9);
+    printf("step %s\n", step);
+    if (!strncmp(s_mode, "hang ", 5) && !strcmp(s_mode + 5, step)) s_hang = 1;
+}
+static void called(void) { if (s_gone) exit(9); if (s_hang) { s_gone = 1; longjmp(s_worker, 1); } }
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; printf("restart %s%u\n", line, s_time); }
+static int sceKernelSleepThread(void) { exit(8); }
+static int sc_witness(SceSize args, void *argp);
+static int (*s_entry)(SceSize, void *);
+static int s_witness, s_threads;
+static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), int p, int s, unsigned a, void *o) {
+    if (p <= 0x20 || s_gone) exit(7);
+    s_threads++;
+    if (e == sc_witness) { if (p <= 0x28) exit(7); s_witness = 1; return 3; }
+    s_entry = e;
+    return 2;
+}
+static int sceKernelStartThread(SceUID id, SceSize n, void *a) { if (id == 2 && !setjmp(s_worker)) s_entry(n, a); return 0; }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { if (!s_gone) return 0; s_time += *left; return (int)MV_WAIT_TIMEOUT; }
+static int sceKernelDeleteThread(SceUID id) { s_threads--; if (id == 3) s_witness = 0; return 0; }
+static int sceKernelDelayThread(unsigned us) { s_time += us; if (s_witness) s_sc_count += us; return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return s_time += 10; }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked") ? 2 : 1; }
+static int s_modules[3], s_loaded;
+static int sceUtilityLoadAvModule(int m) { called(); printf("load %d\n", m); s_modules[s_loaded++] = m; return 0; }
+static int sceUtilityUnloadAvModule(int m) { printf("unload %d\n", m); if (!s_loaded || s_modules[--s_loaded] != m) exit(6); return 0; }
+static int s_sdk, s_cpu = 222, s_bus = 111, s_edram;
+int nkSdkVersion(void) { return s_sdk; }
+int nkSdkDeclare606(int version) { return s_sdk = version, 0; }
+int nkClockSet(int pll, int cpu, int bus) {
+    called();
+    printf("clock %d %d %d\n", pll, cpu, bus);
+    if (cpu > 333 || bus > 166) exit(5);
+    s_cpu = cpu; s_bus = bus;
+    return 0;
+}
+int nkClockCpu(void) { return s_cpu; }
+int nkClockBus(void) { return s_bus; }
+
+/* The decoder: it takes three rates, one or two channels of ATRAC3+, and ATRAC3's sixteen words. */
+static int good(const uint32_t *w, int codec) {
+    const uint32_t p = (w[10] & 255) << 8 | (w[10] >> 8 & 255);
+    return codec == 0x1000 ? p >> 13 < 3 && (p >> 10 & 7) >= 1 && (p >> 10 & 7) <= 2 : codec == 0x1001 ? w[10] < 16 : 1;
+}
+int nkCodecNeed(uint32_t *w, int codec) {
+    called();
+    if (codec < 0x1000 || codec > 0x1005) return mode("takes-all") ? 0 : 0x80000004;
+    if (!good(w, codec)) return 0x807f00fd;
+    w[0] = 0x05100601; w[4] = 0x7bc0;
+    return 0;
+}
+int nkCodecMemory(uint32_t *w, int codec) { called(); if (w[4] > 0x1F6C0) exit(5); s_edram++; w[26] = 0x1010; w[3] = 0x1040; return 0; }
+int nkCodecInit(uint32_t *w, int codec) { called(); if (w[3] != 0x1040) exit(5); return good(w, codec) ? 0 : 0x807f00fd; }
+int nkCodecRelease(uint32_t *w) { called(); s_edram--; w[26] = w[3] = 0; return 0; }
+
+/* The MP3 library: a ring of two halves behind 0x5C0 bytes. The samples of a frame are its first global_gain. */
+typedef struct { uint64_t start, end; uint8_t *stream; int32_t size; void *pcm; int32_t pcm_size; } Arg;
+static Arg s_arg[2]; static int s_held[2], s_ready[2], s_resource, s_half[2], s_loops[2], s_sum[2], s_over;
+static uint32_t s_from[2], s_in[2], s_out_at[2];    /* file place, bytes added and taken since the start */
+static uint32_t ring(int h) { return (uint32_t)(s_arg[h].size - 0x5C0) / 2u * 2u; }
+static int bad(int h) { called(); return h < 0 || h > 1 ? 0x80671001 : !s_held[h] ? 0x80671102 : 0; }
+int nkMp3InitResource(void) { called(); s_resource = 1; return 0; }
+int nkMp3TermResource(void) { called(); s_resource = 0; return 0; }
+int nkMp3Reserve(const void *p) {
+    called();
+    const Arg *a = p;
+    if (a && (a->start >= a->end || !a->stream || !a->pcm || a->size < 8192 || a->pcm_size < 9216)) return 0x80671003;
+    const int h = !s_held[0] ? 0 : !s_held[1] ? 1 : -1;
+    if (h < 0) return 0x80671103;
+    memset(&s_arg[h], 0, sizeof(Arg));
+    if (a) s_arg[h] = *a;
+    s_held[h] = 1; s_ready[h] = s_half[h] = s_sum[h] = 0; s_loops[h] = -1;
+    s_from[h] = (uint32_t)s_arg[h].start; s_in[h] = s_out_at[h] = 0;
+    return h;
+}
+int nkMp3Release(int h) { const int r = bad(h); if (r) return r; s_held[h] = 0; return 0; }
+int nkMp3Init(int h) { const int r = bad(h); if (r) return r; if (s_in[h] < 104) return 0x80671203; s_ready[h] = 1; return 0; }
+int nkMp3Needed(int h) { const int r = bad(h); return r ? r : s_from[h] < s_arg[h].end && s_in[h] - s_out_at[h] <= ring(h) / 2u; }
+int nkMp3Info(int h, uint8_t **to, int *bytes, int *from) {
+    const int r = bad(h);
+    if (r) return r;
+    const uint32_t at = s_in[h] % ring(h), left = ring(h) / 2u - at % (ring(h) / 2u);
+    const int need = s_from[h] < s_arg[h].end && s_in[h] - s_out_at[h] <= ring(h) / 2u;
+    *to = need ? s_arg[h].stream + 0x5C0 + at : NULL;
+    *bytes = need ? (int)(left < s_arg[h].end - s_from[h] ? left : s_arg[h].end - s_from[h]) : 0;
+    *from = need ? (int)s_from[h] : 0;
+    return 0;
+}
+int nkMp3Notify(int h, int n) { const int r = bad(h); if (r) return r; s_in[h] += n; s_from[h] += n; return 0; }
+int nkMp3Rewind(int h) { const int r = bad(h); if (r) return r; s_from[h] = (uint32_t)s_arg[h].start; s_in[h] = s_out_at[h] = s_sum[h] = 0; return 0; }
+int nkMp3Seek(int h, uint32_t frame) { return frame < 40 ? nkMp3Rewind(h) : bad(h) ? bad(h) : 0x80671501; }
+int nkMp3Sum(int h) { return bad(h) ? bad(h) : s_sum[h]; }
+int nkMp3Loops(int h) { return bad(h) ? bad(h) : s_loops[h]; }
+int nkMp3LoopsSet(int h, int n) { if (bad(h)) return bad(h); s_loops[h] = n; return 0; }
+int nkMp3Max(int h) { return bad(h) ? bad(h) : 1152; }
+int nkMp3Channels(int h) { return bad(h) ? bad(h) : 2; }
+int nkMp3BitRate(int h) { return bad(h) ? bad(h) : 32; }
+int nkMp3Rate(int h) { return bad(h) ? bad(h) : 44100; }
+int nkMp3Frames(int h) { return bad(h) ? bad(h) : 0; }
+int nkMp3Version(int h) { return bad(h) ? bad(h) : 3; }
+int nkMp3LowInit(int h, const uint8_t *p) { return bad(h); }
+int nkMp3LowDecode(int h, const uint8_t *p, uint32_t *used, int16_t *pcm, uint32_t *bytes) {
+    if (p[0] != 0xFF) return 0x80671402;
+    *used = 104; *bytes = 4608; memset(pcm, 1, 4608);
+    return 0;
+}
+int nkMp3Decode(int h, int16_t **pcm) {
+    const int r = bad(h);
+    if (r) return r;
+    if (!s_ready[h]) return 0x80671103;
+    if (s_in[h] - s_out_at[h] < 104) return 0;
+    uint8_t f[11];
+    for (int i = 0; i < 11; i++) f[i] = s_arg[h].stream[0x5C0 + (s_out_at[h] + i) % ring(h)];
+    const uint32_t gain = (uint32_t)(f[9] << 1 & 0xFE) | f[10] >> 7;
+    int16_t *to = (int16_t *)s_arg[h].pcm + (s_half[h] ? s_arg[h].pcm_size / 4 : 0);
+    for (int i = 0; i < 2304; i++) to[i] = (int16_t)(gain + 1000);
+    *pcm = to; s_half[h] ^= 1; s_out_at[h] += 104; s_sum[h] += 1152;
+    return 4608;
+}
+"""
+    HOST_MAIN = r"""
+int nkCodecDecode(uint32_t *w, int codec) {
+    called();
+    if (w[3] != 0x1040 || w[6] != (uint32_t)(uintptr_t)s_sc_in || w[8] != (uint32_t)(uintptr_t)s_sc_out) exit(5);
+    if (s_sc_in[0] == 0xFF && s_sc_in[1] == 0xFF) return 0x807f00fd;
+    for (uint32_t i = 0; i < 1024; i++) s_sc_out[i] = 0x00010000u * s_sc_in[1] + s_sc_in[0];
+    w[7] = 280; w[9] = 4096;
+    if (mode("wild")) s_sc_out[SC_OUT / 4u] = 0;
+    return 0;
+}
+int main(int argc, char **argv) {
+    strcpy(s_mode, argv[1]);
+    s_modules[0] = s_modules[1] = s_modules[2] = -1;
+    const int ok = hle_run();
+    printf("end ok %d restart %d held %d memory %d modules %d threads %d clock %d/%d\n", ok, s_hle_restart_needed,
+           s_held[0] + s_held[1], s_edram, s_loaded, s_threads, s_cpu, s_bus);
+    return 0;
+}
+"""
+    NOT_MADE = "a5a5a5a5"
+    CLEAN_END = "end ok 1 restart 0 held 0 memory 0 modules 0 threads 0 clock 222/111"
+
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+    fixture: ClassVar[Path]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(cls.fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_SOUND_CODECS */", start)]
+        cls.makefile = (cls.fixture / "Makefile").read_text(encoding="utf-8")
+
+    def _runs(self, *modes: str) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the sound-codecs probe")
+        code = re.sub(r"^__asm__\(.*?\);\n", "", self.section.split("\n", 1)[1], flags=re.MULTILINE | re.DOTALL)
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "sound_codecs"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-I", str(self.fixture), "-x", "c", "-", "-o", str(program)],
+                           input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for mode in modes:
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+                out[mode] = done.stdout.splitlines()
+        return out
+
+    @staticmethod
+    def _rows(lines: list[str]) -> dict[str, list[str]]:
+        return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
+
+    def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
+        body = self.section.split("k_sc_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_SOUND_CODECS_ROWS)
+        names = [name for name, _ in parse_golden.HLE_SOUND_CODECS_ROWS]
+        for mode, lines in self._runs("good", "takes-all", "unlinked").items():
+            with self.subTest(mode=mode):
+                rows = self._rows(lines)
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                for name, count in parse_golden.HLE_SOUND_CODECS_ROWS:
+                    self.assertIn(len(rows[name]), (1,) if rows[name][0] == "SKIP" else (count + 2,), name)
+                made = [name for name in names if rows[name][0] != "SKIP"]
+                self.assertEqual(rows["control"][0], "PASS" if mode == "good" else "FAIL")
+                self.assertEqual(made, names if mode == "good" else ["control", "unload"])
+                self.assertEqual(lines[-1], self.CLEAN_END if mode == "good" else self.CLEAN_END.replace("ok 1", "ok 0"))
+
+    def test_the_longest_row_fits_the_log_line(self) -> None:
+        count = max(words for _, words in parse_golden.HLE_SOUND_CODECS_ROWS)
+        line = ("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-SOUND-CODECS-001 case_id=reset-minus-play-long status=PASS"
+                " result=0x00000000" + "".join(f" out{i}=0x00000000" for i in range(count)))
+        self.assertLess(len(line), 1500)
+
+    def test_the_cells_say_what_was_answered_and_harmed(self) -> None:
+        runs = self._runs("good", "wild")
+        rows = self._rows(runs["good"])
+        # CheckNeedMem wrote +0 and +16; the memory was 64-aligned; three decodes; all given back.
+        self.assertEqual(rows["p-285c"][:5], ["PASS", "0", "5c28", "0", "11"])
+        self.assertEqual(rows["p-285c"][11:13], ["0", "1"])
+        self.assertEqual(rows["p-285c"][22:], ["0", "0", "118", "1000", "800"] * 3 + ["0", "0"])
+        self.assertEqual(rows["p-685c"][1:4], ["807f00fd", "5c68", "807f00fd"])
+        self.assertEqual(rows["p-685c"][22:], [self.NOT_MADE] * 15 + ["0", "0"])
+        self.assertEqual(rows["a-0e"][2], "e")
+        self.assertEqual(rows["a-ffff"][1], "807f00fd")
+        self.assertEqual(self._rows(runs["wild"])["p-285c"][-1], "2")
+        self.assertEqual(rows["p-pcm-stereo"][3:], ["60020"] * 64)
+        # The fourth frame of a broken run is refused and the others are not.
+        self.assertEqual(rows["p-broken"][2::5], ["0", "0", "0", "807f00fd", "0", "0"])
+
+    def test_the_songs(self) -> None:
+        lines = self._runs("good")["good"]
+        rows = self._rows(lines)
+        decodes = [rows[f"song-{i:02d}"][2 + k * 10:12 + k * 10] for i in range(18) for k in range(6)]
+        self.assertEqual([d[0] for d in decodes], ["1200"] * 100 + ["0"] * 8)
+        self.assertEqual([d[1] for d in decodes[:4]], ["0", "1200", "0", "1200"])
+        self.assertEqual([d[2] for d in decodes[:4]], ["900"] * 4)
+        # Each of sixteen frames has a hash of its own, and they come in the order of the stream across every feed.
+        hashes = [d[3] for d in decodes[:100]]
+        self.assertEqual(len(set(hashes[:16])), 16)
+        self.assertEqual(hashes, [hashes[i % 16] for i in range(100)])
+        self.assertEqual(decodes[99][8], f"{100 * 1152:x}")
+        self.assertEqual(rows["song-pcm-50"][2], hashes[50])
+        self.assertEqual(rows["song-open"][2], "0")
+        self.assertEqual(rows["song-open"][16:19], ["2", "1a40", "0"])
+        # The underrun: one feed, ten frames, nothing after it until the program feeds again.
+        under = [rows[f"under-{i:02d}"][2 + k * 10] for i in range(3) for k in range(6)]
+        self.assertEqual(under, ["1200"] * 10 + ["0"] * 8)
+        self.assertEqual(rows["under-feed"][2], self.NOT_MADE)
+        self.assertEqual(rows["under-03"][2], "1200")
+        self.assertEqual(rows["reset-10"][2], "0")
+        self.assertEqual(rows["reset-40"][2], "80671501")
+        self.assertEqual(rows["songs-released"][2:], ["0"] * 14)
+        self.assertEqual(rows["sdk"][2:], ["0", "0", "6060010"])
+
+    def test_times_and_the_clock(self) -> None:
+        lines = self._runs("good")["good"]
+        rows = self._rows(lines)
+        for clock in ("own", "333"):
+            control = [int(word, 16) for word in rows[f"t-control-{clock}"][2:]]
+            self.assertEqual(control[0::9], [30] * 3)
+            self.assertEqual(control[14:17], [3000] * 3)    # the wait leaves the processor to the witness
+            self.assertEqual(control[23:26], [0] * 3)       # the loop does not
+            for name in ("p-285c", "a-04", "m-tone", "mp3"):
+                row = rows[f"t-{name}-{clock}"]
+                self.assertEqual((row[2], row[3]), ("1e", "0"), name)
+                times = [int(word, 16) for word in row[4:7]]
+                self.assertEqual(times, sorted(times), name)
+        self.assertEqual([line for line in lines if line.startswith("clock")], ["clock 333 333 166", "clock 222 222 111"])
+
+    def test_the_calls_that_might_not_come_back_are_last(self) -> None:
+        names = [name for name, _ in parse_golden.HLE_SOUND_CODECS_ROWS]
+        for name in ("p-broken", "p-ffff", "p-2800", "a-ffff", "early", "bad-1", "bad-max", "mp3-end"):
+            self.assertGreater(names.index(name), names.index("clock-back"), name)
+        self.assertLess(names.index("p-ffff"), names.index("early"))
+        self.assertLess(names.index("low"), names.index("bad-1"))
+
+    def test_a_step_is_written_before_each_row(self) -> None:
+        lines = self._runs("good")["good"]
+        marks = [line.split()[1] if line.startswith("row ") else "" for line in lines if line.startswith(("row ", "step "))]
+        # Kept from calls of earlier rows.
+        self.assertEqual({name for before, name in zip(marks, marks[1:], strict=False) if before and name},
+                         {"p-pcm-stereo", "p-pcm-mono", "a-pcm-04", "a-pcm-0b", "a-pcm-0e", "m-pcm",
+                          "song-pcm-0", "song-pcm-1", "song-pcm-50", "songs-released"})
+
+    def test_a_late_worker_keeps_the_program_loaded(self) -> None:
+        for step in ("control", "p-2822", "song-03", "t-mp3-own", "clock-333", "bad-max", "unload"):
+            mode = f"hang {step}"
+            lines = self._runs(mode)[mode]
+            with self.subTest(step=step):
+                self.assertEqual(lines[-3], f"step {step}")
+                self.assertTrue(lines[-2].startswith("restart worker-timeout restart-needed "))
+                self.assertTrue(lines[-1].startswith("end ok 0 restart 1 "))
+
+    def test_what_the_program_can_call_and_how_long(self) -> None:
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-sound-codecs)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+        for library, tag in (("sceAudiocodec", "nk_codec"), ("sceMp3", "nk_mp3"), ("scePower", "nk_power")):
+            linked = re.findall(rf'MV_STUB\("{tag}", (0x[0-9A-F]{{8}}), \w+\)', self.section)
+            self.assertEqual(sorted(linked), sorted(pins[library].split(",")), library)
+        # StartEntry and EndEntry, the library's module entry points.
+        self.assertNotIn("0x8AB81558", pins["sceMp3"])
+        self.assertNotIn("0x732B042A", pins["sceMp3"])
+        self.assertEqual(re.findall(r"nkClockSet\(([^)]*)\)\)", self.section), ["cpu, cpu, bus"])
+        self.assertNotIn("sceIo", self.section)
+        limit = int(re.search(r"#define SC_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
         self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 

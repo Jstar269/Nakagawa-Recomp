@@ -369,6 +369,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-first-calls": 240,             # its groups share 170 s
     "hle-net-teardown": 260,            # its parts share 200 s
     "hle-disc-stat": 240,               # its parts share 180 s
+    "hle-sound-codecs": 260,            # its parts share 200 s
     "vfpu-prefix-forms": 120,           # 489 records
     "vfpu-prefix-widths": 120,          # 468 records
     "vfpu-prefix-rest": 120,            # 380 records
