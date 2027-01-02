@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351, 352}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8488,6 +8488,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #286, #2807: HleSoundCodecsProbeTests checks its rows.
         ("hle-sound-codecs", 351, "hle_sound_codecs", None,
          "HLE_CASE_SOUND_CODECS", "PSP-HLE-SOUND-CODECS-001"),
+        ("hle-mpeg-sizes", 352, "hle_mpeg_sizes", None,
+         "HLE_CASE_MPEG_SIZES", "PSP-HLE-MPEG-SIZES-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -9284,6 +9286,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         sc_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS\n")
         sc_lines = (probe.count("\n", 0, sc_start),
                     probe.count("\n", 0, probe.index("static int hle_run(void)", sc_start)))
+        # hle-mpeg-sizes too; HleMpegSizesProbeTests checks the steps.
+        mz_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES\n")
+        mz_lines = (probe.count("\n", 0, mz_start),
+                    probe.count("\n", 0, probe.index("static int hle_run(void)", mz_start)))
         # hle-async-pools' alarm handler calls the pools from interrupt context, where nothing can be
         # written; the step is written right before the alarm is set.
         alarm_start = probe.index("static SceUInt hle_ap_alarm(")
@@ -9305,6 +9311,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # the same, for hle-disc-stat
             if sc_lines[0] <= index <= sc_lines[1]:
                 continue  # the same, for hle-sound-codecs
+            if mz_lines[0] <= index <= mz_lines[1]:
+                continue  # the same, for hle-mpeg-sizes
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
             if alarm_lines[0] <= index <= alarm_lines[1]:
@@ -23969,6 +23977,348 @@ int main(int argc, char **argv) {
         self.assertEqual(re.findall(r"nkClockSet\(([^)]*)\)\)", self.section), ["cpu, cpu, bus"])
         self.assertNotIn("sceIo", self.section)
         limit = int(re.search(r"#define SC_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+
+
+class HleMpegSizesProbeTests(unittest.TestCase):
+    """CASE=hle-mpeg-sizes (352, PSP-HLE-MPEG-SIZES-001): #302's movies of other sizes. Its parts run here against a made-up
+    sceMpeg that lays pictures out the way boots 416 and 560 showed for 480x272 and keeps only the last picture for mode 2.
+    That shows what reaches a row and that everything is given back. What a PSP answers is the run's business alone."""
+
+    CASE = "hle-mpeg-sizes"
+    LIBRARY = r"""
+/* The made-up library. Pointers in a header are 32-bit words; near() makes them whole again. */
+static uint32_t s_video[512 * 272];
+static uint8_t *near(uint32_t word) { return (uint8_t *)s_video + (int32_t)(word - (uint32_t)(uintptr_t)s_video); }
+typedef int (*Feed)(void *, int, void *);
+static Feed s_feed; static void *s_ring_data;
+static int s_rings, s_handles, s_streams, s_buffers, s_library, s_format, s_given, s_taken, s_held, s_last, s_sounds;
+static int mpeg(void) { called(); return s_handles; }
+uint32_t nkMpegInit(void) { called(); s_library++; return 0; }
+uint32_t nkMpegFinish(void) { called(); s_library--; return 0; }
+uint32_t nkMpegRingbufferQueryMemSize(int n) { return n * 2152; }
+uint32_t nkMpegQueryMemSize(int m) { return 0x10000; }
+uint32_t nkMpegRingbufferConstruct(void *r, int n, void *d, int size, void *f, void *a) {
+    called(); s_rings++; s_feed = (Feed)f; s_ring_data = d; s_given = s_taken = s_sounds = 0; s_held = s_last = -1; return 0;
+}
+uint32_t nkMpegRingbufferDestruct(void *r) { called(); s_rings--; return 0; }
+uint32_t nkMpegCreate(void **m, void *d, int size, void *r, int w, int mode, int top) { called(); s_handles++; return 0; }
+uint32_t nkMpegDelete(void **m) { called(); s_handles--; return 0; }
+static int used(void) { return s_taken ? (int)s_mz_unit_pack[s_taken - 1] : 0; }
+uint32_t nkMpegRingbufferAvailableSize(void *r) { called(); return 32 - (s_given - used()); }
+uint32_t nkMpegRingbufferPut(void *r, int n, int room) { mpeg(); const int got = s_feed(s_ring_data, n, r); s_given += got; return got; }
+void *nkMpegRegistStream(void **m, int type, int n) { mpeg(); s_streams++; return (void *)s_video; }
+uint32_t nkMpegUnRegistStream(void **m, void *s) { mpeg(); s_streams--; return 0; }
+void *nkMpegMallocAvcEsBuf(void **m) { mpeg(); s_buffers++; return (void *)s_video; }
+uint32_t nkMpegFreeAvcEsBuf(void **m, void *b) { mpeg(); s_buffers--; return 0; }
+uint32_t nkMpegInitAu(void **m, void *b, uint32_t *au) { mpeg(); return 0; }
+uint32_t nkMpegQueryStreamOffset(void **m, void *h, int *to) { mpeg(); *to = 2048; return memcmp(h, "PSMF0014", 8) ? 0x806101fe : 0; }
+uint32_t nkMpegQueryStreamSize(void *h, int *to) { mpeg(); return memcmp(h, "PSMF0014", 8) ? 0x806101fe : 0; }
+uint32_t nkMpegAvcDecodeMode(void **m, const int *mode) { mpeg(); if (mode[0] != -1) exit(5); s_format = mode[1]; return 0; }
+uint32_t nkMpegGetAvcAu(void **m, void *s, uint32_t *au, int *word) {
+    mpeg();
+    if (s_taken >= (int)s_mz.pictures || (int)s_mz_unit_pack[s_taken] >= s_given) return 0x80618001;
+    au[5] = s_mz_unit_bytes[s_taken++];
+    return 0;
+}
+uint32_t nkMpegAvcQueryYCbCrSize(void **m, int mode, int w, int h, int *size) {
+    mpeg();
+    *size = 0;
+    if (!(mode >= 1 && mode <= 3) && !(mode == 0 && !strcmp(s_mode, "takes-zero"))) return 0x806101fe;
+    if (mode != 2 && (w < 16 || h < 16 || w > 480 || h > 272 || w % 16 || h % 16)) return 0x806101fe;
+    *size = mode == 2 ? 128 : w * h * 3 / 2 + (mode == 1 ? 128 : 0);
+    return 0;
+}
+static uint32_t luma_plane(uint32_t c, uint32_t r, uint32_t k) { return (k & 1 ? c / 2 : (c + 1) / 2) * 16 * r * 8; }
+uint32_t nkMpegAvcInitYCbCr(void **m, int mode, int w, int h, void *buffer) {
+    int size;
+    if (nkMpegAvcQueryYCbCrSize(m, mode, w, h, &size)) return 0x806101fe;
+    uint32_t *head = buffer, at = (uint32_t)(uintptr_t)buffer + 128;
+    memset(head, 0, 128);
+    for (uint32_t k = 0; mode == 1 && k < 8; k++) { head[4 + k] = at; at += luma_plane(w / 16, h / 16, k) / (k < 4 ? 1 : 2); }
+    for (uint32_t k = 0; mode == 2 && k < 8; k++) head[4 + k] = 2;
+    return 0;
+}
+/* Where a pixel's Y (colour 0) or its Cb stands: the plane, and the place in it. */
+static uint8_t *stands(const uint32_t *head, int colour, uint32_t x, uint32_t y) {
+    const uint32_t strip = x >> 4, rows = head[0];
+    return colour ? near(head[8 + (strip & 1) + (y >> 1 & 1) * 2]) + (strip >> 1) * 16 * rows * 4 + (y >> 2) * 16 + (x >> 1 & 7) * 2
+                  : near(head[4 + (strip & 1) + (y & 1) * 2]) + (strip >> 1) * 16 * rows * 8 + (y >> 1) * 16 + (x & 15);
+}
+static uint32_t clip(double v) { return v < 0 ? 0 : v > 255 ? 255 : (uint32_t)v; }
+static uint32_t rgb(int y, int cb, int cr) {
+    const double l = 1.164 * (y - 16);
+    return clip(l + 1.596 * (cr - 128)) | clip(l - .392 * (cb - 128) - .813 * (cr - 128)) << 8 | clip(l + 2.017 * (cb - 128)) << 16;
+}
+static uint32_t movie_pixel(uint32_t n, uint32_t x, uint32_t y) {
+    const int c = (int)mz_movie_tint(n, x, y);
+    return rgb((int)mz_movie_luma(n, x, y), c, c);
+}
+static int next_picture(int stop) { const int out = s_held; s_held = stop ? -1 : s_taken - 1; if (out >= 0) s_last = out; return out; }
+static uint32_t pixels(void **to, int *count, int stop) {
+    mpeg();
+    const int n = next_picture(stop);
+    *count = n >= 0;
+    for (uint32_t i = 0; n >= 0 && i < s_mz.columns * s_mz.rows * 256; i++) {
+        const uint32_t x = i % (s_mz.columns * 16), y = i / (s_mz.columns * 16);
+        ((uint32_t *)*to)[y * 512 + x] = movie_pixel(n, x, y);
+    }
+    return 0;
+}
+uint32_t nkMpegAvcDecode(void **m, uint32_t *au, int w, void **to, int *n) { return pixels(to, n, 0); }
+uint32_t nkMpegAvcDecodeStop(void **m, int w, void **to, int *n) { return pixels(to, n, 1); }
+static uint32_t planes(void **to, int *count, int stop) {
+    mpeg();
+    uint32_t *head = *to;
+    const int n = next_picture(stop);
+    *count = n >= 0;
+    if (head[4] != 2 && head[4] - (uint32_t)(uintptr_t)head != 128) exit(4);    /* mode 3, or never set up */
+    if (n < 0) return 0;
+    head[0] = s_mz.rows; head[1] = s_mz.columns;
+    for (uint32_t i = 0; head[4] != 2 && i < s_mz.columns * s_mz.rows * 256; i++) {
+        const uint32_t x = i % (s_mz.columns * 16), y = i / (s_mz.columns * 16);
+        *stands(head, 0, x, y) = mz_movie_luma(n, x, y);
+        stands(head, 1, x, y)[0] = stands(head, 1, x, y)[1] = mz_movie_tint(n, x, y);
+    }
+    return 0;
+}
+uint32_t nkMpegAvcDecodeYCbCr(void **m, uint32_t *au, void **to, int *n) { return planes(to, n, 0); }
+uint32_t nkMpegAvcDecodeStopYCbCr(void **m, void **to, int *n) { return planes(to, n, 1); }
+uint32_t nkMpegAvcDecodeDetail(void **m, uint32_t *d) { mpeg(); for (int i = 0; i < 13; i++) d[i] = i; d[10] = 0x08812340; return 0; }
+uint32_t nkMpegAvcCsc(void **m, void *from, const int *r, int width, void *to) {
+    mpeg();
+    const uint32_t *head = from;
+    if (r[0] & 1 || r[2] & 1 || r[3] & 1 || r[1] & 1) return 0x806101fe;
+    if (r[0] < 0 || r[1] < 0 || r[0] + r[2] > (int)head[1] * 16 || r[1] + r[3] > (int)head[0] * 16) return 0x800001fe;
+    if (to == (void *)s_video && s_format != 3) exit(4);
+    for (int y = 0; y < r[3]; y++) for (int x = 0; x < r[2]; x++) {
+        const uint8_t *c = head[4] == 2 ? NULL : stands(head, 1, r[0] + x, r[1] + y);
+        const uint32_t p = c ? rgb(*stands(head, 0, r[0] + x, r[1] + y), c[0], c[1]) : movie_pixel(s_last, r[0] + x, r[1] + y);
+        if (s_format == 3) ((uint32_t *)to)[y * width + x] = p;
+        else ((uint16_t *)to)[y * width + x] = (p >> 3 & 31) | (p >> 10 & 63) << 5 | (p >> 19 & 31) << 11;
+    }
+    return 0;
+}
+uint32_t nkMpegAvcCopyYCbCr(void **m, void *to, void *from) { mpeg(); memcpy(to, from, 8); return 0; }
+uint32_t nkMpegQueryAtracEsSize(void **m, int *in, int *out) { mpeg(); *in = 2112; *out = 8192; return 0; }
+uint32_t nkMpegGetAtracAu(void **m, void *s, uint32_t *au, int *word) {
+    mpeg();
+    if (s_sounds >= 2 * s_given) return 0x80618001;
+    const uint8_t *p = s_mv_movie + 2048 * (1 + s_sounds / 2) + 32, *q = p;
+    if (p[0] != 0x0F || p[1] != 0xD0 || p[-18] || p[-17] || p[-16] != 1 || p[-15] != 0xBD) exit(4);
+    au[5] = 8 + ((p[2] & 3) << 8 | p[3]) * 8 + 8; au[1] = 90000 + s_sounds++ * 4180;
+    au[6] = p[2] << 8 | p[3];
+    return 0;
+}
+uint32_t nkMpegAtracDecode(void **m, uint32_t *au, void *pcm, int first) {
+    mpeg();
+    if (au[6] == 0x285C) return 0x807f00fd;
+    memset(pcm, s_sounds, 8192);
+    return 0;
+}
+"""
+    HOST_MAIN = r"""
+int main(int argc, char **argv) {
+    strcpy(s_mode, argv[1]);
+    for (uint32_t i = 0; i < 512 * 272; i++) s_video[i] = i * 77;
+    const int ok = hle_run();
+    uint32_t kept = 1;
+    for (uint32_t i = 0; i < 512 * 272; i++) kept &= s_video[i] == i * 77;
+    printf("end ok %d restart %d open %d %d %d %d %d modules %d threads %d clock %d/%d video %u\n", ok, s_hle_restart_needed,
+           s_library, s_rings, s_handles, s_streams, s_buffers, s_loaded, s_threads, s_cpu, s_bus, kept);
+    return 0;
+}
+"""
+    CLEAN_END = "end ok 1 restart 0 open 0 0 0 0 0 modules 0 threads 0 clock 222/111 video 1"
+    HANGS = ("control", "q1-real", "c-368x208", "d-400-m2", "e-1-more", "a-2822", "t-rgb-333", "fresh", "copy-2-1", "unload")
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+    runs: ClassVar[dict[str, list[str]]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        start = cls.probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES\n")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* HLE_CASE_MPEG_SIZES */", start)]
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.runs = {}
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            return
+        movie = cls.probe[cls.probe.index("/* PP_MOVIE_BEGIN"):cls.probe.index("/* PP_MOVIE_END */")]
+        code = re.sub(r"^__asm__\(.*?\);\n", "", cls.section.split("\n", 1)[1], flags=re.MULTILINE | re.DOTALL)
+        code = code.replace("(MZ_VIDEO | MZ_UNCACHED)", "s_video").replace("(uintptr_t)MZ_VIDEO", "(uintptr_t)s_video")
+        host = HleSoundCodecsProbeTests.HOST.split("\n/* The decoder:", 1)[0]
+        host = host.replace("sc_witness", "mz_witness").replace("s_sc_count", "s_mz_count")
+        source = ("#define PSP_ORACLE_CASE 352\n#define HLE_CASE_MPEG_SIZES 352\n#define HLE_CASE_MPEG_REST 301\n"
+                  + host + movie + cls.LIBRARY + code + cls.HOST_MAIN)
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "mpeg_sizes"
+            subprocess.run([compiler, "-std=gnu11", "-O2", "-w", "-x", "c", "-", "-o", str(program)], input=source.encode(),
+                           check=True)
+            for mode in ("good", "unlinked", "takes-zero", *(f"hang {step}" for step in cls.HANGS)):
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=120, check=False)
+                if done.returncode:
+                    raise AssertionError(f"{mode}: {done.returncode} {done.stdout[-400:]}")
+                cls.runs[mode] = done.stdout.splitlines()
+
+    def _lines(self, mode: str) -> list[str]:
+        if not self.runs:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the mpeg-sizes probe")
+        return self.runs[mode]
+
+    def _rows(self, mode: str = "good") -> dict[str, list[int]]:
+        return {line.split()[1]: [int(word, 16) for word in line.split()[4:]]
+                for line in self._lines(mode) if line.startswith("row ") and "SKIP" not in line}
+
+    def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
+        body = self.section.split("k_mz_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_MPEG_SIZES_ROWS)
+        names = [name for name, _ in parse_golden.HLE_MPEG_SIZES_ROWS]
+        for mode in ("good", "unlinked", "takes-zero"):
+            with self.subTest(mode=mode):
+                lines, rows = self._lines(mode), self._rows(mode)
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                self.assertEqual({name: len(words) for name, words in rows.items()},
+                                 {name: count for name, count in parse_golden.HLE_MPEG_SIZES_ROWS if name in rows})
+                self.assertEqual(list(rows), names if mode == "good" else ["control", "end", "unload"])
+                self.assertEqual(lines[-1], self.CLEAN_END if mode == "good" else self.CLEAN_END.replace("ok 1", "ok 0"))
+        self.assertIn("row control FAIL", "\n".join(self._lines("takes-zero")))
+
+    def test_the_longest_row_fits_the_log_line(self) -> None:
+        count = max(words for _, words in parse_golden.HLE_MPEG_SIZES_ROWS)
+        line = ("NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-MPEG-SIZES-001 case_id=d-400-in-480-seen status=PASS"
+                " result=0x00000000" + "".join(f" out{i}=0x00000000" for i in range(count)))
+        self.assertLess(len(line), 1500)
+        self.assertIn(f"#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES\n#define HLE_MAX_WORDS {count}u\n", self.probe)
+
+    def test_sizes(self) -> None:
+        rows = self._rows()
+        self.assertEqual(rows["q1-widths"][0], 0xC0000000)
+        self.assertEqual(rows["q1-widths"][1:3], [0x806101FE, 0])
+        self.assertEqual(rows["q1-widths"][3 + 29], 128 + 480 * 272 * 3 // 2)
+        self.assertEqual(rows["q2-real"][3:], [128] * 32)
+        # The planes of 480x272 as boot 416 showed them: 15 strips to a luma plane, then the colours.
+        self.assertEqual(rows["init1-0"][0], 0)
+        self.assertEqual(rows["init1-0"][7:9], [0xB0000080, 0xB0008000])
+        self.assertEqual(rows["init2-0"][3 + 4:3 + 12], [2] * 8)
+
+    def test_the_hand_made_pictures_tell_every_pixels_byte(self) -> None:
+        rows = self._rows()
+        self.assertEqual((rows["grey"][:2], rows["tint"][:2]), ([0, 0], [0, 0]))
+        for name, words in rows.items():
+            if name.startswith("y-"):
+                width, height = map(int, name[2:].split("x"))
+                with self.subTest(row=name):
+                    self.assertEqual(words[:5], [0, width * height, 0, 16, 0])
+                    self.assertEqual(words[6:8], [0, 2 * 0x8800])
+                    if width > 16:
+                        self.assertEqual(words[8:10], [0x8800, 3 * 0x8800])
+                    self.assertEqual(rows["c-" + name[2:]][:5], [0, 0, 16, 0, 0])
+        # y 2 starts at the second line of the plane; a range over the edge is refused and names nothing.
+        self.assertEqual(rows["r-y"][9 * 2 + 5], 16)
+        self.assertEqual(rows["r-368"][9 * 5:9 * 5 + 2], [0x800001FE, 0])
+        self.assertEqual(rows["r-368"][9 * 5 + 4], 384 * 208)
+        self.assertEqual(rows["c16-0"][:7], [0, 368 * 208, 0, 207 * 512 + 367, 2, 0, 368])
+
+    def test_the_movies_and_mode_2(self) -> None:
+        rows = self._rows()
+        for name, words in rows.items():
+            if name.startswith("d-") and name.endswith("-seen"):
+                with self.subTest(row=name):
+                    if "-m2" in name:    # the made-up library keeps the last picture, which is the one asked for
+                        self.assertEqual(words[0], 0)
+                    self.assertEqual([words[at] for at in (1, 13, 22, 34, 43)], [0] * 5)
+                    self.assertEqual(words[46], 0)
+                    self.assertEqual(words[4], 0x37322D28)    # the first strips' Y: 40, 45, 50, 55
+                    self.assertEqual(rows[name[:-5]][9:12], [0x11110, 0, 1])
+        self.assertEqual(rows["d-368x208"][35], 1)
+        self.assertEqual(rows["m2-eight"][0:2], [0, 0x11111111])
+        self.assertEqual(rows["m2-eight"][2:26], [0, 7, 0] * 8)
+        self.assertEqual(rows["m2-header"][6], 0x800001FE)
+        self.assertEqual(rows["m2-mode1"], [0, 1, 0, 8, 0, 0, 8, 0, 0, 8, 0])
+        self.assertEqual(rows["m2-stop"], [0, 1, 0, 9, 0, 0, 9, 0])
+        self.assertEqual(rows["copy-2-2"][1:3], [2, 0])
+        self.assertEqual(rows["end"][1:], [0, 0, 1, 0, 0])
+
+    def test_a_feed_that_ends_early(self) -> None:
+        rows = self._rows()
+        whole = rows["e-0-stop"]
+        self.assertEqual(whole[0:8], [22, 22, 15, 0x76543210, 0xFEDCBA98, 0x76543210, 0xFFDCBA98, 15])
+        self.assertEqual(whole[8:11], [0x80618001] * 3)
+        self.assertEqual(whole[25:29], [0, 1, 14, 0])
+        for short in ("1", "2", "5", "group"):
+            stop, more = rows[f"e-{short}-stop"], rows[f"e-{short}-more"]
+            with self.subTest(short=short):
+                self.assertLess(stop[2], 15)
+                self.assertEqual(stop[7], stop[2])
+                self.assertEqual(stop[18:25], [0xA5A5A5A5] * 7)
+                self.assertEqual(stop[25:29], [0, 1, stop[2] - 1, 0])
+                self.assertEqual(more[:14], stop[:14])
+                self.assertEqual(more[18], more[0] - more[1])
+                self.assertEqual(more[19] & 15, stop[2])
+                self.assertEqual(more[21] & 15, stop[2] - 1)
+                self.assertEqual(more[25:29], [0, 1, 14, 0])
+        self.assertEqual(rows["e-group-stop"][2], 10)
+
+    def test_times_and_the_clock(self) -> None:
+        rows = self._rows()
+        for clock in ("own", "333"):
+            control = rows[f"t-control-{clock}"]
+            self.assertEqual(control[0::9], [30] * 3)
+            self.assertEqual(control[14:17], [3000] * 3)    # the wait leaves the processor to the witness
+            self.assertEqual(control[23:26], [0] * 3)       # the loop does not
+            for name in ("rgb", "big", "yuv", "368", "m2", "csc", "atrac"):
+                words = rows[f"t-{name}-{clock}"]
+                for at in range(0, len(words) - 8, 9):
+                    with self.subTest(row=name, at=at):
+                        self.assertEqual(words[at:at + 2], [30, 0])
+                        self.assertEqual(words[at + 2:at + 5], sorted(words[at + 2:at + 5]))
+            # The made-up decoder refuses 0x285C, so the first kind that it takes is timed.
+            self.assertEqual(rows[f"t-atrac-{clock}"][26:], [0, 2])
+        self.assertEqual(rows["a-285c"][4:8], [0, 752, 90000, 0x807F00FD])
+        self.assertEqual([line for line in self._lines("good") if line.startswith("clock")],
+                         ["clock 333 333 166", "clock 222 222 111"])
+
+    def test_what_might_not_come_back_is_last(self) -> None:
+        names = [name for name, _ in parse_golden.HLE_MPEG_SIZES_ROWS]
+        self.assertEqual(names[-7:], ["clock-back", "fresh", "copy-2-2", "copy-2-1", "copy-1-2", "end", "unload"])
+
+    def test_a_step_is_written_before_each_row(self) -> None:
+        marks = [line.split()[:2] for line in self._lines("good") if line.startswith(("row ", "step "))]
+        bare = {row[1] for before, row in zip(marks, marks[1:], strict=False) if before[0] == row[0] == "row"}
+        # Looked at while the row before it was made.
+        self.assertEqual(bare, {name for name, _ in parse_golden.HLE_MPEG_SIZES_ROWS if name.endswith("-seen")})
+        for before, row in zip(marks, marks[1:], strict=False):
+            if before[0] == "step":
+                self.assertEqual(before[1], row[1])
+
+    def test_a_late_worker_keeps_the_program_loaded(self) -> None:
+        for step in self.HANGS:
+            lines = self._lines(f"hang {step}")
+            with self.subTest(step=step):
+                self.assertEqual(lines[-3], f"step {step}")
+                self.assertTrue(lines[-2].startswith("restart worker-timeout restart-needed "))
+                self.assertTrue(lines[-1].startswith("end ok 0 restart 1 "))
+
+    def test_what_the_program_can_call_and_how_long(self) -> None:
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-mpeg-sizes)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = {name: set(nids.split(",")) for name, nids in re.findall(r"--exact-library (\w+)=(\S+)", gate)}
+        calls = dict(re.findall(r"\(const void \*\)(nk\w+), (0x[0-9A-F]{8})u\}", self.section))
+        self.assertEqual(set(re.findall(r"^(?:uint32_t|void \*|int) ?(nkMpeg\w+|nkSdk\w+)\(", self.section, re.MULTILINE)),
+                         set(calls) - {"nkMpegInit"})
+        stubs = {(name, nid) for nid, name in re.findall(r'MV_STUB\("\w+", (0x[0-9A-F]{8}), (\w+)\)', self.probe)}
+        self.assertLessEqual(set(calls.items()), stubs)
+        movie_calls = {nid for name, nid in calls.items() if name.startswith("nkMpeg")}
+        self.assertEqual(pins["sceMpeg"], movie_calls)
+        self.assertEqual(pins["scePower"], set(re.findall(r'MV_STUB\("mz_power", (0x[0-9A-F]{8})', self.section)))
+        self.assertEqual(re.findall(r"nkClockSet\(([^)]*)\)\)", self.section), ["cpu, cpu, bus"])
+        self.assertNotIn("sceIo", self.section)
+        limit = int(re.search(r"#define MZ_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
         self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 

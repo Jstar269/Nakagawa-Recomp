@@ -133,6 +133,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_NET_TEARDOWN 349
 #define HLE_CASE_DISC_STAT 350
 #define HLE_CASE_SOUND_CODECS 351
+#define HLE_CASE_MPEG_SIZES 352
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -354,6 +355,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-sound-codecs"
 #define HLE_TEST_ID "PSP-HLE-SOUND-CODECS-001"
 #define HLE_LOG "host0:/hle_sound_codecs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+#define HLE_CAMPAIGN_ID "hle-mpeg-sizes"
+#define HLE_TEST_ID "PSP-HLE-MPEG-SIZES-001"
+#define HLE_LOG "host0:/hle_mpeg_sizes_log.txt"
 #elif defined(HLE_PENDING)
 /* The Makefile supplies the case, test and host0 log names. */
 #else
@@ -364,7 +369,11 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_SENTINEL 0xA5A5A5A5u
 /* The same value as text, for the assembly wrappers (HLE_PFV_WRAPPER). */
 #define HLE_SENTINEL_HEX "0xA5A5A5A5"
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+#define HLE_MAX_WORDS 66u
+#else
 #define HLE_MAX_WORDS 24u
+#endif
 #define HLE_POLL_ITERATIONS 200u
 #define HLE_POLL_DELAY_US 10000u
 #define HLE_DELAY_US 20000u
@@ -9785,7 +9794,8 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
     PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || \
-    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || \
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9940,7 +9950,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 #if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && PSP_ORACLE_CASE != HLE_CASE_NET_TEARDOWN && \
     PSP_ORACLE_CASE != HLE_CASE_DISC_STAT && PSP_ORACLE_CASE != HLE_CASE_SOUND_CODECS && \
     (!defined(HLE_PENDING) || PENDING_MOVIE)
-#if PSP_ORACLE_CASE == 310
+#if PSP_ORACLE_CASE == 310 || PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
 #define MV_REST_STUBS \
         MV_STUB("mv_sceMpeg", 0xF8DCB679, nkMpegQueryAtracEsSize) \
         MV_STUB("mv_sceMpeg", 0xE1CE83A7, nkMpegGetAtracAu) \
@@ -9965,7 +9975,8 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 #endif
 /* Cases 262, 263, 301 and 305 share the direct decode path. */
 #if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR && PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED && \
-    PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && PSP_ORACLE_CASE != HLE_CASE_MPEG_REST && !PENDING_MOVIE
+    PSP_ORACLE_CASE != HLE_CASE_MPEG_CSC16 && PSP_ORACLE_CASE != HLE_CASE_MPEG_REST && !PENDING_MOVIE && \
+    PSP_ORACLE_CASE != HLE_CASE_MPEG_SIZES
 #define MV_MORE_STUBS
 #else
 #define MV_MORE_STUBS \
@@ -10009,10 +10020,12 @@ __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
         ".text\n");
 uint32_t nkMpegInit(void);
 
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_SIZES
 static uint32_t mv_load_av(const uint32_t *a) { return (uint32_t)sceUtilityLoadAvModule((int)a[0]); }
 static uint32_t mv_unload_av(const uint32_t *a) { return (uint32_t)sceUtilityUnloadAvModule((int)a[0]); }
+#endif
 
-#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_FEED && PSP_ORACLE_CASE != HLE_CASE_MPEG_SIZES
 /* The AV codec and mpegbase, which sceMpeg needs. out0, out1: the two results; out2, out3: whether
    sceMpeg is linked before and after. */
 static int mv_load_mpeg(const char *case_id)
@@ -10039,6 +10052,9 @@ static void mv_unload_mpeg(const char *case_id)
 #if PSP_ORACLE_CASE != HLE_CASE_MPEG_LIFECYCLE
 /* PP_MOVIE_BEGIN: plain C, also built on the host by tools/test_psp_oracle.py. */
 #define MV_PACK 2048u
+#if defined(HLE_CASE_MPEG_SIZES) && PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+#define MV_SIZES 1
+#endif
 #if defined(HLE_CASE_MPEG_FEED) && PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED
 #define MV_PICTURES 4u
 #define MV_GROUP 4u
@@ -10052,7 +10068,51 @@ static void mv_unload_mpeg(const char *case_id)
 #endif
 #define MV_FIRST_PTS 90000u
 #define MV_PICTURE_PTS 3003u
+#ifdef MV_SIZES
+/* hle-mpeg-sizes (352) builds many movies. Columns and rows are in macroblocks; `crop` is how many lines the stream cuts off
+   below; `weight` is how many macroblocks of a flat picture are plain samples, 384 bytes each. In a `named` movie the first
+   four pictures tell columns and rows apart, in Y and then in both colours. Every other picture n is one grey, Y 32 + 3n. */
+typedef struct MzMovie {
+    uint32_t columns, rows, crop, pictures, named, weight;
+} MzMovie;
+enum { MZ_FLAT, MZ_COLUMNS, MZ_ROWS, MZ_TINT_COLUMNS, MZ_TINT_ROWS };
+#define MZ_MOST_PICTURES 35u
+static MzMovie s_mz;
+static uint32_t s_mz_unit_bytes[MZ_MOST_PICTURES];    /* each picture's size in the stream */
+static uint32_t s_mz_unit_pack[MZ_MOST_PICTURES];     /* and the pack that holds its last byte, 0 the first one */
+
+static uint32_t mz_movie_kind(uint32_t number)
+{
+    return s_mz.named && number < 4u ? MZ_COLUMNS + number : MZ_FLAT;
+}
+
+static uint32_t mz_movie_luma(uint32_t number, uint32_t x, uint32_t y)
+{
+    const uint32_t kind = mz_movie_kind(number);
+    return kind == MZ_COLUMNS ? 40u + 5u * (x >> 4) + 2u * (x & 15u) : kind == MZ_ROWS ? 40u + 8u * (y >> 4) + (y & 15u)
+           : kind == MZ_FLAT ? 32u + 3u * number : 126u;
+}
+
+/* Cb and Cr, which are the same. x and y count pixels, two to a sample. */
+static uint32_t mz_movie_tint(uint32_t number, uint32_t x, uint32_t y)
+{
+    const uint32_t kind = mz_movie_kind(number);
+    return kind == MZ_TINT_COLUMNS ? 97u + 2u * (x >> 4) + (x >> 1 & 3u)
+           : kind == MZ_TINT_ROWS ? 97u + 3u * (y >> 4) + (y >> 1 & 7u) : 128u;
+}
+
+#define MV_COLUMNS s_mz.columns
+#define MV_ROWS s_mz.rows
+#define MV_COUNT s_mz.pictures
+#define MV_STREAM_CAP (MV_GROUP * 0x5400u)
+#define MV_MOVIE_CAP (MV_PACK * 400u)
+#else
+#define MV_COLUMNS 30u
+#define MV_ROWS 17u
+#define MV_COUNT MV_PICTURES
+#define MV_STREAM_CAP (MV_GROUP * MV_PACK)
 #define MV_MOVIE_CAP (MV_PACK * (1u + 2u * MV_PICTURES))
+#endif
 static uint8_t s_mv_movie[MV_MOVIE_CAP] __attribute__((aligned(64)));
 static uint32_t s_mv_movie_bytes;
 
@@ -10111,6 +10171,43 @@ static void mv_end_unit(MvBits *b)
     }
 }
 
+#ifdef MV_SIZES
+/* Plain samples in the top row or the left column of a picture that names columns or rows. */
+static uint32_t mz_plain(uint32_t number, uint32_t x, uint32_t y)
+{
+    const uint32_t kind = mz_movie_kind(number);
+    return kind == MZ_COLUMNS || kind == MZ_TINT_COLUMNS ? y == 0u
+           : kind == MZ_ROWS || kind == MZ_TINT_ROWS ? x == 0u : y * s_mz.columns + x < s_mz.weight;
+}
+
+/* Every other macroblock continues its neighbours: from above, from the left, or their mean. */
+static void mz_macroblock(MvBits *b, uint32_t number, uint32_t x, uint32_t y)
+{
+    const uint32_t kind = mz_movie_kind(number);
+    if (mz_plain(number, x, y)) {
+        mv_ue(b, 25u);              /* I_PCM */
+        for (; b->count != 0u;) {
+            mv_bits(b, 0u, 1u);
+        }
+        for (uint32_t i = 0u; i < 256u; i++) {
+            mv_byte(b, (uint8_t)mz_movie_luma(number, 16u * x + (i & 15u), 16u * y + (i >> 4)));
+        }
+        for (uint32_t i = 0u; i < 128u; i++) {
+            mv_byte(b, (uint8_t)mz_movie_tint(number, 16u * x + 2u * (i & 7u), 16u * y + 2u * (i >> 3 & 7u)));
+        }
+        return;
+    }
+    const uint32_t down = kind == MZ_COLUMNS || kind == MZ_TINT_COLUMNS, across = kind == MZ_ROWS || kind == MZ_TINT_ROWS;
+    mv_ue(b, down ? 1u : across ? 2u : 3u);    /* I_16x16 without coefficients: vertical, horizontal, mean */
+    mv_ue(b, down ? 2u : across ? 1u : 0u);    /* the same for the colours */
+    mv_ue(b, 0u);
+    if ((x > 0u && mz_plain(number, x - 1u, y)) || (y > 0u && mz_plain(number, x, y - 1u))) {
+        mv_bits(b, 3u, 6u);         /* "no coefficients" beside plain samples */
+    } else {
+        mv_bits(b, 1u, 1u);
+    }
+}
+#else
 /* The three macroblocks of plain samples in a picture: which one (1 to 3) is at (x, y), or 0. */
 static uint32_t mv_plain_block(uint32_t x, uint32_t y)
 {
@@ -10136,8 +10233,9 @@ static void mv_plain_samples(MvBits *b, uint32_t block, uint32_t number)
         mv_byte(b, colour[block - 1u][i >> 6]);
     }
 }
+#endif
 
-/* One access unit: delimiter, parameter sets and an IDR picture of 30x17 macroblocks, each
+/* One access unit: delimiter, parameter sets and an IDR picture (30x17 macroblocks but in case 352), each
    intra 16x16 with DC prediction and no residual, which decodes to one grey. Three of them are plain
    samples instead, and the deblocking filter is off, so those samples stay as given. */
 static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
@@ -10155,11 +10253,21 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
     mv_ue(&b, 2u);                  /* output order is decoding order */
     mv_ue(&b, 1u);                  /* one reference frame */
     mv_bits(&b, 0u, 1u);
-    mv_ue(&b, 29u);
-    mv_ue(&b, 16u);
+    mv_ue(&b, MV_COLUMNS - 1u);
+    mv_ue(&b, MV_ROWS - 1u);
     mv_bits(&b, 1u, 1u);            /* frames only */
     mv_bits(&b, 1u, 1u);            /* direct 8x8 inference */
+#ifdef MV_SIZES
+    mv_bits(&b, s_mz.crop != 0u, 1u);
+    if (s_mz.crop != 0u) {
+        mv_ue(&b, 0u);
+        mv_ue(&b, 0u);
+        mv_ue(&b, 0u);
+        mv_ue(&b, s_mz.crop / 2u);  /* below, in pairs of lines */
+    }
+#else
     mv_bits(&b, 0u, 1u);            /* no cropping */
+#endif
     mv_bits(&b, 0u, 1u);            /* no usability information */
     mv_end_unit(&b);
     mv_unit(&b, 0x28);              /* picture parameter set: CAVLC, one slice group */
@@ -10175,7 +10283,7 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
     mv_ue(&b, 0u);
     mv_bits(&b, 4u, 3u);
     mv_end_unit(&b);
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(MV_SIZES)
     /* A note of a length of its own, so that an access unit's size names it. */
     mv_unit(&b, 0x06);
     mv_bits(&b, 5u, 8u);
@@ -10194,8 +10302,11 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
     mv_bits(&b, 0u, 2u);
     mv_ue(&b, 0u);
     mv_ue(&b, 1u);
-    for (uint32_t i = 0u; i < 30u * 17u; i++) {
-        const uint32_t x = i % 30u, y = i / 30u;
+    for (uint32_t i = 0u; i < MV_COLUMNS * MV_ROWS; i++) {
+        const uint32_t x = i % MV_COLUMNS, y = i / MV_COLUMNS;
+#ifdef MV_SIZES
+        mz_macroblock(&b, number, x, y);
+#else
         const uint32_t block = mv_plain_block(x, y);
         if (block != 0u) {
             mv_ue(&b, 25u);         /* I_PCM */
@@ -10210,6 +10321,7 @@ static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
         } else {
             mv_bits(&b, 1u, 1u);
         }
+#endif
     }
     mv_end_unit(&b);
     return b.used;
@@ -10248,7 +10360,12 @@ static void mv_pack_header(uint8_t *p, uint32_t clock)
 }
 
 /* The bytes of a group's first pack before its pictures: pack, system header, table, PES header. */
-#define MV_TABLE_BYTES (18u + 4u * MV_GROUP)
+#ifdef MV_SIZES
+#define MV_IN_GROUP group
+#else
+#define MV_IN_GROUP MV_GROUP
+#endif
+#define MV_TABLE_BYTES (18u + 4u * MV_IN_GROUP)
 #define MV_FIRST_HEAD (14u + 18u + 6u + MV_TABLE_BYTES + 22u)
 
 /* A group of pictures as packs from `p` on; returns how many. The pictures run through the packs without
@@ -10262,7 +10379,10 @@ static uint32_t mv_group(uint8_t *p, uint32_t first)
 {
     static const uint8_t system[18] = {0, 0, 1, 0xBB, 0, 12, 0x80, 0xC3, 0x51, 0x80, 0xF0, 0x7F,
                                        0xB9, 0xE0, 0x55, 0xBD, 0xE0, 8};
-    static uint8_t stream[MV_GROUP * MV_PACK];
+    static uint8_t stream[MV_STREAM_CAP];
+#ifdef MV_SIZES
+    const uint32_t group = s_mz.pictures - first < MV_GROUP ? s_mz.pictures - first : MV_GROUP;
+#endif
     const uint32_t pts = MV_FIRST_PTS + first * MV_PICTURE_PTS;
     const uint32_t room = MV_PACK - MV_FIRST_HEAD, later = MV_PACK - 14u - 9u;
     uint32_t used = 0u;
@@ -10272,12 +10392,16 @@ static uint32_t mv_group(uint8_t *p, uint32_t first)
     table[5] = (uint8_t)MV_TABLE_BYTES;
     table[6] = 1u;
     table[7] = 0xE0u;
-    table[21] = (uint8_t)(2u + 4u * MV_GROUP);
-    table[23] = (uint8_t)MV_GROUP;
-    for (uint32_t i = 0u; i < MV_GROUP; i++) {
+    table[21] = (uint8_t)(2u + 4u * MV_IN_GROUP);
+    table[23] = (uint8_t)MV_IN_GROUP;
+    for (uint32_t i = 0u; i < MV_IN_GROUP; i++) {
         const uint32_t size = mv_access_unit(stream + used, first + i);
         used += size;
-        mv_be32(table + 24u + 4u * i, size | (i + 1u < MV_GROUP ? 0x00800000u : 0u));
+        mv_be32(table + 24u + 4u * i, size | (i + 1u < MV_IN_GROUP ? 0x00800000u : 0u));
+#ifdef MV_SIZES
+        s_mz_unit_bytes[first + i] = size;
+        s_mz_unit_pack[first + i] = s_mv_movie_bytes / MV_PACK - 1u + (used <= room ? 0u : (used - room + later - 1u) / later);
+#endif
         if (i < 4u) {
             table[9u + 2u * i] = (uint8_t)(used <= room ? 0u : (used - room + later - 1u) / later);
         }
@@ -10291,7 +10415,7 @@ static uint32_t mv_group(uint8_t *p, uint32_t first)
         if (size > used - done) {
             size = used - done;
         }
-        mv_pack_header(p, 10000u + (first + n * MV_GROUP / packs) * MV_PICTURE_PTS);
+        mv_pack_header(p, 10000u + (first + n * MV_IN_GROUP / packs) * MV_PICTURE_PTS);
         mv_be32(p + at, 0x1E0u);
         uint32_t rest = MV_PACK - at - head - size;
         const uint32_t stuffing = rest < 6u ? rest : 0u;    /* too small for a padding packet */
@@ -10327,11 +10451,11 @@ static uint32_t mv_group(uint8_t *p, uint32_t first)
 /* The 2048-byte PSMF header with one AVC stream, then the groups. */
 static void mv_build_movie(void)
 {
-    const uint32_t last = MV_FIRST_PTS + MV_PICTURES * MV_PICTURE_PTS;
+    const uint32_t last = MV_FIRST_PTS + MV_COUNT * MV_PICTURE_PTS;
     uint8_t *h = s_mv_movie;
     memset(s_mv_movie, 0, sizeof(s_mv_movie));
     s_mv_movie_bytes = MV_PACK;
-    for (uint32_t i = 0u; i < MV_PICTURES; i += MV_GROUP) {
+    for (uint32_t i = 0u; i < MV_COUNT; i += MV_GROUP) {
         s_mv_movie_bytes += MV_PACK * mv_group(s_mv_movie + s_mv_movie_bytes, i);
     }
     memcpy(h, "PSMF0014", 8);
@@ -10353,8 +10477,8 @@ static void mv_build_movie(void)
     h[0x82] = 0xE0u;
     h[0x84] = 0x20u;
     h[0x85] = 0x55u;
-    h[0x8E] = 30u;                  /* 480x272 in macroblocks */
-    h[0x8F] = 17u;
+    h[0x8E] = (uint8_t)MV_COLUMNS;  /* 480x272 in macroblocks */
+    h[0x8F] = (uint8_t)MV_ROWS;
 }
 /* PP_MOVIE_END */
 #endif
@@ -12322,7 +12446,7 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
     PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || \
     PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || \
-    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -18251,6 +18375,1717 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_SOUND_CODECS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+
+/* #302, #286, #6301: movies that are not 480x272. Which picture sizes the YCbCr calls take; where sceMpegAvcCsc reads its
+   bytes when the width is an odd number of 16-pixel strips; what a mode 2 buffer holds; what happens when a movie's data
+   ends early; and what the movie calls cost. Every movie is the project's own and made in RAM (mv_build_movie). No file is
+   read, nothing is shown or played.
+
+   All parts share one deadline, and no call may take longer than five seconds (a module load ten). A late worker is never
+   ended and starts nothing new (mz_go); the program then stays loaded and asks for a restart. No decode goes into a mode 3
+   buffer: the second one never returned (boots 145 and 152). The CPU runs at the clock it was started with and, between
+   clock-333 and clock-back, at 333 MHz. The 557,056 bytes of video memory that t-csc writes are put back.
+
+   A word is HLE_SENTINEL when its call was not made or did not write it. Destinations hold 0x5A5A5A5A before a conversion,
+   YCbCr buffers 0xA5. A hash is FNV-1a over 32-bit words. A "picture" below is what a decode said it gave; its number is
+   the place in the movie, 0 first, told by its one grey, and 0xFFFFFFFF stands for a grey that no picture has. A list of
+   numbers has one hex digit for each, the first lowest, in two words; F is no number, and unused digits are F too.
+   "Uneven" counts the pixels that differ from the first one. Rows:
+
+   - control (14): the loads of AVCODEC and MPEGBASE; 1 when all calls are linked; the SDK version before, the answer to
+     declaring 0x06060010, the version after; sceMpegInit; the sizes for the ring (32 packs) and the handle; how far a handle
+     came (2 is right); the size query for mode 0, which must fail, and for 480x272 in mode 1; the CPU and bus clock in MHz.
+     FAIL, and nothing after it, when a call is not linked or a mode 0 is taken.
+   - q<mode>-... (35), sceMpegAvcQueryYCbCrSize for 32 sizes: a bit for each that did not get 0; the first such answer; how
+     many got a third one; then the 32 size words, -1 before each call. widths: 16, 32 ... 512 by 272. heights: 480 by 16, 32
+     ... 512. narrow: 1 to 32 by 32. low: 32 by 1 to 32. real: k_mz_real.
+   - init<mode>-<n> (57), sceMpegAvcInitYCbCr for three sizes of k_mz_inits each, 19 words: the answer, how many bytes of the
+     buffer changed, the last of them, the words 0 to 15 of the buffer. A word that points into it is 0xB0000000 + offset.
+   - grey (66), tint (66): on a handle that decoded: conversions that did not answer 0; equal neighbours among the values
+     used below; then grey: the red byte for Y 0 to 255 with both colours 128. tint: the blue bytes for Cb = Cr = 64 to 191
+     with Y 126, then the red ones. Four to a word, the first lowest.
+   - y-<size> (66), c-<size> (66): a picture of that size made by hand. Its header has the two size words and eight plane
+     pointers, as a decode into mode 1 leaves it, but they go to eight areas of the program: luma plane k at k * 0x8800,
+     chroma plane k at (k - 4) * 0x4400 of the other kind. Each byte names its place, in three passes for Y and four for the
+     colours, so a pixel tells which byte it was made from.
+     y-: the answer; pixels changed; pixels whose byte has no name; the place of (0, 2) less that of (0, 0) = step; pixels
+     not at place(strip, row & 1) + (row >> 1) * step + column in the strip; the places' hash; then for each strip of
+     16 pixels the places of its first pixel in the rows 0 and 1. c-: the answer; pixels without a name; step, as above but for
+     rows 4 and 0; pixels not at place(strip, row >> 1 & 1) + (row >> 2) * step + (column >> 1) * 2; pixels whose Cr byte is not
+     the one behind their Cb byte; hash; for each strip the Cb places of its first pixel in the rows 0 and 2.
+   - r-... (63): seven ranges of k_mz_ranges, nine words each: the answer; pixels changed, the first and the last (512 to a
+     row); pixels without a name; the places of Y for the pixels (0, 0), (0, 1), (0, 2) and the last one of the range.
+   - c16-<n> (54): three of k_mz_16 in the 5650 format, one grey, over 0xA5A5; 18 words each: the answer; halfwords changed,
+     the first and the last; how many runs row 0 has, then start and length of five
+     (the 1024 halfwords of rows 0 and 1); the same from row 17 on with one run.
+   - d-<movie> (38): k_mz_movies. Five pictures: 0 and 1 name their columns and rows in Y, 2 and 3 in both colours, 4 is one
+     grey. How far the handle came (5); the size query's answer and word; Init; five decodes; the pictures they gave, a hex
+     digit each; the stop and its pictures; after picture 0 the buffer's words 0, 1 and 4 to 11, how many of its bytes
+     changed since Init and the last one; sceMpegAvcDecodeDetail and its words 0 to 12, word 10, a pointer, as 1.
+     -rgb: sceMpegAvcDecode instead, no buffer.
+   - d-<movie>-seen (47): what those pictures look like, converted whole. For 0 to 3: the conversion's answer, pixels that
+     are not what the movie has there, the first of them (row << 16 | column), its value; then what the first pixel of each
+     strip (0 and 2, 32 bytes) or of each 16 rows (1 and 3, 20 bytes) holds: its Y, or its colour, 0 when it is none. For 4
+     the four words. Last, the pixels changed outside picture 0.
+   - m2-eight (42): eight pictures into eight mode 2 buffers, one each, then eight conversions: the OR of the decodes' answers;
+     their pictures, a hex digit each; for each buffer the conversion's answer, the picture's number, uneven; words 0 to 7 of
+     the first and of the last buffer.
+   - m2-header (9): the same three for a copy of buffer 0's 128 bytes, for a fresh buffer with its words 0 and 1, for a fresh one.
+   - m2-mode1 (11): the next picture into a mode 1 buffer: answer, pictures; then that one, buffer 0, buffer 7.
+   - m2-16 (18): buffer 7 in the 5650 format, words as in c16. m2-stop (8): a stop into buffer 0, pictures; then buffers 0, 7.
+   - e-<short>-stop, -more (31): a movie of fifteen pictures of about 2900 bytes each, given without its last 0, 1, 2 or 5
+     packs or (group) without most of its last five pictures, sceMpegAvcDecode for each. out0 the movie's packs; 1 what Put
+     answered; 2 pictures that lie whole in what was given; 3, 4 the list of units taken, told by their size; 5, 6 the list of
+     pictures; 7 decodes that answered 0; 8 to 10 the refusal and two more sceMpegGetAvcAu; 11 to 13 the free packs after
+     each; 14 the longer time of those two in us; 15 to 17 the ring's words 1 to 3. Only in -more: 18 Put of the missing
+     packs; 19 to 22 the two lists that follow; 23 the next refusal; 24 the free packs after it. In both: 25 to 28 the stop's
+     answer, pictures, number, uneven; 29 the size word of the last unit asked for; 30 the size of picture 0.
+   - a-<kind> (40): a stream of ATRAC3+ units: the codes 0x285C with a tone and with silence, 0x2822 and 0x282E with a tone. How
+     far the handle came; sceMpegQueryAtracEsSize and its two words; then six times sceMpegGetAtracAu, the unit's size, its
+     time word, sceMpegAtracDecode, written 16-bit values, hash.
+
+   Times. <clock> is own or 333. A weaker thread counts all the while; its count during a call tells how much of the
+   processor the call leaves. Nine words for each call: rounds, answers that were not the first one, least, middle and most
+   time in us, least, middle and most count, the last answer. 30 rounds after three that don't count. The data cache is
+   written back and emptied before each. The last rows hold several calls:
+   - t-control (27): an empty call, a wait of 3000 us, a loop of 3000 us.
+   - t-rgb (18): sceMpegGetAvcAu, sceMpegAvcDecode, units of about 1 KB at 480x272. t-big (18): the same with about 20 KB.
+   - t-yuv (36): GetAvcAu, AvcDecodeYCbCr in mode 1, AvcCsc, AvcCopyYCbCr. t-368 (36): the same at 368x208.
+   - t-m2 (27): GetAvcAu, AvcDecodeYCbCr in mode 2, AvcCsc.
+   - t-csc (27): AvcCsc of a 480x272 picture in 5650, of its first 64 rows, and in 32 bits to the video memory at 0x04040000.
+   - t-atrac (28): sceMpegGetAtracAu without data, with data, sceMpegAtracDecode; the kind used (the first of the a- rows whose
+     six decodes answered 0, 0 when none did).
+   - clock-333, clock-back (3): the answer to setting the clock, the CPU and the bus clock.
+   - fresh (6): on a handle that never decoded, the answer to setting 32-bit pixels, then a conversion of a 480x272 picture
+     made by hand, all Y 126 and both colours 128: its answer, pixels changed, the first and the last, the first one's value.
+
+   Last, because the call might follow a mode 2 header's pointers, which are no addresses:
+   - copy-2-2, copy-2-1, copy-1-2 (19), sceMpegAvcCopyYCbCr from a buffer of the first mode into a fresh one of the second:
+     the answer, the bytes of `to` and of `from` that changed, words 0 to 11 of `to`; the three words of a conversion of
+     `to`, and the number that `from` should show.
+   - end (6): handles that were opened; the OR of every answer of their closing; sceMpegFinish; 1 when the video memory was
+     put back; the OR of every answer to sceMpegQueryStreamOffset and sceMpegQueryStreamSize, asked for each movie; units that
+     sceMpegGetAvcAu refused at first and gave when asked again (m2-, d- and copy- rows). unload (2): MPEGBASE, AVCODEC.
+
+   Two runs have to agree in every word but the times and counts of the t- rows (out2 to out7 of each nine) and out14 of the e-
+   rows, a time: interrupts and the other threads move them. No other word is a time or a handle. An address can
+   only stand in out3 to out14 of the copy- rows, if a copy writes one; it belongs to this build, so two runs of it agree. */
+
+uint32_t nkMpegFinish(void);
+uint32_t nkMpegRingbufferQueryMemSize(int packets);
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
+uint32_t nkMpegRingbufferDestruct(void *ring);
+uint32_t nkMpegQueryMemSize(int mode);
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int frame_width, int mode, int ddrtop);
+uint32_t nkMpegDelete(void **mpeg);
+uint32_t nkMpegRingbufferPut(void *ring, int packets, int available);
+uint32_t nkMpegRingbufferAvailableSize(void *ring);
+void *nkMpegRegistStream(void **mpeg, int type, int number);
+uint32_t nkMpegUnRegistStream(void **mpeg, void *stream);
+void *nkMpegMallocAvcEsBuf(void **mpeg);
+uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer);
+uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au);
+uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute);
+uint32_t nkMpegQueryStreamOffset(void **mpeg, void *header, int *offset);
+uint32_t nkMpegQueryStreamSize(void *header, int *size);
+uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode);
+uint32_t nkMpegAvcDecode(void **mpeg, uint32_t *au, int frame_width, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStop(void **mpeg, int frame_width, void **buffer, int *status);
+uint32_t nkMpegAvcDecodeDetail(void **mpeg, uint32_t *detail);
+uint32_t nkMpegAvcQueryYCbCrSize(void **mpeg, int mode, int width, int height, int *size);
+uint32_t nkMpegAvcInitYCbCr(void **mpeg, int mode, int width, int height, void *buffer);
+uint32_t nkMpegAvcDecodeYCbCr(void **mpeg, uint32_t *au, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStopYCbCr(void **mpeg, void **buffer, int *status);
+uint32_t nkMpegAvcCsc(void **mpeg, void *buffer, const int *range, int frame_width, void *to);
+uint32_t nkMpegAvcCopyYCbCr(void **mpeg, void *to, void *from);
+uint32_t nkMpegQueryAtracEsSize(void **mpeg, int *in, int *out);
+uint32_t nkMpegGetAtracAu(void **mpeg, void *stream, uint32_t *au, int *attribute);
+uint32_t nkMpegAtracDecode(void **mpeg, uint32_t *au, void *pcm, int first);
+
+__asm__(MV_LIBRARY_AS("mz_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("mz_sysmem", 0xFC114573, nkSdkVersion)
+        MV_STUB("mz_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
+__asm__(MV_LIBRARY_AS("mz_power", "scePower", "0x40010000")
+        MV_STUB("mz_power", 0x737486F2, nkClockSet)
+        MV_STUB("mz_power", 0xFDB5BFE9, nkClockCpu)
+        MV_STUB("mz_power", 0xBD681969, nkClockBus) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare606(int version);
+int nkClockSet(int pll, int cpu, int bus);
+int nkClockCpu(void);
+int nkClockBus(void);
+
+#define MZ_LIMIT_US 200000000u    /* for all parts together */
+#define MZ_CALL_US 5000000u       /* for one call */
+#define MZ_LOAD_US 10000000u      /* for a module */
+#define MZ_LOOK_US 200000u        /* how often main looks at the worker */
+#define MZ_ROUNDS 30u
+#define MZ_WAIT_US 3000u
+#define MZ_PACKETS 32u
+#define MZ_RING 0x20000u
+#define MZ_HANDLE 0x20000u
+#define MZ_BUFFER 0x40000u        /* a YCbCr buffer; 480x272 in mode 1 needs 0x2FD80 */
+#define MZ_STRIDE 512u
+#define MZ_LINES 288u
+#define MZ_PIXELS (MZ_STRIDE * MZ_LINES)
+#define MZ_BLANK 0x5A5A5A5Au
+#define MZ_BLANK_16 0xA5A5u       /* no grey in 5650 */
+#define MZ_LUMA_AREA 0x8800u      /* one plane of the hand-made picture */
+#define MZ_TINT_AREA 0x4400u
+#define MZ_LUMA_BYTES (4u * MZ_LUMA_AREA)
+#define MZ_TINT_BYTES (4u * MZ_TINT_AREA)
+#define MZ_NO_PLACE 0xFFFFFFFFu
+#define MZ_VIDEO 0x04040000u      /* in the game context nothing shows this memory */
+#define MZ_UNCACHED 0x40000000u
+#define MZ_VIDEO_BYTES (MZ_STRIDE * 272u * 4u)
+#define MZ_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+static const HleArgRow k_mz_rows[] = {
+    {"control", 14u}, {"q1-widths", 35u}, {"q1-heights", 35u}, {"q1-narrow", 35u}, {"q1-low", 35u}, {"q1-real", 35u},
+    {"q2-widths", 35u}, {"q2-heights", 35u}, {"q2-narrow", 35u}, {"q2-low", 35u}, {"q2-real", 35u}, {"q3-widths", 35u},
+    {"q3-heights", 35u}, {"q3-narrow", 35u}, {"q3-low", 35u}, {"q3-real", 35u}, {"init1-0", 57u}, {"init1-1", 57u},
+    {"init1-2", 57u}, {"init1-3", 57u}, {"init1-4", 57u}, {"init1-5", 57u}, {"init1-6", 57u}, {"init2-0", 57u},
+    {"init2-1", 57u}, {"init3-0", 57u}, {"grey", 66u}, {"tint", 66u}, {"y-480x272", 66u},
+    {"c-480x272", 66u}, {"y-368x208", 66u}, {"c-368x208", 66u}, {"y-400x224", 66u}, {"c-400x224", 66u},
+    {"y-240x128", 66u}, {"c-240x128", 66u}, {"y-464x272", 66u}, {"c-464x272", 66u}, {"y-48x32", 66u}, {"c-48x32", 66u},
+    {"y-16x16", 66u}, {"c-16x16", 66u}, {"r-y", 63u}, {"r-height", 63u}, {"r-tall", 63u}, {"r-width", 63u}, {"r-x", 63u},
+    {"r-368", 63u}, {"c16-0", 54u}, {"c16-1", 54u}, {"d-480x272", 38u}, {"d-480x272-seen", 47u}, {"d-368x208", 38u},
+    {"d-368x208-seen", 47u}, {"d-400x224", 38u}, {"d-400x224-seen", 47u}, {"d-240x128", 38u}, {"d-240x128-seen", 47u},
+    {"d-240x136", 38u}, {"d-240x136-seen", 47u}, {"d-480x270", 38u}, {"d-480x270-seen", 47u}, {"d-400-in-480", 38u},
+    {"d-400-in-480-seen", 47u}, {"d-368-m2", 38u}, {"d-368-m2-seen", 47u}, {"d-400-m2", 38u}, {"d-400-m2-seen", 47u},
+    {"d-368-rgb", 38u}, {"d-368-rgb-seen", 47u}, {"d-400-rgb", 38u}, {"d-400-rgb-seen", 47u}, {"m2-eight", 42u},
+    {"m2-header", 9u}, {"m2-mode1", 11u}, {"m2-16", 18u}, {"m2-stop", 8u}, {"e-0-stop", 31u}, {"e-0-more", 31u},
+    {"e-1-stop", 31u}, {"e-1-more", 31u}, {"e-2-stop", 31u}, {"e-2-more", 31u}, {"e-5-stop", 31u}, {"e-5-more", 31u},
+    {"e-group-stop", 31u}, {"e-group-more", 31u}, {"a-285c", 40u}, {"a-285c-silent", 40u}, {"a-2822", 40u},
+    {"a-282e", 40u}, {"t-control-own", 27u}, {"t-rgb-own", 18u}, {"t-big-own", 18u}, {"t-yuv-own", 36u},
+    {"t-368-own", 36u}, {"t-m2-own", 27u}, {"t-csc-own", 27u}, {"t-atrac-own", 28u}, {"clock-333", 3u},
+    {"t-control-333", 27u}, {"t-rgb-333", 18u}, {"t-big-333", 18u}, {"t-yuv-333", 36u}, {"t-368-333", 36u},
+    {"t-m2-333", 27u}, {"t-csc-333", 27u}, {"t-atrac-333", 28u}, {"clock-back", 3u}, {"fresh", 6u}, {"copy-2-2", 19u}, {"copy-2-1", 19u},
+    {"copy-1-2", 19u}, {"end", 6u}, {"unload", 2u},
+};
+
+/* ---- one worker, and a limit for each of its calls ---- */
+
+static volatile uint32_t s_mz_calling, s_mz_began, s_mz_allowed;
+
+static uint32_t mz_now(void) { return sceKernelGetSystemTimeLow(); }
+
+/* Before every call and every row. A late worker starts nothing new. */
+static void mz_go(void)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+}
+
+static void mz_begin(uint32_t allowed)
+{
+    mz_go();
+    s_mz_allowed = allowed;
+    s_mz_began = mz_now();
+    s_mz_calling = 1;
+}
+
+static uint32_t mz_end(uint32_t answer)
+{
+    s_mz_calling = 0;
+    mz_go();
+    return answer;
+}
+
+#define MZ_CALL(call) (mz_begin(MZ_CALL_US), mz_end((uint32_t)(call)))
+#define MZ_LOAD(call) (mz_begin(MZ_LOAD_US), mz_end((uint32_t)(call)))
+
+/* The step names the row that the next calls belong to. */
+static void mz_step(void)
+{
+    mz_go();
+    hle_step(k_mz_rows[s_arg_next].case_id);
+    mz_go();
+}
+
+static void mz_row(uint32_t result, const uint32_t *w)
+{
+    mz_go();
+    hle_arg_row(k_mz_rows, result, w);
+}
+
+static uint32_t mz_hash(const uint32_t *p, uint32_t words)
+{
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < words; i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h;
+}
+
+static void mz_fill(uint32_t *to, uint32_t value, uint32_t words)
+{
+    for (uint32_t i = 0; i < words; i++) {
+        to[i] = value;
+    }
+}
+
+/* ---- the handle ---- */
+
+static uint8_t s_mz_ring_data[MZ_RING] __attribute__((aligned(64)));
+static uint8_t s_mz_handle_data[MZ_HANDLE] __attribute__((aligned(64)));
+static uint32_t s_mz_ring[32] __attribute__((aligned(64)));
+static uint32_t s_mz_au[16] __attribute__((aligned(64)));
+static uint32_t s_mz_buffer[MZ_BUFFER / 4u] __attribute__((aligned(64)));
+static uint32_t s_mz_other[MZ_BUFFER / 4u] __attribute__((aligned(64)));
+static uint32_t s_mz_to[MZ_PIXELS] __attribute__((aligned(64)));
+static int s_mz_range[4] __attribute__((aligned(16)));
+static void *s_mz_mpeg, *s_mz_stream, *s_mz_es, *s_mz_pointer;
+static int s_mz_word, s_mz_pictures;
+static uint32_t s_mz_ring_bytes, s_mz_handle_bytes;
+static uint32_t s_mz_cursor, s_mz_limit;    /* the next byte of the movie, and where the data given ends */
+static uint32_t s_mz_opened, s_mz_closed, s_mz_far, s_mz_headers, s_mz_again;
+
+static int mz_ring_callback(void *data, int packets, void *arg)
+{
+    int done = 0;
+    (void)arg;
+    for (; done < packets && s_mz_cursor + MV_PACK <= s_mz_limit; done++) {
+        memcpy((uint8_t *)data + (uint32_t)done * MV_PACK, s_mv_movie + s_mz_cursor, MV_PACK);
+        s_mz_cursor += MV_PACK;
+    }
+    return done;
+}
+
+/* 0 5650, 3 32 bits. */
+static uint32_t mz_format(int format)
+{
+    const int mode[2] = {-1, format};
+    return MZ_CALL(nkMpegAvcDecodeMode(&s_mz_mpeg, mode));
+}
+
+/* How far it came: 1 ring, 2 handle, 3 stream, 4 buffer for its data, 5 ready for the movie's first pack. */
+static uint32_t mz_open(uint32_t far)
+{
+    memset(s_mz_ring, 0, sizeof(s_mz_ring));
+    memset(s_mz_ring_data, 0, sizeof(s_mz_ring_data));
+    memset(s_mz_handle_data, 0, sizeof(s_mz_handle_data));
+    memset(s_mz_au, 0, sizeof(s_mz_au));
+    s_mz_mpeg = s_mz_stream = s_mz_es = NULL;
+    s_mz_cursor = MV_PACK;
+    s_mz_limit = s_mv_movie_bytes;
+    s_mz_far = 0u;
+    if (MZ_CALL(nkMpegRingbufferConstruct(s_mz_ring, (int)MZ_PACKETS, s_mz_ring_data, (int)s_mz_ring_bytes,
+                                          (void *)mz_ring_callback, s_mz_ring)) != 0u) {
+        return 0u;
+    }
+    s_mz_opened++;
+    s_mz_far = 1u;
+    if (MZ_CALL(nkMpegCreate(&s_mz_mpeg, s_mz_handle_data, (int)s_mz_handle_bytes, s_mz_ring, (int)MZ_STRIDE, 0, 0)) != 0u) {
+        return s_mz_far;
+    }
+    s_mz_far = 2u;
+    if (far <= 2u) {
+        return s_mz_far;
+    }
+    s_mz_headers |= MZ_CALL(nkMpegQueryStreamOffset(&s_mz_mpeg, s_mv_movie, &s_mz_word));    /* as hle-mpeg-ycbcr */
+    s_mz_headers |= MZ_CALL(nkMpegQueryStreamSize(s_mv_movie, &s_mz_word));
+    mz_begin(MZ_CALL_US);
+    s_mz_stream = nkMpegRegistStream(&s_mz_mpeg, 0, 0);
+    (void)mz_end(0u);
+    if (s_mz_stream == NULL) {
+        return s_mz_far;
+    }
+    s_mz_far = 3u;
+    mz_begin(MZ_CALL_US);
+    s_mz_es = nkMpegMallocAvcEsBuf(&s_mz_mpeg);
+    (void)mz_end(0u);
+    if (s_mz_es == NULL) {
+        return s_mz_far;
+    }
+    s_mz_far = 4u;
+    if (MZ_CALL(nkMpegInitAu(&s_mz_mpeg, s_mz_es, s_mz_au)) == 0u && mz_format(3) == 0u) {
+        s_mz_far = 5u;
+    }
+    return s_mz_far;
+}
+
+static void mz_close(void)
+{
+    if (s_mz_far >= 4u) s_mz_closed |= MZ_CALL(nkMpegFreeAvcEsBuf(&s_mz_mpeg, s_mz_es));
+    if (s_mz_far >= 3u) s_mz_closed |= MZ_CALL(nkMpegUnRegistStream(&s_mz_mpeg, s_mz_stream));
+    if (s_mz_far >= 2u) s_mz_closed |= MZ_CALL(nkMpegDelete(&s_mz_mpeg));
+    if (s_mz_far >= 1u) s_mz_closed |= MZ_CALL(nkMpegRingbufferDestruct(s_mz_ring));
+    s_mz_far = 0u;
+}
+
+static uint32_t mz_free(void) { return MZ_CALL(nkMpegRingbufferAvailableSize(s_mz_ring)); }
+
+/* As many packs as the ring has room for and the data given still has. Put's answer. */
+static uint32_t mz_put(void)
+{
+    const uint32_t room = mz_free(), left = (s_mz_limit - s_mz_cursor) / MV_PACK;
+    const uint32_t packs = room < left ? room : left;
+    return packs != 0u && room <= MZ_PACKETS ? MZ_CALL(nkMpegRingbufferPut(s_mz_ring, (int)packs, (int)room)) : 0u;
+}
+
+static uint32_t mz_get(void)
+{
+    s_mz_au[5] = 0u;
+    s_mz_word = -1;
+    return MZ_CALL(nkMpegGetAvcAu(&s_mz_mpeg, s_mz_stream, s_mz_au, &s_mz_word));
+}
+
+/* One call that decodes: kind 0 into `to` in the format set, 1 into the YCbCr buffer `to`; 2 and 3 are their stops. What
+   it said it gave is in s_mz_pictures. */
+static uint32_t mz_decode(uint32_t kind, void *to)
+{
+    uint32_t answer;
+    s_mz_pointer = to;
+    s_mz_pictures = -1;
+    sceKernelDcacheWritebackInvalidateAll();
+    mz_begin(MZ_CALL_US);
+    if (kind == 0u) answer = nkMpegAvcDecode(&s_mz_mpeg, s_mz_au, (int)MZ_STRIDE, &s_mz_pointer, &s_mz_pictures);
+    else if (kind == 1u) answer = nkMpegAvcDecodeYCbCr(&s_mz_mpeg, s_mz_au, &s_mz_pointer, &s_mz_pictures);
+    else if (kind == 2u) answer = nkMpegAvcDecodeStop(&s_mz_mpeg, (int)MZ_STRIDE, &s_mz_pointer, &s_mz_pictures);
+    else answer = nkMpegAvcDecodeStopYCbCr(&s_mz_mpeg, &s_mz_pointer, &s_mz_pictures);
+    answer = mz_end(answer);
+    sceKernelDcacheWritebackInvalidateAll();
+    return answer;
+}
+
+/* The next unit, and its decode unless the unit was refused three times. */
+static uint32_t mz_next(uint32_t kind, void *to)
+{
+    uint32_t got = 1u, tries = 0u;
+    s_mz_pictures = -1;
+    for (; tries < 3u && got != 0u; tries++) {
+        (void)mz_put();
+        got = mz_get();
+    }
+    s_mz_again += got == 0u && tries > 1u;
+    return got != 0u ? got : mz_decode(kind, to);
+}
+
+static uint32_t mz_init_buffer(uint32_t mode, int width, int height, void *buffer)
+{
+    sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t answer = MZ_CALL(nkMpegAvcInitYCbCr(&s_mz_mpeg, (int)mode, width, height, buffer));
+    sceKernelDcacheWritebackInvalidateAll();
+    return answer;
+}
+
+static uint32_t mz_convert(void *from, int x, int y, int w, int h, void *to)
+{
+    s_mz_range[0] = x;
+    s_mz_range[1] = y;
+    s_mz_range[2] = w;
+    s_mz_range[3] = h;
+    sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t answer = MZ_CALL(nkMpegAvcCsc(&s_mz_mpeg, from, s_mz_range, (int)MZ_STRIDE, to));
+    sceKernelDcacheWritebackInvalidateAll();
+    return answer;
+}
+
+/* ---- which sizes ---- */
+
+typedef struct MzSize {
+    int w, h;
+} MzSize;
+
+static const MzSize k_mz_real[32] = {
+    {368, 208}, {400, 224}, {240, 128}, {240, 136}, {256, 144}, {272, 480}, {272, 272}, {288, 480}, {320, 240}, {352, 288},
+    {160, 112}, {176, 144}, {320, 176}, {432, 240}, {464, 272}, {448, 256}, {480, 270}, {480, 264}, {480, 240}, {496, 256},
+    {496, 16}, {16, 288}, {-16, 16}, {16, -16}, {0, 16}, {16, 0}, {65536, 16}, {16, 65536}, {1024, 1024}, {640, 368},
+    {640, 480}, {720, 576},
+};
+
+static MzSize mz_scan_size(uint32_t scan, uint32_t i)
+{
+    const int n = (int)i + 1;
+    const MzSize sizes[4] = {{16 * n, 272}, {480, 16 * n}, {n, 32}, {32, n}};
+    return scan < 4u ? sizes[scan] : k_mz_real[i];
+}
+
+static uint32_t mz_query(uint32_t mode, int width, int height)
+{
+    s_mz_word = -1;
+    return MZ_CALL(nkMpegAvcQueryYCbCrSize(&s_mz_mpeg, (int)mode, width, height, &s_mz_word));
+}
+
+static void mz_scan(uint32_t mode, uint32_t scan)
+{
+    uint32_t w[35] = {0u, 0u, 0u};
+    mz_step();
+    for (uint32_t i = 0; i < 32u; i++) {
+        const MzSize size = mz_scan_size(scan, i);
+        const uint32_t answer = mz_query(mode, size.w, size.h);
+        if (answer != 0u) {
+            if (w[0] == 0u) w[1] = answer;
+            w[0] |= 1u << i;
+            w[2] += answer != w[1];
+        }
+        w[3u + i] = (uint32_t)s_mz_word;
+    }
+    mz_row(w[0], w);
+}
+
+/* Seven rows of mode 1, two of mode 2, one of mode 3. */
+static const MzSize k_mz_inits[30] = {
+    {480, 272}, {368, 208}, {400, 224}, {240, 128}, {240, 144}, {464, 272}, {48, 32}, {16, 16}, {16, 32},
+    {32, 16}, {16, 272}, {480, 16}, {240, 136}, {480, 270}, {24, 16}, {496, 272}, {480, 288}, {272, 480},
+    {0, 0}, {15, 16}, {16, 15}, {480, 272}, {368, 208}, {400, 224}, {240, 136}, {720, 480}, {0, 0},
+    {368, 208}, {400, 224}, {48, 32},
+};
+
+static uint32_t mz_inside(const void *buffer, uint32_t word)
+{
+    const uint32_t offset = (word & 0x1FFFFFFFu) - ((uint32_t)(uintptr_t)buffer & 0x1FFFFFFFu);
+    return offset < MZ_BUFFER ? 0xB0000000u | offset : word;
+}
+
+/* How many bytes of a buffer are no longer 0xA5, and the last of them. */
+static void mz_changed(const uint32_t *buffer, uint32_t *w)
+{
+    const uint8_t *bytes = (const uint8_t *)buffer;
+    w[0] = w[1] = 0u;
+    for (uint32_t i = 0; i < MZ_BUFFER; i++) {
+        if (bytes[i] != 0xA5u) {
+            w[0]++;
+            w[1] = i;
+        }
+    }
+}
+
+static int mz_sizes(void)
+{
+    uint32_t w[57];
+    if (mz_open(2u) != 2u) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < 15u; i++) {
+        mz_scan(1u + i / 5u, i % 5u);
+    }
+    for (uint32_t row = 0; row < 10u; row++) {
+        mz_step();
+        for (uint32_t i = 0; i < 3u; i++) {
+            const MzSize size = k_mz_inits[row * 3u + i];
+            uint32_t *d = w + 19u * i;
+            memset(s_mz_buffer, 0xA5, sizeof(s_mz_buffer));
+            d[0] = mz_init_buffer(row < 7u ? 1u : row < 9u ? 2u : 3u, size.w, size.h, s_mz_buffer);
+            mz_changed(s_mz_buffer, d + 1);
+            for (uint32_t k = 0; k < 16u; k++) {
+                d[3u + k] = mz_inside(s_mz_buffer, s_mz_buffer[k]);
+            }
+        }
+        mz_row(w[0], w);
+    }
+    mz_close();
+    return 1;
+}
+
+/* ---- pictures made by hand ---- */
+
+static uint32_t s_mz_hand[32] __attribute__((aligned(64)));
+static uint8_t s_mz_luma[MZ_LUMA_BYTES] __attribute__((aligned(64)));
+static uint8_t s_mz_tints[MZ_TINT_BYTES] __attribute__((aligned(64)));
+static uint32_t s_mz_map[480u * 272u], s_mz_map_2[480u * 272u];
+static uint32_t s_mz_grey[256], s_mz_tint[256];       /* the pixel for a Y, and for a Cb = Cr with Y 126 */
+static uint8_t s_mz_from_red[256], s_mz_from_blue[256], s_mz_from_grey[256];    /* back again; 0: none */
+
+static void mz_hand(uint32_t columns, uint32_t rows)
+{
+    memset(s_mz_hand, 0, sizeof(s_mz_hand));
+    s_mz_hand[0] = rows;
+    s_mz_hand[1] = columns;
+    for (uint32_t k = 0; k < 4u; k++) {
+        s_mz_hand[4u + k] = (uint32_t)(uintptr_t)(s_mz_luma + k * MZ_LUMA_AREA);
+        s_mz_hand[8u + k] = (uint32_t)(uintptr_t)(s_mz_tints + k * MZ_TINT_AREA);
+    }
+}
+
+/* Pixels changed in the whole destination, the first and the last of them. */
+static void mz_written(uint32_t *w)
+{
+    w[0] = w[1] = w[2] = 0u;
+    for (uint32_t i = 0; i < MZ_PIXELS; i++) {
+        if (s_mz_to[i] != MZ_BLANK) {
+            if (w[0]++ == 0u) w[1] = i;
+            w[2] = i;
+        }
+    }
+}
+
+static int mz_fresh(void)
+{
+    uint32_t w[6];
+    hle_arg_fill(w, 6u);
+    mz_step();
+    if (mz_open(2u) != 2u) {
+        return 0;
+    }
+    w[0] = mz_format(3);
+    mz_hand(30u, 17u);
+    memset(s_mz_luma, 126, sizeof(s_mz_luma));
+    memset(s_mz_tints, 128, sizeof(s_mz_tints));
+    mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+    w[1] = mz_convert(s_mz_hand, 0, 0, 480, 272, s_mz_to);
+    mz_written(w + 2);
+    w[5] = s_mz_to[0];
+    mz_close();
+    mz_row(w[1], w);
+    return 1;
+}
+
+/* The first pixel of a 480x272 picture whose first bytes are these. */
+static uint32_t mz_one(uint32_t y, uint32_t tint, uint32_t *bad)
+{
+    for (uint32_t k = 0; k < 4u; k++) {
+        memset(s_mz_luma + k * MZ_LUMA_AREA, (int)y, 0x100u);
+        memset(s_mz_tints + k * MZ_TINT_AREA, (int)tint, 0x100u);
+    }
+    s_mz_to[0] = MZ_BLANK;
+    *bad += mz_convert(s_mz_hand, 0, 0, 16, 16, s_mz_to) != 0u;
+    return s_mz_to[0];
+}
+
+static void mz_pack(uint32_t *to, uint32_t i, uint32_t byte)
+{
+    if ((i & 3u) == 0u) to[i >> 2] = 0u;
+    to[i >> 2] |= (byte & 0xFFu) << (8u * (i & 3u));
+}
+
+/* Makes the tables that read a pixel back. */
+static void mz_levels(void)
+{
+    uint32_t w[66] = {0u, 0u};
+    mz_step();
+    mz_hand(30u, 17u);
+    for (uint32_t y = 0; y < 256u; y++) {
+        s_mz_grey[y] = mz_one(y, 128u, &w[0]);
+        mz_pack(w + 2, y, s_mz_grey[y]);
+        if (y < 32u || y >= 224u) continue;
+        w[1] += y > 32u && ((s_mz_grey[y] ^ s_mz_grey[y - 1u]) & 0xFFu) == 0u;
+        s_mz_from_grey[s_mz_grey[y] & 0xFFu] = (uint8_t)y;
+    }
+    mz_row(w[0], w);
+    w[0] = w[1] = 0u;
+    mz_step();
+    for (uint32_t c = 64u; c < 192u; c++) {
+        s_mz_tint[c] = mz_one(126u, c, &w[0]);
+        mz_pack(w + 2, c - 64u, s_mz_tint[c] >> 16);
+        mz_pack(w + 34, c - 64u, s_mz_tint[c]);
+        if (c < 96u || c >= 160u) continue;
+        w[1] += c > 96u && ((s_mz_tint[c] ^ s_mz_tint[c - 1u]) & 0xFF0000u) == 0u;
+        w[1] += c > 96u && ((s_mz_tint[c] ^ s_mz_tint[c - 1u]) & 0xFFu) == 0u;
+        s_mz_from_blue[s_mz_tint[c] >> 16 & 0xFFu] = (uint8_t)c;
+        s_mz_from_red[s_mz_tint[c] & 0xFFu] = (uint8_t)c;
+    }
+    mz_row(w[0], w);
+}
+
+/* A byte's name: its place, 18 bits, and a check of `extra` bits behind it. */
+static uint32_t mz_code(uint32_t place, uint32_t extra)
+{
+    return place | ((place * 5u + (place >> 7) * 3u + (place >> 13)) & ((1u << extra) - 1u)) << 18;
+}
+
+static uint32_t mz_place(uint32_t code, uint32_t extra)
+{
+    const uint32_t place = code & 0x3FFFFu;
+    return code != MZ_NO_PLACE && code == mz_code(place, extra) ? place : MZ_NO_PLACE;
+}
+
+/* Where each pixel of a range comes from, pixel (x, y) at s_mz_map[y * w + x]: for Y in the luma area, or for Cb there and
+   for Cr in s_mz_map_2. The answer is the last one that was not 0; `written` is from the first pass. */
+static uint32_t mz_places(int colours, int x, int y, int w, int h, uint32_t *written)
+{
+    const uint32_t passes = colours ? 4u : 3u, bits = colours ? 6u : 7u;
+    const uint32_t count = w > 0 && h > 0 && w <= 480 && h <= 272 ? (uint32_t)(w * h) : 0u;
+    uint32_t answer = 0u;
+    memset(s_mz_map, 0, count * 4u);
+    memset(s_mz_map_2, 0, count * 4u);
+    memset(s_mz_luma, 126, sizeof(s_mz_luma));
+    memset(s_mz_tints, 128, sizeof(s_mz_tints));
+    for (uint32_t pass = 0; pass < passes; pass++) {
+        for (uint32_t i = 0; !colours && i < MZ_LUMA_BYTES; i++) {
+            s_mz_luma[i] = (uint8_t)(40u + (mz_code(i, 3u) >> (7u * pass) & 127u));
+        }
+        for (uint32_t i = 0; colours && i < MZ_TINT_BYTES; i++) {
+            s_mz_tints[i] = (uint8_t)(96u + (mz_code(i, 6u) >> (6u * pass) & 63u));
+        }
+        mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+        const uint32_t now = mz_convert(s_mz_hand, x, y, w, h, s_mz_to);
+        if (now != 0u) answer = now;
+        if (pass == 0u) mz_written(written);
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t pixel = s_mz_to[i / (uint32_t)w * MZ_STRIDE + i % (uint32_t)w];
+            const uint32_t first = colours ? s_mz_from_blue[pixel >> 16 & 0xFFu] : s_mz_from_grey[pixel & 0xFFu];
+            const uint32_t second = s_mz_from_red[pixel & 0xFFu], base = colours ? 96u : 40u;
+            const uint32_t good = pixel != MZ_BLANK && first >= base && first - base < 1u << bits;
+            s_mz_map[i] = good && s_mz_map[i] != MZ_NO_PLACE ? s_mz_map[i] | (first - base) << (bits * pass) : MZ_NO_PLACE;
+            s_mz_map_2[i] = good && second >= base && s_mz_map_2[i] != MZ_NO_PLACE
+                                ? s_mz_map_2[i] | (second - base) << (bits * pass) : MZ_NO_PLACE;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        s_mz_map[i] = mz_place(s_mz_map[i], colours ? 6u : 3u);
+        s_mz_map_2[i] = mz_place(s_mz_map_2[i], 6u);
+    }
+    return answer;
+}
+
+static uint32_t mz_unnamed(uint32_t count)
+{
+    uint32_t none = 0u;
+    for (uint32_t i = 0; i < count; i++) {
+        none += s_mz_map[i] == MZ_NO_PLACE;
+    }
+    return none;
+}
+
+static void mz_layout(uint32_t columns, uint32_t rows)
+{
+    const uint32_t width = columns * 16u, height = rows * 16u;
+    const uint32_t *map = s_mz_map;
+    uint32_t w[66], written[3];
+    mz_hand(columns, rows);
+
+    hle_arg_fill(w, 66u);
+    mz_step();
+    w[0] = mz_places(0, 0, 0, (int)width, (int)height, written);
+    w[1] = written[0];
+    w[2] = mz_unnamed(width * height);
+    w[3] = map[2u * width] - map[0];
+    w[4] = 0u;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            w[4] += map[y * width + x] != map[(y & 1u) * width + (x & ~15u)] + (y >> 1) * w[3] + (x & 15u);
+        }
+    }
+    w[5] = mz_hash(map, width * height);
+    for (uint32_t s = 0; s < columns; s++) {
+        w[6u + 2u * s] = map[16u * s];
+        w[7u + 2u * s] = map[width + 16u * s];
+    }
+    mz_row(w[0], w);
+
+    hle_arg_fill(w, 66u);
+    mz_step();
+    w[0] = mz_places(1, 0, 0, (int)width, (int)height, written);
+    w[1] = mz_unnamed(width * height);
+    w[2] = map[4u * width] - map[0];
+    w[3] = w[4] = 0u;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t at = y * width + x;
+            w[3] += map[at] != map[(y & 2u) * width + (x & ~15u)] + (y >> 2) * w[2] + (x >> 1 & 7u) * 2u;
+            w[4] += map[at] == MZ_NO_PLACE || s_mz_map_2[at] != map[at] + 1u;
+        }
+    }
+    w[5] = mz_hash(map, width * height);
+    for (uint32_t s = 0; s < columns; s++) {
+        w[6u + 2u * s] = map[16u * s];
+        w[7u + 2u * s] = map[2u * width + 16u * s];
+    }
+    mz_row(w[0], w);
+}
+
+typedef struct MzRange {
+    int16_t x, y, w, h;
+} MzRange;
+
+/* The first five rows on a 480x272 picture, the last on 368x208. */
+static const MzRange k_mz_ranges[6][7] = {
+    {{0, 0, 64, 64}, {0, 16, 64, 64}, {0, 2, 64, 64}, {0, 4, 64, 64}, {0, 8, 64, 64}, {0, 24, 64, 64}, {0, 64, 64, 64}},
+    {{0, 0, 64, 2}, {0, 0, 64, 4}, {0, 0, 64, 8}, {0, 0, 64, 24}, {0, 0, 64, 40}, {0, 0, 64, 62}, {0, 16, 64, 24}},
+    {{0, 0, 480, 270}, {0, 0, 480, 264}, {0, 0, 480, 260}, {0, 0, 480, 256}, {0, 0, 480, 224}, {0, 0, 480, 136}, {0, 0, 480, 1}},
+    {{0, 0, 2, 64}, {0, 0, 4, 64}, {0, 0, 8, 64}, {0, 0, 10, 64}, {0, 0, 24, 64}, {0, 0, 62, 64}, {0, 0, 474, 272}},
+    {{2, 0, 64, 64}, {4, 0, 64, 64}, {8, 0, 64, 64}, {14, 0, 64, 64}, {24, 0, 64, 64}, {8, 0, 8, 16}, {8, 0, 464, 272}},
+    {{0, 0, 368, 200}, {0, 0, 360, 208}, {16, 0, 352, 208}, {352, 0, 16, 208}, {336, 16, 32, 192}, {0, 0, 384, 208}, {8, 8, 16, 16}},
+};
+
+static void mz_range_row(uint32_t row)
+{
+    uint32_t w[63];
+    hle_arg_fill(w, 63u);
+    mz_step();
+    for (uint32_t i = 0; i < 7u; i++) {
+        const MzRange *r = &k_mz_ranges[row][i];
+        const uint32_t width = (uint32_t)r->w, count = width * (uint32_t)r->h;
+        uint32_t *d = w + 9u * i;
+        d[0] = mz_places(0, r->x, r->y, r->w, r->h, d + 1);
+        d[4] = mz_unnamed(count);
+        d[5] = s_mz_map[0];
+        if (r->h > 1) d[6] = s_mz_map[width];
+        if (r->h > 2) d[7] = s_mz_map[2u * width];
+        d[8] = s_mz_map[count - 1u];
+    }
+    mz_row(w[0], w);
+}
+
+/* Runs of halfwords changed in 1024 of them: how many, then start and length of the first `kept`. */
+static void mz_runs(const uint16_t *line, uint32_t kept, uint32_t *w)
+{
+    w[0] = 0u;
+    for (uint32_t x = 0; x < 2u * MZ_STRIDE; x++) {
+        if (line[x] == MZ_BLANK_16 || (x != 0u && line[x - 1u] != MZ_BLANK_16)) continue;
+        if (w[0] < kept) {
+            uint32_t end = x;
+            for (; end < 2u * MZ_STRIDE && line[end] != MZ_BLANK_16; end++) {
+            }
+            w[1u + 2u * w[0]] = x;
+            w[2u + 2u * w[0]] = end - x;
+        }
+        w[0]++;
+    }
+}
+
+/* 18 words: one conversion into 16 bits, with 512 halfwords to a row. The runs are those of two rows, from row 0 and 17 on. */
+static void mz_16(void *from, const MzRange *r, uint32_t *w)
+{
+    const uint16_t *half = (const uint16_t *)s_mz_to;
+    mz_fill(s_mz_to, MZ_BLANK_16 * 0x10001u, MZ_PIXELS);
+    w[0] = mz_convert(from, r->x, r->y, r->w, r->h, s_mz_to);
+    w[1] = w[2] = w[3] = 0u;
+    for (uint32_t i = 0; i < 2u * MZ_PIXELS; i++) {
+        if (half[i] != MZ_BLANK_16) {
+            if (w[1]++ == 0u) w[2] = i;
+            w[3] = i;
+        }
+    }
+    mz_runs(half, 5u, w + 4);
+    mz_runs(half + 17u * MZ_STRIDE, 1u, w + 15);
+}
+
+static const struct {
+    uint8_t columns, rows;
+    MzRange range;
+} k_mz_16[6] = {
+    {23, 13, {0, 0, 368, 208}}, {25, 14, {0, 0, 400, 224}}, {15, 8, {0, 0, 240, 128}},
+    {23, 13, {0, 0, 368, 192}}, {23, 13, {16, 0, 352, 208}}, {23, 13, {352, 0, 16, 208}},
+};
+
+static int mz_by_hand(void)
+{
+    static const uint8_t k_sizes[7][2] = {{30, 17}, {23, 13}, {25, 14}, {15, 8}, {29, 17}, {3, 2}, {1, 1}};
+    /* On a handle that has decoded, as in a game. */
+    s_mz = (MzMovie){30, 17, 0, 5, 0, 1};
+    mv_build_movie();
+    if (mz_open(5u) != 5u || mz_next(0u, s_mz_to) != 0u || mz_next(0u, s_mz_to) != 0u) {
+        return 0;
+    }
+    mz_levels();
+    for (uint32_t i = 0; i < 7u; i++) {
+        mz_layout(k_sizes[i][0], k_sizes[i][1]);
+    }
+    for (uint32_t row = 0; row < 6u; row++) {
+        mz_hand(row < 5u ? 30u : 23u, row < 5u ? 17u : 13u);
+        mz_range_row(row);
+    }
+    memset(s_mz_luma, 126, sizeof(s_mz_luma));
+    memset(s_mz_tints, 128, sizeof(s_mz_tints));
+    int ok = mz_format(0) == 0u;
+    for (uint32_t row = 0; row < 2u; row++) {
+        uint32_t w[54];
+        hle_arg_fill(w, 54u);
+        mz_step();
+        for (uint32_t i = 0; i < 3u; i++) {
+            mz_hand(k_mz_16[row * 3u + i].columns, k_mz_16[row * 3u + i].rows);
+            mz_16(s_mz_hand, &k_mz_16[row * 3u + i].range, w + 18u * i);
+        }
+        mz_row(w[0], w);
+    }
+    ok = mz_format(3) == 0u && ok;
+    mz_close();
+    return ok;
+}
+
+/* ---- movies of other sizes ---- */
+
+static const struct {
+    uint8_t columns, rows, crop, kind, mode;    /* kind 0 decodes into pixels, 1 into a YCbCr buffer */
+    int16_t w, h;                               /* of the buffer */
+} k_mz_movies[11] = {
+    {30, 17, 0, 1, 1, 480, 272}, {23, 13, 0, 1, 1, 368, 208}, {25, 14, 0, 1, 1, 400, 224}, {15, 8, 0, 1, 1, 240, 128},
+    {15, 9, 8, 1, 1, 240, 144}, {30, 17, 2, 1, 1, 480, 272}, {25, 14, 0, 1, 1, 480, 272}, {23, 13, 0, 1, 2, 368, 208},
+    {25, 14, 0, 1, 2, 400, 224}, {23, 13, 0, 0, 0, 0, 0}, {25, 14, 0, 0, 0, 0, 0},
+};
+
+static uint32_t mz_expected(uint32_t number, uint32_t x, uint32_t y)
+{
+    const uint32_t tint = mz_movie_tint(number, x, y);
+    return mz_movie_kind(number) >= MZ_TINT_COLUMNS ? s_mz_tint[tint] : s_mz_grey[mz_movie_luma(number, x, y)];
+}
+
+/* What a whole picture of the movie looks like in s_mz_to: three words, then the strips' or rows' bytes. */
+static void mz_look(uint32_t number, uint32_t *w)
+{
+    const uint32_t kind = mz_movie_kind(number), width = s_mz.columns * 16u, height = s_mz.rows * 16u;
+    w[0] = 0u;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t pixel = s_mz_to[y * MZ_STRIDE + x];
+            if (pixel != mz_expected(number, x, y) && w[0]++ == 0u) {
+                w[1] = y << 16 | x;
+                w[2] = pixel;
+            }
+        }
+    }
+    const int down = kind == MZ_ROWS || kind == MZ_TINT_ROWS;
+    const uint32_t samples = kind == MZ_FLAT ? 0u : down ? 20u : 32u;
+    for (uint32_t i = 0; i < samples; i++) {
+        const uint32_t here = i < (down ? s_mz.rows : s_mz.columns);
+        const uint32_t pixel = here ? s_mz_to[down ? i * 16u * MZ_STRIDE : i * 16u] : 0u;
+        const uint32_t level = kind >= MZ_TINT_COLUMNS ? s_mz_from_red[pixel & 0xFFu] : s_mz_from_grey[pixel & 0xFFu];
+        const uint32_t whole = kind >= MZ_TINT_COLUMNS ? s_mz_tint[level] : s_mz_grey[level];
+        mz_pack(w + 3, i, here && level != 0u && whole == pixel ? level : 0u);
+    }
+}
+
+/* The picture that a decode gave, as the next one of the movie. */
+static void mz_seen_picture(uint32_t number, uint32_t kind, uint32_t *seen)
+{
+    static const uint8_t k_at[5] = {0, 12, 21, 33, 42};
+    uint32_t *w = seen + k_at[number], written[3];
+    w[0] = 0u;
+    if (kind == 1u) {
+        mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+        w[0] = mz_convert(s_mz_buffer, 0, 0, s_mz.columns * 16, s_mz.rows * 16, s_mz_to);
+    }
+    mz_look(number, w + 1);
+    if (number == 0u) {
+        mz_written(written);
+        seen[46] = written[0];
+        for (uint32_t i = 0; i < s_mz.rows * 16u * MZ_STRIDE; i++) {
+            seen[46] -= i % MZ_STRIDE < s_mz.columns * 16u && s_mz_to[i] != MZ_BLANK;
+        }
+    }
+}
+
+static int mz_movie_rows(uint32_t index)
+{
+    const uint32_t kind = k_mz_movies[index].kind;
+    static uint32_t detail[32] __attribute__((aligned(64)));
+    uint32_t w[38], seen[47], shown = 0u;
+    hle_arg_fill(w, 38u);
+    hle_arg_fill(seen, 47u);
+    mz_step();
+    s_mz = (MzMovie){k_mz_movies[index].columns, k_mz_movies[index].rows, k_mz_movies[index].crop, 5, 1, 1};
+    mv_build_movie();
+    w[0] = mz_open(5u);
+    int ok = w[0] == 5u;
+    if (ok && kind == 1u) {
+        w[1] = mz_query(k_mz_movies[index].mode, k_mz_movies[index].w, k_mz_movies[index].h);
+        w[2] = (uint32_t)s_mz_word;
+        memset(s_mz_buffer, 0xA5, sizeof(s_mz_buffer));
+        w[3] = mz_init_buffer(k_mz_movies[index].mode, k_mz_movies[index].w, k_mz_movies[index].h, s_mz_buffer);
+    }
+    if (ok && (kind == 0u || w[3] == 0u)) {    /* a buffer that was not set up has no place for a picture */
+        w[9] = 0u;
+        for (uint32_t i = 0; i <= 5u; i++) {
+            if (kind == 0u) mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+            if (i == 5u) {
+                mz_fill(detail, HLE_SENTINEL, 32u);
+                sceKernelDcacheWritebackInvalidateAll();
+                w[24] = MZ_CALL(nkMpegAvcDecodeDetail(&s_mz_mpeg, detail));
+                sceKernelDcacheWritebackInvalidateAll();
+                memcpy(w + 25, detail, 13u * 4u);
+                if (detail[10] != 0u && detail[10] != HLE_SENTINEL) w[35] = 1u;
+                w[10] = mz_decode(2u + kind, kind == 1u ? (void *)s_mz_buffer : (void *)s_mz_to);
+                w[11] = (uint32_t)s_mz_pictures;
+            } else {
+                w[4u + i] = mz_next(kind, kind == 1u ? (void *)s_mz_buffer : (void *)s_mz_to);
+                w[9] |= ((uint32_t)s_mz_pictures & 15u) << (4u * i);
+            }
+            if (s_mz_pictures <= 0 || shown >= 5u) continue;
+            if (shown == 0u && kind == 1u) {
+                w[12] = s_mz_buffer[0];
+                w[13] = s_mz_buffer[1];
+                for (uint32_t k = 0; k < 8u; k++) {
+                    w[14u + k] = mz_inside(s_mz_buffer, s_mz_buffer[4u + k]);
+                }
+                mz_changed(s_mz_buffer, w + 22);
+            }
+            mz_seen_picture(shown++, kind, seen);
+        }
+    }
+    mz_close();
+    mz_row(w[0], w);
+    mz_row(shown, seen);
+    return ok;
+}
+
+static int mz_movies(void)
+{
+    int ok = 1;
+    for (uint32_t i = 0; i < MZ_COUNT(k_mz_movies); i++) {
+        ok = mz_movie_rows(i) && ok;
+    }
+    return ok;
+}
+
+/* ---- mode 2 ---- */
+
+static uint32_t s_mz_small[11][32] __attribute__((aligned(64)));    /* mode 2 buffers, 128 bytes each */
+
+/* The number of the one-grey picture in s_mz_to, and the pixels unlike the first. */
+static void mz_number(uint32_t *w)
+{
+    const uint32_t pixel = s_mz_to[0], level = s_mz_from_grey[pixel & 0xFFu], width = s_mz.columns * 16u;
+    const uint32_t known = level >= 32u && s_mz_grey[level] == pixel && (level - 32u) % 3u == 0u && (level - 32u) / 3u < s_mz.pictures;
+    w[0] = known ? (level - 32u) / 3u : 0xFFFFFFFFu;
+    w[1] = 0u;
+    for (uint32_t i = 0; i < width * s_mz.rows * 16u; i++) {
+        w[1] += s_mz_to[i / width * MZ_STRIDE + i % width] != pixel;
+    }
+}
+
+/* Three words: a conversion's answer, the picture's number, uneven. */
+static uint32_t mz_which(void *from, uint32_t *w)
+{
+    mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+    w[0] = mz_convert(from, 0, 0, s_mz.columns * 16, s_mz.rows * 16, s_mz_to);
+    mz_number(w + 1);
+    return w[0];
+}
+
+static int mz_mode_2(void)
+{
+    uint32_t w[42];
+    hle_arg_fill(w, 42u);
+    mz_step();
+    s_mz = (MzMovie){30, 17, 0, 15, 0, 1};
+    mv_build_movie();
+    int ok = mz_open(5u) == 5u;
+    memset(s_mz_small, 0xA5, sizeof(s_mz_small));
+    for (uint32_t i = 0; ok && i < 11u; i++) {
+        ok = mz_init_buffer(2u, 480, 272, s_mz_small[i]) == 0u;
+    }
+    ok = ok && mz_init_buffer(1u, 480, 272, s_mz_buffer) == 0u;
+    if (!ok) {
+        mz_close();
+        return 0;
+    }
+    w[0] = mz_next(1u, s_mz_small[0]);    /* the first decode gives nothing */
+    w[1] = 0u;
+    for (uint32_t i = 0; i < 8u; i++) {
+        w[0] |= mz_next(1u, s_mz_small[i]);
+        w[1] |= ((uint32_t)s_mz_pictures & 15u) << (4u * i);
+    }
+    for (uint32_t i = 0; i < 8u; i++) {
+        (void)mz_which(s_mz_small[i], w + 2u + 3u * i);
+        w[26u + i] = s_mz_small[0][i];
+        w[34u + i] = s_mz_small[7][i];
+    }
+    mz_row(w[0], w);
+
+    mz_step();
+    memcpy(s_mz_small[8], s_mz_small[0], sizeof(s_mz_small[0]));
+    memcpy(s_mz_small[9], s_mz_small[0], 8u);
+    (void)mz_which(s_mz_small[8], w);
+    (void)mz_which(s_mz_small[9], w + 3);
+    (void)mz_which(s_mz_small[10], w + 6);
+    mz_row(w[0], w);
+
+    mz_step();
+    w[0] = mz_next(1u, s_mz_buffer);
+    w[1] = (uint32_t)s_mz_pictures;
+    (void)mz_which(s_mz_buffer, w + 2);
+    (void)mz_which(s_mz_small[0], w + 5);
+    (void)mz_which(s_mz_small[7], w + 8);
+    mz_row(w[0], w);
+
+    static const MzRange k_whole = {0, 0, 480, 272};
+    hle_arg_fill(w, 18u);
+    mz_step();
+    ok = mz_format(0) == 0u;
+    mz_16(s_mz_small[7], &k_whole, w);
+    mz_row(w[0], w);
+
+    mz_step();
+    ok = mz_format(3) == 0u && ok;
+    w[0] = mz_decode(3u, s_mz_small[0]);
+    w[1] = (uint32_t)s_mz_pictures;
+    (void)mz_which(s_mz_small[0], w + 2);
+    (void)mz_which(s_mz_small[7], w + 5);
+    mz_row(w[0], w);
+    mz_close();
+    return ok;
+}
+
+/* ---- a feed that ends early ---- */
+
+static void mz_list(uint32_t *list, uint32_t used, uint32_t number)
+{
+    if (used < 16u) {
+        list[used >> 3] &= ~(15u << (4u * (used & 7u)));
+        list[used >> 3] |= (number & 15u) << (4u * (used & 7u));
+    }
+}
+
+/* Units and decodes until the getter refuses. Two lists, and the decodes that answered 0. Returns the refusal. */
+static uint32_t mz_drain(uint32_t *lists, uint32_t *good)
+{
+    uint32_t shown = 0u, refused = 0u;
+    mz_fill(lists, 0xFFFFFFFFu, 4u);
+    for (uint32_t taken = 0; taken < 20u; taken++) {
+        refused = mz_get();
+        if (refused != 0u) {
+            break;
+        }
+        uint32_t number = 0u, seen[2];
+        for (; number < s_mz.pictures && s_mz_unit_bytes[number] != s_mz_au[5]; number++) {
+        }
+        mz_list(lists, taken, number);
+        *good += mz_decode(0u, s_mz_to) == 0u;
+        if (s_mz_pictures > 0) {
+            mz_number(seen);
+            mz_list(lists + 2, shown++, seen[1] == 0u ? seen[0] : 15u);
+        }
+    }
+    return refused;
+}
+
+static int mz_end_row(uint32_t missing, int more)
+{
+    uint32_t w[31], unused = 0u;
+    hle_arg_fill(w, 31u);
+    mz_step();
+    if (mz_open(5u) != 5u) {
+        mz_close();
+        mz_row(MZ_NO_PLACE, w);
+        return 0;
+    }
+    const uint32_t packs = s_mv_movie_bytes / MV_PACK - 1u;
+    const uint32_t given = missing == 0xFFu ? s_mz_unit_pack[9] + 1u : packs - missing;
+    w[0] = packs;
+    s_mz_limit = (1u + given) * MV_PACK;
+    w[1] = mz_put();
+    w[2] = 0u;
+    for (uint32_t i = 0; i < s_mz.pictures; i++) {
+        w[2] += s_mz_unit_pack[i] < given;
+    }
+    w[7] = w[14] = 0u;
+    w[8] = mz_drain(w + 3, &w[7]);
+    w[11] = mz_free();
+    for (uint32_t i = 1u; i < 3u; i++) {
+        const uint32_t from = mz_now();
+        w[8u + i] = mz_get();
+        const uint32_t took = mz_now() - from;
+        if (took > w[14]) w[14] = took;
+        w[11u + i] = mz_free();
+    }
+    memcpy(w + 15, s_mz_ring + 1, 12u);
+    if (more) {
+        s_mz_limit = s_mv_movie_bytes;
+        w[18] = mz_put();
+        w[23] = mz_drain(w + 19, &unused);
+        w[24] = mz_free();
+    }
+    mz_fill(s_mz_to, MZ_BLANK, MZ_PIXELS);
+    w[25] = mz_decode(2u, s_mz_to);
+    w[26] = (uint32_t)s_mz_pictures;
+    mz_number(w + 27);
+    w[29] = s_mz_au[5];
+    w[30] = s_mz_unit_bytes[0];
+    mz_close();
+    mz_row(w[8], w);
+    return 1;
+}
+
+static int mz_ends(void)
+{
+    static const uint8_t k_missing[5] = {0, 1, 2, 5, 0xFF};
+    int ok = 1;
+    s_mz = (MzMovie){30, 17, 0, 15, 0, 6};
+    mv_build_movie();
+    for (uint32_t i = 0; i < 5u; i++) {
+        ok = mz_end_row(k_missing[i], 0) && ok;
+        ok = mz_end_row(k_missing[i], 1) && ok;
+    }
+    return ok;
+}
+
+/* ---- sound in a movie ---- */
+
+static uint8_t s_mz_sound_es[4096] __attribute__((aligned(64)));
+static uint8_t s_mz_pcm[8192 + 64] __attribute__((aligned(64)));
+static uint32_t s_mz_sound_au[16] __attribute__((aligned(64)));
+static void *s_mz_sound;
+static uint32_t s_mz_sound_kind, s_mz_sound_found;
+
+/* The stereo unit of hle-sound-codecs (351): random bits that src/rt/atrac3p decodes to a moderate sound, with the end
+   mark behind them, so that zeros may follow. The end mark alone is 0x60. */
+static const uint8_t k_mz_tone[20] = {0x20, 0x06, 0x80, 0xDD, 0x81, 0xD1, 0x19, 0x21, 0x54, 0x6C,
+                                      0x39, 0xD1, 0x67, 0x35, 0x5A, 0x80, 0xE8, 0xB9, 0x79, 0x0C};
+static const struct {
+    uint16_t code;
+    uint8_t silent;
+} k_mz_sounds[4] = {{0x285C, 0}, {0x285C, 1}, {0x2822, 0}, {0x282E, 0}};
+
+/* Twenty packs of private stream 1 with two units each, 8 bytes of header before each frame. The ring holds them all. */
+#define MZ_SOUND_PACKS 20u
+static void mz_sound_movie(uint32_t kind)
+{
+    const uint32_t code = k_mz_sounds[kind].code, frame = ((code & 0x3FFu) + 1u) * 8u;
+    s_mz = (MzMovie){30, 17, 0, 5, 0, 1};
+    mv_build_movie();                     /* for its header, which then names a second stream */
+    s_mv_movie[0x81] = 2u;
+    s_mv_movie[0x92] = 0xBDu;
+    s_mv_movie[0xA0] = s_mv_movie[0xA1] = 2u;
+    mv_be32(s_mv_movie + 0x0C, MZ_SOUND_PACKS * MV_PACK);
+    memset(s_mv_movie + MV_PACK, 0, MZ_SOUND_PACKS * MV_PACK);
+    s_mv_movie_bytes = (1u + MZ_SOUND_PACKS) * MV_PACK;
+    for (uint32_t n = 0; n < MZ_SOUND_PACKS; n++) {
+        uint8_t *p = s_mv_movie + (1u + n) * MV_PACK;
+        const uint32_t end = 32u + 2u * (8u + frame), rest = MV_PACK - end - 6u;
+        mv_pack_header(p, 10000u + n * 8360u);
+        mv_be32(p + 14, 0x1BDu);
+        p[18] = (uint8_t)((end - 20u) >> 8);
+        p[19] = (uint8_t)(end - 20u);
+        p[20] = p[21] = 0x80u;
+        p[22] = 5u;
+        mv_stamp(p + 23, 0x20u, MV_FIRST_PTS + n * 8360u);    /* then four bytes, 0: stream 0 */
+        for (uint32_t at = 32u; at < end; at += 8u + frame) {
+            mv_be32(p + at, 0x0FD00000u | code);
+            if (k_mz_sounds[kind].silent) p[at + 8u] = 0x60u;
+            else memcpy(p + at + 8u, k_mz_tone, sizeof(k_mz_tone));
+        }
+        mv_be32(p + end, 0x1BEu);
+        p[end + 4u] = (uint8_t)(rest >> 8);
+        p[end + 5u] = (uint8_t)rest;
+        memset(p + end + 6u, 0xFF, rest);
+    }
+}
+
+static uint32_t mz_sound_get(void)
+{
+    s_mz_sound_au[5] = 0u;
+    return nkMpegGetAtracAu(&s_mz_mpeg, s_mz_sound, s_mz_sound_au, &s_mz_word);
+}
+
+/* `w` gets the handle's word, and sceMpegQueryAtracEsSize with its two. */
+static int mz_sound_open(uint32_t kind, uint32_t *w)
+{
+    static int in, out;
+    mz_sound_movie(kind);
+    s_mz_sound = NULL;
+    w[0] = mz_open(5u);
+    if (w[0] != 5u) {
+        return 0;
+    }
+    in = out = -1;
+    w[1] = MZ_CALL(nkMpegQueryAtracEsSize(&s_mz_mpeg, &in, &out));
+    w[2] = (uint32_t)in;
+    w[3] = (uint32_t)out;
+    if (w[1] != 0u || in <= 0 || in > (int)sizeof(s_mz_sound_es) || out <= 0 || out > 8192) {
+        return 0;
+    }
+    mz_begin(MZ_CALL_US);
+    s_mz_sound = nkMpegRegistStream(&s_mz_mpeg, 1, 0);
+    (void)mz_end(0u);
+    return s_mz_sound != NULL && MZ_CALL(nkMpegInitAu(&s_mz_mpeg, s_mz_sound_es, s_mz_sound_au)) == 0u;
+}
+
+static void mz_sound_close(void)
+{
+    if (s_mz_sound != NULL) s_mz_closed |= MZ_CALL(nkMpegUnRegistStream(&s_mz_mpeg, s_mz_sound));
+    mz_close();
+}
+
+static int mz_sounds(void)
+{
+    int all = 1;
+    for (uint32_t kind = 0; kind < 4u; kind++) {
+        uint32_t w[40], good = 0u;
+        hle_arg_fill(w, 40u);
+        mz_step();
+        const int ok = mz_sound_open(kind, w);
+        if (ok) (void)mz_put();
+        for (uint32_t i = 0; ok && i < 6u; i++) {
+            uint32_t *d = w + 4u + 6u * i;
+            d[0] = MZ_CALL(mz_sound_get());
+            d[1] = s_mz_sound_au[5];
+            d[2] = s_mz_sound_au[1];
+            if (d[0] != 0u) {
+                break;
+            }
+            memset(s_mz_pcm, 0x5A, sizeof(s_mz_pcm));
+            sceKernelDcacheWritebackInvalidateAll();
+            d[3] = MZ_CALL(nkMpegAtracDecode(&s_mz_mpeg, s_mz_sound_au, s_mz_pcm, i == 0u));
+            sceKernelDcacheWritebackInvalidateAll();
+            good += d[3] == 0u;
+            uint32_t last = sizeof(s_mz_pcm) / 2u;
+            for (; last > 0u && ((const uint16_t *)s_mz_pcm)[last - 1u] == 0x5A5Au; last--) {
+            }
+            d[4] = last;
+            d[5] = mz_hash((const uint32_t *)s_mz_pcm, 2048u);
+        }
+        mz_sound_close();
+        mz_row(w[7], w);
+        if (good == 6u && !s_mz_sound_found) {
+            s_mz_sound_found = 1u;
+            s_mz_sound_kind = kind;
+        }
+        all = ok && all;
+    }
+    return all;
+}
+
+/* ---- times ---- */
+
+static volatile uint32_t s_mz_count, s_mz_quit;
+
+/* The weaker thread. It runs whenever the worker and the system leave it the processor. */
+static int mz_witness(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (; !s_mz_quit;) {
+        mz_go();
+        s_mz_count++;
+    }
+    return 0;
+}
+
+typedef struct MzTime {
+    uint32_t us[MZ_ROUNDS], counts[MZ_ROUNDS], made, first, others, last;
+} MzTime;
+static MzTime s_mz_times[4];
+
+static void mz_sorted(uint32_t *list, uint32_t used, uint32_t value)
+{
+    for (; used > 0u && list[used - 1u] > value; used--) {
+        list[used] = list[used - 1u];
+    }
+    list[used] = value;
+}
+
+static int mz_op_empty(void) { return 0; }
+static int mz_op_wait(void) { return sceKernelDelayThread(MZ_WAIT_US); }
+static int mz_op_loop(void)
+{
+    for (const uint32_t from = mz_now(); mz_now() - from < MZ_WAIT_US;) {
+    }
+    return 0;
+}
+static void *s_mz_op_to;
+static int mz_op_get(void) { return (int)nkMpegGetAvcAu(&s_mz_mpeg, s_mz_stream, s_mz_au, &s_mz_word); }
+static int mz_op_rgb(void)
+{
+    return (int)nkMpegAvcDecode(&s_mz_mpeg, s_mz_au, (int)MZ_STRIDE, &s_mz_pointer, &s_mz_pictures);
+}
+static int mz_op_yuv(void) { return (int)nkMpegAvcDecodeYCbCr(&s_mz_mpeg, s_mz_au, &s_mz_pointer, &s_mz_pictures); }
+static int mz_op_csc(void) { return (int)nkMpegAvcCsc(&s_mz_mpeg, s_mz_pointer, s_mz_range, (int)MZ_STRIDE, s_mz_op_to); }
+static int mz_op_copy(void) { return (int)nkMpegAvcCopyYCbCr(&s_mz_mpeg, s_mz_other, s_mz_buffer); }
+static int mz_op_sound_get(void) { return (int)mz_sound_get(); }
+static int mz_op_sound(void) { return (int)nkMpegAtracDecode(&s_mz_mpeg, s_mz_sound_au, s_mz_pcm, s_mz_times[2].made == 0u); }
+
+/* One call. Nothing is written to the log, and nothing is fed, between the two looks at the clock. */
+static uint32_t mz_time(MzTime *t, int (*call)(void))
+{
+    sceKernelDcacheWritebackInvalidateAll();
+    mz_begin(MZ_CALL_US);
+    const uint32_t count = s_mz_count, from = mz_now();
+    const int answer = call();
+    const uint32_t to = mz_now(), counted = s_mz_count;
+    t->last = mz_end((uint32_t)answer);
+    const uint32_t round = t->made++;
+    if (round == 0u) t->first = t->last;
+    t->others += t->last != t->first;
+    if (round >= 3u && round - 3u < MZ_ROUNDS) {
+        mz_sorted(t->us, round - 3u, to - from);
+        mz_sorted(t->counts, round - 3u, counted - count);
+    }
+    return t->last;
+}
+
+/* Nine words for each of the first `calls` times. Their sentinels stay when fewer than all rounds were made. */
+static void mz_times_out(uint32_t calls, uint32_t *w)
+{
+    for (uint32_t i = 0; i < calls; i++, w += 9) {
+        const MzTime *t = &s_mz_times[i];
+        if (t->made < MZ_ROUNDS + 3u) {
+            w[0] = t->made;
+            w[8] = t->last;
+            continue;
+        }
+        w[0] = MZ_ROUNDS;
+        w[1] = t->others;
+        for (uint32_t k = 0; k < 3u; k++) {
+            const uint32_t at = k * (MZ_ROUNDS - 1u) / 2u;
+            w[2u + k] = t->us[at];
+            w[5u + k] = t->counts[at];
+        }
+        w[8] = t->last;
+    }
+}
+
+static void mz_times_row(uint32_t calls)
+{
+    uint32_t w[36];
+    hle_arg_fill(w, 36u);
+    mz_times_out(calls, w);
+    mz_row(w[8], w);
+}
+
+/* A movie through the getter, a decoder (0 pixels, 1 mode 1, 2 mode 2) and, for the buffers, what follows. */
+static int mz_time_movie(MzMovie movie, uint32_t mode)
+{
+    int ok = 1;
+    mz_step();
+    memset(s_mz_times, 0, sizeof(s_mz_times));
+    s_mz = movie;
+    mv_build_movie();
+    const int width = s_mz.columns * 16, height = s_mz.rows * 16;
+    ok = mz_open(5u) == 5u;
+    if (ok && mode != 0u) {
+        ok = mz_init_buffer(mode, width, height, s_mz_buffer) == 0u && mz_init_buffer(1u, width, height, s_mz_other) == 0u;
+    }
+    s_mz_range[0] = s_mz_range[1] = 0;
+    s_mz_range[2] = width;
+    s_mz_range[3] = height;
+    s_mz_op_to = s_mz_to;
+    for (uint32_t i = 0; ok && i < MZ_ROUNDS + 4u; i++) {
+        s_mz_pointer = mode == 0u ? (void *)s_mz_to : (void *)s_mz_buffer;
+        s_mz_pictures = 0;
+        (void)mz_put();
+        if (mz_time(&s_mz_times[0], mz_op_get) != 0u || mz_time(&s_mz_times[1], mode == 0u ? mz_op_rgb : mz_op_yuv) != 0u) {
+            break;
+        }
+        if (mode == 0u || s_mz_pictures <= 0) continue;    /* the first decode gives no picture to convert */
+        (void)mz_time(&s_mz_times[2], mz_op_csc);
+        if (mode == 1u) (void)mz_time(&s_mz_times[3], mz_op_copy);
+    }
+    mz_close();
+    mz_times_row(mode == 0u ? 2u : mode == 1u ? 4u : 3u);
+    return ok;
+}
+
+static uint32_t s_mz_kept[MZ_VIDEO_BYTES / 4u];
+static uint32_t s_mz_video_back = 1u;
+
+static int mz_time_csc(void)
+{
+    volatile uint32_t *const video = (volatile uint32_t *)(uintptr_t)(MZ_VIDEO | MZ_UNCACHED);
+    mz_step();
+    memset(s_mz_times, 0, sizeof(s_mz_times));
+    s_mz = (MzMovie){30, 17, 0, 5, 0, 1};
+    mv_build_movie();
+    const int ok = mz_open(5u) == 5u && mz_next(0u, s_mz_to) == 0u && mz_next(0u, s_mz_to) == 0u;
+    mz_hand(30u, 17u);
+    memset(s_mz_luma, 126, sizeof(s_mz_luma));
+    memset(s_mz_tints, 128, sizeof(s_mz_tints));
+    s_mz_pointer = s_mz_hand;
+    s_mz_range[0] = s_mz_range[1] = 0;
+    s_mz_range[2] = 480;
+    for (uint32_t k = 0; ok && k < 3u; k++) {
+        s_mz_range[3] = k == 1u ? 64 : 272;
+        s_mz_op_to = k == 2u ? (void *)(uintptr_t)MZ_VIDEO : (void *)s_mz_to;
+        if (mz_format(k == 2u ? 3 : 0) != 0u) {
+            break;
+        }
+        for (uint32_t i = 0; k == 2u && i < MZ_VIDEO_BYTES / 4u; i++) {
+            s_mz_kept[i] = video[i];
+        }
+        for (uint32_t i = 0; i < MZ_ROUNDS + 3u; i++) {
+            (void)mz_time(&s_mz_times[k], mz_op_csc);
+        }
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t i = 0; k == 2u && i < MZ_VIDEO_BYTES / 4u; i++) {
+            video[i] = s_mz_kept[i];
+        }
+        for (uint32_t i = 0; k == 2u && i < MZ_VIDEO_BYTES / 4u; i++) {
+            s_mz_video_back &= video[i] == s_mz_kept[i];
+        }
+    }
+    mz_close();
+    mz_times_row(3u);
+    return ok;
+}
+
+static int mz_time_sound(void)
+{
+    uint32_t w[28];
+    hle_arg_fill(w, 28u);
+    mz_step();
+    memset(s_mz_times, 0, sizeof(s_mz_times));
+    const int ok = mz_sound_open(s_mz_sound_kind, w);
+    for (uint32_t i = 0; ok && i < MZ_ROUNDS + 3u; i++) {
+        (void)mz_time(&s_mz_times[0], mz_op_sound_get);
+    }
+    if (ok) (void)mz_put();
+    for (uint32_t i = 0; ok && i < MZ_ROUNDS + 3u; i++) {
+        if (mz_time(&s_mz_times[1], mz_op_sound_get) != 0u) {
+            break;
+        }
+        (void)mz_time(&s_mz_times[2], mz_op_sound);
+    }
+    mz_sound_close();
+    hle_arg_fill(w, 28u);
+    mz_times_out(3u, w);
+    w[27] = s_mz_sound_kind;
+    mz_row(w[8], w);
+    return ok;
+}
+
+static int mz_time_rows(void)
+{
+    static int (*const ops[3])(void) = {mz_op_empty, mz_op_wait, mz_op_loop};
+    mz_step();
+    memset(s_mz_times, 0, sizeof(s_mz_times));
+    for (uint32_t k = 0; k < 3u; k++) {
+        for (uint32_t i = 0; i < MZ_ROUNDS + 3u; i++) {
+            (void)mz_time(&s_mz_times[k], ops[k]);
+        }
+    }
+    mz_times_row(3u);
+    int ok = mz_time_movie((MzMovie){30, 17, 0, 35, 0, 1}, 0u);
+    ok = mz_time_movie((MzMovie){30, 17, 0, 35, 0, 50}, 0u) && ok;
+    ok = mz_time_movie((MzMovie){30, 17, 0, 35, 0, 1}, 1u) && ok;
+    ok = mz_time_movie((MzMovie){23, 13, 0, 35, 0, 1}, 1u) && ok;
+    ok = mz_time_movie((MzMovie){30, 17, 0, 35, 0, 1}, 2u) && ok;
+    ok = mz_time_csc() && ok;
+    return mz_time_sound() && ok;
+}
+
+static uint32_t mz_clock_row(int cpu, int bus)
+{
+    uint32_t w[3];
+    mz_step();
+    w[0] = MZ_CALL(nkClockSet(cpu, cpu, bus));
+    w[1] = (uint32_t)nkClockCpu();
+    w[2] = (uint32_t)nkClockBus();
+    mz_row(w[0], w);
+    return w[0];
+}
+
+static int mz_all_times(void)
+{
+    const int cpu = nkClockCpu(), bus = nkClockBus();
+    s_mz_quit = 0;
+    const SceUID witness = sceKernelCreateThread("nk-witness", mz_witness, 0x50, 0x1000, THREAD_ATTR_USER, NULL);
+    if (witness < 0 || sceKernelStartThread(witness, 0, NULL) < 0) {
+        return 0;
+    }
+    int ok = mz_time_rows();
+    (void)mz_clock_row(333, 166);
+    ok = mz_time_rows() && ok;
+    ok = mz_clock_row(cpu, bus) == 0u && ok;
+    s_mz_quit = 1;
+    SceUInt wait = MZ_CALL_US;
+    return sceKernelWaitThreadEnd(witness, &wait) >= 0 && sceKernelDeleteThread(witness) >= 0 && ok;
+}
+
+/* ---- copies from and into mode 2 ---- */
+
+static void mz_copy_row(uint32_t *to, uint32_t *from, uint32_t words, uint32_t from_words, uint32_t number)
+{
+    static uint32_t was[2][MZ_BUFFER / 4u];
+    uint32_t w[19] = {0u, 0u, 0u};
+    mz_step();
+    memcpy(was[0], to, words * 4u);
+    memcpy(was[1], from, from_words * 4u);
+    sceKernelDcacheWritebackInvalidateAll();
+    w[0] = MZ_CALL(nkMpegAvcCopyYCbCr(&s_mz_mpeg, to, from));
+    sceKernelDcacheWritebackInvalidateAll();
+    for (uint32_t i = 0; i < words * 4u; i++) {
+        w[1] += ((const uint8_t *)to)[i] != ((const uint8_t *)was[0])[i];
+    }
+    for (uint32_t i = 0; i < from_words * 4u; i++) {
+        w[2] += ((const uint8_t *)from)[i] != ((const uint8_t *)was[1])[i];
+    }
+    for (uint32_t i = 0; i < 12u; i++) {
+        w[3u + i] = mz_inside(to, to[i]);
+    }
+    (void)mz_which(to, w + 15);
+    w[18] = number;
+    mz_row(w[0], w);
+}
+
+static int mz_copies(void)
+{
+    s_mz = (MzMovie){30, 17, 0, 5, 0, 1};
+    mv_build_movie();
+    memset(s_mz_small, 0xA5, sizeof(s_mz_small));
+    memset(s_mz_buffer, 0xA5, sizeof(s_mz_buffer));
+    memset(s_mz_other, 0xA5, sizeof(s_mz_other));
+    int ok = mz_open(5u) == 5u;
+    for (uint32_t i = 0; ok && i < 3u; i++) {
+        ok = mz_init_buffer(2u, 480, 272, s_mz_small[i]) == 0u;
+    }
+    ok = ok && mz_init_buffer(1u, 480, 272, s_mz_buffer) == 0u && mz_init_buffer(1u, 480, 272, s_mz_other) == 0u;
+    /* Picture 0 in the first mode 2 buffer, picture 1 in the mode 1 one. */
+    ok = ok && mz_next(1u, s_mz_small[0]) == 0u && mz_next(1u, s_mz_small[0]) == 0u && mz_next(1u, s_mz_buffer) == 0u;
+    if (ok) {
+        mz_copy_row(s_mz_small[1], s_mz_small[0], 32u, 32u, 0u);
+        mz_copy_row(s_mz_other, s_mz_small[0], MZ_BUFFER / 4u, 32u, 0u);
+        mz_copy_row(s_mz_small[2], s_mz_buffer, 32u, MZ_BUFFER / 4u, 1u);
+    }
+    mz_close();
+    return ok;
+}
+
+/* ---- the run ---- */
+
+static uint32_t s_mz_loads[2], s_mz_inited;
+
+static int mz_linked(void)
+{
+    static const struct {
+        const void *stub;
+        uint32_t nid;
+    } k_calls[] = {
+        {(const void *)nkMpegInit, 0x682A619Bu}, {(const void *)nkMpegFinish, 0x874624D6u},
+        {(const void *)nkMpegRingbufferQueryMemSize, 0xD7A29F46u}, {(const void *)nkMpegRingbufferConstruct, 0x37295ED8u},
+        {(const void *)nkMpegRingbufferDestruct, 0x13407F13u}, {(const void *)nkMpegQueryMemSize, 0xC132E22Fu},
+        {(const void *)nkMpegCreate, 0xD8C5F121u}, {(const void *)nkMpegDelete, 0x606A4649u},
+        {(const void *)nkMpegRingbufferPut, 0xB240A59Eu}, {(const void *)nkMpegRingbufferAvailableSize, 0xB5F6DC87u},
+        {(const void *)nkMpegRegistStream, 0x42560F23u}, {(const void *)nkMpegUnRegistStream, 0x591A4AA2u},
+        {(const void *)nkMpegMallocAvcEsBuf, 0xA780CF7Eu}, {(const void *)nkMpegFreeAvcEsBuf, 0xCEB870B1u},
+        {(const void *)nkMpegInitAu, 0x167AFD9Eu}, {(const void *)nkMpegQueryStreamOffset, 0x21FF80E4u},
+        {(const void *)nkMpegQueryStreamSize, 0x611E9E11u}, {(const void *)nkMpegGetAvcAu, 0xFE246728u},
+        {(const void *)nkMpegAvcDecodeMode, 0xA11C7026u}, {(const void *)nkMpegAvcDecode, 0x0E3C2E9Du},
+        {(const void *)nkMpegAvcDecodeStop, 0x740FCCD1u}, {(const void *)nkMpegAvcDecodeDetail, 0x0F6C18D7u},
+        {(const void *)nkMpegAvcQueryYCbCrSize, 0x211A057Cu}, {(const void *)nkMpegAvcInitYCbCr, 0x67179B1Bu},
+        {(const void *)nkMpegAvcDecodeYCbCr, 0xF0EB1125u}, {(const void *)nkMpegAvcDecodeStopYCbCr, 0xF2930C9Cu},
+        {(const void *)nkMpegAvcCsc, 0x31BD0272u}, {(const void *)nkMpegAvcCopyYCbCr, 0x0558B075u},
+        {(const void *)nkMpegQueryAtracEsSize, 0xF8DCB679u}, {(const void *)nkMpegGetAtracAu, 0xE1CE83A7u},
+        {(const void *)nkMpegAtracDecode, 0x800C44DFu}, {(const void *)nkSdkVersion, 0xFC114573u},
+        {(const void *)nkSdkDeclare606, 0x358CA1BBu},
+    };
+    int all = 1;
+    for (uint32_t i = 0; i < MZ_COUNT(k_calls); i++) {
+        all = mv_linked(k_calls[i].stub, k_calls[i].nid) == 1u && all;
+    }
+    return all;
+}
+
+static int mz_control(void)
+{
+    uint32_t w[14];
+    hle_arg_fill(w, 14u);
+    mz_step();
+    w[0] = s_mz_loads[0] = MZ_LOAD(sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC));
+    w[1] = s_mz_loads[1] = MZ_LOAD(sceUtilityLoadAvModule(PSP_AV_MODULE_MPEGBASE));
+    w[2] = (uint32_t)mz_linked();
+    w[12] = (uint32_t)nkClockCpu();
+    w[13] = (uint32_t)nkClockBus();
+    int ok = w[2] == 1u;
+    if (ok) {
+        w[3] = (uint32_t)nkSdkVersion();
+        w[4] = MZ_CALL(nkSdkDeclare606(0x06060010));
+        w[5] = (uint32_t)nkSdkVersion();
+        w[6] = MZ_CALL(nkMpegInit());
+        ok = s_mz_inited = w[6] == 0u;
+    }
+    if (ok) {
+        w[7] = s_mz_ring_bytes = MZ_CALL(nkMpegRingbufferQueryMemSize((int)MZ_PACKETS));
+        w[8] = s_mz_handle_bytes = MZ_CALL(nkMpegQueryMemSize(0));
+        ok = w[7] != 0u && w[7] <= MZ_RING && w[8] != 0u && w[8] <= MZ_HANDLE;
+    }
+    if (ok) {
+        w[9] = mz_open(2u);
+        ok = w[9] == 2u;
+        if (ok) {
+            w[10] = mz_query(0u, 480, 272);
+            w[11] = mz_query(1u, 480, 272);
+            ok = w[10] != 0u && w[11] == 0u;
+        }
+        mz_close();
+    }
+    mz_go();
+    s_arg_next++;
+    hle_record("control", ok ? "PASS" : "FAIL", w[10], w, 14u);
+    return ok;
+}
+
+static int mz_finish(void)
+{
+    uint32_t w[6];
+    hle_arg_skip_to(k_mz_rows, MZ_COUNT(k_mz_rows) - 2u);
+    hle_arg_fill(w, 6u);
+    mz_step();
+    if (s_mz_far != 0u) mz_close();
+    w[0] = s_mz_opened;
+    w[1] = s_mz_closed;
+    if (s_mz_inited) w[2] = MZ_CALL(nkMpegFinish());
+    w[3] = s_mz_video_back;
+    w[4] = s_mz_headers;
+    w[5] = s_mz_again;
+    const int ok = w[2] == 0u && w[3] == 1u;
+    mz_row(w[2], w);
+    hle_arg_fill(w, 2u);
+    mz_step();
+    /* A library that did not finish still uses this program's memory. */
+    for (uint32_t i = 0; i < 2u && (ok || !s_mz_inited); i++) {
+        if (s_mz_loads[1u - i] == 0u) {
+            w[i] = MZ_LOAD(sceUtilityUnloadAvModule(i == 0u ? PSP_AV_MODULE_MPEGBASE : PSP_AV_MODULE_AVCODEC));
+        }
+    }
+    mz_row(w[0], w);
+    return ok && w[0] == 0u && w[1] == 0u;
+}
+
+static struct {
+    int (*part)(void);
+    volatile int answer;
+} s_mz_part;
+
+static int mz_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_mz_part.answer = s_mz_part.part();
+    return 0;
+}
+
+/* A part's answer, or 0 when its thread could not be made. Main is stronger than the worker, so it can look at any time. */
+static int mz_within_time(int (*part)(void), uint32_t started)
+{
+    const SceUID worker = sceKernelCreateThread("nk-mpeg-sizes", mz_worker, 0x28, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    s_mz_part.part = part;
+    s_mz_part.answer = 0;
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    for (;;) {
+        SceUInt look = MZ_LOOK_US;
+        const uint32_t ended = (uint32_t)sceKernelWaitThreadEnd(worker, &look);
+        if ((int)ended >= 0) {
+            break;
+        }
+        const uint32_t now = mz_now();
+        if (ended != MV_WAIT_TIMEOUT || now - started >= MZ_LIMIT_US ||
+            (s_mz_calling && now - s_mz_began >= s_mz_allowed)) {
+            hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+            return 0;
+        }
+    }
+    return sceKernelDeleteThread(worker) < 0 ? 0 : s_mz_part.answer;
+}
+
+/* A part that fails ends the run, but the library is closed and the modules are unloaded. */
+static int hle_run(void)
+{
+    static int (*const parts[])(void) = {mz_control, mz_sizes, mz_by_hand, mz_movies, mz_mode_2, mz_ends, mz_sounds,
+                                        mz_all_times, mz_fresh, mz_copies};
+    const uint32_t started = mz_now();
+    int ok = 1;
+    for (uint32_t i = 0; ok && i < MZ_COUNT(parts); i++) {
+        ok = mz_within_time(parts[i], started);
+    }
+    if (s_hle_restart_needed) {
+        return 0;    /* no row after it: the run has failed */
+    }
+    return mz_within_time(mz_finish, started) && ok;
+}
+
+#endif /* HLE_CASE_MPEG_SIZES */
 
 #ifdef HLE_PENDING
 /* #6301. PSPSDK declares the print and cache calls void. Read $v0 as

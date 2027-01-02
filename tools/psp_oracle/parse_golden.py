@@ -2358,6 +2358,33 @@ HLE_SOUND_CODECS_ROWS = (
 )
 _register_campaign_probe("hle-sound-codecs", "PSP-HLE-SOUND-CODECS-001", HLE_SOUND_CODECS_ROWS)
 
+# hle-mpeg-sizes (352, probe_hle_measure.c): #302's movies of other sizes, mode 2 buffers, feeds that end early and times. The
+# program's comment names every word; t- rows hold times and counts and e- rows one time, everything else repeats.
+HLE_MPEG_SIZES_ROWS = (
+    ("control", 14), ("q1-widths", 35), ("q1-heights", 35), ("q1-narrow", 35), ("q1-low", 35), ("q1-real", 35),
+    ("q2-widths", 35), ("q2-heights", 35), ("q2-narrow", 35), ("q2-low", 35), ("q2-real", 35), ("q3-widths", 35),
+    ("q3-heights", 35), ("q3-narrow", 35), ("q3-low", 35), ("q3-real", 35), ("init1-0", 57), ("init1-1", 57),
+    ("init1-2", 57), ("init1-3", 57), ("init1-4", 57), ("init1-5", 57), ("init1-6", 57), ("init2-0", 57),
+    ("init2-1", 57), ("init3-0", 57), ("grey", 66), ("tint", 66), ("y-480x272", 66), ("c-480x272", 66),
+    ("y-368x208", 66), ("c-368x208", 66), ("y-400x224", 66), ("c-400x224", 66), ("y-240x128", 66), ("c-240x128", 66),
+    ("y-464x272", 66), ("c-464x272", 66), ("y-48x32", 66), ("c-48x32", 66), ("y-16x16", 66), ("c-16x16", 66),
+    ("r-y", 63), ("r-height", 63), ("r-tall", 63), ("r-width", 63), ("r-x", 63), ("r-368", 63), ("c16-0", 54),
+    ("c16-1", 54), ("d-480x272", 38), ("d-480x272-seen", 47), ("d-368x208", 38), ("d-368x208-seen", 47),
+    ("d-400x224", 38), ("d-400x224-seen", 47), ("d-240x128", 38), ("d-240x128-seen", 47), ("d-240x136", 38),
+    ("d-240x136-seen", 47), ("d-480x270", 38), ("d-480x270-seen", 47), ("d-400-in-480", 38),
+    ("d-400-in-480-seen", 47), ("d-368-m2", 38), ("d-368-m2-seen", 47), ("d-400-m2", 38), ("d-400-m2-seen", 47),
+    ("d-368-rgb", 38), ("d-368-rgb-seen", 47), ("d-400-rgb", 38), ("d-400-rgb-seen", 47), ("m2-eight", 42),
+    ("m2-header", 9), ("m2-mode1", 11), ("m2-16", 18), ("m2-stop", 8), ("e-0-stop", 31), ("e-0-more", 31),
+    ("e-1-stop", 31), ("e-1-more", 31), ("e-2-stop", 31), ("e-2-more", 31), ("e-5-stop", 31), ("e-5-more", 31),
+    ("e-group-stop", 31), ("e-group-more", 31), ("a-285c", 40), ("a-285c-silent", 40), ("a-2822", 40), ("a-282e", 40),
+    ("t-control-own", 27), ("t-rgb-own", 18), ("t-big-own", 18), ("t-yuv-own", 36), ("t-368-own", 36),
+    ("t-m2-own", 27), ("t-csc-own", 27), ("t-atrac-own", 28), ("clock-333", 3), ("t-control-333", 27),
+    ("t-rgb-333", 18), ("t-big-333", 18), ("t-yuv-333", 36), ("t-368-333", 36), ("t-m2-333", 27), ("t-csc-333", 27),
+    ("t-atrac-333", 28), ("clock-back", 3), ("fresh", 6), ("copy-2-2", 19), ("copy-2-1", 19), ("copy-1-2", 19),
+    ("end", 6), ("unload", 2),
+)
+_register_campaign_probe("hle-mpeg-sizes", "PSP-HLE-MPEG-SIZES-001", HLE_MPEG_SIZES_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),
