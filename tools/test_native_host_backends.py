@@ -838,7 +838,7 @@ class NativeHostBackendTests(unittest.TestCase):
             thread.start()
             try:
                 _build_and_run(self, "tests/native/test_package_builder.c", "test_package_builder",
-                               extra_sources=("src/player/package_builder.c",),
+                               extra_sources=("src/player/package_builder.c",), link_flags=WRAP_KILL,
                                args=("--native-http", str(server.server_port), str(closed.getsockname()[1])))
             finally:
                 server.shutdown()
