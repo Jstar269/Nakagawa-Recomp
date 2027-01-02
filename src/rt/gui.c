@@ -2567,7 +2567,7 @@ static void gui_guest_memory_channel_vblank(void) {
 
 /* The player creates the arena with the platform's size; one constant changed alone would make
  * every channel open refuse the launch. */
-_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE,
+_Static_assert(SR_GUEST_ARENA_SIZE == NK_GUEST_MEMORY_ARENA_SIZE(SR_GAME_RAM_MIB),
                "the runtime's guest arena and the player's channel arena differ");
 
 int gui_guest_memory_channel_install(void) {
@@ -10266,7 +10266,7 @@ void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
 }
 
 static void selftest_cpu_source_span_covers_the_read(void) {
-    const uint32_t arena_end = 0x0c000000u;
+    const uint32_t arena_end = SR_GUEST_ARENA_SIZE;
     /* stride 64, 8888: the read is (271 * 64 + 480) * 4 = 0x11680 bytes, more than 64 * 272 * 4. */
     const uint32_t read64 = (271u * 64u + 480u) * 4u;
     assert(read64 > 64u * 272u * 4u);

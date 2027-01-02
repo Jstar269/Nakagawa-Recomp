@@ -210,7 +210,7 @@ def input_digest(root: Path, toolchain: Toolchain) -> str:
     return digest.hexdigest()
 
 
-def require_psp_ram(iso_path: Path) -> None:
+def require_psp_ram(iso_path: Path, ram_mib: int = 32) -> None:
     """Refuse a game that asks for the PSP's extended memory, which a 3DS program cannot give.
 
     The console refuses such a game when it starts (src/rt/driver.c lite_check_sfo_result); this
@@ -224,10 +224,9 @@ def require_psp_ram(iso_path: Path) -> None:
         iso_inspect._check_param_sfo_size(extent[1])
         stream.seek(extent[0] * iso_inspect.SECTOR_SIZE)
         facts = iso_inspect.parse_param_sfo(stream.read(extent[1]))
-    if facts.get("MEMSIZE", "0") not in ("", "0"):
+    if ram_mib > 32 or facts.get("MEMSIZE", "0") not in ("", "0"):
         raise N3dsExportError(
             "N3DS_PSP_64M_RAM_REQUIRED",
-            "this game asks for the 64 MB of memory of a later PSP. "
             "A 3DS build has room for 32 MB only.",
         )
 

@@ -56,6 +56,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #define HLE_BUILD_ROOT SR_SELFTEST_BUILD_ROOT
 
 #include "ge_shared.h"
+#include "nkstate.h"
 #include "ge_thread.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
@@ -1380,8 +1381,20 @@ static int is_disc_module(const char *path) {
     return *path == *disc;
 }
 
+static const char *s_hd_id, *s_hd_umd;
+
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     if (s_disc_lookup_fails) return ISO_LOOKUP_FAILED;
+    if (s_hd_id && !strcmp(guest_path, "disc0:/PSP_GAME/PARAM.SFO")) {
+        *out_lba = 31u;
+        *out_size = 56u;
+        return 0;
+    }
+    if (s_hd_umd && !strcmp(guest_path, "disc0:/UMD_DATA.BIN")) {
+        *out_lba = 32u;
+        *out_size = (uint32_t)strlen(s_hd_umd);
+        return 0;
+    }
     if (is_disc_module(guest_path)) {
         if (out_lba) *out_lba = DISC_MODULE_LBA;
         if (out_size) *out_size = 2048u;
@@ -1493,6 +1506,18 @@ int iso_sector_count(uint32_t *out_sectors) {
 }
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+    if (s_hd_id && lba == 31u && !offset && bytes == 56u) {
+        uint8_t sfo[56] = {0, 'P', 'S', 'F', 1, 1, 0, 0, 36, 0, 0, 0, 44, 0, 0, 0, 1,
+                           0, 0, 0, 0, 0, 4, 2, 10, 0, 0, 0, 12};
+        memcpy(sfo + 36, "DISC_ID", 8);
+        memcpy(sfo + 44, s_hd_id, 10);
+        memcpy(dst, sfo, bytes);
+        return (int)bytes;
+    }
+    if (s_hd_umd && lba == 32u && !offset && bytes <= strlen(s_hd_umd)) {
+        memcpy(dst, s_hd_umd, bytes);
+        return (int)bytes;
+    }
     if (s_disc_module_path && lba == DISC_MODULE_LBA) {
         if (!dst || offset > sizeof(s_disc_module_head) || bytes > sizeof(s_disc_module_head) - offset) return -1;
         memcpy(dst, s_disc_module_head + offset, bytes);
@@ -1643,6 +1668,8 @@ uint32_t sr_loaded_end(void) { return s_fixture_loaded_end; }
 /* The main image's lowest loaded address; UINT32_MAX (nothing loaded) by default. */
 static uint32_t s_fixture_loaded_base = UINT32_MAX;
 uint32_t sr_loaded_base(void) { return s_fixture_loaded_base; }
+static uint32_t s_fixture_loaded_alias;
+uint32_t sr_loaded_alias(void) { return s_fixture_loaded_alias; }
 
 int g_hle_depth;
 jmp_buf g_hle_jmp;
@@ -13354,6 +13381,132 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     nk_platform_remove_tree(ms_root, NULL);
     hle_test_env_restore("SR_MEMSTICK", saved_ms);
     sr_hle_init();
+}
+
+/* PS3 editions, not PSP measurements. PPSSPP g_HDRemasters and MountFileSystems
+ * (0dfe44b313d0b2c54d5ec82a7502b4b6492f6910). Absent device: PSP-HLE-IO-NAMES-001. */
+static void test_hd_disc(void) {
+    static const struct { const char *id, *umd; int doubled; } discs[] = {
+        {"NPJB40001", NULL, 0}, {"NPJB40002", NULL, 1}, {"NPJB40003", NULL, 0},
+        {"ULJM05170", "ULJM-05170|55C069C631B22685|0001|G", 1},
+        {"ULJM05277", "ULJM-05277|0E8D71AFAA4F62D8|0001|G", 1},
+        {"ULJM05353", "ULJM-05353|0061DA67EBD6B9C6|0001|G", 1},
+    };
+    enum { ASYNC = 0x89aa9906u, WAIT = 0xe23eec33u, DREAD = 0xe3eb004cu, ABSENT = 0x80020321u };
+#define HD_ROOT HLE_BUILD_ROOT "/hle_exdata"
+    static const char file[] = "exdata0:/MAP.BIN";
+    char *saved = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(HD_ROOT, NULL);
+    hle_test_setenv("SR_MEMSTICK", HD_ROOT);
+    nk_platform_mkdir_p(HD_ROOT "/EXDATA");
+    for (unsigned i = 0; i < sizeof(discs) / sizeof(discs[0]); i++) {
+        char folder[512], path[512];
+        s_hd_id = discs[i].id;
+        s_hd_umd = discs[i].umd;
+        sr_hle_test_register_iofilemgr();
+        expect(ge_hd_double_uv == discs[i].doubled, "#6283 only four editions double UV");
+        expect(names_call(NAMES_OPEN, file, 1, 0) == ABSENT, "#6286 absent open");
+        expect(names_stat(file) == ABSENT, "#6286 absent stat");
+        expect(names_call(NAMES_DOPEN, "exdata0:/", 0, 0) == ABSENT, "#6286 absent directory");
+        expect(names_call(ASYNC, file, 1, 0) == ABSENT, "#6286 absent async");
+        snprintf(folder, sizeof(folder), HD_ROOT "/EXDATA/%s", s_hd_id);
+        nk_platform_mkdir_p(folder);
+        snprintf(path, sizeof(path), "ms0:/EXDATA/%s/MAP.BIN", s_hd_id);
+        expect(names_write(path, s_hd_id), "#6286 plant a distinct file per disc");
+        sr_hle_test_register_iofilemgr();
+        expect(names_read_is(file, s_hd_id), "#6286 read the selected disc's data");
+        expect(names_stat(file) == 0 && MEM_R32(NAMES_STAT + 8) == 9, "#6286 stat");
+        uint32_t fd = names_call(NAMES_DOPEN, "EXDATA0:/", 0, 0);
+        expect(fd < 64 && names_fd_call(DREAD, fd, NAMES_STAT, 0) == 1 &&
+               !strcmp((char *)SR_HOST_LINEAR(NAMES_STAT + 0x58), "MAP.BIN"), "#6286 list the data");
+        if (fd < 64) names_fd_call(NAMES_DCLOSE, fd, 0, 0);
+        fd = names_call(ASYNC, file, 1, 0);
+        sr_hle_test_io_async_import_boundary();
+        sr_hle_test_io_async_import_boundary();
+        expect(fd < 64 && names_fd_call(WAIT, fd, NAMES_DATA, 0) == 0 && MEM_R32(NAMES_DATA) == fd &&
+               names_fd_call(NAMES_READ, fd, NAMES_DATA, 9) == 9 &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), s_hd_id, 9), "#6286 collect async and read");
+        if (fd < 64) names_fd_call(NAMES_CLOSE, fd, 0, 0);
+        fd = names_call(NAMES_OPEN, file, 1, 0);
+        memset(SR_HOST_LINEAR(NAMES_DATA), 0, 9);
+        expect(fd < 64 && names_fd_call(0xa0b5a7c2u, fd, NAMES_DATA, 9) == 0, "#6286 queue async read");
+        sr_hle_test_io_async_import_boundary();
+        sr_hle_test_io_async_import_boundary();
+        expect(fd < 64 && names_fd_call(WAIT, fd, NAMES_STAT, 0) == 0 && MEM_R32(NAMES_STAT) == 9 &&
+               !memcmp(SR_HOST_LINEAR(NAMES_DATA), s_hd_id, 9), "#6286 collect async read");
+        if (fd < 64) names_fd_call(NAMES_CLOSE, fd, 0, 0);
+        expect(!names_write(file, "bad") && names_read_is(file, s_hd_id), "#6286 read only");
+        expect(names_stat("exdata0:/../NPJB40001/MAP.BIN") != 0, "#6286 parent refused");
+        expect(names_stat("exdata0:\\..\\NPJB40001\\MAP.BIN") != 0, "#6286 backslash refused");
+        expect(names_stat("exdata0:/PSP_GAME/PARAM.SFO") == 0x80010002u, "#6286 no disc stat");
+        expect(names_call(NAMES_OPEN, "exdata0:/PSP_GAME/PARAM.SFO", 1, 0) == 0x80010002u,
+               "#6286 no disc open");
+        expect(names_call(NAMES_OPEN, file, 2, 0) == 0x8001000du, "#6286 write flag");
+        expect(names_call(NAMES_OPEN, file, 0x101, 0) == 0x8001000du, "#6286 append flag");
+        expect(names_call(NAMES_OPEN, file, 0x201, 0) == 0x8001000du, "#6286 create flag");
+        expect(names_call(NAMES_OPEN, file, 0x401, 0) == 0x8001000du, "#6286 truncate flag");
+        expect(names_stat("exdata1:/MAP.BIN") == ABSENT, "#6286 only unit zero");
+        expect(names_call(NAMES_OPEN, "exdata0:/ms0:/MAP.BIN", 1, 0) == 0x80010016u,
+               "#6286 embedded device");
+        if (i == 0) {
+            const char *hard = HD_ROOT "/EXDATA/NPJB40001/HARD";
+            expect(names_write("ms0:/outside", "private"), "#6286 outside fixture");
+#ifdef _WIN32
+            expect(CreateHardLinkA(hard, HD_ROOT "/outside", NULL), "#6286 link fixture");
+#else
+            expect(link(HD_ROOT "/outside", hard) == 0, "#6286 link fixture");
+            expect(!symlink("../..", HD_ROOT "/EXDATA/NPJB40001/UP"), "#6286 symlink fixture");
+            expect(names_call(NAMES_OPEN, "exdata0:/UP/outside", 1, 0) >= 0x80000000u,
+                   "#6286 no open through a directory link");
+            expect(names_call(NAMES_DOPEN, "exdata0:/UP", 0, 0) >= 0x80000000u,
+                   "#6286 no listing through a directory link");
+            expect(names_stat("exdata0:/UP/outside") != 0, "#6286 no stat through a directory link");
+#endif
+            expect(!names_read_is("exdata0:/HARD", "private"), "#6286 no read through a hard link");
+            expect(names_stat("exdata0:/HARD") != 0, "#6286 no hard link stat");
+        }
+        if (s_hd_umd) {
+            s_hd_umd = NULL;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "no Sora marker");
+            s_hd_umd = discs[i == 5 ? 3 : i + 1].umd;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "another Sora marker");
+            char ordinary[64];
+            snprintf(ordinary, sizeof ordinary, "%s", discs[i].umd);
+            ordinary[11] ^= 1;
+            s_hd_umd = ordinary;
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "ordinary Sora disc");
+            s_hd_umd = "ULJM-";
+            sr_hle_test_register_iofilemgr();
+            expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "short Sora marker");
+        }
+    }
+    /* Shared with test_iso_parity. PPSSPP PSPLoaders.cpp, 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc. */
+    static const struct { unsigned bytes, offset; int hd; } marker_cases[] = {
+        {4096, 0, 1}, {4097, 0, 0}, {100, 1, 1}, {4096, 4062, 1}, {33, 0, 0},
+    };
+    s_hd_id = discs[4].id;
+    for (unsigned i = 0; i < sizeof marker_cases / sizeof marker_cases[0]; ++i) {
+        char data[4098];
+        memset(data, ' ', sizeof data);
+        memcpy(data + marker_cases[i].offset, discs[4].umd, strlen(discs[4].umd));
+        data[marker_cases[i].bytes] = 0;
+        s_hd_umd = data;
+        sr_hle_test_register_iofilemgr();
+        expect(ge_hd_double_uv == marker_cases[i].hd, "bounded HD marker search");
+    }
+    s_hd_id = "NPJB40004";
+    s_hd_umd = discs[3].umd;
+    nk_platform_mkdir_p(HD_ROOT "/EXDATA/NPJB40004");
+    sr_hle_test_register_iofilemgr();
+    expect(!ge_hd_double_uv && names_stat(file) == ABSENT, "other disc with an HD marker");
+    s_hd_id = s_hd_umd = NULL;
+    sr_hle_test_register_iofilemgr();
+    hle_test_env_restore("SR_MEMSTICK", saved);
+    nk_platform_remove_tree(HD_ROOT, NULL);
+#undef HD_ROOT
 }
 
 /* #5641: what a PSP answers for a delete (PSPAutotests io/file/file.expected, "Mkdir", "Remove"
@@ -86936,6 +87089,32 @@ static void test_module_id_queries_resolve_owning_module(void) {
     memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x08804200u;
     expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
            "sceKernelGetModuleId from main-image code returns the main module");
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x48804200u;
+    expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
+           "sceKernelGetModuleId from a main program running uncached returns the main module");
+
+    /* A program linked for the uncached alias: its own addresses name it, by address and by GP.
+     * The cached alias of its image names no module, as it did while the bounds were the linked ones. */
+    s_fixture_loaded_alias = 0x40000000u;
+    static const struct { uint32_t address, want_main; } k_linked[] = {
+        {0x48804100u, 1u}, {0x48a00000u - 4u, 1u}, {0x48a00000u, 0u}, {0x08804100u, 0u}};
+    for (size_t i = 0; i < sizeof(k_linked) / sizeof(k_linked[0]); ++i) {
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = k_linked[i].address;
+        expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == (k_linked[i].want_main ? main_id : UNKNOWN_MODULE),
+               "a main program linked uncached is found at its linked addresses");
+    }
+    {
+        static const SrMainModuleRecord linked = {.gp_value = 0x48808000u};
+        sr_main_module_register(&linked);
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x48804100u; cpu.r[5] = 0x08a10000u;
+        expect(sr_syscall(&cpu, 0xd2fbc957u) == 0u && MEM_R32(0x08a10000u) == 0x48808000u,
+               "a linked address of an uncached main program gives its GP");
+        sr_main_module_register(NULL);
+    }
+    memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x48804200u;
+    expect(sr_syscall(&cpu, NID_GET_ID) == main_id,
+           "sceKernelGetModuleId from a program linked uncached returns the main module");
+    s_fixture_loaded_alias = 0u;
 
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
@@ -116387,6 +116566,80 @@ static void test_ge_suite_on_the_ge_thread(void) {
                 s_failures - before);
 }
 
+/* PSP-THREAD-K0-001 and PSP-KERNEL-PARTITION-001 give the placement rules.
+ * The extended limits are compatibility profiles (#6278, #6282), not PSP measurements. */
+static int memory_profile_stop(void) { return 1; }   /* after the first thread has its arguments */
+
+static void test_memory_profile(uint32_t mib, uint32_t image_end) {
+    extern void sr_hle_test_partition_reset(void);
+    const uint32_t top = 0x08000000u + (mib << 20);
+    const uint32_t end = mib == 76 ? 0x0cc00000u : 0x0c000000u;
+    expect(NKSTATE_PAGES_VERSION == (mib == 32 ? 1u : mib), "save identifies the partition");
+    expect(SR_GUEST_ARENA_SIZE == end, "the flat arena holds the selected RAM");
+    expect(sr_inrange(end - 1) && !sr_inrange(end), "last byte only");
+    expect(sr_inrange_n(end - 4, 4) && !sr_inrange_n(end - 3, 4), "whole word only");
+    expect(sr_guest_span_prefix(end - 1, 4) == 1 && !sr_guest_span_prefix(end, 1), "span prefix");
+    if (s_failures) return;
+    MEM_W8(end - 1, 0x5a);
+    expect(MEM_R8(end - 1) == 0x5a, "the guest reads back its last byte");
+    NkStateBuf pages = {0};
+    char detail[192];
+    expect(nkstate_pages_save(g_mem_base, end, &pages, detail, sizeof detail) == NKSTATE_OK,
+           "save the selected arena");
+    MEM_W8(end - 1, 0x33);
+    const size_t other = mib == 76 ? 0x0c000000u : 0x0cc00000u;
+    expect(nkstate_pages_load(g_mem_base, other, pages.data, pages.len, detail, sizeof detail) ==
+           NKSTATE_SEGMENT_PAYLOAD && strstr(detail, "arena") && MEM_R8(end - 1) == 0x33,
+           "reject another arena size by name before restoring any bytes");
+    expect(nkstate_pages_load(g_mem_base, end, pages.data, pages.len, detail, sizeof detail) ==
+           NKSTATE_OK && MEM_R8(end - 1) == 0x5a, "restore the last byte");
+    nkstate_buf_free(&pages);
+
+    reset_fixture();
+    s_fixture_loaded_end = image_end;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    const uint32_t base = (image_end + 4095u) & ~4095u;
+    CpuState cpu = {0};
+    expect(sr_syscall(&cpu, 0xacbd88cau) == top - 0x08800000u, "partition size");
+    if (s_failures) return;
+    memset(SR_HOST(image_end - 64u), 0x55, 64u);
+    if (mib > 32) {
+        expect(!sched_create_thread(0x08804000u, 32, top - base + 4096), "image blocks a stack");
+        expect(pp_alloc(1, top - base + 4096, 0) == 0x800200d9u, "image blocks High");
+    }
+    /* PSP-NULLCODE-001: StartThread copies the argument below k0 on the new stack. The start
+     * arguments wait on the host, so 256 KiB above the image are room enough for the root stack. */
+    expect(sched_set_root_arguments("B", 2u), "the start arguments wait for the first thread");
+    sr_sched_stop_requested = memory_profile_stop;
+    expect(sched_run(0x08804000u, 0u, 0u) == 0 && s_ntcb == 1, "boot with the default root stack");
+    sr_sched_stop_requested = NULL;
+    const TCB *entry = s_ntcb ? &s_tcb[0] : NULL;
+    expect(entry && entry->stack_base == top - 0x40000u && entry->stack_base >= base,
+           "the root stack is the top 256 KiB, whatever the arguments are");
+    expect(entry && entry->arglen == 2u && entry->argp == top - 0x110u && MEM_R8(entry->argp) == 'B',
+           "the arguments are in the root stack");
+    uint32_t kept = 0u;
+    while (kept < 64u && MEM_R8(image_end - 1u - kept) == 0x55) kept++;
+    expect(kept == 64u, "boot preserved the image");
+    reset_fixture();
+    s_fixture_loaded_end = image_end;
+    sr_hle_test_partition_reset();
+    sr_hle_init();
+    MEM_W8(image_end - 1, 0x55);
+    expect(pp_head(pp_alloc(0, 256, 0)) == base, "Low starts above the image");
+    expect(pp_head(pp_alloc(1, 256, 0)) == top - 256, "High ends at the partition top");
+    MEM_W8(top - 1, 0x77);
+    uint32_t uid = sched_create_thread(0x08804000u, 32, 0x4000u);
+    expect(uid && sched_start_thread(uid, 1u, top - 1) == 0, "start with a high argument");
+    TCB *thread = tcb_by_uid(uid);
+    expect(thread && thread->argp < top - 256 && MEM_R8(thread->argp) == 0x77, "copy to the stack");
+    expect(sched_guest_stack_floor() == top - 0x4100u, "the stack sits below High");
+    expect(sr_syscall(&cpu, 0xa291f107u) == top - 0x4200u - base, "free space excludes both");
+    expect(!sched_create_thread(0x08804000u, 32, top - base), "a stack cannot cover the image");
+    expect(MEM_R8(image_end - 1) == 0x55, "the image survived");
+}
+
 static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--psp-oracle") == 0)
         return run_psp_oracle(argc, argv);
@@ -116427,6 +116680,12 @@ static int hle_selftest_main(int argc, char **argv) {
     expect(sr_coro_current() == s_sched_coro,
            "the adopted scheduler coroutine is the one currently running");
 
+    if (argc == 4 && strcmp(argv[1], "--memory-profile") == 0) {
+        test_memory_profile(atoi(argv[2]), strtoul(argv[3], NULL, 16));
+        fprintf(stderr, "memory-profile: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
     if (argc > 1 && strncmp(argv[1], TEXDUMP_STOP_CHILD, strlen(TEXDUMP_STOP_CHILD)) == 0) {
         int rc = run_texdump_stop_child(argv[1] + strlen(TEXDUMP_STOP_CHILD));
         free(g_mem_base);
@@ -116864,6 +117123,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ms0_letter_case_and_folder_rename();
     test_ms0_file_rename_stays_in_its_folder();
     test_ms0_remove_and_rmdir_results();
+    test_hd_disc();
     test_ms0_unified_namespace();
 #ifdef _WIN32
     test_ms0_rename_open_handle();
@@ -117814,6 +118074,7 @@ void sr_recomp_test_unused_trace_close(void);
 #define sr_newlib_malloc sr_recomp_test_unused_newlib_malloc
 #define sr_loaded_end sr_recomp_test_unused_loaded_end
 #define sr_loaded_base sr_recomp_test_unused_loaded_base
+#define sr_loaded_alias sr_recomp_test_unused_loaded_alias
 #define g_hle_depth sr_recomp_test_unused_hle_depth
 #define g_hle_jmp sr_recomp_test_unused_hle_jmp
 #define sr_trace_close sr_recomp_test_unused_trace_close
@@ -117823,6 +118084,7 @@ void sr_recomp_test_unused_trace_close(void);
 #undef g_hle_depth
 #undef sr_loaded_end
 #undef sr_loaded_base
+#undef sr_loaded_alias
 #undef sr_newlib_malloc
 #undef sr_heap_note_bulk_write
 #undef sr_heap_note_write

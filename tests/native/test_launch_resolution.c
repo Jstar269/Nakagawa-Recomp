@@ -5185,7 +5185,11 @@ static void run_log_start_child(const char *self, const char *mode, const char *
     const char *args[] = { self, "--keep-run-log-child", mode, events, log_dir, marker, NULL };
     remove(marker);
     if (output) remove(output);
+#if defined(__ANDROID__)
+    assert(nk_platform_spawn_tool(self, args, NULL, NULL, output, process));   /* no title there */
+#else
     assert(nk_platform_spawn_process(self, args, NULL, NULL, output, process));
+#endif
 }
 
 typedef struct {
@@ -7371,7 +7375,12 @@ static void memstick_start_journal_probe(const char *saves, const char *phase, i
     memstick_fixture_path(log, saves, "fixture-process.log");
     const char *args[] = {exe, "--memstick-journal-probe", phase, saves, NULL};
     NkProcessHandle process;
+#if defined(__ANDROID__)
+    /* This test is a program of its own folder there, not a title (nk_platform_spawn_tool). */
+    assert(nk_platform_spawn_tool(exe, args, NULL, NULL, log, &process));
+#else
     assert(nk_platform_spawn_process(exe, args, NULL, NULL, log, &process));
+#endif
     int code = nk_platform_wait_process(&process, -1);
     nk_platform_close_process(&process);
     if (code != expected) {
@@ -9725,8 +9734,11 @@ static void claims_fixture_rename(const char *paths, const char *from, const cha
     bool changed = false;
     assert(nk_memstick_claims_init(&claims, "ULUS90001"));
     snprintf(list, sizeof(list), "%s", paths);
-    for (char *part = strtok(list, "|"); part; part = strtok(NULL, "|"))
+    for (char *part = list, *next; *part; part = next) {
+        next = part + strcspn(part, "|");
+        if (*next) *next++ = '\0';
         assert(nk_memstick_claims_add_path(&claims, part, NULL) == NK_MEMSTICK_CLAIMS_OK);
+    }
     assert(nk_memstick_claims_rename_path(&claims, from, to, &changed) == want_result);
     for (size_t i = 0; i < claims.path_count; ++i) {
         size_t used = strlen(got);

@@ -212,6 +212,27 @@ Decrypted game modules can be named either after their file name on the disc
 `scePsmf_library.prx`). If a module is missing or isn't a plain decrypted ELF, the
 build error message shows both names.
 
+### PS3 HD editions
+
+Some HD editions read extra files from `exdata0:`. Put your own unencrypted files
+in `EXDATA/<disc ID>` on the Memory Stick the game uses. Put `EXDATA` beside
+`PSP`. A folder set up for PPSSPP works here too.
+
+On Android or a PC, stop the game and choose **Saves > Add a save**. Pick the
+folder named after the disc ID inside `EXDATA`. The picker copies up to 4 GiB in total
+and 65,536 files and folders. Each file must be smaller than 4 GiB. It leaves an existing copy alone. A folder with
+`PARAM.SFO` at the top goes through the usual save checks instead.
+
+The game can read this folder only on an HD disc. The disc IDs are `NPJB40001`,
+`NPJB40002`, `NPJB40003`, `ULJM05170`, `ULJM05277` and `ULJM05353`. For the
+three Sora games the text in `UMD_DATA.BIN` must also match the HD edition.
+If the folder is missing, the log names it once and the game gets “no such
+device” (`0x80020321`). A missing file never falls back to the disc.
+
+K-ON! (`NPJB40002`) and the three Sora HD editions double 16-bit texture
+coordinates and can use 1024 × 1024 textures. These rules come from PPSSPP.
+Tests use synthetic discs and pictures. The games still need checking.
+
 ### What an encrypted file reports
 
 A file Nakagawa can't decrypt stops with a named reason, for example:

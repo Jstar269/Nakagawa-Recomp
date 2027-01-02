@@ -2214,6 +2214,12 @@ FILE *nk_platform_open_regular_file_shared(const char *path) {
     return nk_platform_open_regular_file(path);
 }
 
+bool nk_platform_exdata_file(FILE *file) {
+    struct stat st;
+    return fstat(fileno(file), &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+           st.st_size >= 0 && (uint64_t)st.st_size <= UINT32_MAX;
+}
+
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     struct stat st;
     if (!file || !out || fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode)) return false;

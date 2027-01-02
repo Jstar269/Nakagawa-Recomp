@@ -209,7 +209,7 @@ class TestSpanHelperWiring(unittest.TestCase):
     def test_prefix_helper_is_present_and_overflow_safe(self):
         body = _body(RECOMP_H, "sr_guest_span_prefix")
         self.assertIn("SR_PHYS(addr)", body)
-        self.assertIn("0x0c000000u - phys", body)
+        self.assertIn("SR_GUEST_RAM_END - phys", body)
         self.assertNotRegex(body, r"addr\s*\+\s*size")
         self.assertIn("sr_guest_span_prefix(ARENA_END - 16u, 17u)", SELFTEST_C.read_text(encoding="utf-8"))
 
@@ -225,13 +225,22 @@ class TestSpanHelperWiring(unittest.TestCase):
         self.assertIn("sr_guest_rect_geometry", writable)
         self.assertIn("sr_guest_span_writable(span.first, span.total_bytes)", writable)
 
+    @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: needs a C compiler")
     def test_arena_bound_matches_selftest_reference(self):
-        # sr_inrange_n is the source of truth for the arena end; the selftest's
-        # ARENA_END must match it so the fuzz validates against the right bound.
-        body = _body(RECOMP_H, "sr_inrange_n")
-        self.assertIn("0x0c000000", body)
-        selftest = SELFTEST_C.read_text(encoding="utf-8")
-        self.assertIn("ARENA_END 0x0c000000", selftest)
+        # #6278 and #6282. The ordinary partition still has a 64 MiB backing.
+        for mib, end in ((32, 0x0C000000), (64, 0x0C000000), (76, 0x0CC00000)):
+            with self.subTest(mib=mib), tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "span.exe"
+                subprocess.run([CC, f"-DSR_GAME_RAM_MIB={mib}", f"-I{RT}", f"-I{ROOT / 'src/core'}",
+                                "-o", exe, "-xc", "-"], input=f"""
+#include "recomp.h"
+#include "nk_platform.h"
+int main(void) {{
+    return NK_GUEST_MEMORY_ARENA_SIZE({mib}) != {end} || SR_GUEST_ARENA_SIZE != {end} ||
+           !sr_inrange_n({end} - 4, 4) || sr_inrange_n({end} - 3, 4);
+}}
+""", text=True, check=True)
+                subprocess.run([exe], check=True)
 
 
 if __name__ == "__main__":

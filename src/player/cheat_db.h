@@ -176,6 +176,7 @@ void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *coun
 struct NkCheatSet;
 
 typedef struct {
+    uint32_t arena_end;
     struct NkCheatSet *set;  /* this disc's cheats as a launch would read them; NULL without a file */
     uint8_t *on;             /* one per cheat of set: nonzero when a launch has it on */
     size_t count;
@@ -193,6 +194,8 @@ typedef struct {
 
 /* Reads the list for one game. False only without a data folder or a PSP disc ID; a game with
  * no cheat file gives an empty list (has_file false). Close what was opened. */
+bool nk_cheat_panel_open_for_arena(NkCheatPanel *panel, const char *data_root, const char *disc_id,
+                                   uint32_t arena_end);
 bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id);
 void nk_cheat_panel_close(NkCheatPanel *panel);
 /* Turns cheat `index` on or off, saves the choices (through a temporary file, renamed into

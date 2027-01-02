@@ -2852,7 +2852,9 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
         player_ui_nk_test_saves_late(g_ui_test_next_ui, SDL_GetAtomicInt(&s_ui_test_hold_released) != 0))
         late |= PLAYER_UI_TEST_LATE_SAVES;
     if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
-    if (app->build_disc_worker && !player_ui_test_build_disc_held()) late |= PLAYER_UI_TEST_LATE_DISC_READER;
+    /* The title page can request a check one frame before its worker starts. */
+    if ((app->build_disc_worker || app->program_check.program) && !player_ui_test_build_disc_held())
+        late |= PLAYER_UI_TEST_LATE_DISC_READER;
     return late;
 }
 
@@ -3032,6 +3034,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_layout) {
+        /* A game's page can still change when its background check answers (#6234). */
+        if (app->program_check.program != PLAYER_PROGRAM_NONE && !app->removal.running &&
+            !player_ui_test_build_disc_held()) t->wait_layout_frame = t->frame;
         if (t->frame > t->wait_layout_frame && g_ui_test_next_ui != NULL &&
             !(app->active_view == VIEW_ONLINE_PLAY_SERVERS && app->online_play_list_busy) &&
             !(app->active_view == VIEW_BUILD_CACHE && app->cover_art_refresh.active) &&

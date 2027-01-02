@@ -586,6 +586,7 @@ typedef struct ManifestParse {
     NkTitleKind kind;
     uint32_t exe_base;
     uint32_t exe_entry;
+    uint32_t ram_mib;
     const char *bss_src;
     char loose_root_paths[MAX_LOOSE_CONTENT_ROOTS][241];
     char loose_root_mounts[MAX_LOOSE_CONTENT_ROOTS][241];
@@ -794,7 +795,7 @@ static bool manifest_parse_executable(ManifestParse *mp) {
     JsonNode *exe_node = obj_get(root, "executable");
     static const char * const allowed_exe_keys[] = {
         "base", "entry", "bss_metadata_source", "extra_executable_spans",
-        "load_address", "load_address_evidence", NULL
+        "load_address", "load_address_evidence", "ram_mib", NULL
     };
     static const char * const required_exe_keys[] = {
         "base", "entry", "bss_metadata_source", "extra_executable_spans", NULL
@@ -810,6 +811,17 @@ static bool manifest_parse_executable(ManifestParse *mp) {
     if (!parse_uint32(obj_get(exe_node, "entry"), &mp->exe_entry)) {
         if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.entry: invalid entry address");
         return false;
+    }
+    JsonNode *ram = obj_get(exe_node, "ram_mib");
+    mp->ram_mib = 32;
+    if (ram) {
+        const char *disc = mp->disc_node ? nk_json_get_whole_string(obj_get(mp->disc_node, "id")) : NULL;
+        if (!parse_uint32(ram, &mp->ram_mib) ||
+            (mp->ram_mib != 64 && !(mp->ram_mib == 76 && disc &&
+              (!strcmp(disc, "ULJM05277") || !strcmp(disc, "ULJM05353"))))) {
+            if (error_buf) snprintf(error_buf, error_buf_len, "$.executable.ram_mib: unsupported RAM size for this disc");
+            return false;
+        }
     }
     JsonNode *load_address_node = obj_get(exe_node, "load_address");
     JsonNode *load_address_evidence_node = obj_get(exe_node, "load_address_evidence");
@@ -991,8 +1003,9 @@ static bool manifest_parse_modules(ManifestParse *mp) {
             /* A guest module's code AND data live at load_address, so it must be real user RAM:
                a base outside it lets translated code run while every data write is dropped (the
                late-PRX bases once sat at 0x322xxxxx). The Python parser enforces the same window. */
-            if (mod_addr < GUEST_MODULE_RAM_LO || mod_addr >= GUEST_MODULE_RAM_HI) {
-                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address: guest module base must lie in user RAM [0x%08x, 0x%08x)", i, GUEST_MODULE_RAM_LO, GUEST_MODULE_RAM_HI);
+            uint32_t end = mp->ram_mib == 76 ? 0x0cc00000u : GUEST_MODULE_RAM_HI;
+            if (mod_addr < GUEST_MODULE_RAM_LO || mod_addr >= end) {
+                if (error_buf) snprintf(error_buf, error_buf_len, "$.modules[%zu].load_address: guest module base must lie in user RAM [0x%08x, 0x%08x)", i, GUEST_MODULE_RAM_LO, end);
                 return false;
             }
         }
@@ -1571,6 +1584,7 @@ static void manifest_build_slot(const ManifestParse *mp, OverlayStorageSlot *out
         }
     }
 
+    out->entry.ram_mib = mp->ram_mib;
     out->executable_base = mp->exe_base;
     out->executable_entry = mp->exe_entry; /* Canonical projection: represents executable.entry */
     out->has_executable_base = true;
@@ -5948,23 +5962,48 @@ static bool package_optional_digest(const JsonNode *node, char out[65]) {
     return true;
 }
 
+/* The ids of the packages a build records, each read by itself: the enhancement package and the
+   code-hook package beside it, "" for one it doesn't record. False for a value that is not the id
+   of one package (two ids in one field, say), and for records that contradict each other: a
+   code-hook package with no other, the same one twice, or the details of a package that no id
+   names. Import's validation and the page's offer of it both read them here (#6364). */
+static bool package_recorded_ids(const JsonNode *options, const char **id, const char **hook) {
+    static const char *const of_any[] = {
+        "enhancement_declaration_sha256_v1", "enhancement_symbol_map_sha256",
+        "enhancement_explicit_symbol_map", "enhancement_explicit_symbol_map_sha256",
+        "cheat_stock_sha256", "enhancement_package_epoch" };
+    static const char *const of_hook[] = {
+        "code_hook_declaration_sha256_v1", "code_hook_symbol_map_sha256" };
+    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
+    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
+    *id = *hook = "";
+    if (recorded && (!package_string(recorded, id) || !nk_title_manifest_enhancement_id_valid(*id)))
+        return false;
+    if (recorded_hook && (!recorded || !package_string(recorded_hook, hook) ||
+                          !nk_title_manifest_enhancement_id_valid(*hook) || strcmp(*id, *hook) == 0))
+        return false;
+    for (size_t i = 0; !recorded && i < sizeof(of_any) / sizeof(of_any[0]); ++i)
+        if (obj_get(options, of_any[i])) return false;
+    for (size_t i = 0; !recorded_hook && i < sizeof(of_hook) / sizeof(of_hook[0]); ++i)
+        if (obj_get(options, of_hook[i])) return false;
+    return true;
+}
+
 static bool package_validate_variant(const JsonNode *package,
                                      const char *enhancement_package_id,
                                      NkRuntimePackageInfo *info,
                                      char *error, size_t error_size) {
     const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
-    const JsonNode *recorded = obj_get(options, "enhancement_package_id");
-    const JsonNode *recorded_hook = obj_get(options, "code_hook_package_id");
     const JsonNode *declaration = obj_get(options, "enhancement_declaration_sha256_v1");
     const JsonNode *hook_declaration = obj_get(options, "code_hook_declaration_sha256_v1");
     const JsonNode *symbol_map = obj_get(options, "enhancement_symbol_map_sha256");
     const JsonNode *hook_symbol_map = obj_get(options, "code_hook_symbol_map_sha256");
     const JsonNode *explicit_symbol_map = obj_get(options, "enhancement_explicit_symbol_map");
     const JsonNode *explicit_map_digest = obj_get(options, "enhancement_explicit_symbol_map_sha256");
+    const char *recorded_id, *recorded_hook_id;
+    const bool known = package_recorded_ids(options, &recorded_id, &recorded_hook_id);
     if (!enhancement_package_id || !enhancement_package_id[0]) {
-        if (recorded || recorded_hook || declaration || hook_declaration ||
-            symbol_map || hook_symbol_map || explicit_symbol_map || explicit_map_digest ||
-            obj_get(options, "cheat_stock_sha256") || obj_get(options, "enhancement_package_epoch")) {
+        if (!known || recorded_id[0]) {
             snprintf(error, error_size,
                      "The package in the authentic package folder is an enhanced build.");
             return false;
@@ -5980,19 +6019,15 @@ static bool package_validate_variant(const JsonNode *package,
     if (first >= sizeof(timing)) first = sizeof(timing) - 1u;
     memcpy(timing, enhancement_package_id, first);
     timing[first] = '\0';
-    const char *recorded_id = NULL;
-    const char *recorded_hook_id = NULL;
-    bool hook_ok = plus ? package_string(recorded_hook, &recorded_hook_id) &&
-                              strcmp(recorded_hook_id, plus + 1) == 0
-                        : recorded_hook == NULL;
-    if (!package_string(recorded, &recorded_id) || strcmp(recorded_id, timing) != 0 || !hook_ok) {
+    if (known && (strcmp(recorded_id, timing) != 0 ||
+                  strcmp(recorded_hook_id, plus ? plus + 1 : "") != 0)) {
         snprintf(error, error_size,
                  "The enhanced package was not built from enhancement package %s.",
                  enhancement_package_id);
         return false;
     }
     const char *map_digest = NULL;
-    if ((!plus && (hook_declaration || hook_symbol_map)) ||
+    if (!known ||
         ((explicit_symbol_map != NULL) != (explicit_map_digest != NULL)) ||
         (explicit_map_digest && !package_sha256(explicit_map_digest, &map_digest)) ||
         (explicit_symbol_map && (explicit_symbol_map->type != JSON_BOOL ||
@@ -7310,14 +7345,17 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     /* A result is reused only once every file it was read from opens again: a reused
      * result never skips the readability check (#4498 round 4 M1). */
     unreadable = android_inbox_inputs_unreadable(inbox, root, paths, disc, iso_path, is_experimental);
-    /* A local declaration or its symbol map can change independently of both packages. */
-    if (!variant[0] && !unreadable && out->stamp_ok && previous && previous->stamp_ok &&
-        android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0) {
+    const bool same_files = !unreadable && out->stamp_ok && previous && previous->stamp_ok &&
+        android_inbox_result_final(previous) && strcmp(previous->stamp, out->stamp) == 0;
+    /* A local declaration or its symbol map can change independently of both packages, so an enhanced
+       build is judged again. */
+    if (!variant[0] && same_files) {
         *out = *previous;
         goto done;
     }
-    /* Something changed since the result the page shows: that result is obsolete. */
-    if (rechecking) rechecking(cancel_user);
+    /* Something changed since the result the page shows: that result is obsolete. With the same files
+       it stands until this check ends, so the page keeps the player's choice (#6364). */
+    if (rechecking && !same_files) rechecking(cancel_user);
     out->result = NK_ANDROID_INBOX_UNKNOWN;
     /* A file that is there but cannot be opened decides nothing: look again later. */
     if (unreadable) goto done;
@@ -7481,6 +7519,54 @@ NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_
 
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id) {
     return inbox_records(inbox, disc_id, false) == NK_INBOX_READY;
+}
+
+/* The variant a build's package.json records, as package_validate_variant reads it: "" for the
+   original game, <timing id>+<hook id> for both Ace parts. */
+static bool package_recorded_variant(const char *path, char out[NK_MAX_ENHANCEMENT_PACKAGE_ID]) {
+    char *text = NULL;
+    size_t length = 0;
+    const char *id, *hook;
+    if (!package_read_json(path, NK_MANIFEST_MAX_BYTES, NULL, &text, &length, NULL, 0)) return false;
+    JsonNode *package = json_parse(text, length, NULL, 0);
+    free(text);
+    const JsonNode *options = obj_get(obj_get(package, "cache"), "codegen_options");
+    bool known = options && options->type == JSON_OBJECT && package_recorded_ids(options, &id, &hook);
+    if (known) {
+        int n = snprintf(out, NK_MAX_ENHANCEMENT_PACKAGE_ID, "%s%s%s", id, hook[0] ? "+" : "", hook);
+        known = n >= 0 && n < (int)NK_MAX_ENHANCEMENT_PACKAGE_ID &&
+                (!n || nk_title_manifest_enhancement_variant_valid(out));
+    }
+    json_free(package);
+    return known;
+}
+
+NkInboxVariant nk_title_manifest_inbox_variant(const char *inbox, const char *disc_id, const char *variant) {
+    static _Thread_local struct {
+        char path[NK_MAX_PATH * 2], variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+        uint64_t changed, volume, file_id;
+        int64_t size;
+        bool known;
+    } last;
+    char disc[10], relative[32], package[NK_MAX_PATH * 2], path[NK_MAX_PATH * 2];
+    uint64_t changed = 0, volume = 0, file_id = 0;
+    if (!inbox || !*inbox || !nk_manifest_normalize_disc_id(disc_id, disc)) return NK_VARIANT_UNREADABLE;
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!package_join_path(package, sizeof(package), inbox, relative) ||
+        !package_direct_file(package, "package.json", path, sizeof(path))) return NK_VARIANT_UNREADABLE;
+    nk_platform_file_change_identity(path, &changed, &volume, &file_id);
+    const int64_t size = nk_platform_get_file_size(path);
+    if (!last.known || !changed || strcmp(last.path, path) != 0 || last.changed != changed || last.volume != volume ||
+        last.file_id != file_id || last.size != size) {
+        last.known = package_recorded_variant(path, last.variant);
+        memcpy(last.path, path, sizeof(path));
+        last.changed = changed;
+        last.volume = volume;
+        last.file_id = file_id;
+        last.size = size;
+    }
+    if (!last.known) return NK_VARIANT_UNREADABLE;
+    return strcmp(last.variant, variant ? variant : "") ? NK_VARIANT_OTHER : NK_VARIANT_MATCH;
 }
 
 bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]) {

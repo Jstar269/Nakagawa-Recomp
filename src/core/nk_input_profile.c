@@ -3078,10 +3078,10 @@ static uint32_t touch_zone_buttons(const NkTouchZone *q, int zone, float x, floa
 
 /* Whether a finger that lands here takes the stick: in its zone, or near it and clear of every
  * other zone and the room round that zone. */
-static bool touch_lands_on_stick(const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y) {
+static bool touch_lands_on_stick(const NkTouchZone z[NK_TOUCH_ZONE_COUNT], float x, float y, bool edge) {
     const NkTouchZone *stick = &z[NK_TOUCH_ZONE_STICK];
     if (touch_in_zone(stick, x, y, 0.0f)) return true;
-    if (!touch_in_zone(stick, x, y, stick->slack)) return false;
+    if (!edge && !touch_in_zone(stick, x, y, stick->slack)) return false;
     for (int i = 0; i < NK_TOUCH_ZONE_COUNT; i++) {
         if (i != NK_TOUCH_ZONE_STICK && touch_in_zone(&z[i], x, y, z[i].slack)) return false;
     }
@@ -3168,7 +3168,7 @@ bool nk_touch_controls_finger_down(NkTouchControls *tc, int64_t finger_id, float
     if (touch_in_zone(&z[NK_TOUCH_ZONE_PAUSE], x, y, 0.0f)) return true;
     NkTouchFinger *f = &tc->fingers[slot];
     f->finger_id = finger_id;
-    f->is_stick = !touch_stick_claimed(tc) && touch_lands_on_stick(z, x, y);
+    f->is_stick = !touch_stick_claimed(tc) && touch_lands_on_stick(z, x, y, tc->edge_stick);
     f->zone = NK_TOUCH_ZONE_COUNT;
     f->buttons = 0u;
     f->cx = x;

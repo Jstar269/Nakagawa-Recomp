@@ -216,6 +216,9 @@ class BuildInputTests(TemporaryFolderCase):
                         n3ds_export.require_psp_ram(disc)
                 else:
                     n3ds_export.require_psp_ram(disc)
+                    for mib in (64, 76):
+                        with self.refused("N3DS_PSP_64M_RAM_REQUIRED"):
+                            n3ds_export.require_psp_ram(disc, mib)
 
     def test_the_title_is_that_of_the_users_own_disc(self) -> None:
         disc = {"id": "TEST00001", "region": "NA", "compatible_revisions": ["TEST00002"]}

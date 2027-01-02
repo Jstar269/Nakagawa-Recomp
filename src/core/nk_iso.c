@@ -1106,7 +1106,6 @@ NkIsoModuleWalkStatus nk_iso_reader_walk_module_tree(
     return NK_ISO_MODULE_WALK_OK;
 }
 
-#ifndef NK_ISO_NO_PLAYER_EXTRAS
 #define SFO_FMT_UTF8_SPECIAL 0x0004u
 #define SFO_FMT_UTF8         0x0204u
 #define SFO_FMT_UINT32       0x0404u
@@ -1211,6 +1210,7 @@ static void sfo_copy_disc_id(char *dest, size_t dest_size, const char *value) {
     dest[output] = '\0';
 }
 
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
 /* A normalised nine-character ID that is its own library key: a retail ID
  * (U[CL] or NP plus two letters, then five digits; RETAIL_DISC_ID in
  * tools/nk_core/synthetic_disc_ids.py) or one of the project's synthetic TEST
@@ -1251,6 +1251,25 @@ bool nk_disc_id_is_non_retail_key(const char *disc_id) {
         if (i < 4u ? (c < 'A' || c > 'Z') : (c < '0' || c > '9')) return false;
     }
     return true;
+}
+
+#endif
+
+/* PS3 release identifiers from hrydgard/ppsspp g_HDRemasters at
+ * 0dfe44b313d0b2c54d5ec82a7502b4b6492f6910. Only Sora shares IDs with PSP releases. */
+const char *nk_iso_hd_candidate(const char *id, const char **marker) {
+    static const struct { const char *id, *umd; } discs[] = {
+        {"NPJB40001", NULL}, {"NPJB40002", NULL}, {"NPJB40003", NULL},
+        {"ULJM05170", "ULJM-05170|55C069C631B22685|0001|G"},
+        {"ULJM05277", "ULJM-05277|0E8D71AFAA4F62D8|0001|G"},
+        {"ULJM05353", "ULJM-05353|0061DA67EBD6B9C6|0001|G"},
+    };
+    for (unsigned i = 0; i < sizeof discs / sizeof discs[0]; i++) {
+        if (strcmp(id, discs[i].id)) continue;
+        if (marker) *marker = discs[i].umd;
+        return discs[i].id;
+    }
+    return NULL;
 }
 
 bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata *meta) {
@@ -1396,6 +1415,7 @@ bool nk_iso_parse_sfo_buffer(const uint8_t *sfo, size_t sfo_size, NkIsoMetadata 
     return true;
 }
 
+#ifndef NK_ISO_NO_PLAYER_EXTRAS
 #define PBP_HEADER_SIZE 40u
 #define PBP_SECTION_COUNT 8u
 static const uint8_t PBP_MAGIC[4] = { 0x00, 'P', 'B', 'P' };

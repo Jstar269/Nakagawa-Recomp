@@ -3119,7 +3119,8 @@ r4=0x0830b000  r5=0x00000100  r6=0x00000004  r7=0x00000000
 ## Snapshot execution
 
 `src/rt/snapshot_runner.c` runs one translated guest function from a known state and checks
-it against the reference interpreter in `src/ref` (#1842). A snapshot (`nksnap` v1, read and
+it against the reference interpreter in `src/ref` (#1842). The legacy format cannot identify a
+76 MiB arena. Those games refuse it with `memory-profile`. A snapshot (`nksnap` v1, read and
 written by `tools/nksnap.py` and `src/rt/nksnap.c`) holds the full `CpuState`, the entry PC
 and the guest memory blocks the call can touch. The runner links against one module's
 generated code, loads the module image, overlays the blocks, sets `$ra` to the host-return

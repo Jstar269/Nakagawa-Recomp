@@ -609,19 +609,15 @@ static uint32_t load_elf(const uint8_t *elf, size_t len) {
         uint32_t p_off = rd32(ph + 4);
         uint32_t p_vaddr = rd32(ph + 8);
         uint32_t p_filesz = rd32(ph + 16);
-#ifdef SR_LITE_COMPACT_MEMORY
+        if (p_type == 1 && p_filesz) /* PT_LOAD */
+            sr_load_segment(p_vaddr, elf + p_off, p_filesz);
         /* Image occupancy and the partition floor are in physical RAM; an
          * uncached load address still names those same bytes. */
         p_vaddr = SR_PHYS(p_vaddr);
-#endif
-        if (p_type == 1 && p_filesz) /* PT_LOAD */
-            sr_load_segment(p_vaddr, elf + p_off, p_filesz);
-#ifdef SR_LITE_COMPACT_MEMORY
         /* A zero-filled tail occupies RAM even though no bytes were copied. */
         uint32_t memsz = rd32(ph + 20);
         if (p_type == 1 && memsz && p_vaddr + memsz > sr_loaded_end())
             sr_loaded_end_set(p_vaddr + memsz);
-#endif
     }
     return start;
 }
@@ -775,11 +771,16 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
         fprintf(stderr, "SR_BOOT_PATH could not be placed below the guest stack pointer\n");
         return 0;
     }
+    /* A run without the scheduler reads this block. With it the first thread's stack may cover
+       the block, so sched_run copies the arguments from the host. */
+    if (SR_PHYS(sp - rounded) < sr_loaded_end()) sp = SR_USER_RAM_END;
     uint32_t argp = sp - rounded;
-    /* sched_start_thread copies this temporary source block onto the entry
-       thread's own stack before guest code runs; keep boot args off the heap. */
-    if (argp == 0u || !sr_guest_span_writable(argp, arglen)) {
+    if (SR_PHYS(argp) < sr_loaded_end() || !sr_guest_span_writable(argp, arglen)) {
         fprintf(stderr, "SR_BOOT_PATH could not be placed in guest memory\n");
+        return 0;
+    }
+    if (!sched_set_root_arguments(path, arglen)) {
+        fprintf(stderr, "SR_BOOT_PATH could not be kept for the first thread\n");
         return 0;
     }
 
@@ -793,24 +794,18 @@ static int sr_driver_seed_boot_arguments(CpuState *state) {
 static int sr_driver_seed_loadexec_arguments(CpuState *state,
                                             const SrLoadExecRequest *request,
                                             uint32_t entry, uint32_t gp) {
-    /* LoadExec arguments are copied into a bounded guest staging span above the
-     * modeled user partition. sched_run then applies the normal thread argument
-     * copy to the new root stack, keeping the host request buffer out of guest state. */
-    const uint32_t arg_base = 0x0bff0000u;
-    if (!state || !request || request->arglen > 0x10000u ||
-        (request->arglen && (!request->args ||
-         !sr_guest_span_writable(arg_base, request->arglen)))) {
-        fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: argument block is outside the "
-                        "bounded guest staging span\n");
+    if (!state || !request ||
+        (request->arglen && (request->arglen > 0x10000u ||
+                             !sched_set_root_arguments(request->args, request->arglen)))) {
+        fprintf(stderr, "LOAD_EXEC_ARGUMENT_STAGE_REFUSED: the argument block is missing or larger "
+                        "than 64 KiB, or the host has no memory for it\n");
         return 0;
     }
-    if (request->arglen)
-        memcpy(SR_HOST(arg_base), request->args, request->arglen);
     state->pc = entry;
     state->r[28] = gp;
-    state->r[29] = 0x09f00000u;
+    state->r[29] = SR_USER_RAM_END - 0x100000u;
     state->r[4] = request->arglen;
-    state->r[5] = request->arglen ? arg_base : 0u;
+    state->r[5] = 0u;   /* sched_run puts the block in the first thread's stack */
     return 1;
 }
 
@@ -1053,7 +1048,7 @@ have_image:;
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
     s.r[31] = SR_HOST_RETURN_PC;
     seed_from_init(ref_trace, &s);
-    if (s.r[29] == 0) s.r[29] = 0x09F00000;   /* default stack: top of user RAM (0x08000000..0x0BFFFFFF); was 0x00400000 (kernel driver region — wrong) */
+    if (s.r[29] == 0) s.r[29] = SR_USER_RAM_END - 0x100000u;
     s.pc = entry;
     if (!sr_driver_seed_boot_arguments(&s)) return 2;
 

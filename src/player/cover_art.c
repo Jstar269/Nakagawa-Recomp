@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define NK_COVER_ART_READ_CHUNK 16384u
 
@@ -278,7 +279,9 @@ static bool write_file_atomic(const char *dest_path, const uint8_t *bytes, size_
 }
 
 /* Beside each picture the player downloaded, "<picture>.sha256" holds that picture's SHA-256.
-   A picture that doesn't match its record, or has none, may be the person's own. */
+   A picture that doesn't match its record, or has none, may be the person's own, whatever it
+   holds: one that no longer opens could be a download that was damaged or a file the person is
+   still writing. So only a picture that matches its record is ever replaced. */
 #define NK_COVER_ART_RECORD_SUFFIX ".sha256"
 
 static void digest_hex(NkSha256 *sha, char out[65]) {
@@ -311,6 +314,21 @@ static bool read_record(const char *record_path, char recorded[65]) {
     const bool ok = got == 64u && feof(f) && !ferror(f);
     recorded[64] = '\0';
     return fclose(f) == 0 && ok && strspn(recorded, "0123456789abcdef") == 64u;
+}
+
+/* A picture is there, and it is not the one the record names. */
+static bool picture_not_recorded(const char *path, const NkCoverArtCacheLock *lock) {
+    char record_path[NK_MAX_PATH + 8], digest[65], recorded[65];
+    uint64_t size = 0u;
+    const bool locked = lock && lock->lock && lock->unlock;
+    snprintf(record_path, sizeof(record_path), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
+    if (locked) lock->lock(lock->context);
+    const NkEntryKind there = nk_platform_inspect_entry(path, &size);
+    const bool other = there != NK_ENTRY_MISSING && !(there == NK_ENTRY_FILE && size == 0u) &&
+                       !(there == NK_ENTRY_FILE && file_digest(path, digest) &&
+                         read_record(record_path, recorded) && strcmp(recorded, digest) == 0);
+    if (locked) lock->unlock(lock->context);
+    return other;
 }
 
 /* Puts a checked picture at dest_path, in place of nothing or of one the player downloaded.
@@ -474,10 +492,63 @@ cleanup:
     return status;
 }
 
-bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh, bool *cached) {
-    char path[NK_MAX_PATH];
-    *cached = nk_cover_art_cache_path(root, sha1, path, sizeof(path)) && nk_platform_file_exists(path);
-    return refresh || !*cached;
+/* M and F date misses and fallbacks. P marks a confirmed preferred download. */
+static int64_t last_check(const char *record, bool cached) {
+    char text[24];
+    FILE *f = nk_fopen_utf8(record, "rb");
+    if (!f) return 0;
+    size_t n = fread(text, 1, sizeof(text), f);
+    bool complete = feof(f) && !ferror(f);
+    fclose(f);
+    if (cached && complete && n == 1 && text[0] == 'P') return -1;
+    if (!complete || n < 2 || n >= sizeof(text) || text[0] != (cached ? 'F' : 'M')) return 0;
+    text[n] = '\0';
+    char *end;
+    int64_t when = strtoll(text + 1, &end, 10);
+    return end == text + n && when > 0 ? when : 0;
+}
+
+bool nk_cover_art_needs_download(const char *root, const char *sha1, bool refresh,
+                                 NkCoverArtOptions *options, bool *cached) {
+    char path[NK_MAX_PATH], record[NK_MAX_PATH + 8];
+    *cached = false;
+    if (!nk_cover_art_cache_path(root, sha1, path, sizeof(path))) return false;
+    *cached = nk_platform_get_file_size(path) > 0;
+    if (options) options->preferred_only = *cached && !refresh;
+    if (refresh) return true;
+    snprintf(record, sizeof(record), "%s.retry", path);
+    int64_t checked = last_check(record, *cached);
+    if (*cached && checked < 0) return false;
+    snprintf(record, sizeof(record), "%s" NK_COVER_ART_RECORD_SUFFIX, path);
+    if (*cached && nk_platform_path_missing(record)) return false;
+    if (!checked) return true;
+    const int64_t now = options && options->now ? options->now : time(NULL);
+    return now < checked || now - checked >= (*cached ? 7 : 1) * 86400;
+}
+
+static NkCoverArtStatus remember_result(const char *path, NkCoverArtStatus status,
+                                       bool fallback, int64_t now,
+                                       NkCoverArtCancelFn cancel, void *context,
+                                       const NkCoverArtCacheLock *lock) {
+    char record[NK_MAX_PATH + 8], text[24];
+    snprintf(record, sizeof(record), "%s.retry", path);
+    const bool locked = lock && lock->lock && lock->unlock;
+    if (locked) lock->lock(lock->context);
+    if (cancel && cancel(context)) {
+        if (status == NK_COVER_ART_NOT_FOUND) status = NK_COVER_ART_CANCELLED;
+    } else if (!fallback && (status == NK_COVER_ART_OK || status == NK_COVER_ART_UNCHANGED)) {
+        (void)write_file_atomic(record, (const uint8_t *)"P", 1);
+    } else if (fallback || status == NK_COVER_ART_NOT_FOUND) {
+        bool cached = nk_platform_get_file_size(path) > 0;
+        if (fallback || !cached || last_check(record, true) >= 0) {
+            if (!now) now = time(NULL);
+            int n = snprintf(text, sizeof(text), "%c%lld", cached ? 'F' : 'M', (long long)now);
+            if (now > 0 && n > 0 && (size_t)n < sizeof(text))
+                (void)write_file_atomic(record, (const uint8_t *)text, (size_t)n);
+        }
+    }
+    if (locked) lock->unlock(lock->context);
+    return status;
 }
 
 #define COVER_LIMIT 4u
@@ -556,7 +627,7 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                              const char *disc_id,
                                              const char *sha1_hex,
                                              const char *crc32_hex,
-                                             const NkCoverArtProviders *providers,
+                                             const NkCoverArtOptions *options,
                                              NkCoverArtCancelFn should_cancel, void *cancel_ctx,
                                              const NkCoverArtCacheLock *cache_lock,
                                              NkCoverArtSource *out_source) {
@@ -570,11 +641,16 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
     if (!nk_cover_art_cache_path(data_root, sha1_hex, dest_path, sizeof(dest_path))) {
         return NK_COVER_ART_NO_MATCH;
     }
+    const bool preferred_only = options && options->preferred_only;
+    /* Nothing could take this picture's place, so the site is not asked for its own one. */
+    if (preferred_only && picture_not_recorded(dest_path, cache_lock)) return NK_COVER_ART_OWN_PICTURE;
 
     const char *exact = nk_disc_dat_find_game_name(dat, sha1_hex, crc32_hex, 0u);
     /* A disc with one of its two hashes in the list is no unlisted copy: ask for nothing. */
     const bool half = !exact && nk_disc_dat_has_hash(dat, sha1_hex, crc32_hex);
     size_t count = half ? 0u : cover_names(dat, exact, disc_id, names);
+    const int64_t now = options ? options->now : 0;
+    if (preferred_only && count) count = 1;
     for (size_t i = 0; i < count; i++) {
         if (!nk_cover_art_boxart_url(names[i], url, sizeof(url))) continue;
         primary_status = nk_cover_art_fetch_url(transport, transport_context, url,
@@ -582,41 +658,40 @@ NkCoverArtStatus nk_cover_art_fetch_for_disc(PackageHttpOpen transport, void *tr
                                                 should_cancel, cancel_ctx, cache_lock);
         if (primary_status == NK_COVER_ART_OK || primary_status == NK_COVER_ART_UNCHANGED) {
             if (out_source) *out_source = NK_COVER_ART_SOURCE_LIBRETRO;
-            return primary_status;
+            return remember_result(dest_path, primary_status, i != 0, now,
+                                   should_cancel, cancel_ctx, cache_lock);
         }
         if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
     }
 
-    if (count == COVER_LIMIT) return primary_status;
     if (should_cancel && should_cancel(cancel_ctx)) return NK_COVER_ART_CANCELLED;
 
     /* RetroAchievements (#1316) fallback seam: only queried when primary lookup
        found no Redump/libretro box art and a provider is installed. */
-    if (providers && providers->fallback) {
+    if (count < COVER_LIMIT && !preferred_only && options && options->fallback) {
         char fb_url[NK_COVER_ART_URL_MAX];
         char fb_hosts[256];
         memset(fb_url, 0, sizeof(fb_url));
         memset(fb_hosts, 0, sizeof(fb_hosts));
-        if (providers->fallback(providers->fallback_context,
-                                disc_id ? disc_id : "",
-                                sha1_hex ? sha1_hex : "",
-                                crc32_hex ? crc32_hex : "",
-                                fb_url, sizeof(fb_url),
-                                fb_hosts, sizeof(fb_hosts)) &&
+        if (options->fallback(options->fallback_context,
+                              disc_id ? disc_id : "",
+                              sha1_hex ? sha1_hex : "",
+                              crc32_hex ? crc32_hex : "",
+                              fb_url, sizeof(fb_url),
+                              fb_hosts, sizeof(fb_hosts)) &&
             strncmp(fb_url, "https://", 8u) == 0 && fb_hosts[0] != '\0') {
             NkCoverArtStatus fb_status = nk_cover_art_fetch_url(
                 transport, transport_context, fb_url, fb_hosts, dest_path,
                 should_cancel, cancel_ctx, cache_lock);
             if (fb_status == NK_COVER_ART_OK || fb_status == NK_COVER_ART_UNCHANGED) {
                 if (out_source) *out_source = NK_COVER_ART_SOURCE_RETROACHIEVEMENTS;
-                return fb_status;
+                return remember_result(dest_path, fb_status, true, now,
+                                       should_cancel, cancel_ctx, cache_lock);
             }
-            if (fb_status == NK_COVER_ART_CANCELLED || fb_status == NK_COVER_ART_OWN_PICTURE ||
-                fb_status == NK_COVER_ART_UNSUPPORTED) {
-                return fb_status;
-            }
+            if (fb_status != NK_COVER_ART_NOT_FOUND) return fb_status;
         }
     }
 
-    return primary_status;
+    if (primary_status != NK_COVER_ART_NOT_FOUND) return primary_status;
+    return remember_result(dest_path, primary_status, false, now, should_cancel, cancel_ctx, cache_lock);
 }

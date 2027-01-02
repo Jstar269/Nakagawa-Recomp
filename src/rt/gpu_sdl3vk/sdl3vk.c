@@ -2719,6 +2719,7 @@ static void sdl3vk_apply_window_mode(void) {
  * turn from one landscape to the other) without changing the window's size. The reader is a
  * variable only so the selftest can stand in for Android; nothing else changes it. */
 static Sdl3VkInsets s_cutout;
+static int s_touch_dpi, s_retroid;
 #ifdef SDL_PLATFORM_ANDROID
 #include <jni.h>
 
@@ -2730,7 +2731,7 @@ static Sdl3VkInsets s_cutout;
  * found is reported once, and the picture then fills the window as before. */
 static Sdl3VkInsets sdl3vk_android_cutout(void) {
     static jclass s_class;
-    static jfieldID s_field;
+    static jfieldID s_field, density;
     static int s_unavailable;
     const Sdl3VkInsets none = { 0, 0, 0, 0 };
     if (s_unavailable) return none;
@@ -2776,7 +2777,14 @@ static Sdl3VkInsets sdl3vk_android_cutout(void) {
             return none;
         }
         s_field = field;
+        density = (*env)->GetStaticFieldID(env, s_class, "sDensityDpi", "I");
+        if (!density) (*env)->ExceptionClear(env);
+        jfieldID retroid = (*env)->GetStaticFieldID(env, s_class, "sRetroid", "Z");
+        if (retroid) s_retroid = (*env)->GetStaticBooleanField(env, s_class, retroid);
+        else (*env)->ExceptionClear(env);
+        if (!density || !retroid) fprintf(stderr, "sdl3vk: Android touch settings unavailable\n");
     }
+    if (density) s_touch_dpi = (*env)->GetStaticIntField(env, s_class, density);
     const uint64_t packed = (uint64_t)(*env)->GetStaticLongField(env, s_class, s_field);
     const Sdl3VkInsets in = { (int)(packed & 0xFFFFu), (int)((packed >> 16) & 0xFFFFu),
                               (int)((packed >> 32) & 0xFFFFu), (int)((packed >> 48) & 0xFFFFu) };
@@ -4279,7 +4287,8 @@ static void touch_safe_area(float *win_w, float *win_h, NkTouchArea *area) {
     area->y = 0.0f;
     area->w = *win_w;
     area->h = *win_h;
-    area->per_mm = s_win ? nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win)) : 0.0f;
+    area->per_mm = nk_touch_per_mm(s_touch_dpi / 160.0f);
+    if (!area->per_mm && s_win) area->per_mm = nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win));
     /* The safe area is in the window's points; its pixels may be more. */
     if (s_win && pw > 0 && ph > 0 && SDL_GetWindowSize(s_win, &w, &h) && w > 0 && h > 0 &&
         SDL_GetWindowSafeArea(s_win, &safe) && safe.w > 0 && safe.h > 0) {
@@ -4305,6 +4314,18 @@ static void touch_window_area(float *win_w, float *win_h, NkTouchArea *area) {
     area->h = bottom - area->y;
 }
 
+/* The Pocket Duo handle spans rows 402 to 678 at 1920 x 1080 (#6208).
+ * Lower the default Circle only. Drawing, presses and Back use the same copy. */
+static const NkTouchLayout *touch_layouts(float w, float h) {
+    const NkTouchLayout *saved = sdl3vk_get_input_profile()->touch;
+    if (!s_retroid || w != 1920 || h != 1080 || saved[0].button[NK_TOUCH_ZONE_CIRCLE].size)
+        return saved;
+    static NkTouchLayout adjusted[2];
+    memcpy(adjusted, saved, sizeof adjusted);
+    adjusted[0].button[NK_TOUCH_ZONE_CIRCLE] = (NkTouchButton){950, 840, 100};
+    return adjusted;
+}
+
 /* A finger's position in the pad's area, and the area's shape, for the touch controls; false when
  * the picture leaves the pad no room. SDL divides an Android position, which has a fraction, by
  * the window's size less one and does not clamp it, so a finger inside the last pixel comes a
@@ -4314,9 +4335,22 @@ static bool touch_area_point(const SDL_TouchFingerEvent *t, float *x, float *y, 
     NkTouchArea area;
     touch_window_area(&ww, &wh, &area);
     if (area.h <= 0.0f) return false;
-    s_touch.layout = &sdl3vk_get_input_profile()->touch[wh > ww];
+    s_touch.layout = &touch_layouts(ww, wh)[wh > ww];
     nk_touch_area_point(&area, ww, wh, SDL_clamp(t->x, 0.0f, 1.0f), SDL_clamp(t->y, 0.0f, 1.0f),
                         x, y, shape);
+    /* Match the left exclusion in nk_touch_edges, including its pixel rounding.
+     * Keep the real landing point so the first drag starts at neutral. */
+    s_touch.edge_stick = false;
+    if (s_host_android && t->type == SDL_EVENT_FINGER_DOWN && t->x * ww >= s_cutout.left) {
+        NkTouchZone zones[NK_TOUCH_ZONE_COUNT];
+        nk_touch_zones(&area, zones);
+        const float left = zones[NK_TOUCH_ZONE_DPAD].x;
+        nk_touch_apply_layout_(&area, s_touch.layout, zones);
+        const NkTouchZone *stick = &zones[NK_TOUCH_ZONE_STICK];
+        const float bottom = stick->y + stick->h;
+        s_touch.edge_stick = stick->x <= left && t->x * ww <= stick->cx &&
+                             t->y * wh >= (int)stick->y && t->y * wh < (int)bottom + (bottom > (int)bottom);
+    }
     return true;
 }
 
@@ -4344,7 +4378,7 @@ int sdl3vk_touch_pad_view(int pixel_w, int pixel_h, NkTouchPadView *out) {
     out->area.w = area.w * sx;
     out->area.h = area.h * sy;
     out->area.per_mm = area.per_mm * sy;
-    out->layout = &sdl3vk_get_input_profile()->touch[wh > ww];
+    out->layout = &touch_layouts(ww, wh)[wh > ww];
     nk_touch_controls_sample(&s_touch, &out->pressed, &out->lx, &out->ly);
     float cx = 0.0f, cy = 0.0f;
     out->stick_down = nk_touch_controls_stick_centre(&s_touch, &cx, &cy);
@@ -5195,7 +5229,7 @@ static int touch_edges(int edges[NK_TOUCH_EDGE_INTS]) {
     float w = 0, h = 0;
     NkTouchArea area = {0};
     if (touch_pad_active() && !padscript_active()) touch_window_area(&w, &h, &area);
-    return nk_touch_edges(&area, w, h, sdl3vk_get_input_profile()->touch, edges);
+    return nk_touch_edges(&area, w, h, touch_layouts(w, h), edges);
 }
 
 #ifdef SDL_PLATFORM_ANDROID

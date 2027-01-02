@@ -886,8 +886,8 @@ class BuildSystemParityTests(unittest.TestCase):
     def test_package_builder_kill_wrap_is_conditional_in_both(self) -> None:
         """test_package_builder has the host refuse the terminate's SIGTERM by wrapping kill
         (#4613), which Apple's ld64 and MSVC's linker cannot: Make adds the wrap only off a Mac
-        (PACKAGE_BUILDER_WRAP_KILL, chosen beside NK_ZIP_WRAP_FREAD) and CMake only outside MSVC
-        and Apple; there the test prints a SKIP for that case."""
+        (PACKAGE_BUILDER_WRAP_KILL, chosen beside NK_ZIP_WRAP_FREAD) and CMake only outside MSVC,
+        Apple and Android; there the test prints a SKIP for that case."""
         recipe = re.search(r"^define PACKAGE_BUILDER_TEST_BIN_CMD\n(.*?)^endef",
                            (ROOT / "mk/native_ui_tests.mk").read_text(encoding="utf-8"),
                            re.MULTILINE | re.DOTALL)
@@ -900,7 +900,8 @@ class BuildSystemParityTests(unittest.TestCase):
         assert choice is not None
         self.assertRegex(choice.group(1), r"(?m)^PACKAGE_BUILDER_WRAP_KILL :=\s*$")
         self.assertIn("PACKAGE_BUILDER_WRAP_KILL := -DNK_TEST_WRAP_KILL -Wl,--wrap=kill", choice.group(2))
-        guarded = re.search(r"^if\(NOT MSVC AND NOT APPLE\)\n((?:(?!^endif\(\)).)*?test_package_builder.*?)^endif\(\)",
+        guarded = re.search(r"^if\(NOT MSVC AND NOT APPLE AND NOT ANDROID\)\n"
+                            r"((?:(?!^endif\(\)).)*?test_package_builder.*?)^endif\(\)",
                             self.cmake_text, re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(guarded, "CMakeLists.txt does not guard test_package_builder's kill wrap")
         assert guarded is not None
@@ -1706,6 +1707,14 @@ class HostNeutralSelftestWiringTests(unittest.TestCase):
                  if re.search(rf"(?<![\w-]){re.escape(target)}(?![\w-])", workflows)}
         self.native_core = _reachable(self.prerequisites, {"native-core-tests"})
         self.hosted = _reachable(self.prerequisites, named) | self.native_core
+
+    def test_extended_memory_profiles(self) -> None:
+        self.assertIn("hle-title-selftest", self.hosted)
+        recipe = self.makefile_text.split("\nhle-title-selftest:", 1)[1].split("\n\n", 1)[0]
+        # The second end of each leaves exactly the first thread's 256 KiB.
+        for mib, end in ((64, "0bf80000"), (64, "0bfc0000"), (76, "0cb80000"), (76, "0cbc0000")):
+            self.assertIn(f"GAME_RAM_MIB={mib}", recipe)
+            self.assertIn(f"/ram{mib}/hle_thread_selftest.exe) --memory-profile {mib} {end}", recipe)
 
     def _host_neutral_selftests(self) -> list[str]:
         """Each `*-selftest` rule whose own comment block calls it host-neutral."""

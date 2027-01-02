@@ -93,5 +93,8 @@ int  ge_capture_active(void);
 int  ge_capture_load(const char *path, GeCaptureFixture *out);
 int  ge_capture_apply(const GeCaptureFixture *fixture, GeState *state, uint16_t *zbuf);
 void ge_capture_free(GeCaptureFixture *fixture);
+/* Zeroed host memory for the whole guest arena of this build's memory size, with its length in
+ * *bytes (0 when there is none): what a replay points g_mem into. The caller frees it. */
+uint8_t *ge_capture_new_arena(size_t *bytes);
 
 #endif

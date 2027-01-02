@@ -2816,6 +2816,14 @@ FILE *nk_platform_open_regular_file_shared(const char *path) {
     return open_regular_file_sharing(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
 }
 
+bool nk_platform_exdata_file(FILE *file) {
+    HANDLE handle = (HANDLE)_get_osfhandle(_fileno(file));
+    BY_HANDLE_FILE_INFORMATION info;
+    return GetFileType(handle) == FILE_TYPE_DISK && GetFileInformationByHandle(handle, &info) &&
+           !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+           info.nNumberOfLinks == 1 && info.nFileSizeHigh == 0;
+}
+
 bool nk_platform_file_write_time(FILE *file, NkFileWriteTime *out) {
     if (!file || !out) return false;
     const intptr_t raw = _get_osfhandle(_fileno(file));

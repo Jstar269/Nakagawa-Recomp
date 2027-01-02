@@ -3761,7 +3761,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[98];
+    const char *envp[101];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3870,6 +3870,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         else envp[env_count++] = session->config.low_latency ? "SR_LOW_LATENCY=on" : "SR_LOW_LATENCY=off";
     }
     envp[env_count++] = env_vsync;
+    /* Preserve inherited experiments until the player chooses each switch. */
+    if (session->config.gpu_kill_variants_set)
+        envp[env_count++] = session->config.gpu_kill_variants ? "SR_GPU_KILL_VARIANTS=1" : "SR_GPU_KILL_VARIANTS=0";
+    if (session->config.gpu_prewarm_set)
+        envp[env_count++] = session->config.gpu_prewarm ? "SR_GPU_PREWARM=1" : "SR_GPU_PREWARM=0";
+    if (session->config.gpu_startup_check_set)
+        envp[env_count++] = session->config.gpu_startup_check ? "SR_GPU_STARTUP_CHECK=1" : "SR_GPU_STARTUP_CHECK=0";
     /* Always set, as the display settings are, so an inherited value never pauses a game. */
     envp[env_count++] = session->config.pause_in_background ? "SR_PAUSE_IN_BACKGROUND=1"
                                                             : "SR_PAUSE_IN_BACKGROUND=0";

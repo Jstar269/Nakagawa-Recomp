@@ -86,6 +86,8 @@ CORE_SOURCES = [
     "src/core/nk_memstick_layout.c",
     "src/core/generated/nk_title_catalog.c",
 ]
+#: Two cancel cases refuse the player's kill() at link time, as PACKAGE_BUILDER_WRAP_KILL does.
+WRAP_KILL = ("-Wl,--wrap=kill",) if sys.platform == "linux" else ()
 #: The PGF reader and its host stubs: the reader's own test brings its own (_build_and_run).
 PGF_SOURCES = ("src/rt/pgf_public.c", "src/core/nk_pgf_host.c")
 #: What test_player_state needs besides. All of them together are what Make builds it from
@@ -144,6 +146,7 @@ def _build_and_run(
     extra_runs: tuple[tuple[str, ...], ...] = (),
     passed_marker: str | None = None,
     args: tuple[str, ...] = (),
+    link_flags: tuple[str, ...] = (),
 ) -> str:
     owner = type(test_case)
     if shutil.which("gcc") is None:
@@ -167,6 +170,7 @@ def _build_and_run(
         # reader's own test defines the guest globals it needs) gets no second copy or host stub.
         link_cmd.extend(str(owner._objects[source]) for source in PGF_SOURCES)
     link_cmd.append(str(owner._objects[test_source]))
+    link_cmd.extend(link_flags)
     if _WINDOWS:
         # The same host libraries the player links (Makefile PLAYER_EXTRA_LIBS):
         # package_builder.c fetches verified prerequisites through WinHTTP/BCrypt, and
@@ -719,6 +723,7 @@ class NativeHostBackendTests(unittest.TestCase):
             # Its build sets the define that declares the lock-probe test hook.
             "tests/native/test_package_builder.c": (
                 "-Isrc/player", "-DNK_PLAYER_UI_REGRESSION_TEST",
+                *(("-DNK_TEST_WRAP_KILL",) if WRAP_KILL else ()),
             ),
             "tests/native/test_pgf_public.c": ("-Isrc/rt",),
         }
@@ -777,7 +782,7 @@ class NativeHostBackendTests(unittest.TestCase):
         """Package builder progress line parser and state machine."""
         stdout = _build_and_run(
             self, "tests/native/test_package_builder.c", "test_package_builder",
-            extra_sources=("src/player/package_builder.c",),
+            extra_sources=("src/player/package_builder.c",), link_flags=WRAP_KILL,
         )
         self.assertIn("ALL PACKAGE BUILDER TESTS PASSED", stdout)
 
@@ -833,7 +838,7 @@ class NativeHostBackendTests(unittest.TestCase):
             thread.start()
             try:
                 _build_and_run(self, "tests/native/test_package_builder.c", "test_package_builder",
-                               extra_sources=("src/player/package_builder.c",),
+                               extra_sources=("src/player/package_builder.c",), link_flags=WRAP_KILL,
                                args=("--native-http", str(server.server_port), str(closed.getsockname()[1])))
             finally:
                 server.shutdown()

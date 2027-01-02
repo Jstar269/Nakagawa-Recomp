@@ -62,6 +62,17 @@ EXPERIMENTAL_PROFILE_SCHEMA_VERSION = 1
 _EXPERIMENTAL_PROFILE_WRITE_LOCK = threading.Lock()
 PSP_DEFAULT_MAIN_LOAD_ADDRESS = 0x08804000
 PSP_CONVENTIONAL_USER_MEMORY_TOP = 0x0A000000
+
+# PPSSPP-derived, not PSP-measured. hrydgard/ppsspp 4f87cb7ac3a5a818ffbe026c3a9509a02e77e9bc,
+# Core/HDRemaster.cpp g_HDRemasters. The PSP editions share these three IDs.
+_HD_UMD = {
+    "NPJB40001": (b"", 64),
+    "NPJB40002": (b"", 64),
+    "NPJB40003": (b"", 64),
+    "ULJM05170": (b"ULJM-05170|55C069C631B22685|0001|G", 64),
+    "ULJM05277": (b"ULJM-05277|0E8D71AFAA4F62D8|0001|G", 76),
+    "ULJM05353": (b"ULJM-05353|0061DA67EBD6B9C6|0001|G", 76),
+}
 #: sceKernelLoadExec, the call that replaces the running program with another one.
 LOAD_EXEC_NID = 0xBD2F1094
 SFO_FMT_UTF8_SPECIAL = 0x0004
@@ -295,7 +306,7 @@ class IsoDirectoryEntry:
     multi_extent: bool
 
 
-def _elf32_load_span_from_reader(read, file_size: int) -> tuple[int, int, int]:
+def _elf32_load_span_from_reader(read, file_size: int, psp_header: Path | None = None) -> tuple[int, int, int]:
     """Return (ELF type, lowest PT_LOAD address, highest PT_LOAD end)."""
     header = read(0, 52)
     if len(header) < 52:
@@ -372,6 +383,13 @@ def _elf32_load_span_from_reader(read, file_size: int) -> tuple[int, int, int]:
             "ELF32 image has no non-empty loadable segment",
             boundary_code="GUEST_MODULE_FORMAT_UNSUPPORTED",
         )
+    if psp_header is not None:
+        # A stripped ELF can leave the zero-filled tail to the disc header.
+        from prxload import read_psp_segment_sizes
+
+        sizes, _ = read_psp_segment_sizes(psp_header, len(segments))
+        for (start, _end), size in zip(segments, sizes, strict=True):
+            high = max(high, start + size)
     segments.sort(key=lambda seg: seg[0])
     for i in range(len(segments) - 1):
         if segments[i][1] > segments[i + 1][0]:
@@ -382,7 +400,7 @@ def _elf32_load_span_from_reader(read, file_size: int) -> tuple[int, int, int]:
     return e_type, low, high
 
 
-def _elf32_load_span(path: Path | str) -> tuple[int, int, int]:
+def _elf32_load_span(path: Path | str, psp_header: Path | None = None) -> tuple[int, int, int]:
     """Read a filesystem ELF and return its PT_LOAD span."""
     try:
         image_path = Path(path)
@@ -392,7 +410,7 @@ def _elf32_load_span(path: Path | str) -> tuple[int, int, int]:
                 stream.seek(offset)
                 return stream.read(count)
 
-            return _elf32_load_span_from_reader(read, file_size)
+            return _elf32_load_span_from_reader(read, file_size, psp_header)
     except OSError as exc:
         raise IsoInspectionError(
             "ELF32 image could not be read for guest-module placement",
@@ -483,6 +501,47 @@ def _program_refusal(name: str, path: Path | str) -> str | None:
     return None
 
 
+def disc_ram_mib(path: Path) -> int:
+    """The disc's minimum, before checking the selected program's PT_LOAD spans."""
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        extent = _lookup_param_sfo(stream, size)
+        if not extent:
+            return 32
+        _check_param_sfo_size(extent[1])
+        sfo = parse_param_sfo(_read_iso_extent(stream, size, *extent, 0, extent[1]))
+        disc = disc_id_library_key(sfo["DISC_ID"]) if sfo.get("DISC_ID") else None
+        if disc and disc in _HD_UMD:
+            signature, mib = _HD_UMD[disc]
+            if not signature:
+                return mib
+            umd = _lookup_iso_file(stream, size, ("UMD_DATA.BIN",))
+            if umd and len(signature) <= umd[1] <= 4096:
+                if signature in _read_iso_extent(stream, size, *umd, 0, umd[1]):
+                    return mib
+        if sfo.get("MEMSIZE", "0") != "0":
+            return 64
+        return 32
+
+
+def _game_ram_mib(minimum: int, end: int) -> int:
+    mib = max(minimum, 64 if end > PSP_CONVENTIONAL_USER_MEMORY_TOP else 32)
+    if end > 0x08000000 + (mib << 20):
+        raise IsoInspectionError(
+            "main executable exceeds the user-memory ceiling",
+            boundary_code="GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE",
+        )
+    return mib
+
+
+def package_ram_mib(path: Path, elf: Path, base: int, psp_header: Path | None = None) -> int:
+    kind, low, high = _elf32_load_span(elf, psp_header)
+    # Fixed PT_LOAD addresses already include their guest base.
+    if kind in (3, 0xFFA0) or low == 0:
+        high += base
+    return _game_ram_mib(disc_ram_mib(path), high)
+
+
 def plan_guest_module_bindings(
     main_elf: Path | str,
     module_inputs: Sequence[tuple[str, Path | str, str]],
@@ -494,6 +553,7 @@ def plan_guest_module_bindings(
 def plan_guest_module_layout(
     main_elf: Path | str,
     module_inputs: Sequence[tuple[str, Path | str, str]],
+    *, minimum_mib: int = 32,
 ) -> tuple[list[dict], list[dict]]:
     """Declare each translated guest module placed by the guest allocator at run time.
     Returns (declared modules, deferred items). A deferred item is named and carries its
@@ -553,11 +613,7 @@ def plan_guest_module_layout(
             "main executable type has no supported guest-module layout",
             boundary_code="GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE",
         )
-    if main_end > PSP_CONVENTIONAL_USER_MEMORY_TOP:
-        raise IsoInspectionError(
-            "main executable exceeds the conventional user-memory ceiling",
-            boundary_code="GUEST_MODULE_LOAD_ADDRESS_LAYOUT_UNAVAILABLE",
-        )
+    memory_top = 0x08000000 + (_game_ram_mib(minimum_mib, main_end) << 20)
 
     modules: list[dict] = []
     deferred: list[dict] = []
@@ -641,7 +697,7 @@ def plan_guest_module_layout(
         if module_type == 2:
             if (
                 module_low < title_manifest.GUEST_MODULE_RAM_LO
-                or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP
+                or module_high > memory_top
             ):
                 raise IsoInspectionError(
                     f"guest module has fixed load address 0x{module_low:08x} that collides "
@@ -669,7 +725,7 @@ def plan_guest_module_layout(
         if not starts_programs:
             reason: str | None = "separate executable on the main image base, not pre-placed"
         elif (module_low < title_manifest.GUEST_MODULE_RAM_LO
-              or module_high > PSP_CONVENTIONAL_USER_MEMORY_TOP):
+              or module_high > memory_top):
             reason = "separate executable on the main image base, outside user memory"
         else:
             refusal = _program_refusal(name, module_path)
@@ -772,6 +828,11 @@ def parse_param_sfo(data: bytes, *, warnings: list[str] | None = None) -> Dict[s
             bounds_problem = "PARAM.SFO data length exceeds the buffer"
         else:
             bounds_problem = None
+        # PSPSDK build.mak writes a uint32. Validate before converting SFO values to text.
+        if key_name == "MEMSIZE" and (
+            bounds_problem or param_fmt != SFO_FMT_UINT32 or data_len != 4 or max_len < 4
+        ):
+            raise IsoInspectionError("Invalid PARAM.SFO MEMSIZE record")
         if bounds_problem is not None:
             if key_name in _IDENTITY_KEYS:
                 raise IsoInspectionError(bounds_problem)
@@ -1547,6 +1608,7 @@ def write_experimental_profile(
     executable_load_address: int | None = None
     executable_entry_rebase = 0
     executable_load_evidence: str | None = None
+    minimum_mib = disc_ram_mib(path)
     if selected is not None:
         uses_decrypted_eboot = selected == "EBOOT.elf"
         selected_path = (
@@ -1605,14 +1667,13 @@ def write_experimental_profile(
                 raise IsoInspectionError(
                     f"selected executable's start entry cannot be read ({start_violation})"
                 )
+            _, load_start, load_end = _elf32_load_span_from_reader(read_executable, size)
             if e_type in (3, 0xFFA0):
+                load_end += PSP_DEFAULT_MAIN_LOAD_ADDRESS
                 executable_load_address = PSP_DEFAULT_MAIN_LOAD_ADDRESS
                 executable_entry_rebase = PSP_DEFAULT_MAIN_LOAD_ADDRESS
                 executable_load_evidence = "documented-psp-default"
             elif e_type == 2:
-                _elf_type, load_start, load_end = _elf32_load_span_from_reader(
-                    read_executable, size
-                )
                 if load_start == 0:
                     # Unlike ET_REL/PRX, this format has no generic default
                     # rebasing rule for a zero-address main image.
@@ -1622,13 +1683,16 @@ def write_experimental_profile(
                         boundary_code="EXECUTABLE_LOAD_BINDING_REQUIRED",
                     )
                 if (load_start < title_manifest.GUEST_MODULE_RAM_LO or
-                        load_end > PSP_CONVENTIONAL_USER_MEMORY_TOP):
+                        load_end > 0x08000000 + (max(64, minimum_mib) << 20)):
                     raise IsoInspectionError(
                             "This fixed-address executable loads outside guest user RAM. "
                             "Building it there is not supported yet.",
                         boundary_code="FIXED_ADDRESS_EXECUTABLE_OUTSIDE_GUEST_RAM",
                     )
                 executable_load_address = load_start
+            ram_mib = _game_ram_mib(minimum_mib, load_end)
+            if ram_mib > 32:
+                manifest["executable"]["ram_mib"] = ram_mib
         if uses_decrypted_eboot:
             assert decrypted_path is not None
             executable_sha256 = package_cache.sha256_file(decrypted_path)

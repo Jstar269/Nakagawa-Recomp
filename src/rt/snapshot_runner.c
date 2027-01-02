@@ -99,7 +99,7 @@ static int s_aot_running;
 /* --selftest-corrupt FIELD: the compared field the translated side's stop changes. */
 static const char *s_selftest_corrupt;
 
-#define ARENA_SIZE 0x0c000000u   /* the runtime arena: guest physical [0, 0x0c000000) */
+#define ARENA_SIZE SR_GUEST_ARENA_SIZE
 
 static uint8_t *arena_base(void) { return g_mem - SR_RAM_BASE; }
 

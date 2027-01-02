@@ -30,6 +30,7 @@ void player_host_frame_event(const SDL_Event *event, bool press);
 uint64_t *player_host_wait_ns(void);
 uint64_t *player_host_launcher_frame(SDL_Window *window, bool moving);
 bool player_host_present(SDL_Renderer *renderer);
+bool player_host_music_focus(bool wanted);
 
 /* What a file picker is for; each kind has its own filters. */
 typedef enum {

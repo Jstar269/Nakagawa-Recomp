@@ -220,6 +220,8 @@ static void remove_picture(const char *picture) {
     record_path_of(picture, record, sizeof(record));
     assert(nk_remove_utf8(picture) == 0);
     (void)nk_remove_utf8(record);
+    snprintf(record, sizeof(record), "%s.retry", picture);
+    (void)nk_remove_utf8(record);
 }
 
 static void test_sanitization_and_urls(void) {
@@ -339,8 +341,8 @@ static void test_png_validation_and_fetch(void) {
                                    cache_file, sizeof(cache_file)));
     assert(strstr(cache_file, "0123456789abcdef0123456789abcdef01234567.png") != NULL);
     assert(file_exists(cache_file));
-    /* The picture, and beside it the SHA-256 that says the player downloaded it. */
-    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(valid_png) + 64u);
+    /* PNG, download digest and the one-byte preferred record. */
+    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(valid_png) + 64u + 1u);
 
     /* Missing (404), non-PNG, oversize PNG/content-length, and cancellation never write a cache file. */
     char bad_file[NK_MAX_PATH];
@@ -407,7 +409,7 @@ static void test_png_validation_and_fetch(void) {
     memset(&ra, 0, sizeof(ra));
     ra.url = "http://insecure.retroachievements.org/bad.png";
     ra.hosts = "retroachievements.org";
-    NkCoverArtProviders providers = {fake_ra_fallback, &ra};
+    NkCoverArtOptions providers = {.fallback = fake_ra_fallback, .fallback_context = &ra};
 
     memset(&net, 0, sizeof(net));
     assert(nk_cover_art_fetch_for_disc(
@@ -422,6 +424,12 @@ static void test_png_validation_and_fetch(void) {
     ra.url = "https://media.retroachievements.org/Images/099999.png";
     ra.hosts = "media.retroachievements.org";
     add_answer(&net, ra.url, valid_png, sizeof(valid_png));
+    net.answers[0].reachable = false;
+    assert(nk_cover_art_fetch_for_disc(
+               fake_open, &net, &dat, data_root, "ULUS99998",
+               "1111111111111111111111111111111111111111", "11223344",
+               &providers, NULL, NULL, NULL, &source) == NK_COVER_ART_UNREACHABLE);
+    net.answers[0].reachable = true;
     assert(nk_cover_art_fetch_for_disc(
                fake_open, &net, &dat, data_root, "ULUS99998",
                "1111111111111111111111111111111111111111", "11223344",
@@ -694,6 +702,8 @@ static void test_a_fetch_never_loses_a_picture(void) {
     /* A picture a person put over the downloaded one, and one put where there was none. */
     write_picture(dest, first, sizeof(first));
     ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
+    ANSWER(first, sizeof(first));
     assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
     assert(nk_remove_utf8(record) == 0);
     ANSWER(second, sizeof(second));
@@ -1067,8 +1077,8 @@ static bool lb_open(void *context, const char *url, const char *allowed_hosts,
    limit, and a page where a picture should be. Both the label and the bytes are checked.
    Each failure runs with a cover already installed for the disc, which
    must stay byte for byte as it was. Outside a refresh a failure shows no message: the library page keeps drawing
-   that cover, or its placeholder when there is none, and the disc is not asked for again this
-   session (player_cover_art_tick). The switch that keeps the player from asking at all is the
+   that cover, or its placeholder until the next library sync (player_cover_art_tick).
+   The switch that keeps the player from asking at all is the
    player's (test_next_ui_cover_art_opt_in_and_refresh in test_player_ui.py checks it with the real
    UI, and it has no confirm step of its own); here the library is shown to send nothing for a disc
    the list does not name. */
@@ -1182,6 +1192,170 @@ static bool cancel_after_request(void *context) {
     return ((LbServer *)context)->attempts != 0;
 }
 
+/* #6220 and #6256. Disc and names from assets/redump/redump-psp.zip. Only the test
+   picture travels over loopback. Each lookup starts with just the files on disk. */
+static void test_cover_retries(void) {
+    const char *sha = "3238b23f3f99e6d7b598d7703b53a4f5437d0b6c";
+    const int64_t day = 86400;
+    NkCoverArtOptions options = {.now = 1700000000};
+    char root[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkDiscDat dat;
+    NkDiscExpandStatus status;
+    LbServer srv;
+    static unsigned char png[ROUTE_PNG_SIZE], got[ROUTE_PNG_SIZE + 16];
+    size_t size;
+    bool cached;
+    assert(nk_platform_resolve_path(NK_PATH_DATA, root, sizeof(root)));
+    assert(nk_cover_art_cache_path(root, sha, path, sizeof(path)));
+    const char *base = nk_platform_dir_exists("assets/redump") ? "." : "../bin";
+    char bundled[NK_MAX_PATH];
+    assert(nk_disc_bundled_dat_path(base, bundled, sizeof(bundled)));
+    assert(nk_disc_dat_load(bundled, &dat, &status));
+    assert(route_png(png) == sizeof(png));
+    const LbReply replies[] = {{.status = 404}, {.status = 410}, {.status = 404},
+                               {200, NULL, "image/png", png, sizeof(png), -1}};
+#define ASK(refresh) nk_cover_art_needs_download(root, sha, refresh, &options, &cached)
+#define FETCH() nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, root, "UCUS98737", sha, \
+                    "b82d36cb", &options, NULL, NULL, NULL, NULL)
+    /* A failure after an earlier 404 is not a miss. */
+    const LbReply errors[] = {{.status = 503}, {302, "https://elsewhere.example/a.png", NULL, NULL, 0, -1},
+                              {200, NULL, "image/png", png, 12, -1}};
+    const NkCoverArtStatus expected[] = {NK_COVER_ART_UNREACHABLE, NK_COVER_ART_REDIRECT_REFUSED,
+                                         NK_COVER_ART_INVALID_PNG};
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        const LbReply failed[] = {replies[0], errors[i]};
+        lb_start(&srv, failed, 2);
+        assert(FETCH() == expected[i] && srv.attempts == 2);
+        assert(ASK(false) && !cached);
+        lb_finish(&srv);
+    }
+    FakeCacheLock state = {.cancel_on_lock = true};
+    NkCoverArtCacheLock lock = {fake_cache_lock, fake_cache_unlock, &state};
+    lb_start(&srv, NULL, 0);
+    assert(nk_cover_art_fetch_for_disc(lb_open, &srv, &dat, root, "UCUS98737", sha, "b82d36cb",
+                                       &options, fake_lock_cancelled, &state, &lock, NULL)
+           == NK_COVER_ART_CANCELLED);
+    assert(state.locks == 1 && state.unlocks == 1 && state.checks_while_held == 1);
+    assert(ASK(false) && !cached);
+    lb_finish(&srv);
+    lb_start(&srv, NULL, 0);
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 4);
+    lb_finish(&srv);
+    assert(!ASK(false) && !cached);
+    assert(ASK(true) && !cached);
+    lb_start(&srv, NULL, 0);
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 4);
+    lb_finish(&srv);
+    options.now -= 3600;
+    assert(ASK(false) && !cached);
+    options.now += 3600;
+    options.now += day - 1;
+    assert(!ASK(false) && !cached);
+    options.now++;
+    assert(ASK(false) && !cached);
+
+    lb_start(&srv, replies, 4);
+    assert(FETCH() == NK_COVER_ART_OK && srv.attempts == 4);
+    assert(strstr(srv.requests[0], "Ghost%20of%20Sparta%20%28USA%29%20%28En%2CFr%2CEs%29.png "));
+    assert(strstr(srv.requests[3], "Ghost%20of%20Sparta%20%28Europe%2C%20Australia%29"));
+    lb_finish(&srv);
+    assert(!ASK(false) && cached);
+    assert(ASK(true) && cached);
+    lb_start(&srv, replies, 4);
+    assert(FETCH() == NK_COVER_ART_UNCHANGED && srv.attempts == 4);
+    lb_finish(&srv);
+    assert(read_whole_file(path, got, sizeof(got), &size));
+    assert_cover_draws(got, size);
+    char record[NK_MAX_PATH + 8];
+    snprintf(record, sizeof record, "%s.retry", path);
+    assert(nk_remove_utf8(record) == 0);
+    assert(ASK(false) && cached && options.preferred_only);
+    lb_start(&srv, NULL, 0);
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 1);
+    lb_finish(&srv);
+    options.now += 7 * day - 1;
+    assert(!ASK(false) && cached);
+    options.now++;
+    assert(ASK(false) && cached);
+    lb_start(&srv, NULL, 0);
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && srv.attempts == 1);
+    assert(strstr(srv.requests[0], "%28USA%29"));
+    lb_finish(&srv);
+    assert(!ASK(false) && cached);
+    options.now += 7 * day;
+    assert(ASK(false) && cached);
+    lb_start(&srv, errors, 1);
+    assert(FETCH() == NK_COVER_ART_UNREACHABLE && srv.attempts == 1);
+    lb_finish(&srv);
+    assert(ASK(false) && cached);
+    assert(read_whole_file(path, got, sizeof(got), &size));
+    assert(size == sizeof(png) && !memcmp(got, png, size));
+
+    /* Distinguish the preferred PNG by a text chunk before IEND. */
+    static unsigned char own[ROUTE_PNG_SIZE + 16];
+    memcpy(own, png, sizeof(png) - 12);
+    assert(png_chunk(own + sizeof(png) - 12, "tEXt", (const unsigned char *)"R\0US", 4) == 16);
+    memcpy(own + sizeof(own) - 12, png + sizeof(png) - 12, 12);
+    const LbReply back = {200, NULL, "image/png", own, sizeof(own), -1};
+    lb_start(&srv, &back, 1);
+    assert(FETCH() == NK_COVER_ART_OK && srv.attempts == 1);
+    assert(strstr(srv.requests[0], "%28USA%29"));
+    lb_finish(&srv);
+    assert(read_whole_file(path, got, sizeof(got), &size));
+    assert(size == sizeof(own) && !memcmp(got, own, size));
+    assert_cover_draws(got, size);
+    options.now += 7 * day;
+    assert(!ASK(false) && cached);
+    /* Identical bytes under the preferred name also end the weekly check. */
+    lb_start(&srv, replies, 4);
+    assert(ASK(true) && FETCH() == NK_COVER_ART_OK);
+    lb_finish(&srv);
+    options.now += 7 * day;
+    lb_start(&srv, replies + 3, 1);
+    assert(ASK(false) && FETCH() == NK_COVER_ART_UNCHANGED);
+    lb_finish(&srv);
+    options.now += 7 * day;
+    assert(!ASK(false) && cached);
+    /* Only the picture that was downloaded, byte for byte, is ever replaced. One with its first
+       byte changed, one cut off and another whole picture may each be the person's. The launcher's
+       frame shows it and doesn't read it: it still asks for the weekly check, and the worker
+       answers it without a request. A refresh keeps the picture too, and it comes back once the
+       person deletes it. An empty file is no picture. */
+    static unsigned char changed[ROUTE_PNG_SIZE];
+    memcpy(changed, png, sizeof(png));
+    changed[0] ^= 0x01u;
+    const struct { const unsigned char *bytes; size_t size; } kept[] = {
+        {changed, sizeof(changed)}, {png, 12u}, {own, sizeof(own)}};
+    for (size_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        write_picture(path, kept[i].bytes, kept[i].size);
+        assert(!ASK(false) && cached);              /* the preferred cover was found before */
+        assert(nk_remove_utf8(record) == 0);
+        assert(ASK(false) && cached && options.preferred_only);
+        lb_start(&srv, NULL, 0);
+        assert(FETCH() == NK_COVER_ART_OWN_PICTURE && srv.attempts == 0);
+        lb_finish(&srv);
+        assert(ASK(true) && cached);
+        lb_start(&srv, replies + 3, 1);
+        assert(FETCH() == NK_COVER_ART_OWN_PICTURE && srv.attempts == 1);
+        lb_finish(&srv);
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == kept[i].size && !memcmp(got, kept[i].bytes, size));
+        if (i % 2u) assert(nk_remove_utf8(path) == 0);
+        else write_picture(path, "", 0u);
+        assert(ASK(false) && !cached);
+        lb_start(&srv, replies + 3, 1);
+        assert(FETCH() == NK_COVER_ART_OK && srv.attempts == 1);
+        lb_finish(&srv);
+        assert(read_whole_file(path, got, sizeof(got), &size));
+        assert(size == sizeof(png) && !memcmp(got, png, size));
+    }
+    remove_picture(path);
+    nk_disc_dat_free(&dat);
+#undef ASK
+#undef FETCH
+    printf("[COVER_ART_TEST] cover_retries: PASS\n");
+}
+
 static void test_route_over_loopback(void) {
     /* Redump's PSP list uses the first parentheses for region. Put the other
        regions first and keep the ROM hashes out of name order (#6220). */
@@ -1283,6 +1457,9 @@ static void test_route_over_loopback(void) {
         assert(COPY_ART("TEST00002", copy, "deadbeef") == NK_COVER_ART_NOT_FOUND);
         assert(srv.served == 4 && strstr(srv.requests[0], "%28Japan%29.png "));
         assert(strstr(srv.requests[1], "%28Europe%29.png "));
+        bool cached;
+        assert(!nk_cover_art_needs_download(data_root, copy, false, NULL, &cached) && !cached);
+        assert(nk_cover_art_needs_download(data_root, copy, true, NULL, &cached) && !cached);
         lb_finish(&srv);
 #undef COPY_ART
     }
@@ -1351,8 +1528,8 @@ static void test_route_over_loopback(void) {
             if (i == 2) assert(size == sizeof(kStale) && !memcmp(got, kStale, size));
             else assert(size == png_size && !memcmp(got, png, size));
             bool cached;
-            assert(!nk_cover_art_needs_download(data_root, kSha1, false, &cached) && cached);
-            assert(nk_cover_art_needs_download(data_root, kSha1, true, &cached) && cached);
+            assert(!nk_cover_art_needs_download(data_root, kSha1, false, NULL, &cached) && cached);
+            assert(nk_cover_art_needs_download(data_root, kSha1, true, NULL, &cached) && cached);
             lb_finish(&srv);
         }
     }
@@ -2085,6 +2262,7 @@ int main(void) {
     test_a_note_with_a_wrong_crc_keeps_the_picture();
     test_a_fetch_never_loses_a_picture();
     test_route_over_loopback();
+    test_cover_retries();
     test_steam_art_consent_and_key();
     test_steam_art_requests();
     test_steam_art_errors();

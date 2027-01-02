@@ -224,6 +224,30 @@ class FormatTests(unittest.TestCase):
 class CLoaderParityTests(unittest.TestCase):
     """The C loader names the same reasons and models the same regions."""
 
+    @unittest.skipUnless(shutil.which("gcc"), "TOOLCHAIN_MISSING: needs gcc")
+    def test_extended_profile_refuses_legacy_format(self):
+        # NKSNAP01 has no memory profile. Even an empty block list is incompatible.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "snapshot.exe"
+            rt = ROOT / "src/rt"
+            subprocess.run(["gcc", "-DSR_GAME_RAM_MIB=76", f"-I{rt}", rt / "nksnap.c",
+                            "-o", exe, "-xc", "-"], input=r"""
+#include "nksnap.h"
+#include <stdio.h>
+int main(int argc, char **argv) {
+    NkSnapshot snap;
+    char detail[32] = "an earlier text";
+    puts(nksnap_status_name(nksnap_parse(NULL, 0, &snap, NULL, 0)));
+    /* The runner prints the text beside the reason, so a refusal without one leaves it empty. */
+    puts(nksnap_status_name(nksnap_load_file(argv[argc - 1], &snap, detail, sizeof detail)));
+    printf("[%s]\n", detail);
+}
+""", text=True, check=True)
+            old = Path(tmp) / "old.nksnap"
+            old.write_bytes(nksnap.MAGIC)
+            self.assertEqual(subprocess.check_output([exe, old], text=True).split(),
+                             ["memory-profile", "memory-profile", "[]"])
+
     def test_reason_names(self):
         names = re.findall(r'case NKSNAP_\w+: return "([a-z-]+)";', NKSNAP_C)
         refusals = [n for n in names if n != "ok" and n not in nksnap.RUNNER_REFUSALS]

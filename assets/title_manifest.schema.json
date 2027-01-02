@@ -224,6 +224,7 @@
       "required": ["base", "entry", "bss_metadata_source", "extra_executable_spans"],
       "properties": {
         "base": {"$ref": "#/$defs/uint32"},
+        "ram_mib": {"enum": [64, 76]},
         "entry": {"$ref": "#/$defs/uint32"},
         "load_address": {"$ref": "#/$defs/uint32"},
         "load_address_evidence": {

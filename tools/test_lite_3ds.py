@@ -628,12 +628,12 @@ int main(void) {
             return code[start:code.index("\n}\n", start) + 3]
 
         self.assertIn("lite_show_stop(reason);", body("static int fail_start("))
-        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap_exit("))
-        self.assertIn("lite_stop_if_failed(result);", body("_Noreturn void __wrap__Exit("))
+        self.assertIn("lite_show_exit(result);", body("_Noreturn void __wrap_exit("))
+        self.assertIn("lite_show_exit(result);", body("_Noreturn void __wrap__Exit("))
         main = body("int main(void)")
         self.assertIn('lite_show_stop("LITE_SD_LOG_UNAVAILABLE");', main)
         self.assertIn('fail_start("LITE_NEW_3DS_REQUIRED")', main)
-        self.assertIn("lite_stop_if_failed(result);", main)
+        self.assertIn("lite_show_exit(result);", main)
         screen = body("static void lite_show_stop(")
         self.assertIn("consoleInit(GFX_BOTTOM, NULL);", screen)
         self.assertIn("KEY_START", screen)
@@ -654,7 +654,7 @@ int main(void) {
                 self.assertLess(body.index(call), body.index("finish_log();"))
 
     def test_stop_screen_shows_the_code_and_waits_for_start(self) -> None:
-        # lite_show_stop and lite_stop_if_failed as written, over libctru stand-ins that record
+        # lite_show_stop and lite_show_exit as written, over libctru stand-ins that record
         # what reaches the bottom screen and press START on the third frame.
         assert CC is not None
         code = (ROOT / "src/platform/n3ds/lite_main.c").read_text(encoding="utf-8")
@@ -732,16 +732,31 @@ int main(void) {
     lite_show_stop("LITE_ROMFS_UNAVAILABLE");
     assert(gfx_inits == 0 && gfx_exits == 0 && strstr(screen, "LITE_ROMFS_UNAVAILABLE"));
     gfx_active = 0;
-    /* Either a failing status or a remembered failure stops on the screen; a clean exit does not. */
+    /* #6288, New 3DS report. A normal end must not repeat a named line from the log. */
+    const char *ends[] = { "driver_returned", "sceKernelExitGame", "runtime_immediate_exit" };
+    for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+        reset();
+        nk_lite_remember_exit(&outcome, ends[i], 0);
+        lite_show_exit(0);
+        assert(bottom_console && frames == 3 && strstr(screen, "The program finished."));
+        assert(strstr(screen, "Press START to exit.") && !strstr(screen, "stopped"));
+        assert(!strstr(screen, "UNREGISTERED_NID"));
+    }
+    const char *quit[] = { "LITE_APT_EXIT", "LITE_START_SELECT_EXIT" };
+    for (unsigned i = 0; i < sizeof quit / sizeof quit[0]; ++i) {
+        reset();
+        nk_lite_remember_exit(&outcome, quit[i], 0);
+        nk_lite_remember_exit(&outcome, "sceKernelExitGame", 0);
+        lite_show_exit(0);
+        assert(!stop_shown && !screen[0] && !frames);
+    }
+    /* Either a failing status or a remembered failure stops on the screen. */
     reset();
-    lite_stop_if_failed(0);
-    assert(!stop_shown && !screen[0]);
-    reset();
-    lite_stop_if_failed(1);
-    assert(stop_shown);
+    lite_show_exit(1);
+    assert(stop_shown && strstr(screen, "stopped"));
     reset();
     nk_lite_remember_exit(&outcome, "LITE_METADATA_UNREADABLE", 1);
-    lite_stop_if_failed(0);
+    lite_show_exit(0);
     assert(stop_shown && strstr(screen, "LITE_METADATA_UNREADABLE"));
     return 0;
 }
@@ -750,7 +765,7 @@ int main(void) {
             source = Path(scratch) / "stop_screen.c"
             exe = Path(scratch) / ("stop_screen.exe" if os.name == "nt" else "stop_screen")
             source.write_text(support + body("static void lite_show_stop(") +
-                              body("static void lite_stop_if_failed(") + exercise, encoding="utf-8")
+                              body("static void lite_show_exit(") + exercise, encoding="utf-8")
             build = subprocess.run(
                 [CC, "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror", "-I",
                  str(ROOT / "src/platform/n3ds"), str(source), "-o", str(exe)],
