@@ -564,12 +564,16 @@ changed library makes players build every game again. `android/app/deps.cmake` t
 build its revision text (`NK_SDL3_REVISION`), and names the SHA-256 of the release app's stripped
 arm64 library (`NK_SDL3_ANDROID_ARM64_SHA256`), which is v0.1.0's. `assembleRelease` on Windows stops
 when the library it built differs. The paths of the checkout, the sources and the build folder do not
-change the bytes; the SDL3 commit, its build options and the NDK do. The NDK for Linux gives the same
-code with another build ID and compiler comment, so a release build there warns instead, and its app
-refuses packages made for the released one; the [release check](#the-release-apk) refuses that APK on
-every system. A debug build's library always differs. When you update SDL3 or the NDK, set the new hash
-and say in the release notes that Android games have to be built again. Hosted CI has no Windows build of
-the app, so `tools.test_android_build` fails when the SDL3 commit or the NDK changes without the hash.
+change the bytes; the SDL3 commit, its revision text and build options, the NDK and `minSdk` do. The NDK
+for Linux gives the same code with another build ID and compiler comment, so a release build there warns
+instead, and its app refuses packages made for the released one; the [release check](#the-release-apk)
+refuses that APK on every system. A debug build's library always differs.
+
+To update SDL3, the NDK or `minSdk`, set `NK_SDL3_REVISION` to the new commit's text first, then run
+`assembleRelease` on Windows, set the hash it prints, and say in the release notes that Android games have
+to be built again. Hosted CI has no Windows build of the app, so a test in `tools.test_android_build` also
+holds these values and fails when one of them changes: change them there last. A changed SDL3 build option
+stops only the release build and the release check.
 
 By default (`nk.depsFetch` unset or `true`) Gradle fetches the sources with Git into `nk.depsDir`
 before the build and reuses them after: no network once the fetch has completed. A fetch checks

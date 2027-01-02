@@ -1560,23 +1560,25 @@ class AndroidAppContractTests(unittest.TestCase):
     def test_a_new_sdl3_or_ndk_names_its_library(self) -> None:
         """#6457: hosted CI builds the app on Linux, where its libSDL3.so always differs from the
         release's. Without this, a new SDL3 or NDK beside the old hash first stops a release."""
-        ndk = re.search(r'(?m)^    ndkVersion = "([0-9.]+)"$',
-                        (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8"))
-        assert ndk is not None, "build.gradle.kts names no ndkVersion"
+        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        ndk = re.search(r'(?m)^    ndkVersion = "([0-9.]+)"$', gradle)
+        api = re.search(r"(?m)^        minSdk = ([0-9]+)$", gradle)
+        assert ndk is not None and api is not None, "build.gradle.kts names no ndkVersion or no minSdk"
         self.assertEqual(
-            (_android_sdl3_pin("NK_SDL3_COMMIT", "[0-9a-f]{40}"), ndk.group(1),
-             _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}")),
-            ("4efb4a0d95e8187a77f2574d197e6843e483c5bf", "30.0.16248370",
+            (_android_sdl3_pin("NK_SDL3_COMMIT", "[0-9a-f]{40}"), _android_sdl3_pin("NK_SDL3_REVISION", r"\S+"),
+             ndk.group(1), api.group(1), _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}")),
+            ("4efb4a0d95e8187a77f2574d197e6843e483c5bf", "SDL-3.4.22-4efb4a0", "30.0.16248370", "30",
              "0c40192c6cbd0297786c969d2ff3bb61b972a980da60b20a88cee136df96ca97"),
-            "Another SDL3 or NDK makes another libSDL3.so, and then players have to build every Android "
-            "game again. If that is meant, run assembleRelease on Windows, set NK_SDL3_ANDROID_ARM64_SHA256 "
-            "to the hash it prints, say so in the release notes, and change these three values.")
+            "Another SDL3, NDK or minSdk makes another libSDL3.so, and then players have to build every "
+            "Android game again. If that is meant: first set NK_SDL3_REVISION to the new commit's text, then "
+            "run assembleRelease on Windows, set NK_SDL3_ANDROID_ARM64_SHA256 to the hash it prints, say so in "
+            "the release notes, and change these values last.")
 
     def test_the_release_build_stops_for_another_sdl3_library(self) -> None:
         """#6457: on Windows, where releases are built, assembleRelease compares the library it packages
         and stops. Elsewhere it warns, because the Linux NDK never gives those bytes."""
-        gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
-        check = re.search(r'(?s)if \("arm64-v8a" in abis\) tasks\.named\("stripReleaseDebugSymbols"\) '
+        gradle = re.sub(r"(?m)//.*$", "", (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8"))
+        check = re.search(r'(?ms)^    if \("arm64-v8a" in abis\) tasks\.named\("stripReleaseDebugSymbols"\) '
                           r"\{(.*?)\n    \}\n", gradle)
         assert check is not None, "the release build does not look at the libSDL3.so it packages"
         body = check.group(1)
@@ -10308,8 +10310,8 @@ ANDROID_APK_LIBRARY_PREFIX = "lib/arm64-v8a/"
 ANDROID_ALIGNMENT_APK = "NK_ANDROID_APK"
 ANDROID_ALIGNMENT_JNILIBS = "NK_ANDROID_JNILIBS"
 ANDROID_ALIGNMENT_REQUIRED = "NK_ANDROID_ALIGNMENT_REQUIRED"
-ANDROID_RELEASE_ID = "io.github.jstar269.nakagawa"
-ANDROID_NIGHTLY_ID = ANDROID_RELEASE_ID + ".nightly"
+# The version name only a nightly build has (nightlyVersionCode in build.gradle.kts).
+_ANDROID_NIGHTLY_VERSION = re.compile(rb"nightly-20[0-9]{6}-[0-9a-f]{7}")
 _PT_PHDR_SIZE = 56
 # The extra-field ID zipalign pads a local header with, used by _stored_library_apk.
 _ZIP_ALIGNMENT_EXTRA = 0xD935
@@ -10646,13 +10648,15 @@ class AndroidPageAlignmentCheckTests(unittest.TestCase):
 
     def test_another_sdl3_library_fails_the_release_apk_on_every_system(self) -> None:
         library = b"a synthetic libSDL3.so"
-        for app, pinned, outcome in ((ANDROID_RELEASE_ID, library, None),
-                                     (ANDROID_RELEASE_ID, b"another build", "failures"),
-                                     (ANDROID_NIGHTLY_ID, b"another build", "skipped")):
-            with self.subTest(app=app, pinned=pinned), tempfile.TemporaryDirectory(prefix="nk-android-sdl3-") as tmp, \
+        names_the_nightly = "0.1.1 io.github.jstar269.nakagawa.nightly"
+        for manifest, pinned, outcome in (("0.1.1", library, None), ("0.1.1", b"another build", "failures"),
+                                          (names_the_nightly, b"another build", "failures"),
+                                          ("nightly-20270101-b5e1678", b"another build", "skipped")):
+            with self.subTest(manifest=manifest, pinned=pinned), \
+                    tempfile.TemporaryDirectory(prefix="nk-android-sdl3-") as tmp, \
                     mock.patch.dict(globals(), {
                         "_android_sdl3_pin": lambda name, form, data=pinned: hashlib.sha256(data).hexdigest()}):
-                apk = _fake_apk(Path(tmp) / "app.apk", {"AndroidManifest.xml": app.encode("utf-16le"),
+                apk = _fake_apk(Path(tmp) / "app.apk", {"AndroidManifest.xml": manifest.encode("utf-16le"),
                                                         "lib/arm64-v8a/libSDL3.so": library})
                 result, _ = _run_alignment_case(AndroidApkPageAlignmentTests,
                                                 "test_the_apk_has_the_sdl3_library_games_were_made_for",
@@ -10753,9 +10757,9 @@ class AndroidApkPageAlignmentTests(unittest.TestCase):
         app of its own, built on Linux."""
         apk = _alignment_input(self, ANDROID_ALIGNMENT_APK, False)
         with zipfile.ZipFile(apk) as archive:
-            manifest = archive.read("AndroidManifest.xml")
+            manifest = archive.read("AndroidManifest.xml").replace(b"\0", b"")   # its strings are UTF-16
             built = hashlib.sha256(archive.read("lib/arm64-v8a/libSDL3.so")).hexdigest()
-        if any(ANDROID_NIGHTLY_ID.encode(encoding) in manifest for encoding in ("ascii", "utf-16le")):
+        if _ANDROID_NIGHTLY_VERSION.search(manifest):
             self.skipTest("NOT_RUN: a nightly app has the libSDL3.so of the NDK for Linux")
         self.assertEqual(built, _android_sdl3_pin("NK_SDL3_ANDROID_ARM64_SHA256", "[0-9a-f]{64}"),
                          "the APK's libSDL3.so is not the one android/app/deps.cmake names, so this app would refuse "
