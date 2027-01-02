@@ -4542,10 +4542,10 @@ void io_async_dispatch_tick(void) {
         if (request->state != IO_ASYNC_PENDING ||
             s_io_dispatch_epoch - request->submitted_epoch < 2u)
             continue;
-        /* On a PSP-3000 (PSP-IO-ORDER-001, #6092) a request without a priority of its own came after one with
+        /* On a PSP-3000 (PSP-IO-ORDER-001) a request without a priority of its own came after one with
          * 0x18 and before a later one with 0x20; the thread that asked had 0x20. That it counts with that
-         * thread's priority is inferred. Known difference (#6504): there a request stronger than its caller
-         * starts at once and isn't overtaken, so 0x18 ends before a later 0x10; here the later one goes first. */
+         * thread's priority is inferred. Known difference (#6504): there 0x18 ended before a later 0x10; here
+         * the later one goes first. */
         const int32_t priority = request->priority ? request->priority : request->thread_priority;
         if (selected == UINT32_MAX || priority < selected_priority ||
             (priority == selected_priority && request->sequence < selected_sequence)) {

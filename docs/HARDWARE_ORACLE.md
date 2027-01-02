@@ -954,7 +954,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2027-01-02) |
   | --- | --- | --- | --- |
-  | `PSP-IO-ORDER-001` | `trunc-beside-read`, `append-*`, `no-append`, `no-append-async`, `one-write`, `two-*`, `read-beside-write`, `write-beside-read`, `open-after-write`, `create-beside`, `three-*`, `prio-range`, `refused` | the times of single calls, `busy-*`, `cb-*` and `last-*`; the bytes in the gap of `no-append-past`; other devices than `ms0:`; a request by a thread of another priority than 0x20; `PSP_O_TRUNC` beside a write-only handle; another console | MEASURED |
+  | `PSP-IO-ORDER-001` | `trunc-beside-read`, `append-*`, `no-append`, `no-append-async`, `one-write`, `two-*`, `read-beside-write`, `write-beside-read`, `open-after-write`, `create-beside`, `three-*`, `prio-range`, `refused` | `three` (three handles on one file), the times of single calls, `busy-*`, `cb-*` and `last-*`; the bytes in the gap of `no-append-past`; other devices than `ms0:`; a request by a thread of another priority than 0x20; `PSP_O_TRUNC` beside a write-only handle; another console | MEASURED |
 
   Each cell ran twice in a launch, once by a program that declares no SDK version (`n-` before its name) and once after
   it declared 6.06 (`s-`). All four answers agree in every word below. The file is a 16-byte one on the Memory Stick,
@@ -969,15 +969,17 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `open-after-write`, `create-beside`, `two-read-only` | A handle opened after B's write sees the new size and the new bytes while B is open; `PSP_O_CREAT` on an open file changes nothing; two reading handles have a position each | Agrees |
 
   *Three requests at once.* A thread of priority 0x20 asks for 64 KiB through F, then Y, then Z. Y and Z got the
-  priorities in the cell's name with `sceIoChangeAsyncPriority`, F none. The order in which they end, the same in 100
-  repeats of each cell (`test_io_async_priority_order`):
+  priorities in the cell's name with `sceIoChangeAsyncPriority`, F none. The order in which they end
+  (`test_io_async_priority_order`). In each of 100 repeats the program noted whether Y ended before Z and whether F was
+  the first; both were the same every time. F's place behind Y or Z comes from the times at which the requests ended:
 
   | `three-none-none` | `three-20-20` | `three-10-18` | `three-18-10` | `three-18-28` | `three-28-18` | `three-28-30` | `three-30-28` |
   | --- | --- | --- | --- | --- | --- | --- | --- |
   | F Y Z | F Y Z | Y Z F | Y Z F | Y F Z | Z F Y | F Y Z | F Z Y |
 
-  The runtime agrees but for `three-18-10`, where it ends Z, Y, F (#6504): on the PSP a request stronger than its caller
-  starts at once, and a stronger one that comes later doesn't overtake it.
+  The runtime agrees but for `three-18-10`, where it ends Z, Y, F (#6504). One rule fits all eight rows: a
+  request stronger than its caller starts at once, and a stronger one that comes later doesn't overtake it. The records
+  hold only when the requests ended, not when they started.
 
   *What the calls refuse* (`test_io_async_refusals`). `prio-range`: `sceIoChangeAsyncPriority` takes -1, 8, 15, 16, 17,
   32, 111 and 119, and 0x28 while a request runs; it answers `0x80020193` to 0, 1, 7, 120, 126, 127 and 128. `refused`:

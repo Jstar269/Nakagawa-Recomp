@@ -2493,7 +2493,7 @@ static uint32_t h_IoChangeAsyncPriority(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_PRIORITY, "sceIoChangeAsyncPriority");
     if (raw_error != 0u) return raw_error;
-    /* On a PSP-3000 (PSP-IO-ORDER-001 prio-range, #6092) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
+    /* On a PSP-3000 (PSP-IO-ORDER-001 prio-range) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
      * answered 0. Inferred: -1 takes the descriptor's own priority away, and a lower number is refused. */
     const int32_t priority = (int32_t)A1;
     if (priority != -1 && (priority < 8 || priority > 119)) return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
@@ -2508,7 +2508,7 @@ static uint32_t h_IoSetAsyncCallback(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_CALLBACK, "sceIoSetAsyncCallback");
     if (raw_error != 0u) return raw_error;
-    /* 0 and a deleted callback, measured on a PSP-3000 (PSP-IO-ORDER-001 refused, #6092). */
+    /* 0 and a deleted callback, measured on a PSP-3000 (PSP-IO-ORDER-001 refused). */
     if (!sr_callback_is_valid(callback)) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     s_fds[fd].async.callback_uid = callback;
     s_fds[fd].async.callback_arg = A2;

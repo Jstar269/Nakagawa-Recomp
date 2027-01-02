@@ -3432,7 +3432,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_io_async_priority_order",
             "tests/native/hle_thread_selftest.c:test_io_async_refusals",
         ],
-        "limitation": "the numbers it takes (-1 and 8 to 119; 0, 1, 7, 120, 126, 127 and 128 answer 0x80020193) and the order of three Memory Stick requests are a PSP-3000's (PSP-IO-ORDER-001), but for one known difference: there a request stronger than its caller starts at once and isn't overtaken, so 0x18 ends before a later 0x10, and here the later one goes first (#6504); a request without a priority came after 0x18 and before a later 0x20 there, asked for by a thread of 0x20, and that it counts with that thread's priority is inferred; that a number below -1 is refused is inferred; what -1 does, other devices and the interaction with callbacks are not hardware-measured",
+        "limitation": "the numbers it takes (-1 and 8 to 119; 0, 1, 7, 120, 126, 127 and 128 answer 0x80020193) and the order of three Memory Stick requests are a PSP-3000's (PSP-IO-ORDER-001), but for one known difference: there 0x18 ended before a later 0x10, and here the later one goes first (#6504); a request without a priority came after 0x18 and before a later 0x20 there, asked for by a thread of 0x20, and that it counts with that thread's priority is inferred; that a number below -1 is refused is inferred; what -1 does, other devices and the interaction with callbacks are not hardware-measured",
     },
     "h_IoSetAsyncCallback": {
         "status": "partial",

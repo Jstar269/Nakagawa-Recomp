@@ -13148,8 +13148,7 @@ static void test_io_append_position(void) {
 
 /* The three-* rows: F, Y and Z are asked for in this order by a thread of priority 0x20; Y and Z get these priorities
  * first (0: none). `order` is how the requests end here, as on the PSP but for one known difference (#6504): in
- * three-18-10 a PSP ends Y, Z, F, because a request stronger than its caller starts at once and isn't overtaken. The
- * last row, where Z asks for -1, is in no recording (inferred). */
+ * three-18-10 a PSP ends Y, Z, F. The last row, where Z asks for -1, is in no recording (inferred). */
 static void test_io_async_priority_order(void) {
     static const char file[] = "ms0:/ORDER.BIN";
     static const struct { uint32_t y, z; const char *order; } rows[] = {
