@@ -1999,11 +1999,12 @@ static void ycbcr_au_push(Mpeg *ctx, int64_t pts) {
  * sceMpegAvcDecodeStop, which then has none to give (PSP-MPEG-REST-001, boot 486).
  * UNMEASURED MODEL (#279, #286) for sceMpegAvcDecodeYCbCr: the next one is a first call after the
  * decoder starts: 0 with init 0 (PSP-MPEG-001 measured that for a fresh decoder), and the picture
- * after it is the first unit taken after the call.  A host decoder can still hold pictures of earlier units (Media Foundation keeps one until
- * more input arrives): those are counted here and dropped as they come, with their times.  The
- * model uses only the guest's own calls.  What a PSP does when a sceMpegAvcDecodeYCbCr follows a
- * stop or a flush in mid-stream is not measured, nor is either call in a movie with B pictures:
- * there the pictures dropped are the next ones in the order they are shown. */
+ * after it is the first unit taken after the call.  A host decoder can still hold pictures of
+ * earlier units (Media Foundation keeps one until more input arrives): those are counted here and
+ * dropped as they come, with their times.  The model uses only the guest's own calls.  What a PSP
+ * does when a sceMpegAvcDecodeYCbCr follows a stop or a flush in mid-stream is not measured, nor is
+ * either call in a movie with B pictures: there the pictures dropped are the next ones in the order
+ * they are shown. */
 static void ycbcr_carry_drop(Mpeg *ctx);
 
 #ifdef SR_MPEG_HOST_DECODER   /* the guard of its callers */
