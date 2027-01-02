@@ -9774,8 +9774,11 @@ static int sdl3vk_capture_selftest_body(const char *root) {
             return 77;
         }
     }
-    if (!cap_test_setenv("SR_VULKAN_VALIDATION", "1")) {
-        fprintf(stderr, "gpu capture selftest: cannot set SR_VULKAN_VALIDATION\n");
+    /* With the layer's synchronization validation: a blit that reads an image before the one that
+     * wrote it is done can still show the right picture, and no case below would tell (#2580). */
+    if (!cap_test_setenv("SR_VULKAN_VALIDATION", "1") ||
+        !cap_test_setenv("VK_KHRONOS_VALIDATION_VALIDATE_SYNC", "true")) {
+        fprintf(stderr, "gpu capture selftest: cannot turn the validation layer on\n");
         return 1;
     }
     const char *terminal_fault = getenv("SR_GPU_CAPTURE_TERMINAL_CASE");
