@@ -386,6 +386,7 @@ static uint32_t h_IoOpen(CpuState *s) {
 }
 
 static uint32_t io_memstick_write_admitted(const char *guest, uint64_t old_end, uint64_t new_end);
+static void io_memstick_written(uint32_t writer);
 
 /* Writable append streams have no deferred output buffer, so a host error
  * after a prefix leaves a precise count and a suffix the guest can retry. */
@@ -438,8 +439,9 @@ uint32_t h_IoWrite(CpuState *s) {
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
      * after the write the position is the new end and the bytes read back through the
-     * descriptor. PPSSPP's sceIoWrite seeks an append descriptor to its end before each write
-     * in the same way (PPSSPP-derived, not PSP-measured). Publish that offset only on progress. */
+     * descriptor, as on a PSP-3000 (PSP-IO-ORDER-001, #6407). There the end is the
+     * descriptor's own, so a write can cover what another descriptor added since the open; here it is
+     * the file's, on purpose, and nothing is lost. Publish that offset only on progress. */
     uint32_t write_at = f->off;
     if (f->append && !sr_stream_size_u32(f->host, &write_at)) return 0x80010005u;
     if (count > UINT32_MAX - write_at) {
@@ -470,6 +472,7 @@ uint32_t h_IoWrite(CpuState *s) {
                                  : write_at < f->truncated_size ? write_at : f->truncated_size;
         const uint32_t card_rc = io_memstick_write_admitted(f->guest_path, end, grow_to);
         if (card_rc != 0u) return card_rc;
+        io_memstick_written(fd);
     }
     if (f->append) return io_write_append(f, fd, write_at, src, count);
     if (f->truncated_bytes && !io_restore_truncated_gap(f)) return 0x80010005u;
@@ -496,6 +499,7 @@ uint32_t h_IoWrite(CpuState *s) {
 int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len) {
     Fd *f = (Fd *)source;
     if (!f || !dst || len > (uint32_t)INT32_MAX) return -1;
+    if (f->reread) return sr_stream_read_past_buffer(f->host, offset, dst, len);
     if (f->host) {
         if (io_host_seek(f->host, offset) != 0) return -1;
         clearerr(f->host);
@@ -607,11 +611,15 @@ static uint32_t io_read_payload(CpuState *s) {
     /* Read in chunks straight into guest memory, from the host file or the ISO. */
     uint8_t tmp[4096];
     uint32_t done = 0;
-    if (f->host && io_host_seek(f->host, f->off) != 0) return 0x80010005u;
+    if (f->host && !f->reread && io_host_seek(f->host, f->off) != 0) return 0x80010005u;
     if (f->host) clearerr(f->host);   /* an earlier write's error is not this read's */
     while (done < count) {
         uint32_t n = count - done; if (n > sizeof(tmp)) n = sizeof(tmp);
-        if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
+        if (f->reread) {
+            const int32_t got = sr_stream_read_past_buffer(f->host, f->off + done, tmp, n);
+            if (got < 0) return 0x80010005u;
+            n = (uint32_t)got;
+        } else if (f->host) { size_t got = fread(tmp, 1, n, f->host); if (got < n) n = (uint32_t)got; }
         else {
             int got = io_iso_read(f->lba, f->off + done, tmp, n);
             if (got < 0) return 0x80010005u;
@@ -2277,6 +2285,7 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     request->submitted_epoch = s_io_dispatch_epoch;
     request->sequence = ++s_io_async_sequence;
     request->priority = priority;
+    request->thread_priority = sched_current_priority();
     request->callback_uid = callback_uid;
     request->callback_arg = callback_arg;
     request->a1 = a1;
@@ -2484,7 +2493,11 @@ static uint32_t h_IoChangeAsyncPriority(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_PRIORITY, "sceIoChangeAsyncPriority");
     if (raw_error != 0u) return raw_error;
-    s_fds[fd].async.priority = (int32_t)A1;
+    /* On a PSP-3000 (PSP-IO-ORDER-001 prio-range) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
+     * answered 0. Inferred: -1 takes the descriptor's own priority away, and a lower number is refused. */
+    const int32_t priority = (int32_t)A1;
+    if (priority != -1 && (priority < 8 || priority > 119)) return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
+    s_fds[fd].async.priority = priority == -1 ? 0 : priority;
     return 0u;
 }
 
@@ -2495,7 +2508,8 @@ static uint32_t h_IoSetAsyncCallback(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_CALLBACK, "sceIoSetAsyncCallback");
     if (raw_error != 0u) return raw_error;
-    if (callback != 0u && !sr_callback_is_valid(callback)) return 0x800201a1u;
+    /* 0 and a deleted callback, measured on a PSP-3000 (PSP-IO-ORDER-001 refused). */
+    if (!sr_callback_is_valid(callback)) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     s_fds[fd].async.callback_uid = callback;
     s_fds[fd].async.callback_arg = A2;
     return 0u;
@@ -2977,14 +2991,32 @@ int io_memstick_has_writer(const char *folder) {
 }
 
 /* Whether the game itself has the file open. The descriptor table decides, never the host: POSIX
- * deletes an open file, and Windows refuses one that any program holds. */
-static int io_memstick_file_is_open(const char *guest) {
+ * deletes an open file, and Windows refuses one that any program holds. to_read: only a descriptor
+ * that can read counts, and not one whose asynchronous close is pending. */
+int io_memstick_file_is_open(const char *guest, int to_read) {
     for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
-        if (!io_fd_on_memstick(&s_fds[fd])) continue;
+        const IoAsyncRequest *request = &s_fds[fd].async;
+        if (!io_fd_on_memstick(&s_fds[fd]) ||
+            (to_read && (s_fds[fd].write_only ||
+                         (request->state == IO_ASYNC_PENDING && request->op == IO_ASYNC_CLOSE))))
+            continue;
         const char *rest = io_memstick_below(s_fds[fd].guest_path, guest);
         if (rest && !*rest && io_memstick_one_object(s_fds[fd].guest_path, guest)) return 1;
     }
     return 0;
+}
+
+/* writer is about to change its file. On a PSP-3000 (io-read-then-other-write, 2027-01-02, #6451) the next read
+ * through every other handle shows the new bytes, so no handle may keep old ones. A handle that can write has no
+ * buffer here (h_io_open_path_stock); the others read past theirs from now on. */
+static void io_memstick_written(uint32_t writer) {
+    const Fd *w = &s_fds[writer];
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        Fd *f = &s_fds[fd];
+        if (f->writable || f->reread || !io_fd_on_memstick(f)) continue;
+        const char *rest = io_memstick_below(f->guest_path, w->guest_path);
+        if (rest && !*rest && io_memstick_one_object(f->guest_path, w->guest_path)) f->reread = 1;
+    }
 }
 
 /* After a rename of old_guest to new_rel (from the root of the Memory Stick): the descriptors on
@@ -3242,7 +3274,7 @@ static uint32_t h_IoRemove(CpuState *s) {
         free(hp);
         return 0x80010002u;
     }
-    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) || io_memstick_file_is_open(path)) {
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) || io_memstick_file_is_open(path, 0)) {
         free(hp);
         return IO_ERROR_ACCESS;
     }
@@ -3265,7 +3297,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (!io_path_device_known(guest)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     sr_cd_status st = ms0_posix_guest_relpath(guest, rel, sizeof(rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
-    if (io_memstick_file_is_open(guest)) return IO_ERROR_ACCESS;
+    if (io_memstick_file_is_open(guest, 0)) return IO_ERROR_ACCESS;
 
     sr_cd_root root;
     st = ms0_posix_root_open(&root);

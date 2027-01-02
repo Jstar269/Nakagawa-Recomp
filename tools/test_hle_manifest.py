@@ -1797,8 +1797,12 @@ class LiveManifestTests(unittest.TestCase):
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-open-*)",
+                    "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-TRUNC-001: two-fd-view)",
+                    "docs/HARDWARE_ORACLE.md (PSP-IO-ORDER-001: trunc-beside-read, append-write, append-read, append-new)",
                     "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                     "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
+                    "tests/native/hle_thread_selftest.c:test_io_trunc_beside_open",
+                    "tests/native/hle_thread_selftest.c:test_io_append_position",
                 ],
             ),
         }
@@ -1859,6 +1863,7 @@ class LiveManifestTests(unittest.TestCase):
                     "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                     "tests/native/hle_thread_selftest.c:test_umd_block_device_sectors",
                     "tests/native/hle_thread_selftest.c:test_umd_read_parks_its_thread_for_the_drives_time",
+                    "tests/native/hle_thread_selftest.c:test_ms0_reads_show_other_writes",
                 ],
             ),
             0x42EC03AC: (
@@ -1869,6 +1874,8 @@ class LiveManifestTests(unittest.TestCase):
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)",
                     "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                     "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
+                    "tests/native/hle_thread_selftest.c:test_ms0_own_length",
+                    "tests/native/hle_thread_selftest.c:test_ms0_reads_show_other_writes",
                 ],
             ),
         }

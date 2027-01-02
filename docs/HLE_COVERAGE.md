@@ -672,7 +672,7 @@ a title that translates none has generated code unchanged.
 | `0xa0b8ca55` | `scePsmfPlayerUpdate` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0xa0cf2fa4` | `__sceSasSetKeyOff` | audio | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa11c7026` | `sceMpegAvcDecodeMode` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
-| `0xa12a0514` | `sceIoSetAsyncCallback` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0xa12a0514` | `sceIoSetAsyncCallback` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xa1336091` | `sceNpDrmSetLicenseeKey` | npdrm | `ppsspp-derived` | registry notes name PPSSPP |
 | `0xa14f40b2` | `sceKernelVolatileMemTryLock` | kernel_memory | `synthetic` | HLE selftest dispatch |
 | `0xa2246614` | `sceNetAdhocDiscoverTerm` | network | `synthetic` | HLE selftest dispatch |
@@ -725,7 +725,7 @@ a title that translates none has generated code unchanged.
 | `0xb1d0e5cd` | `sceCtrlPeekLatch` | input | `hardware-measured` | PSP oracle PSP-HLE-CTRL-LATCH-001 |
 | `0xb240a59e` | `sceMpegRingbufferPut` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
 | `0xb287bd61` | `sceGeDrawSync` | ge | `hardware-measured` | PSP oracle PSP-GE-CONTROL-001, PSP-VRAM-MIRROR-001 |
-| `0xb293727f` | `sceIoChangeAsyncPriority` | io | `synthetic` | registry evidence `tests/native/hle_thread_selftest.c:test_io_async_and_path_imports` |
+| `0xb293727f` | `sceIoChangeAsyncPriority` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb29ddf9c` | `sceIoDopen` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xb2a628c1` | `sceIoAssign` | io | `synthetic` | HLE selftest dispatch |
 | `0xb2c25152` | `sceKernelSetSysClockAlarm` | kernel_time | `synthetic` | HLE selftest dispatch |

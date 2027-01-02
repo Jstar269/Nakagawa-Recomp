@@ -839,7 +839,8 @@ typedef struct {
     int64_t result;
     uint64_t submitted_epoch;
     uint64_t sequence;
-    int32_t priority;
+    int32_t priority;            /* sceIoChangeAsyncPriority's, or 0: none of its own */
+    int32_t thread_priority;     /* of the thread that asked; it counts while priority is 0 */
     uint32_t a1, a2, a3, stack0, stack1;
     uint32_t callback_uid, callback_arg;
 } IoAsyncRequest;
@@ -859,11 +860,13 @@ typedef struct {
     uint8_t std_stream;          /* 0=stdin, 1=stdout, 2=stderr for FD_KIND_STD */
     uint8_t raw_umd;             /* 1 = UMD block device: size and off count 2048-byte sectors */
     uint8_t on_umd;              /* 1 = a file of the disc, or one served in its place: a read takes the drive's time */
+    uint8_t write_only;          /* 1 = opened with PSP_O_WRONLY: it cannot read */
     uint32_t lba, size, off;
     int64_t async_res;
     int write_counted;           /* writable ordinary host stream has no deferred buffer */
     int writable;
     int append;                  /* 1 = opened with PSP_O_APPEND: every write lands at the end */
+    uint8_t reread;              /* 1 = another handle wrote to the file: reads skip the host's buffer */
     uint8_t *truncated_bytes;    /* what PSP_O_TRUNC cut, for a later write past them */
     uint32_t truncated_size;
     int flash0;                  /* 1 = served by the read-only flash0: font device */
@@ -1464,6 +1467,9 @@ int sr_wide_parent_alloc(const wchar_t *path, wchar_t **out);
 int sr_wide_basename_alloc(const wchar_t *path, wchar_t **out);
 int sr_wide_module_font_root(wchar_t **out);
 int sr_stream_size_u32(FILE *stream, uint32_t *size_out);
+/* Up to len bytes at offset, straight from the file, whatever the stream's buffer holds. The bytes read, short
+ * only at the end of the file, or -1. Don't read that stream with fread afterwards. */
+int32_t sr_stream_read_past_buffer(FILE *stream, uint32_t offset, uint8_t *dst, uint32_t len);
 int sr_ensure_directory_utf8(const char *path);
 #ifdef _WIN32
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode, Ms0OpenExistence existence);
@@ -1625,6 +1631,7 @@ enum {
 int data_loose_folder_find(const char *key, char **path_out, int *fd_out);
 int data_guest_folder(const char *path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
+int io_memstick_file_is_open(const char *guest, int to_read);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
 int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len);

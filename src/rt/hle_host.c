@@ -454,6 +454,21 @@ int sr_stream_size_u32(FILE *stream, uint32_t *size_out) {
     return ok;
 }
 
+int32_t sr_stream_read_past_buffer(FILE *stream, uint32_t offset, uint8_t *dst, uint32_t len) {
+    const HANDLE file = (HANDLE)_get_osfhandle(_fileno(stream));
+    uint32_t done = 0;
+    if (len > INT32_MAX || len > UINT32_MAX - offset) return -1;
+    while (done < len) {
+        OVERLAPPED at = {0};
+        DWORD got = 0;
+        at.Offset = offset + done;
+        if (!ReadFile(file, dst + done, len - done, &got, &at) && GetLastError() != ERROR_HANDLE_EOF) return -1;
+        if (!got) break;
+        done += got;
+    }
+    return (int32_t)done;
+}
+
 int sr_ensure_directory_utf8(const char *path) {
     wchar_t *wide = NULL;
     if (!sr_wide_path_alloc(path, &wide)) return 0;
@@ -1035,6 +1050,25 @@ int sr_stream_size_u32(FILE *stream, uint32_t *size_out) {
     if (fseeko(stream, 0, SEEK_SET) != 0) ok = 0;
     if (ok) *size_out = (uint32_t)end;
     return ok;
+}
+
+int32_t sr_stream_read_past_buffer(FILE *stream, uint32_t offset, uint8_t *dst, uint32_t len) {
+    const int file = fileno(stream);
+    uint32_t done = 0;
+    if (len > INT32_MAX || len > UINT32_MAX - offset) return -1;
+    while (done < len) {
+#ifdef __3DS__
+        if (lseek(file, (off_t)offset + (off_t)done, SEEK_SET) < 0) return -1;
+        const ssize_t got = read(file, dst + done, len - done);
+#else
+        const ssize_t got = pread(file, dst + done, len - done, (off_t)offset + (off_t)done);
+#endif
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) return -1;
+        if (got == 0) break;
+        done += (uint32_t)got;
+    }
+    return (int32_t)done;
 }
 
 int sr_ensure_directory_utf8(const char *path) {
