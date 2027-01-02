@@ -1631,6 +1631,27 @@ _register_campaign_probe(
             for part, count in (("p0", 0), ("p1", 0), ("p2", 0), ("rep", 14), ("odd", 0)))
     + (("hgc-teardown", 5),),
 )
+# ge-queue-states (341, probe.c): #341, #2808, several lists in the GE's queue. Five records for each cell, as above.
+GE_QUEUE_STATES_CELLS = (
+    "callback-ids", "order", "idle", "dq-middle", "dq-first", "dq-last", "dq-all", "dq-update", "dq-head",
+    "dq-partway", "dq-drawing", "dq-paused", "wait-stall", "two-stalls", "head-stalled", "head-partway",
+    "head-drawing", "head-idle", "head-idle-tail", "head-idle-stall", "head-paused", "head-part-paused", "head-two",
+    "head-draw-paused", "head-dq", "dup-stalled", "dup-waiting", "dup-partway", "dup-paused", "dup-part-paused",
+    "dup-drawing", "dup-done", "fill", "brk0-stalled", "brk0-update", "brk0-partway", "brk0-drawing", "brk0-enqueue",
+    "brk1-stalled", "brk1-partway", "brk1-drawing", "brk1-paused", "brk1-idle", "brk2-stalled", "brk2-drawing",
+    "brk2-paused", "cont-stalled", "cont-drawing", "cont-twice", "go-control", "go-start", "go-partway",
+    "go-part-update", "go-part-head", "go-draw-0", "go-draw-150", "go-draw-400", "go-draw-twice", "go-draw-head",
+    "go-draw-call", "odd-list", "odd-stall", "odd-update",
+)
+GE_QUEUE_STATES_WORDS = {"callback-ids": 48, "fill": 21}
+_register_campaign_probe(
+    "ge-queue-states", "PSP-GE-QUEUE-001",
+    (("gqs-setup", 13),)
+    + tuple((f"gqs-{cell}-{part}", count or GE_QUEUE_STATES_WORDS.get(cell, 21 if cell.startswith("go-") else 51))
+            for cell in GE_QUEUE_STATES_CELLS
+            for part, count in (("p0", 0), ("p1", 0), ("p2", 0), ("rep", 11), ("odd", 0)))
+    + (("gqs-teardown", 5),),
+)
 # ge-ret-empty (337, probe.c): #6327, #6266, a RET without a CALL. Five records for each cell of a pass.
 GE_RET_EMPTY_CELLS = (
     "call", "call2", "nest3", "nest3-in", "call-offset", "pair2", "pair", "pair-offset", "ctx-pair",

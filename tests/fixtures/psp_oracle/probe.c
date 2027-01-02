@@ -148,6 +148,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 /* #3747: callback, break and blocking sync calls inside GE handlers, and how interrupt handlers start; see
    run_ge_handler_calls. */
 #define PSP_ORACLE_CASE_GE_HANDLER_CALLS 340
+/* #341, #2808: lists waiting behind another, a full queue, callback ids, break and continue; see run_ge_queue_states. */
+#define PSP_ORACLE_CASE_GE_QUEUE_STATES 341
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -401,6 +403,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
 #define PROBE_HOST0_LOG "host0:/ge_handler_calls_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
+#define PROBE_HOST0_LOG "host0:/ge_queue_states_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -3028,6 +3032,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -3074,7 +3079,7 @@ static GeIdleWait ge_wait_idle(int qid, uint32_t deadline_us) {
  * step starts from an empty GE.  sceGeBreak(1, ...) resets all queues
  * (PSPSDK pspge.h); *after receives a bounded wait that shows whether the
  * reset left the GE idle.  Returns the sceGeBreak result. */
-__attribute__((unused))   /* ge-list-in-handler and ge-handler-calls have their own */
+__attribute__((unused))   /* ge-list-in-handler, ge-handler-calls and ge-queue-states have their own */
 static int ge_reset_queues(GeIdleWait *after) {
     PspGeBreakParam param;
     memset(&param, 0, sizeof(param));
@@ -8230,6 +8235,10 @@ static volatile int s_ger_restart_needed;
 /* A handler did not come back from its call, or the GE stays busy: as above. */
 static volatile int s_hgc_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
+/* The GE stays busy after sceGeBreak(1): as above. */
+static volatile int s_gqs_restart_needed;
+#endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
 /* A SAS call did not return, so its thread still runs this module's code: as above. */
 static volatile int s_sg_restart_needed;
@@ -8250,6 +8259,9 @@ int module_stop(SceSize args, void *argp) {
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
     if (s_hgc_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
+    if (s_gqs_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
     if (s_sg_restart_needed) return 1;
@@ -13525,6 +13537,795 @@ static void run_ge_handler_calls(int emulated) {
     emit_record_extended(emulated, HGC_TEST_ID, HGC_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_HANDLER_CALLS */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
+/* ge-queue-states (341, PSP-GE-QUEUE-001, #341, #2808): what the GE driver answers when several lists are queued: taking
+ * a waiting list out, putting one in front, queueing an address twice or off a word, the 65th list and the 17th
+ * callback, and sceGeBreak(0), (1) and (2) for a stalled, a drawing and a paused list, with the word at which
+ * sceGeContinue goes on. It extends ge-break-continue (64) and ge-sync-ids (78).
+ *
+ * The lists hold NOP, state words and FINISH and END, so nothing is drawn. Lists 0 to 4 are short, list 5 has 65536
+ * words and takes about a millisecond, so a call right behind it finds it drawing. Each FINISH carries its list's
+ * number, and the order in the records is the order of the finish callbacks.
+ *
+ * After every run of a cell the queue is emptied with sceGeBreak(1) when it isn't empty, and seen idle. Nothing blocks:
+ * every wait polls, for at most 2 s (20 ms in the repeats). If the GE stays busy after the break, no further cell
+ * starts and module_stop refuses. An END without its FINISH, a list stalled between the two, and a list callback id
+ * outside the table are left out: they may stop the PSP. The program declares SDK 6.06. */
+#define GQS_CASE "ge-queue-states"
+#define GQS_TEST_ID "PSP-GE-QUEUE-001"
+#define GQS_PASSES 3u
+#define GQS_REPEATS 100u
+#define GQS_SDK 0x06060010
+#define GQS_UNSET 0xC0DE0341u            /* a call that was not made; negative as an id */
+#define GQS_BAD_ID 0x0BADF00D            /* no list and no callback has this id */
+#define GQS_LIMIT_US 2000000u
+#define GQS_REPEAT_LIMIT_US 20000u
+#define GQS_SETTLE_US 1000u
+#define GQS_PAUSE_US 2000u               /* the script step p: longer than list 5 takes */
+#define GQS_SPIN_CAP 4000000u            /* only bounds a system timer that stops */
+#define GQS_LAST_START_US 200000000u
+#define GQS_SHORT 5u                     /* lists 0 to 4 */
+#define GQS_LISTS 6u
+#define GQS_WORDS 16u
+#define GQS_MID 8u                       /* where a list stalled partway stops */
+#define GQS_LONG 65536u
+#define GQS_MANY 66u
+#define GQS_MARK 0x55u                   /* material ambient colour */
+#define GQS_WINDOW_CMD 0x63u             /* 24 light positions and directions: who ran after the break */
+#define GQS_WINDOW 24u
+#define GQS_BACK 7                       /* the window starts this many words before the last one that ran */
+#define GQS_EARLY_CMD 0x7Bu              /* a light attenuation: a word from before the window ran again */
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+enum { GQS_IDS, GQS_SCRIPT, GQS_FILL, GQS_GO };
+/* The go- cells. Without GQS_G_PART or _START the list is not stalled, and the break comes while it draws. */
+#define GQS_G_PART 1u      /* stalled at word 100 */
+#define GQS_G_START 2u     /* stalled at its first word */
+#define GQS_G_NO_BREAK 4u  /* no break and no continue, only the new stall address: the control */
+#define GQS_G_UPDATE 8u    /* the new stall address comes before the continue, not after it */
+#define GQS_G_CALL 16u     /* the words are a sublist that list 0 calls */
+#define GQS_G_HEAD 32u     /* sceGeListEnQueueHead puts list 1 in front before the continue */
+#define GQS_G_TWICE 64u    /* one break and continue before the one that is measured */
+#define GQS_PART_AT 100u
+
+typedef struct {
+    const char *name;
+    uint8_t kind;
+    uint8_t flags;
+    uint16_t delay;        /* go-: us between the enqueue and the break */
+    const char *script;
+} GqsCell;
+
+/* A script's steps, at most 15. The first digit is the list; a second one is the list whose words it takes (without
+ * it: its own).
+ *   e enqueue            s ... stalled at its first word     m ... stalled partway
+ *   c ... by its uncached address       i ... from its middle        x y z ... 1, 2, 3 bytes further
+ *   k ... with a stall address 2 bytes past the middle
+ *   h sceGeListEnQueueHead              t ... stalled at its first word
+ *   d sceGeListDeQueue   u move the stall address past the end   v ... 2 bytes past the middle   n ... to the first word
+ *   b sceGeBreak with this mode, 9 for -1    g sceGeContinue
+ *   w wait until the GE is idle, at most to the limit     p wait 2 ms
+ * List 6 is never queued: its id does not exist. */
+#define GQS_S(name, script) {name, GQS_SCRIPT, 0u, 0u, script}
+#define GQS_RUN(name, flags, delay) {name, GQS_GO, flags, delay, NULL}
+static const GqsCell s_gqs_cells[] = {
+    {"callback-ids", GQS_IDS, 0u, 0u, NULL},
+    GQS_S("order", "s0 e1 e2 e3 u0 w"),
+    GQS_S("idle", "d6 u6 b2 b9 b0 g"),
+    GQS_S("dq-middle", "s0 e1 e2 e3 d2 d2 u0 w d2"),
+    GQS_S("dq-first", "s0 e1 e2 d1 u0 w"),
+    GQS_S("dq-last", "s0 e1 e2 d2 e3 u0 w"),
+    GQS_S("dq-all", "s0 e1 e2 d2 d1 e31 u0 w"),
+    GQS_S("dq-update", "s0 e1 d1 u1 u0 w"),
+    GQS_S("dq-head", "s0 e1 d0 u0 w d0"),
+    GQS_S("dq-partway", "m0 e1 d0 u0 w"),
+    GQS_S("dq-drawing", "e5 e1 d5 d1 w"),
+    GQS_S("dq-paused", "s0 e1 b0 d0 d1 g u0 w"),
+    GQS_S("wait-stall", "s0 e1 n1 u0 p u1 w"),
+    GQS_S("two-stalls", "s0 s1 e2 u0 p u1 w"),
+    GQS_S("head-stalled", "s0 e1 h2 u0 w"),
+    GQS_S("head-partway", "m0 e1 h2 u0 w"),
+    GQS_S("head-drawing", "e5 e1 h2 w"),
+    GQS_S("head-idle", "h0 p g w"),
+    GQS_S("head-idle-tail", "h0 e1 p g w"),
+    GQS_S("head-idle-stall", "t0 p u0 p g w"),
+    GQS_S("head-paused", "s0 e1 b0 h2 g p u0 p g w"),
+    GQS_S("head-part-paused", "m0 e1 b0 h2 g p u0 p g w"),
+    GQS_S("head-two", "s0 e1 b0 h2 h3 g p u0 p g w"),
+    GQS_S("head-draw-paused", "e5 e1 b0 h2 g p g w"),
+    GQS_S("head-dq", "s0 e1 b0 h2 d2 d0 g p u0 w"),
+    GQS_S("dup-stalled", "s0 e10 c20 i30 u0 w"),
+    GQS_S("dup-waiting", "s0 e1 e21 c31 u0 w"),
+    GQS_S("dup-partway", "m0 e10 c20 i30 u0 w"),
+    GQS_S("dup-paused", "s0 b0 e10 c20 h30 g p u0 w"),
+    GQS_S("dup-part-paused", "m0 b0 e10 i20 g p u0 w"),
+    GQS_S("dup-drawing", "e5 e15 c25 w"),
+    GQS_S("dup-done", "e0 w e10 w"),
+    {"fill", GQS_FILL, 0u, 0u, NULL},
+    GQS_S("brk0-stalled", "s0 e1 b0 b0 p g p u0 w"),
+    GQS_S("brk0-update", "s0 e1 b0 u0 p g w"),
+    GQS_S("brk0-partway", "m0 e1 b0 b0 p g p u0 w"),
+    GQS_S("brk0-drawing", "e5 e1 b0 b0 p g w"),
+    GQS_S("brk0-enqueue", "s0 b0 e1 p g u0 w"),
+    GQS_S("brk1-stalled", "s0 e1 b1 u0 p e2 w"),
+    GQS_S("brk1-partway", "m0 e1 b1 p e2 w"),
+    GQS_S("brk1-drawing", "e5 e1 b1 p e2 w"),
+    GQS_S("brk1-paused", "s0 e1 b0 b1 g p e2 w"),
+    GQS_S("brk1-idle", "b1 e0 w"),
+    GQS_S("brk2-stalled", "s0 b2 b9 u0 w"),
+    GQS_S("brk2-drawing", "e5 b2 b9 w"),
+    GQS_S("brk2-paused", "s0 b0 b2 b9 g u0 w"),
+    GQS_S("cont-stalled", "s0 g u0 w"),
+    GQS_S("cont-drawing", "e5 g w"),
+    GQS_S("cont-twice", "s0 b0 g g u0 w"),
+    GQS_RUN("go-control", GQS_G_PART | GQS_G_NO_BREAK, 0u),
+    GQS_RUN("go-start", GQS_G_START, 0u),
+    GQS_RUN("go-partway", GQS_G_PART, 0u),
+    GQS_RUN("go-part-update", GQS_G_PART | GQS_G_UPDATE, 0u),
+    GQS_RUN("go-part-head", GQS_G_PART | GQS_G_UPDATE | GQS_G_HEAD, 0u),
+    GQS_RUN("go-draw-0", 0u, 0u),
+    GQS_RUN("go-draw-150", 0u, 150u),
+    GQS_RUN("go-draw-400", 0u, 400u),
+    GQS_RUN("go-draw-twice", GQS_G_TWICE, 150u),
+    GQS_RUN("go-draw-head", GQS_G_HEAD, 150u),
+    GQS_RUN("go-draw-call", GQS_G_CALL, 150u),
+    /* Last, as a driver that took such an address might fault on it in its interrupt. */
+    GQS_S("odd-list", "x10 y20 z30 e0 w"),
+    GQS_S("odd-stall", "k0 p u0 w"),
+    GQS_S("odd-update", "s0 v0 p u0 w"),
+};
+#define GQS_CELLS (sizeof(s_gqs_cells) / sizeof(s_gqs_cells[0]))
+
+/* The records -p0, -p1 and -p2. Only the words marked * hold an id, an address or a time, and may differ in any run.
+ *
+ * An answer that is the id of a list of the same cell reads 0x1D000000 + the list's number, and + (k + 1) << 8 when
+ * list k had that id before. Every other answer stands as the PSP gave it.
+ *
+ * A script cell. STATES: bits 0-3 to 20-23 are sceGeListSync(id, 1) of lists 0 to 5, bits 28-31 sceGeDrawSync(1): 0
+ * to 4 as answered, 5 for 0x80000100, 6 for any other answer (the first one stands in GQS_S_OTHER), 7 for a list
+ * without an id. A list that has just ended reads 0 or 5 (PSP-GE-SYNC-001), so that digit may differ. -p2 asks for
+ * the states only behind its last step, to see whether the questions change anything; its other states are unset. */
+enum {
+    GQS_S_ORDER,          /* the first eight finish callbacks: the first one's list + 1 in bits 0-3, and so on */
+    GQS_S_FINISHES,       /* how many came */
+    GQS_S_STEPS_RUN,
+    GQS_S_OTHER,          /* see above, or GQS_UNSET */
+    GQS_S_BREAK,          /* the sceGeBreak(1) that empties the queue, or GQS_UNSET when it was empty */
+    GQS_S_END,            /* sceGeDrawSync(1) at the very end */
+    GQS_S_STEPS           /* for each step its answer, STATES and the order up to then. Step w answers whether the limit
+                           * was reached, step p 0. */
+};
+#define GQS_STEPS 15u
+#define GQS_S_WORDS (GQS_S_STEPS + 3u * GQS_STEPS)
+/* callback-ids: sceGeSetCallback 17 times, then below, then sceGeUnsetCallback of the 17 answers, the last one first. */
+enum {
+    GQS_C_SET,
+    GQS_C_UNSET = 17,     /* of the answer in word k - 17; two of those ids were already free */
+    GQS_C_UNSET_16 = 34,
+    GQS_C_UNSET_MINUS_1,
+    GQS_C_UNSET_SIXTH,    /* of the sixth id, */
+    GQS_C_UNSET_AGAIN,    /*   again, when it is free, */
+    GQS_C_UNSET_TENTH,    /*   and of the tenth */
+    GQS_C_SET_A, GQS_C_SET_B, GQS_C_SET_C,                   /* which ids come back, and a third that finds none */
+    GQS_C_UNSET_A, GQS_C_UNSET_B, GQS_C_UNSET_C,
+    GQS_C_UNSET_NONE,     /* sceGeUnsetCallback(0) when no id is left */
+    GQS_C_SET_FIRST,
+    GQS_C_UNSET_FIRST,
+    GQS_C_WORDS
+};
+/* fill: list 0 stalls, the others wait. */
+enum {
+    GQS_F_TAKEN,          /* lists taken before the first refusal, 66 at most */
+    GQS_F_REFUSAL,
+    GQS_F_HEAD,           /* sceGeListEnQueueHead then */
+    GQS_F_DEQUEUE,        /* sceGeListDeQueue of list 40 */
+    GQS_F_STATE_40,       /* sceGeListSync(id, 1) of it */
+    GQS_F_AGAIN,          /* one more list: 0x1D000000 + the first list that had the same id */
+    GQS_F_REFUSAL_2,
+    GQS_F_STATE_63, GQS_F_GE,                                /* sceGeListSync(id, 1) of list 63, sceGeDrawSync(1) */
+    GQS_F_RELEASE,
+    GQS_F_FINISHES,
+    GQS_F_IN_ORDER,       /* how many of them came in the order of the calls, without list 40 */
+    GQS_F_ODD,            /* the list that came where the order ended, or GQS_UNSET */
+    GQS_F_LIMIT,          /* whether the wait reached its limit */
+    GQS_F_BREAK, GQS_F_END,                                  /* as GQS_S_BREAK and GQS_S_END */
+    GQS_F_AFTER,          /* one list afterwards, as GQS_F_AGAIN: whose id comes back first */
+    GQS_F_AFTER_RUN,      /* the finish callbacks with it */
+    GQS_F_DISTINCT,       /* how many different ids the taken lists had */
+    GQS_F_ID_0, GQS_F_ID_1,                                  /* * the ids of lists 0 and 1 */
+    GQS_F_WORDS
+};
+/* A go- cell. Before the continue each word around the last one that ran is changed into one that writes a register of
+ * its own, so the registers tell which words the GE fetched afterwards. */
+enum {
+    GQS_G_ANSWER,         /* sceGeBreak(0) */
+    GQS_G_LIST, GQS_G_GE,                                    /* the list's and the GE's state after it */
+    GQS_G_MOVED,          /* whether the GE ran on in the 100 us after the break */
+    GQS_G_AT,             /* * the last word that ran, -1: none. Not *, if the list was stalled */
+    GQS_G_EXTRA,          /* sceGeListEnQueueHead (-head); the sceGeContinue before the measured break (-twice) */
+    GQS_G_CONTINUE,
+    GQS_G_LIST_ON,        /* the list's state 1 ms after the continue, for a stalled list; else GQS_UNSET */
+    GQS_G_RELEASE,        /* sceGeListUpdateStallAddr, or GQS_UNSET */
+    GQS_G_RAN,            /* which words ran afterwards: bit 7 the last one that had run, bit 8 the next one */
+    GQS_G_FIRST,          /* the first of them, counted from the last one that had run: 1 the next; or GQS_UNSET */
+    GQS_G_EARLY,          /* whether one from before the window ran again */
+    GQS_G_LAST,           /* the mark at the end: 1 the end of the words, 2 list 0 behind its CALL, 3 list 1, else 0 */
+    GQS_G_FINISHES, GQS_G_ORDER,                             /* as in a script; list 0 or, without CALL, 5 is the one */
+    GQS_G_LIMIT, GQS_G_BREAK, GQS_G_END,                     /* as above */
+    GQS_G_PARAM,          /* how many bytes behind sceGeBreak's second argument changed */
+    GQS_G_BREAK_US,       /* * us the break took */
+    GQS_G_BEFORE_US,      /* * us from the enqueue to the break */
+    GQS_G_WORDS
+};
+/* -rep: 0 repeats made, 1 those that equal -p1 in every word without a *, 2 and 3 which words differed in any (bit n
+ * of the 64 for word n), 4 the first repeat that differs (-1: none). For a go- cell also the least, the middle and the
+ * most of 5-7 GQS_G_BREAK_US and 8-10 GQS_G_AT; they may differ between two runs. -odd: the words of that first
+ * repeat, 0 if there is none. */
+#define GQS_REP_WORDS 11u
+
+static uint32_t s_gqs_list[GQS_SHORT][GQS_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gqs_long[GQS_LONG + GQS_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gqs_many[GQS_MANY][GQS_WORDS] __attribute__((aligned(64)));
+static int s_gqs_cb = -1;
+static int s_gqs_id[GQS_LISTS + 1u];
+static uint32_t s_gqs_stamp = 0x100000u;
+static volatile uint32_t s_gqs_order;
+static volatile uint32_t s_gqs_finishes;
+static volatile uint8_t s_gqs_seen[GQS_MANY + 2u];
+
+static uint32_t gqs_time(void) { return (uint32_t)sceKernelGetSystemTimeLow(); }
+
+static uint32_t gqs_reg(uint32_t cmd) { return sceGeGetCmd((int)cmd) & 0x00ffffffu; }
+
+/* The finish callback: bits 0-7 of its id are the list's number. */
+static void gqs_finish_cb(int id, void *arg, void *addr) {
+    (void)arg;
+    (void)addr;
+    const uint32_t n = s_gqs_finishes;
+    if (n < 8u) s_gqs_order |= (((uint32_t)id + 1u) & 15u) << (4u * n);
+    if (n < sizeof(s_gqs_seen)) s_gqs_seen[n] = (uint8_t)id;
+    s_gqs_finishes = n + 1u;
+}
+
+/* No list has a SIGNAL. */
+static void gqs_signal_cb(int id, void *arg, void *addr) {
+    (void)id;
+    (void)arg;
+    (void)addr;
+}
+
+static PspGeCallbackData gqs_callbacks(void) {
+    PspGeCallbackData cb;
+    cb.signal_func = (PspGeCallback)(uintptr_t)gqs_signal_cb;
+    cb.signal_arg = NULL;
+    cb.finish_func = (PspGeCallback)(uintptr_t)gqs_finish_cb;
+    cb.finish_arg = NULL;
+    return cb;
+}
+
+static void gqs_end(uint32_t *w, uint32_t list) {
+    w[0] = 0x0F000000u | list;
+    w[1] = 0x0C000000u;
+}
+
+/* The short lists and list 5; with `call` list 5's words end in a RET, and list 0 calls them. */
+static void gqs_build(int call, uint32_t stamp) {
+    memset(s_gqs_list, 0, sizeof(s_gqs_list));                 /* NOP */
+    for (uint32_t k = 0; k < GQS_SHORT; k++) {
+        s_gqs_list[k][1] = (GQS_MARK << 24) | 0xA00000u | k;
+        gqs_end(&s_gqs_list[k][12], k);
+    }
+    for (uint32_t i = 0; i < GQS_LONG; i++) s_gqs_long[i] = (GQS_MARK << 24) | i;
+    uint32_t *w = &s_gqs_long[GQS_LONG];
+    memset(w, 0, GQS_WORDS * sizeof(*w));
+    w[0] = (GQS_MARK << 24) | 0xE00000u | (stamp & 0xffffu);
+    if (!call) {
+        gqs_end(&w[1], 5u);
+    } else {
+        const uint32_t target = (uint32_t)(uintptr_t)s_gqs_long;
+        w[1] = 0x0B000000u;
+        w = s_gqs_list[0];
+        w[1] = 0x13000000u;                                    /* OFFSET 0 */
+        w[2] = 0x10000000u | ((target >> 8) & 0x0f0000u);      /* BASE */
+        w[3] = 0x0A000000u | (target & 0x00ffffffu);           /* CALL */
+        w[4] = (GQS_MARK << 24) | 0xF00000u | (stamp & 0xffffu);
+    }
+    sceKernelDcacheWritebackAll();
+}
+
+static uint32_t *gqs_words(uint32_t list) { return list < GQS_SHORT ? s_gqs_list[list] : s_gqs_long; }
+
+static void *gqs_past(uint32_t list) {
+    return list < GQS_SHORT ? &s_gqs_list[list][GQS_WORDS] : &s_gqs_long[GQS_LONG + GQS_WORDS];
+}
+
+static void gqs_clear(uint32_t *run, uint32_t words) {
+    for (uint32_t k = 0; k < words; k++) run[k] = GQS_UNSET;
+    for (uint32_t k = 0; k < GQS_LISTS; k++) s_gqs_id[k] = (int)GQS_UNSET;
+    s_gqs_id[GQS_LISTS] = GQS_BAD_ID;
+    for (uint32_t k = 0; k < sizeof(s_gqs_seen); k++) s_gqs_seen[k] = 0xffu;
+    s_gqs_order = s_gqs_finishes = 0u;
+}
+
+/* Whether the limit was reached. */
+static uint32_t gqs_wait(uint32_t limit) {
+    const GeIdleWait w = ge_wait_idle(-1, limit);
+    sceKernelDelayThread(GQS_SETTLE_US);                       /* a late callback still counts */
+    return w.idle ? 0u : 1u;
+}
+
+/* Empties the queue and sees it idle. */
+static void gqs_empty(uint32_t *break_answer, uint32_t *end) {
+    *break_answer = sceGeDrawSync(1) != 0 ? (uint32_t)sceGeBreak(1, NULL) : GQS_UNSET;
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    sceKernelDelayThread(GQS_SETTLE_US);
+    *end = (uint32_t)w.draw_state;
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+/* An answer, with a list's id as the list's number. */
+static uint32_t gqs_answer(int rc) {
+    for (uint32_t k = 0; rc >= 0 && k < GQS_LISTS; k++) if (s_gqs_id[k] == rc) return 0x1D000000u | k;
+    return (uint32_t)rc;
+}
+
+static uint32_t gqs_state(int rc, uint32_t *other) {
+    if (rc >= 0 && rc <= 4) return (uint32_t)rc;
+    if ((uint32_t)rc == 0x80000100u) return 5u;
+    if (*other == GQS_UNSET) *other = (uint32_t)rc;
+    return 6u;
+}
+
+static uint32_t gqs_states(uint32_t *other) {
+    uint32_t states = gqs_state(sceGeDrawSync(1), other) << 28;
+    for (uint32_t k = 0; k < GQS_LISTS; k++) {
+        states |= (s_gqs_id[k] < 0 ? 7u : gqs_state(sceGeListSync(s_gqs_id[k], 1), other)) << (4u * k);
+    }
+    return states;
+}
+
+/* One sceGeListEnQueue or sceGeListEnQueueHead of a script. */
+static uint32_t gqs_enqueue(char op, uint32_t list, uint32_t source) {
+    const uint32_t *const words = gqs_words(source);
+    uintptr_t at = (uintptr_t)words;
+    void *stall = NULL;
+    if (op == 'c') at |= 0x40000000u;
+    if (op == 'i') at += 4u * GQS_MID;
+    if (op >= 'x' && op <= 'z') at += (uintptr_t)(op - 'x') + 1u;
+    if (op == 's' || op == 't') stall = (void *)(uintptr_t)words;
+    if (op == 'm') stall = (void *)(uintptr_t)&words[GQS_MID];
+    if (op == 'k') stall = (void *)((uintptr_t)&words[GQS_MID] + 2u);
+    const int head = op == 'h' || op == 't';
+    const int id = head ? sceGeListEnQueueHead((const void *)at, stall, s_gqs_cb, NULL)
+                        : sceGeListEnQueue((const void *)at, stall, s_gqs_cb, NULL);
+    if (id < 0) return (uint32_t)id;
+    const uint32_t older = gqs_answer(id);
+    s_gqs_id[list] = id;
+    return 0x1D000000u | list | (older == (uint32_t)id ? 0u : ((older & 15u) + 1u) << 8);
+}
+
+static uint32_t gqs_step(const char *token, uint32_t limit) {
+    const char op = token[0];
+    const uint32_t list = token[1] >= '0' && token[1] <= '9' ? (uint32_t)(token[1] - '0') : 0u;
+    const uint32_t source = token[1] != '\0' && token[2] >= '0' && token[2] <= '9' ? (uint32_t)(token[2] - '0') : list;
+    switch (op) {
+    case 'd': return (uint32_t)sceGeListDeQueue(s_gqs_id[list]);
+    case 'u': return (uint32_t)sceGeListUpdateStallAddr(s_gqs_id[list], gqs_past(list));
+    case 'v': return (uint32_t)sceGeListUpdateStallAddr(s_gqs_id[list],
+                                                       (void *)((uintptr_t)&gqs_words(list)[GQS_MID] + 2u));
+    case 'n': return (uint32_t)sceGeListUpdateStallAddr(s_gqs_id[list], gqs_words(list));
+    case 'b': return gqs_answer(sceGeBreak(list == 9u ? -1 : (int)list, NULL));
+    case 'g': return gqs_answer(sceGeContinue());
+    case 'w': return gqs_wait(limit);
+    case 'p': sceKernelDelayThread(GQS_PAUSE_US); return 0u;
+    default: return gqs_enqueue(op, list, source);
+    }
+}
+
+static void gqs_script(const char *script, int look, uint32_t limit, uint32_t *run) {
+    uint32_t n = 0u;
+    for (const char *token = script; n < GQS_STEPS; n++) {
+        uint32_t *const step = &run[GQS_S_STEPS + 3u * n];
+        const char *const space = strchr(token, ' ');
+        step[0] = gqs_step(token, limit);
+        if (look || space == NULL) step[1] = gqs_states(&run[GQS_S_OTHER]);
+        step[2] = s_gqs_order;
+        if (space == NULL) {
+            n++;
+            break;
+        }
+        token = space + 1;
+    }
+    run[GQS_S_STEPS_RUN] = n;
+    gqs_empty(&run[GQS_S_BREAK], &run[GQS_S_END]);
+    run[GQS_S_ORDER] = s_gqs_order;
+    run[GQS_S_FINISHES] = s_gqs_finishes;
+}
+
+/* The first of the n lists with this id, as gqs_answer writes it. */
+static uint32_t gqs_same_id(const int *ids, uint32_t n, int id) {
+    for (uint32_t k = 0; id >= 0 && k < n; k++) if (ids[k] == id) return 0x1D000000u | k;
+    return (uint32_t)id;
+}
+
+static void gqs_fill(uint32_t limit, uint32_t *run) {
+    static int ids[GQS_MANY];
+    memset(s_gqs_many, 0, sizeof(s_gqs_many));
+    for (uint32_t k = 0; k < GQS_MANY; k++) gqs_end(&s_gqs_many[k][2], k);
+    sceKernelDcacheWritebackAll();
+    uint32_t taken = 0u;
+    for (; taken < GQS_MANY; taken++) {
+        ids[taken] = sceGeListEnQueue(s_gqs_many[taken], taken == 0u ? s_gqs_many[0] : NULL, s_gqs_cb, NULL);
+        if (ids[taken] < 0) break;
+    }
+    run[GQS_F_TAKEN] = taken;
+    run[GQS_F_REFUSAL] = taken < GQS_MANY ? (uint32_t)ids[taken] : GQS_UNSET;
+    run[GQS_F_HEAD] = gqs_same_id(ids, taken, sceGeListEnQueueHead(s_gqs_many[65], NULL, s_gqs_cb, NULL));
+    if (taken > 40u) {
+        run[GQS_F_DEQUEUE] = (uint32_t)sceGeListDeQueue(ids[40]);
+        run[GQS_F_STATE_40] = (uint32_t)sceGeListSync(ids[40], 1);
+    }
+    run[GQS_F_AGAIN] = gqs_same_id(ids, taken, sceGeListEnQueue(s_gqs_many[64], NULL, s_gqs_cb, NULL));
+    run[GQS_F_REFUSAL_2] = gqs_same_id(ids, taken, sceGeListEnQueue(s_gqs_many[65], NULL, s_gqs_cb, NULL));
+    if (taken > 63u) run[GQS_F_STATE_63] = (uint32_t)sceGeListSync(ids[63], 1);
+    run[GQS_F_GE] = (uint32_t)sceGeDrawSync(1);
+    run[GQS_F_RELEASE] = (uint32_t)sceGeListUpdateStallAddr(ids[0], &s_gqs_many[0][GQS_WORDS]);
+    run[GQS_F_LIMIT] = gqs_wait(limit);
+    const uint32_t finishes = s_gqs_finishes;
+    run[GQS_F_FINISHES] = finishes;
+    uint32_t n = 0u;
+    while (n < finishes && n < sizeof(s_gqs_seen) && s_gqs_seen[n] == (n < 40u ? n : n + 1u)) n++;
+    run[GQS_F_IN_ORDER] = n;
+    if (n < finishes && n < sizeof(s_gqs_seen)) run[GQS_F_ODD] = s_gqs_seen[n];
+    gqs_empty(&run[GQS_F_BREAK], &run[GQS_F_END]);
+    if (!s_gqs_restart_needed) {
+        run[GQS_F_AFTER] = gqs_same_id(ids, taken, sceGeListEnQueue(s_gqs_many[1], NULL, s_gqs_cb, NULL));
+        (void)gqs_wait(limit);
+        run[GQS_F_AFTER_RUN] = s_gqs_finishes;
+        uint32_t unused;
+        gqs_empty(&unused, &run[GQS_F_END]);
+    }
+    run[GQS_F_DISTINCT] = 0u;
+    for (uint32_t k = 0; k < taken; k++) if (gqs_same_id(ids, taken, ids[k]) == (0x1D000000u | k)) run[GQS_F_DISTINCT]++;
+    run[GQS_F_ID_0] = (uint32_t)ids[0];
+    run[GQS_F_ID_1] = taken != 0u ? (uint32_t)ids[1] : GQS_UNSET;
+}
+
+/* With every id taken. */
+static void gqs_ids_full(uint32_t *run) {
+    PspGeCallbackData cb = gqs_callbacks();
+    run[GQS_C_UNSET_16] = (uint32_t)sceGeUnsetCallback(16);
+    run[GQS_C_UNSET_MINUS_1] = (uint32_t)sceGeUnsetCallback(-1);
+    run[GQS_C_UNSET_SIXTH] = (uint32_t)sceGeUnsetCallback((int)run[GQS_C_SET + 5]);
+    run[GQS_C_UNSET_AGAIN] = (uint32_t)sceGeUnsetCallback((int)run[GQS_C_SET + 5]);
+    run[GQS_C_UNSET_TENTH] = (uint32_t)sceGeUnsetCallback((int)run[GQS_C_SET + 9]);
+    const int a = sceGeSetCallback(&cb);
+    const int b = sceGeSetCallback(&cb);
+    const int c = sceGeSetCallback(&cb);
+    run[GQS_C_SET_A] = (uint32_t)a;
+    run[GQS_C_SET_B] = (uint32_t)b;
+    run[GQS_C_SET_C] = (uint32_t)c;
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    const int unset_a = sceGeUnsetCallback(a);
+    const int unset_b = sceGeUnsetCallback(b);
+    const int unset_c = sceGeUnsetCallback(c);
+    run[GQS_C_UNSET_A] = (uint32_t)unset_a;
+    run[GQS_C_UNSET_B] = (uint32_t)unset_b;
+    run[GQS_C_UNSET_C] = (uint32_t)unset_c;
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+/* The k-th sceGeSetCallback, everything that comes while it holds, and its removal. */
+static void gqs_ids(uint32_t k, uint32_t *run) {
+    PspGeCallbackData cb = gqs_callbacks();
+    const int id = sceGeSetCallback(&cb);
+    run[GQS_C_SET + k] = (uint32_t)id;
+    if (k < 16u) gqs_ids(k + 1u, run);
+    else gqs_ids_full(run);
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    const int unset = sceGeUnsetCallback(id);
+    run[GQS_C_UNSET + k] = (uint32_t)unset;
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+static void gqs_ids_none(uint32_t *run) {
+    PspGeCallbackData cb = gqs_callbacks();
+    run[GQS_C_UNSET_NONE] = (uint32_t)sceGeUnsetCallback(0);
+    const int first = sceGeSetCallback(&cb);
+    run[GQS_C_SET_FIRST] = (uint32_t)first;
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    const int unset = sceGeUnsetCallback(first);
+    run[GQS_C_UNSET_FIRST] = (uint32_t)unset;
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+static void gqs_spin(uint32_t us) {
+    const uint32_t start = gqs_time();
+    for (uint32_t k = 0; k < GQS_SPIN_CAP && gqs_time() - start < us; k++) {}
+}
+
+/* The words around number `at` each write a register of their own, and those before them one register. */
+static void gqs_patch(int at, uint32_t stamp) {
+    const int from = at - GQS_BACK;
+    for (int i = 0; i < from; i++) s_gqs_long[i] = (GQS_EARLY_CMD << 24) | stamp;
+    for (int k = 0; k < (int)GQS_WINDOW; k++) {
+        if (from + k >= 0 && from + k < (int)GQS_LONG) {
+            s_gqs_long[from + k] = ((GQS_WINDOW_CMD + (uint32_t)k) << 24) | stamp;
+        }
+    }
+    sceKernelDcacheWritebackAll();
+}
+
+static void gqs_go(const GqsCell *cell, uint32_t limit, uint32_t *run) {
+    const uint32_t flags = cell->flags;
+    const int stalled = (flags & (GQS_G_PART | GQS_G_START)) != 0u;
+    const int call = (flags & GQS_G_CALL) != 0u;
+    const uint32_t stamp = ++s_gqs_stamp;
+    uint32_t param[16];
+    for (uint32_t k = 0; k < 16u; k++) param[k] = GQS_UNSET;
+    gqs_build(call, stamp);
+    /* A short list first, so that an old mark can't pass for one of these words. */
+    (void)sceGeListEnQueue(s_gqs_list[4], NULL, s_gqs_cb, NULL);
+    (void)gqs_wait(limit);
+    s_gqs_order = s_gqs_finishes = 0u;
+    void *const stall = (flags & GQS_G_PART) != 0u ? &s_gqs_long[GQS_PART_AT] : stalled ? s_gqs_long : NULL;
+    const uint32_t t0 = gqs_time();
+    const int id = sceGeListEnQueue(call ? s_gqs_list[0] : s_gqs_long, stall, s_gqs_cb, NULL);
+    s_gqs_id[call ? 0u : 5u] = id;
+    if (stalled) sceKernelDelayThread(GQS_SETTLE_US);
+    else gqs_spin(cell->delay);
+    if ((flags & GQS_G_TWICE) != 0u) {
+        (void)sceGeBreak(0, NULL);
+        run[GQS_G_EXTRA] = (uint32_t)sceGeContinue();
+        gqs_spin(cell->delay);
+    }
+    const uint32_t t1 = gqs_time();
+    if ((flags & GQS_G_NO_BREAK) == 0u) run[GQS_G_ANSWER] = gqs_answer(sceGeBreak(0, (PspGeBreakParam *)param));
+    const uint32_t t2 = gqs_time();
+    run[GQS_G_BREAK_US] = t2 - t1;
+    run[GQS_G_BEFORE_US] = t1 - t0;
+    run[GQS_G_LIST] = (uint32_t)sceGeListSync(id, 1);
+    run[GQS_G_GE] = (uint32_t)sceGeDrawSync(1);
+    const uint32_t mark = gqs_reg(GQS_MARK);
+    sceKernelDelayThread(100u);
+    const uint32_t later = gqs_reg(GQS_MARK);
+    run[GQS_G_MOVED] = mark != later ? 1u : 0u;
+    /* A mark of another list: this one has not begun, or it is at its end. */
+    const int ended = later == (0xE00000u | (stamp & 0xffffu)) || later == (0xF00000u | (stamp & 0xffffu));
+    const int at = later < GQS_LONG && (flags & GQS_G_START) == 0u ? (int)later : ended ? (int)GQS_LONG : -1;
+    run[GQS_G_AT] = (uint32_t)at;
+    gqs_patch(at, stamp);
+    if ((flags & GQS_G_HEAD) != 0u) run[GQS_G_EXTRA] = gqs_enqueue('h', 1u, 1u);
+    if ((flags & GQS_G_UPDATE) != 0u) run[GQS_G_RELEASE] = (uint32_t)sceGeListUpdateStallAddr(id, gqs_past(5u));
+    if ((flags & GQS_G_NO_BREAK) == 0u) run[GQS_G_CONTINUE] = gqs_answer(sceGeContinue());
+    if (stalled) {
+        sceKernelDelayThread(GQS_SETTLE_US);
+        run[GQS_G_LIST_ON] = (uint32_t)sceGeListSync(id, 1);
+        if ((flags & GQS_G_UPDATE) == 0u) run[GQS_G_RELEASE] = (uint32_t)sceGeListUpdateStallAddr(id, gqs_past(5u));
+    }
+    run[GQS_G_LIMIT] = gqs_wait(limit);
+    gqs_empty(&run[GQS_G_BREAK], &run[GQS_G_END]);
+    uint32_t ran = 0u;
+    for (uint32_t k = 0; k < GQS_WINDOW; k++) if (gqs_reg(GQS_WINDOW_CMD + k) == stamp) ran |= 1u << k;
+    run[GQS_G_RAN] = ran;
+    for (uint32_t k = GQS_WINDOW; k-- > 0u;) if ((ran >> k & 1u) != 0u) run[GQS_G_FIRST] = k - (uint32_t)GQS_BACK;
+    run[GQS_G_EARLY] = gqs_reg(GQS_EARLY_CMD) == stamp ? 1u : 0u;
+    const uint32_t last = gqs_reg(GQS_MARK);
+    run[GQS_G_LAST] = last == (0xE00000u | (stamp & 0xffffu)) ? 1u : last == (0xF00000u | (stamp & 0xffffu)) ? 2u :
+                      last == 0xA00001u ? 3u : 0u;
+    run[GQS_G_FINISHES] = s_gqs_finishes;
+    run[GQS_G_ORDER] = s_gqs_order;
+    run[GQS_G_PARAM] = 0u;
+    for (uint32_t k = 0; k < sizeof(param); k++) {
+        if (((const uint8_t *)param)[k] != (uint8_t)(GQS_UNSET >> (8u * (k & 3u)))) run[GQS_G_PARAM]++;
+    }
+    gqs_build(0, 0u);
+}
+
+static uint32_t gqs_count(const GqsCell *cell) {
+    static const uint8_t words[] = {GQS_C_WORDS, GQS_S_WORDS, GQS_F_WORDS, GQS_G_WORDS};
+    return words[cell->kind];
+}
+
+/* Whether word k says the same in both runs, or is one that may differ (*). */
+static int gqs_same(const GqsCell *cell, uint32_t k, const uint32_t *a, const uint32_t *b) {
+    if (a[k] == b[k]) return 1;
+    if (cell->kind == GQS_FILL) return k == GQS_F_ID_0 || k == GQS_F_ID_1;
+    if (cell->kind != GQS_GO) return 0;
+    return k == GQS_G_BREAK_US || k == GQS_G_BEFORE_US ||
+           (k == GQS_G_AT && (cell->flags & (GQS_G_PART | GQS_G_START)) == 0u);
+}
+
+/* A cell that queues lists, with a callback id of its own. */
+static void gqs_queue_once(const GqsCell *cell, int look, uint32_t limit, uint32_t *run) {
+    PspGeCallbackData cb = gqs_callbacks();
+    const int callbacks = sceGeSetCallback(&cb);
+    s_gqs_cb = callbacks;
+    if (callbacks < 0) {
+        s_gqs_restart_needed = 1;                              /* somebody else holds all 16 */
+    } else if (cell->kind == GQS_SCRIPT) {
+        gqs_script(cell->script, look, limit, run);
+    } else if (cell->kind == GQS_FILL) {
+        gqs_fill(limit, run);
+    } else {
+        gqs_go(cell, limit, run);
+    }
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    sceGeUnsetCallback(callbacks);
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+/* One run of a cell. Writes nothing to the host. */
+static void gqs_once(const GqsCell *cell, int look, uint32_t limit, uint32_t *run) {
+    gqs_clear(run, gqs_count(cell));
+    if (cell->kind == GQS_IDS) {                               /* it needs every callback id */
+        gqs_ids(0u, run);
+        gqs_ids_none(run);
+    } else {
+        gqs_queue_once(cell, look, limit, run);
+    }
+}
+
+static void gqs_emit(int emulated, const GqsCell *cell, const char *part, const char *status, uint32_t result,
+                     const uint32_t *out, size_t count) {
+    char case_id[56];
+    snprintf(case_id, sizeof(case_id), "gqs-%s-%s", cell->name, part);
+    emit_record_extended(emulated, GQS_TEST_ID, case_id, status, result, out, count);
+}
+
+/* The GE may still use this module: no teardown, and module_stop refuses (s_gqs_restart_needed). */
+static void gqs_park_for_restart(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    probe_step(emulated, GQS_CASE, "restart-needed");
+    probe_emit_durable(emulated, line, sizeof(line) - 1u);
+    for (;;) sceKernelSleepThread();
+}
+
+/* The repeats: -rep and -odd. Returns how many did not run. */
+static uint32_t gqs_repeat(int emulated, const GqsCell *cell, const uint32_t *second, int ready, uint32_t start) {
+    static uint32_t sorted[2][GQS_REPEATS];
+    static uint32_t run[GQS_S_WORDS];
+    static uint32_t odd[GQS_S_WORDS];
+    uint32_t out[GQS_REP_WORDS] = {0u};
+    const uint32_t words = gqs_count(cell);
+    memset(odd, 0, sizeof(odd));
+    out[4] = 0xffffffffu;
+    uint32_t n;
+    for (n = 0u; ready && n < GQS_REPEATS; n++) {
+        if (s_gqs_restart_needed || gqs_time() - start >= GQS_LAST_START_US) break;
+        gqs_once(cell, 1, GQS_REPEAT_LIMIT_US, run);
+        int same = 1;
+        for (uint32_t k = 0; k < words; k++) {
+            if (gqs_same(cell, k, run, second)) continue;
+            same = 0;
+            out[2u + k / 32u] |= 1u << (k % 32u);
+        }
+        if (same) {
+            out[1]++;
+        } else if (out[4] == 0xffffffffu) {
+            out[4] = n;
+            memcpy(odd, run, words * sizeof(*odd));
+        }
+        for (uint32_t i = 0; i < 2u && cell->kind == GQS_GO; i++) {
+            const uint32_t now = run[i == 0u ? GQS_G_BREAK_US : GQS_G_AT];
+            uint32_t at;                                       /* kept sorted, -1 before 0 */
+            for (at = n; at > 0u && (int)sorted[i][at - 1u] > (int)now; at--) sorted[i][at] = sorted[i][at - 1u];
+            sorted[i][at] = now;
+        }
+    }
+    out[0] = n;
+    for (uint32_t i = 0; i < 2u && cell->kind == GQS_GO && n != 0u; i++) {
+        out[5u + 3u * i] = sorted[i][0];
+        out[6u + 3u * i] = sorted[i][n / 2u];
+        out[7u + 3u * i] = sorted[i][n - 1u];
+    }
+    const char *const status = n != 0u ? "PASS" : "SKIP";
+    gqs_emit(emulated, cell, "rep", status, out[1], out, GQS_REP_WORDS);
+    gqs_emit(emulated, cell, "odd", status, out[4], odd, words);
+    return GQS_REPEATS - n;
+}
+
+static uint32_t gqs_cell(int emulated, const GqsCell *cell, int ready, uint32_t start) {
+    static uint32_t run[GQS_S_WORDS];
+    static uint32_t second[GQS_S_WORDS];
+    uint32_t skipped = 0u;
+    char step[40];
+    char part[8];
+    for (uint32_t pass = 0; pass < GQS_PASSES; pass++) {
+        const int runs = ready && gqs_time() - start < GQS_LAST_START_US;
+        snprintf(part, sizeof(part), "p%u", (unsigned int)pass);
+        if (runs) {
+            snprintf(step, sizeof(step), "%s-%s", cell->name, part);
+            probe_step(emulated, GQS_CASE, step);
+            gqs_once(cell, pass < 2u, GQS_LIMIT_US, run);
+        } else {
+            gqs_clear(run, gqs_count(cell));
+            skipped++;
+        }
+        if (pass == 1u) memcpy(second, run, sizeof(second));
+        gqs_emit(emulated, cell, part, runs ? "PASS" : "SKIP", run[0], run, gqs_count(cell));
+        if (s_gqs_restart_needed) gqs_park_for_restart(emulated);
+    }
+    snprintf(step, sizeof(step), "%s-rep", cell->name);
+    probe_step(emulated, GQS_CASE, step);
+    skipped += gqs_repeat(emulated, cell, second, ready, start);
+    if (s_gqs_restart_needed) gqs_park_for_restart(emulated);
+    return skipped;
+}
+
+static void run_ge_queue_states(int emulated) {
+    /* The registers that the lists write. */
+    static const uint8_t other_regs[3] = {GQS_MARK, 0x10u, 0x13u};
+    enum { REGS = 3 + (int)GQS_WINDOW + 1 };
+    uint32_t saved[REGS];
+    uint32_t cmds[REGS];
+    uint32_t out[13];
+    for (uint32_t k = 0; k < (uint32_t)REGS; k++) cmds[k] = k < 3u ? other_regs[k] : GQS_WINDOW_CMD + k - 3u;
+    probe_step(emulated, GQS_CASE, "setup");
+    const uint32_t start = gqs_time();
+    /* -setup: the SDK version 0 before, 1 the call that declares it, 2 after; 3 main's priority, 4 and 5 the CPU and
+     * bus clock in MHz, 6 the GE's state; calls that must fail: 7 sceGeBreak(0) with an idle GE, 8 sceGeBreak(2), 9
+     * sceGeListSync, 10 sceGeListDeQueue and 11 sceGeUnsetCallback with an id that does not exist, 12
+     * sceGeDrawSync(2). */
+    out[0] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[1] = (uint32_t)sceKernelSetCompiledSdkVersion606(GQS_SDK);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[3] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    out[4] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    out[5] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const GeIdleWait first = ge_wait_idle(-1, GQS_LIMIT_US);
+    out[6] = (uint32_t)first.draw_state;
+    out[7] = (uint32_t)sceGeBreak(0, NULL);
+    out[8] = (uint32_t)sceGeBreak(2, NULL);
+    out[9] = (uint32_t)sceGeListSync(GQS_BAD_ID, 1);
+    out[10] = (uint32_t)sceGeListDeQueue(GQS_BAD_ID);
+    out[11] = (uint32_t)sceGeUnsetCallback(GQS_BAD_ID);
+    out[12] = (uint32_t)sceGeDrawSync(2);
+    for (uint32_t k = 0; k < (uint32_t)REGS; k++) saved[k] = gqs_reg(cmds[k]);
+    gqs_build(0, 0u);
+    emit_record_extended(emulated, GQS_TEST_ID, "gqs-setup", first.idle ? "PASS" : "SKIP", out[2], out, 13);
+
+    uint32_t skipped = 0u;
+    for (uint32_t i = 0; i < GQS_CELLS; i++) skipped += gqs_cell(emulated, &s_gqs_cells[i], first.idle, start);
+
+    /* The registers go back with a list of their own. */
+    probe_step(emulated, GQS_CASE, "teardown");
+    for (uint32_t k = 0; k < (uint32_t)REGS; k++) s_gqs_long[k] = (cmds[k] << 24) | saved[k];
+    gqs_end(&s_gqs_long[REGS], 0u);
+    sceKernelDcacheWritebackAll();
+    const int id = sceGeListEnQueue(s_gqs_long, NULL, -1, NULL);
+    const GeIdleWait last = ge_wait_idle(id, GQS_LIMIT_US);
+    if (!last.idle) {
+        s_gqs_restart_needed = 1;
+        gqs_park_for_restart(emulated);
+    }
+    /* -teardown: 0 that list's state (0 or 0x80000100), 1 the GE's, 2 how many registers are not as they were, 3 passes
+     * and repeats that did not run, 4 * us since the start. */
+    out[0] = (uint32_t)last.list_state;
+    out[1] = (uint32_t)last.draw_state;
+    out[2] = 0u;
+    for (uint32_t k = 0; k < (uint32_t)REGS; k++) if (gqs_reg(cmds[k]) != saved[k]) out[2]++;
+    out[3] = skipped;
+    out[4] = gqs_time() - start;
+    emit_record_extended(emulated, GQS_TEST_ID, "gqs-teardown", "PASS", skipped, out, 5);
+
+    uint32_t done = 2u + (GQS_PASSES + 2u) * (uint32_t)GQS_CELLS;      /* the records above */
+    emit_record_extended(emulated, GQS_TEST_ID, GQS_CASE "-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_GE_QUEUE_STATES */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 /* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
@@ -24168,6 +24969,8 @@ int main(int argc, char *argv[]) {
     run_ge_ret_empty(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
     run_ge_handler_calls(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
+    run_ge_queue_states(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY

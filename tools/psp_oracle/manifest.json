@@ -591,6 +591,26 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
     },
     {
+      "id": "PSP-GE-QUEUE-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 341 has no PSP capture.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceGeListEnQueue", "sceGeListEnQueueHead", "sceGeListDeQueue", "sceGeListUpdateStallAddr", "sceGeListSync",
+        "sceGeDrawSync", "sceGeBreak", "sceGeContinue", "sceGeSetCallback", "sceGeUnsetCallback", "sceGeGetCmd",
+        "sceKernelSetCompiledSdkVersion606"
+      ],
+      "diagnostic_case_ids": ["ge-queue-states"],
+      "case_ids": ["gqs-setup", "gqs-*-p0", "gqs-*-p1", "gqs-*-p2", "gqs-*-rep", "gqs-*-odd", "gqs-teardown", "ge-queue-states-done"],
+      "invariant": "Short scripts of GE list calls: each step's answer, then the state of every list and of the GE and the order of the finish callbacks. 66 lists at once, 17 callback ids, and the words the GE runs after sceGeBreak(0) and sceGeContinue, told by registers that the changed list writes. The cell order is the control, the setup has six calls that must fail, and the third pass asks for no states in between. 100 repeats of each cell. No value is asserted as a PSP result.",
+      "issues": [341, 2808],
+      "risk": "low; lists of NOP, state words, one CALL, FINISH and END in probe RAM, nothing is drawn; no blocking call; every wait polls for at most 2 s, then sceGeBreak(1), and if the GE stays busy the program starts nothing more and refuses the unload; the odd- cells, last, hand over addresses off a word, which a driver that took them might fault on",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-GE-RET-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

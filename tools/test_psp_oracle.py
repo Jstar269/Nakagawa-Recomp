@@ -4203,6 +4203,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {338}
                          | {339}
                          | {340}
+                         | {341}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4245,6 +4246,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("ge-list-in-handler"), "336")
         self.assertEqual(routes.get("ge-ret-empty"), "337")
         self.assertEqual(routes.get("ge-handler-calls"), "340")
+        self.assertEqual(routes.get("ge-queue-states"), "341")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sas-generators"), "338")
@@ -15740,6 +15742,306 @@ int main(void) { run_ge_handler_calls(0); return 0; }
             self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
             self.assertEqual(lines[-3].split()[1:3], ["hgc-sig1-list-sync-p0", "PASS"])
             self.assertEqual(lines[-3].split()[4:][self._index("W_BACK")], "0")
+
+
+
+class GeQueueStatesProbeTests(unittest.TestCase):
+    """CASE=ge-queue-states (341, PSP-GE-QUEUE-001, #341, #2808)."""
+
+    probe: str
+    section: str
+    code: str
+    scripts: dict[str, list[str]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("/* ge-queue-states (341")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_QUEUE_STATES */", start)]
+        cls.code = _c_code(cls.section)
+        cls.scripts = {name: script.split() for name, script in
+                       re.findall(r'GQS_S\("([\w-]+)", "([^"]+)"\)', cls.section)}
+
+    def test_the_stream_is_registered(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-queue-states"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-QUEUE-001", "ge-queue-states-done"))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-queue-states"), "ge-queue-states").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-queue-states").name, "ge_queue_states_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_queue_states_log.txt"\n', self.probe)
+        # A record of 1023 characters at most, or emit_record_extended cuts it.
+        self.assertLessEqual(130 + 17 * max(counts.values()), 1023)
+
+    def test_every_script_is_one_the_program_reads(self) -> None:
+        cells = re.findall(r'(?:GQS_S\(|GQS_RUN\(|\{)"([\w-]+)", ', self.section)
+        self.assertEqual(tuple(cells), parse_golden.GE_QUEUE_STATES_CELLS)
+        for name, steps in self.scripts.items():
+            with self.subTest(name=name):
+                self.assertLessEqual(len(steps), 15)
+                for step in steps:
+                    self.assertRegex(step, r"^(?:[esmcixyzkht][0-5][0-5]?|[duvn][0-6]|b[0129]|[gwp])$")
+        self.assertEqual([name for name in cells[-3:]], ["odd-list", "odd-stall", "odd-update"])
+
+    def test_nothing_blocks_and_a_busy_ge_keeps_the_program(self) -> None:
+        self.assertNotRegex(self.code, r"sceGe(?:List|Draw)Sync\((?:[^()]*, )?0\)")
+        last_start = int(_matched(re.search(r"#define GQS_LAST_START_US (\d+)u", self.section)).group(1))
+        self.assertLessEqual(last_start // 1_000_000 + 60, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-queue-states"])
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_gqs_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+
+    # A model for the program's own control flow, not a statement about a PSP: a queue of 64 lists and a GE that runs
+    # 80 words in a microsecond, with the answers that src/rt/hle_ge.c gives or takes from uofw.
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __asm__(...)
+typedef void (*PspGeCallback)(int, void *);
+typedef void (*Callback)(int, void *, void *);
+typedef struct { PspGeCallback signal_func; void *signal_arg; PspGeCallback finish_func; void *finish_arg; } PspGeCallbackData;
+typedef struct { uint32_t buf[4]; } PspGeBreakParam;
+typedef struct { int list_state, draw_state, idle; uint32_t elapsed_us; } GeIdleWait;
+static volatile int s_gqs_restart_needed;
+static const uint32_t *m_place(uintptr_t at, int bits);
+static uint32_t m_now, m_regs[256];
+static int m_sdk, m_breaks, m_cbs[16];
+static PspGeCallbackData m_cb[16];
+typedef struct { const uint32_t *pc, *stall, *at, *ret; int state, cb; } List;
+static List m_list[64];
+static int m_queue[64], m_n, m_free[64], m_frees = -1;
+static void free_all(void) { for (int k = 0; k < 64; k++) { m_free[k] = k; m_list[k].state = -1; } m_frees = 64; m_n = 0; }
+static void drop(int at) { memmove(&m_queue[at], &m_queue[at + 1], sizeof(int) * (size_t)(--m_n - at)); }
+static void tick(uint32_t us) {
+    if (m_frees < 0) free_all();
+    m_now += us;
+    for (uint32_t left = us * 80u; left && m_n; left--) {
+        List *l = &m_list[m_queue[0]];
+        if (l->state == 1) l->state = 2;
+        if (l->state != 2 || l->pc == l->stall) return;
+        const uint32_t w = *l->pc++, c = w >> 24;
+        m_regs[c] = w & 0xffffff;
+        if (c == 0x0A) { l->ret = l->pc; l->pc = m_place((m_regs[0x10] & 0xf0000) << 8 | (w & 0xffffff), 28); }
+        else if (c == 0x0B) l->pc = l->ret;
+        else if (c == 0x0F) {
+            m_free[m_frees++] = m_queue[0];
+            drop(0);
+            l->state = 0;
+            if (l->cb >= 0 && m_cbs[l->cb]) ((Callback)m_cb[l->cb].finish_func)((int)(w & 0xffff), NULL, NULL);
+        } else if (w && c != 0x55 && c != 0x10 && c != 0x13 && (c < 0x63 || c > 0x7B)) { puts("BAD-WORD"); exit(3); }
+    }
+}
+static uint32_t sceKernelGetSystemTimeLow(void) { tick(1); return m_now; }
+static void sceKernelDelayThread(unsigned us) { tick(us); }
+static int slot_of(int id) {
+    const int k = (id - 0x359b0000) / 64;
+    return id < 0x359b0000 || k > 63 || m_list[k].state < 0 ? -1 : k;
+}
+static int enqueue(const void *list, void *stall, int cb, int head) {
+    tick(1);
+    if (((uintptr_t)list | (uintptr_t)stall) & 3) return (int)0x80000103;
+    const uint32_t *at = m_place((uintptr_t)list, 30);
+    for (int k = 0; k < m_n; k++) if (m_list[m_queue[k]].at == at) return (int)0x80000021;
+    if (!m_frees) return (int)0x80000022;
+    if (head && m_n && m_list[m_queue[0]].state != 4) return (int)0x800001fe;
+    const int s = m_free[0];
+    memmove(m_free, &m_free[1], sizeof(int) * (size_t)--m_frees);
+    m_list[s] = (List){at, stall, at, NULL, head ? 4 : 1, cb};
+    if (head) {
+        if (m_n) m_list[m_queue[0]].state = 1;
+        memmove(&m_queue[1], m_queue, sizeof(int) * (size_t)m_n++);
+        m_queue[0] = s;
+    } else m_queue[m_n++] = s;
+    return 0x359b0000 + s * 64;
+}
+static int sceGeListEnQueue(const void *l, void *stall, int cb, void *args) { return enqueue(l, stall, cb, 0); }
+static int sceGeListEnQueueHead(const void *l, void *stall, int cb, void *args) { return enqueue(l, stall, cb, 1); }
+static int sceGeListUpdateStallAddr(int id, void *stall) {
+    const int s = slot_of(id);
+    if (s < 0) return (int)0x80000100;
+    m_list[s].stall = (const uint32_t *)((uintptr_t)stall & ~(uintptr_t)3);
+    return 0;
+}
+static int sceGeListDeQueue(int id) {
+    const int s = slot_of(id);
+    if (s < 0) return (int)0x80000100;
+    if (m_list[s].state != 1 || m_list[s].pc != m_list[s].at) return (int)0x80000021;
+    for (int k = 0; k < m_n; k++) if (m_queue[k] == s) { drop(k); break; }
+    m_list[s].state = -1;
+    m_free[m_frees++] = s;
+    return 0;
+}
+static int shown(const List *l) { return l->state == 2 && l->pc == l->stall ? 3 : l->state; }
+static int sceGeListSync(int id, int how) {
+    tick(1);
+    const int s = slot_of(id);
+    return s < 0 ? (int)0x80000100 : shown(&m_list[s]);
+}
+static int sceGeDrawSync(int how) {
+    tick(1);
+#ifdef BUSY
+    if (m_now > 30000) return 2;
+#endif
+    if (how > 1) return (int)0x80000107;
+    return !m_n ? 0 : m_list[m_queue[0]].state == 4 ? 2 : shown(&m_list[m_queue[0]]);
+}
+static int sceGeBreak(int mode, PspGeBreakParam *param) {
+    tick(1);
+    if (mode < 0 || mode > 1) return (int)0x80000107;
+    if (mode == 1) { free_all(); return 0; }
+    if (!m_n) return (int)0x80000020;
+    List *l = &m_list[m_queue[0]];
+    if (l->state == 4) return (int)0x80000021;
+    l->state = 4;
+#ifdef BACK
+    l->pc--;
+#endif
+#ifdef FLAKY
+    if (++m_breaks == 50) return 70000;
+#endif
+    l->at = l->pc;
+    return 0x359b0000 + m_queue[0] * 64;
+}
+static int sceGeContinue(void) {
+    tick(1);
+    if (!m_n) return 0;
+    if (m_list[m_queue[0]].state != 4) return (int)0x80000020;
+    m_list[m_queue[0]].state = 2;
+    return 0;
+}
+static unsigned sceGeGetCmd(int cmd) { return (unsigned)cmd << 24 | m_regs[cmd]; }
+static int sceGeSetCallback(PspGeCallbackData *d) {
+    for (int k = 0; k < 16; k++) if (!m_cbs[k]) { m_cbs[k] = 1; m_cb[k] = *d; return k; }
+    return (int)0x80000022;
+}
+static int sceGeUnsetCallback(int id) {
+    if (id < 0 || id > 15) return (int)0x80000100;
+    m_cbs[id] = 0;
+    return 0;
+}
+static void sceKernelSleepThread(void) { puts("PARKED"); exit(0); }
+static void sceKernelDcacheWritebackAll(void) {}
+static int sceKernelGetCompiledSdkVersion(void) { return m_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { m_sdk = version; return 0; }
+static int sceKernelGetThreadCurrentPriority(void) { return 32; }
+static int scePowerGetCpuClockFrequencyInt(void) { return 222; }
+static int scePowerGetBusClockFrequencyInt(void) { return 111; }
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { printf("%s", line); }
+static void emit_record_extended(int emulated, const char *test, const char *cell, const char *status, uint32_t result,
+                                 const uint32_t *out, size_t count) {
+    printf("NAKAGAWA_PSP_TEST %s %s %u", cell, status, (unsigned)count);
+    for (size_t k = 0; k < count; k++) printf(" %x", (unsigned)out[k]);
+    puts("");
+}
+static GeIdleWait ge_wait_idle(int id, uint32_t limit) {
+    GeIdleWait w;
+    const uint32_t start = m_now;
+    do {
+        sceKernelDelayThread(100);
+        w = (GeIdleWait){id < 0 ? id : sceGeListSync(id, 1), sceGeDrawSync(1), 0, m_now - start};
+        w.idle = w.draw_state == 0;
+    } while (!w.idle && w.elapsed_us < limit);
+    return w;
+}
+"""
+    TAIL = r"""
+static const uint32_t *m_place(uintptr_t at, int bits) {
+    const struct { uint32_t *from; size_t size; } known[3] = {{s_gqs_list[0], sizeof(s_gqs_list)},
+        {s_gqs_long, sizeof(s_gqs_long)}, {s_gqs_many[0], sizeof(s_gqs_many)}};
+    for (int k = 0; k < 3; k++) for (size_t i = 0; i < known[k].size; i += 4) {
+        const uintptr_t a = (uintptr_t)known[k].from + i;
+        if (bits == 28 ? ((a ^ at) & 0xfffffff) == 0 : (a | 0x40000000) == (at | 0x40000000)) return &known[k].from[i / 4];
+        if (bits != 28 && i == 64 * 4 * 2 && k == 1) break;
+    }
+    puts("BAD-ADDRESS");
+    exit(3);
+}
+int main(void) { run_ge_queue_states(0); return 0; }
+"""
+
+    def _model(self, folder: Path, *defines: str) -> list[str]:
+        program = folder / "gqs.exe"
+        subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", *defines, "-x", "c", "-", "-o", str(program)],
+                       input=(self.HOST + self.section + self.TAIL).encode(), check=True)
+        return subprocess.run([program], capture_output=True, text=True, timeout=120).stdout.splitlines()
+
+    def _word(self, name: str) -> int:
+        """The word a GQS_S_, GQS_C_, GQS_F_ or GQS_G_ name stands for."""
+        block = next(block for block in re.findall(r"enum \{([^}]*)\}", self.code) if re.search(rf"\bGQS_{name}\b", block))
+        at = -1
+        for item in (item.strip() for item in block.split(",") if item.strip()):
+            word, _, value = item.partition(" = ")
+            at = int(value) if value else at + 1
+            if word == f"GQS_{name}":
+                return at
+        raise AssertionError(name)
+
+    def _answers(self, words: dict[str, list[int]], cell: str) -> list[int]:
+        first = self._word("S_STEPS")
+        return words[f"gqs-{cell}-p0"][first:first + 3 * len(self.scripts[cell]):3]
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_on_a_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [line.split()[1:] for line in self._model(Path(tmp))]
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-queue-states"]
+        self.assertEqual([row[0] for row in rows], [*spec.semantic_cases, spec.terminal_case])
+        self.assertEqual([row[0] for row in rows if row[1] != "PASS"], [])
+        self.assertEqual([int(row[2]) for row in rows[:-1]], [counts[row[0]] for row in rows[:-1]])
+        self.assertEqual(int(rows[-1][3], 16), len(rows) - 1)
+        words = {row[0]: [int(word, 16) for word in row[3:]] for row in rows}
+        for cell in parse_golden.GE_QUEUE_STATES_CELLS:
+            self.assertEqual(words[f"gqs-{cell}-rep"][:5], [100, 100, 0, 0, 0xffffffff], cell)
+            self.assertEqual(set(words[f"gqs-{cell}-odd"]), {0}, cell)
+        order, steps = self._word("S_ORDER"), self._word("S_STEPS")
+        for cell, wanted in (("order", 0x4321), ("dq-middle", 0x421), ("dq-first", 0x31), ("dq-last", 0x421),
+                             ("dq-all", 0x21), ("head-idle", 1), ("head-paused", 0x213), ("dup-partway", 0x11),
+                             ("dup-part-paused", 0x11), ("brk0-drawing", 0x26), ("brk1-stalled", 3)):
+            self.assertEqual(words[f"gqs-{cell}-p1"][order], wanted, cell)
+            self.assertEqual(words[f"gqs-{cell}-p2"][order], wanted, cell)
+        self.assertEqual(words["gqs-order-p0"][steps + 10], 0x30771113)
+        self.assertEqual(words["gqs-order-p2"][steps + 10], 0xC0DE0341)
+        self.assertEqual(self._answers(words, "dq-middle")[4:6], [0, 0x80000100])
+        self.assertEqual(self._answers(words, "dup-waiting")[2:4], [0x80000021] * 2)
+        self.assertEqual(self._answers(words, "odd-list")[:3], [0x80000103] * 3)
+        self.assertEqual(self._answers(words, "head-drawing")[2], 0x800001FE)
+        self.assertEqual(self._answers(words, "brk0-stalled")[2:4], [0x1D000000, 0x80000021])
+        fill = words["gqs-fill-p0"]
+        self.assertEqual([fill[self._word(f"F_{name}")] for name in (
+            "TAKEN", "REFUSAL", "DEQUEUE", "AGAIN", "REFUSAL_2", "STATE_63", "FINISHES", "IN_ORDER", "ODD", "AFTER",
+            "AFTER_RUN", "DISTINCT")],
+            [64, 0x80000022, 0, 0x1D000028, 0x80000022, 1, 64, 64, 0xC0DE0341, 0x1D000000, 65, 64])
+        ids = words["gqs-callback-ids-p0"]
+        self.assertEqual(ids[:17], [*range(16), 0x80000022])
+        self.assertEqual(ids[17:34], [0] * 16 + [0x80000100])
+        self.assertEqual(ids[34:], [0x80000100, 0x80000100, 0, 0, 0, 5, 9, 0x80000022, 0, 0, 0x80000100, 0, 0, 0])
+        for cell in parse_golden.GE_QUEUE_STATES_CELLS:
+            if cell.startswith("go-"):
+                run = words[f"gqs-{cell}-p0"]
+                self.assertEqual((run[self._word("G_FIRST")], run[self._word("G_EARLY")], run[self._word("G_RAN")]),
+                                 (1, 0, 0xffff00), cell)
+                last = 2 if cell == "go-draw-call" else 1
+                self.assertEqual((run[self._word("G_LAST")], run[self._word("G_LIMIT")]), (last, 0), cell)
+        self.assertEqual(words["gqs-go-part-head-p0"][self._word("G_ORDER")], 0x62)
+        self.assertEqual(words["gqs-teardown"][:4], [0, 0, 0, 0])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_other_consoles_give_other_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # A break that goes back one word.
+            rows = {line.split()[1]: line.split()[4:] for line in self._model(Path(tmp), "-DBACK")}
+            self.assertEqual(rows["gqs-go-partway-p0"][self._word("G_FIRST")], "0")
+            self.assertEqual(rows["gqs-go-control-p0"][self._word("G_FIRST")], "1")
+            # One answer among the repeats differs.
+            rows = {line.split()[1]: line.split()[4:] for line in self._model(Path(tmp), "-DFLAKY")}
+            odd = [name for name, row in rows.items() if name.endswith("-rep") and row[1] != "64"]
+            self.assertEqual(len(odd), 1)
+            self.assertEqual(rows[odd[0]][1], "63")
+            self.assertIn("11170", rows[odd[0].replace("-rep", "-odd")])
+            # A GE that stays busy.
+            lines = self._model(Path(tmp), "-DBUSY")
+            self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
 
 
 
@@ -28886,6 +29188,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-list-in-handler", "PSP-GE-SIGNAL-003", "NOT_RUN"),
             ("ge-ret-empty", "PSP-GE-RET-001", "NOT_RUN"),
             ("ge-handler-calls", "PSP-GE-SIGNAL-004", "NOT_RUN"),
+            ("ge-queue-states", "PSP-GE-QUEUE-001", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
