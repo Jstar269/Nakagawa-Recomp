@@ -163,8 +163,10 @@ float scr_flow_room(float height) {
    is about. */
 static struct {
     bool footed, panel, header;
+    bool foot;           /* scr_flow_foot has begun it */
     float room, inner, pad;
     NkUiId fit;          /* scr_flow_fit_begin before the header had its title */
+    NkUiId back;         /* the arrow's, when it is the page's Back (scr_flow_back) */
     uint32_t eyebrow_rgba;
     char eyebrow[160];   /* the line under the title, given before it */
     NkUiId notice_id;    /* a warning that heads the page's text, given before the title */
@@ -342,6 +344,15 @@ float scr_text_height(NkUi *ui, const char *text, NkUiTypeRole role, float width
     return (float)lines * nk_ui_line_height(ui, &style);
 }
 
+/* The arrow in the header is this page's Back, and takes the focus as a button would. A page with
+   it draws no Back of its own: the arrow and the bar under the page are enough. Call it before
+   the title. A question has no arrow, so it keeps its button. */
+bool scr_flow_back(NkUiId id) {
+    if (!s_flow.header) return false;
+    s_flow.back = id;
+    return true;
+}
+
 /* A page's name stands in its header, beside Back. One too long for a line there leads the
    text instead, whole: a name can have no spaces (most Japanese ones), so it breaks anywhere.
    NULL: a page with no name and no way back, such as a setup step. Returns the height that
@@ -357,15 +368,21 @@ float scr_flow_title(NkUi *ui, const char *text) {
             NkUiTextStyle name = scr_type(NK_UI_FONT_DISPLAY_BOLD, 24, theme->paper);
             const float room = s_flow.inner - p->target - 50 -
                                (nk_ui_bar_status(ui)->build ? 90*nk_ui_text_scale(ui) : 0);
-            if (scr_command(ui, FLOW_ID_HEADER_BACK, p, SCR_BACK, NULL, p->target,
-                            NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_POINTER_ONLY, true))
+            const NkUiId back = s_flow.back ? s_flow.back : FLOW_ID_HEADER_BACK;
+            if (scr_command(ui, back, p, SCR_BACK, NULL, p->target,
+                            NK_UI_BUTTON_NOT_DEFAULT | (s_flow.back ? 0u : NK_UI_BUTTON_POINTER_ONLY), true))
                 nk_ui_prompt_tap(ui, NK_UI_PROMPT_ACT_BACK);
-            nk_ui_access_set(ui, FLOW_ID_HEADER_BACK, NK_UI_STR(TITLE_BACK));
+            nk_ui_access_set(ui, back, NK_UI_STR(TITLE_BACK));
             named = nk_ui_text_width(ui, text, &name) <= room;
             if (named) nk_ui_text(ui, FLOW_ID_TITLE, text, &name);
         }
         nk_ui_spacer(ui, FLOW_ID_HEADER_SPACE, sizing_grow(), sizing_fixed(1));
         flow_activity(ui);
+        const NkUiId ring = nk_ui_bar_status(ui)->build;
+        if (text && s_flow.back && ring) {
+            nk_ui_focus_beside(ui, s_flow.back, 0, ring);
+            nk_ui_focus_beside(ui, ring, s_flow.back, 0);
+        }
         scr_brand(ui, FLOW_ID_HEADER_MARK, p, !text && s_flow.inner > 360*nk_ui_text_scale(ui), false);
         nk_ui_end_container(ui);
         scr_rule(ui, FLOW_ID_HEADER_RULE, false, theme->line);
@@ -421,6 +438,7 @@ void scr_flow_game_title(NkUi *ui, const char *page, const char *game) {
 bool scr_flow_foot(NkUi *ui) {
     NkUiLayout column = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                     NK_UI_DIALOG_GAP);
+    s_flow.foot = true;
     if (s_flow.footed && !s_flow.panel) return nk_ui_dialog_foot(ui, FLOW_ID_FOOT, s_flow.room);
     if (s_flow.footed) {
         nk_ui_end_container(ui); /* what scrolls */
@@ -491,8 +509,13 @@ static void flow_card_pages(NkUi *ui) {
 
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count) {
     if (s_flow.header) scr_flow_title(ui, NULL);
-    s_flow.panel = false;
     flow_card_pages(ui);
+    if (s_flow.panel && s_flow.footed && !s_flow.foot) {
+        /* No buttons: the text goes down to the bar, and keeps its distance from it. */
+        nk_ui_spacer(ui, FLOW_ID_TEXT_END, sizing_fixed(1), sizing_fixed(1));
+        nk_ui_end_container(ui);
+    }
+    s_flow.panel = false;
     nk_ui_end_container(ui); /* card */
     nk_ui_end_container(ui); /* body */
     nk_ui_prompt_bar(ui, FLOW_ID_PROMPTS, hint, prompts, count);

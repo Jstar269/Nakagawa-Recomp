@@ -145,6 +145,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_FRAME FLOW_ID(0x000026u)  /* the card around FLOW_ID_CARD and its foot */
 #define FLOW_ID_FOOT FLOW_ID(0x000027u)
 #define FLOW_ID_FIT FLOW_ID(0x000028u)
+#define FLOW_ID_TEXT_END FLOW_ID(0x000029u)  /* under the text of a page without buttons */
 #define FLOW_ID_HEADER_BACK FLOW_ID(0x000011u)
 #define FLOW_ID_HEADER_SPACE FLOW_ID(0x000012u)
 #define FLOW_ID_HEADER_RULE FLOW_ID(0x000013u)
@@ -253,6 +254,7 @@ float scr_flow_text_max(NkUi *ui, NkUiId text, NkUiTypeRole role);
 void scr_question_end(NkUi *ui, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
+bool scr_flow_back(NkUiId id);
 float scr_flow_title(NkUi *ui, const char *text);
 void scr_flow_notice(NkUi *ui, NkUiId id, const char *text);
 float scr_flow_text_room(void);

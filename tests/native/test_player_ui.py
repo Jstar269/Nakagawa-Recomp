@@ -11088,18 +11088,18 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # The pictures of RetroAchievements' screens a review looks at (#1316): (name, view, events,
     # run arguments, NK_UI_TEST_ACHIEVEMENTS). Each is taken at both window sizes and text sizes.
-    # On Settings the focus ends on Back, past the Achievements rows: at Larger text the page
-    # scrolls to show the focused control, and Back brings the last row's sentence into view.
-    # Down stops at Back, so TO_ONLINE_BACK presses it more often than the page has rows: how many
-    # there are depends on the platform and the settings (#4861).
-    TO_ONLINE_BACK = TO_ONLINE_PAGE + ("KEY_DOWN",) * 20
+    # On Settings the focus ends on the page's last control, past the Achievements rows: at Larger
+    # text the page scrolls to show the focused control. Down stops there, so TO_ONLINE_END presses
+    # it more often than the page has rows: how many there are depends on the platform and the
+    # settings (#4861).
+    TO_ONLINE_END = TO_ONLINE_PAGE + ("KEY_DOWN",) * 20
     RA_SCREENSHOTS: tuple[tuple[str, str, tuple[str, ...], dict[str, object], str], ...] = (
-        ("ra-settings-off", "settings", TO_ONLINE_BACK, {}, ""),
-        ("ra-settings-on-sign-in", "settings", TO_ONLINE_BACK,
+        ("ra-settings-off", "settings", TO_ONLINE_END, {}, ""),
+        ("ra-settings-on-sign-in", "settings", TO_ONLINE_END,
          {"settings": {"achievements_enabled": True}}, ""),
-        ("ra-settings-signed-in", "settings", TO_ONLINE_BACK,
+        ("ra-settings-signed-in", "settings", TO_ONLINE_END,
          {"settings": {"achievements_enabled": True}}, "signed-in"),
-        ("ra-settings-cheats-off", "settings", TO_ONLINE_BACK,
+        ("ra-settings-cheats-off", "settings", TO_ONLINE_END,
          {"settings": {"achievements_enabled": True, "cheats": True}}, "signed-in"),
         # A game's page is scrolled by the wheel to its RetroAchievements card (RA_TITLE_WHEEL).
         ("ra-title-list", "library", OPEN_TITLE,
@@ -16398,11 +16398,11 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_a_refused_release_found_again_offers_no_release_page(self) -> None:
         """Check again finds the same release after each of the four refusals: Download has the
-        focus, the control beside it is Back, and nothing opens the release page."""
+        focus, the control above it is the header's Back, and nothing opens the release page."""
         for fixture, code in self.UPDATE_REFUSALS:
             with self.subTest(code=code):
                 run, steps, _ = self.update_run(
-                    "updates", self.UPDATE_REFUSED_THEN_CHECKED + ("KEY_RIGHT", "KEY_RETURN", "WAIT_MS=200"),
+                    "updates", self.UPDATE_REFUSED_THEN_CHECKED + ("KEY_UP", "KEY_RETURN", "WAIT_MS=200"),
                     fixture)
                 self.assertEqual([step["update"] for step in steps], ["available", "failed", "available"])
                 self.assertEqual(steps[1]["error"], code)
@@ -16410,7 +16410,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(frames, list)
                 focus = [frame["next_focus"] for frame in frames if frame["view"] == "updates"]
                 moves = [control for control, _ in itertools.groupby(focus)]
-                # PLAYER_UI_ID_UPDATE_DOWNLOAD, then PLAYER_UI_ID_SETTINGS_BACK beside it.
+                # PLAYER_UI_ID_UPDATE_DOWNLOAD, then PLAYER_UI_ID_SETTINGS_BACK above it.
                 self.assertEqual(moves[-2:], [str(0x4523), str(0x4517)])
                 self.assertNotEqual(frames[-1]["view"], "updates", "Back leaves the page")
                 self.assertNotIn("open_url=", str(run["stdout"]))

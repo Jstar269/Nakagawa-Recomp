@@ -11,8 +11,10 @@
 #include "nk_ui_widgets.h"
 #include "scr_shared.h"
 
-#include <stdio.h>
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define DISC_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_DISC, (offset))
 #define DISC_ID_CHIPS DISC_ID(0x000001u)
@@ -28,6 +30,8 @@
 
 #define DISC_ID_COLLECTION DISC_ID(0x003000u)
 #define DISC_ID_COLLECTION_SPAN 0x100u
+#define DISC_ID_COLLECTION_ROWS DISC_ID(0x100000u) /* sixteen for each row of the list */
+#define DISC_ID_COLLECTION_ROWS_SPAN 0xF00000u
 
 static PlayerUiAction disc_op(PlayerUiDiscOp op) {
     PlayerUiAction result;
@@ -146,6 +150,7 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                 : NK_UI_STR(DISC_UNSUPPORTED_DETAILS);
             break;
     }
+    if (model->kind != PLAYER_UI_DISC_CHECKING) scr_flow_back(PLAYER_UI_ID_DISC_SECOND);
     scr_flow_title(ui, model->kind == PLAYER_UI_DISC_CHECKING
                            ? NK_UI_STR(DISC_CHECKING_HEADING)
                            : safe_text(model->title_name, NK_UI_STR(DISC_GAME_FALLBACK)));
@@ -252,9 +257,6 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                                      NK_UI_BUTTON_PRIMARY)) {
                         result = disc_op(PLAYER_UI_DISC_ADD);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_BACK), 0u)) {
-                        result = disc_op(PLAYER_UI_DISC_BACK);
-                    }
                     break;
                 case PLAYER_UI_DISC_BLOCKED:
                     /* Adding it would only fail later, at build time (#1280).
@@ -280,17 +282,11 @@ PlayerUiAction player_ui_screen_disc(NkUi *ui, const PlayerUiDiscModel *model) {
                                             NK_UI_BUTTON_PRIMARY)) {
                         result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
                     }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_BACK), 0u)) {
-                        result = disc_op(PLAYER_UI_DISC_BACK);
-                    }
                     break;
                 case PLAYER_UI_DISC_UNSUPPORTED:
                 default:
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_BACK_TO_LIBRARY),
+                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_PRIMARY, NK_UI_STR(DISC_CHOOSE_ANOTHER),
                                      NK_UI_BUTTON_PRIMARY)) {
-                        result = disc_op(PLAYER_UI_DISC_BACK);
-                    }
-                    if (nk_ui_button(ui, PLAYER_UI_ID_DISC_SECOND, NK_UI_STR(DISC_CHOOSE_ANOTHER), 0u)) {
                         result = disc_op(PLAYER_UI_DISC_CHOOSE_ANOTHER);
                     }
                     break;
@@ -311,14 +307,183 @@ static PlayerUiAction collection_action(PlayerUiCollectionOp op, size_t index) {
     return answer;
 }
 
+#define COLLECTION_ROW_ID(i) ((NkUiId)(DISC_ID_COLLECTION_ROWS + (uint32_t)(i) * 16u))
+#define COLLECTION_MAX_ROWS (DISC_ID_COLLECTION_ROWS_SPAN / 16u)
+#define COLLECTION_ROW_PAD 9.0f
+
+/* The list's measures. Games have rows of one height, side by side where one column cannot show
+   them all. A file that was not added has its whole path, so its height is its own. */
+typedef struct {
+    size_t columns;
+    float column, gap, width, height; /* height: one game's row, with its rule */
+} CollectionGrid;
+
+static float collection_icon(const NkUiPageSize *p) { return p->portrait ? 72 : 90; }
+static float collection_box(NkUi *ui) { return fmaxf(24, nk_ui_text_scale(ui) * 20); }
+
+static CollectionGrid collection_grid(NkUi *ui, const PlayerUiCollectionModel *m, const NkUiPageSize *p) {
+    const float z = sqrtf(nk_ui_text_scale(ui)), room = m->width - 2 * p->inset;
+    NkUiTextStyle name = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, 0);
+    CollectionGrid g = {.columns = 1, .gap = roundf(24 * p->base)};
+    g.width = g.column = fminf(room, 760 * p->base * z);
+    g.height = 1 + 2 * COLLECTION_ROW_PAD +
+               ceilf(fmaxf(collection_icon(p) * 5 / 9,
+                           fmaxf(collection_box(ui), 2 * nk_ui_line_height(ui, &name))));
+    /* What the bar, the heading, its buttons and the foot leave. */
+    const float shown = m->height - 2 * p->bar - 2 * p->target - 4 * p->gap;
+    if (!p->portrait && !m->details && m->count * g.height > shown) {
+        const float columns = floorf((room + g.gap) / (360 * p->base * z + g.gap));
+        if (columns > 1) {
+            g.columns = (size_t)columns;
+            g.column = floorf((room + g.gap) / columns - g.gap);
+            g.width = columns * (g.column + g.gap) - g.gap;
+        }
+    }
+    return g;
+}
+
+/* The top of each row of files, and the end of the last. A row counts as two lines high until it
+   has been drawn once: the layout knows best how a path breaks. */
+typedef struct {
+    size_t capacity, first, drawn;
+    float width, scale;
+    struct { float top, height; uint32_t key; } row[];
+} CollectionTops;
+
+static void collection_free_tops(void *tops) { free(tops); }
+
+static uint32_t collection_key(const PlayerUiCollectionRow *item) {
+    uint32_t key = 2166136261u;
+    for (const char *c = item->file; c && *c; ++c) key = (key ^ (uint8_t)*c) * 16777619u;
+    for (const char *c = item->reason; c && *c; ++c) key = (key ^ (uint8_t)*c) * 16777619u;
+    return key | 1u;
+}
+
+static CollectionTops *collection_tops(NkUi *ui, const PlayerUiCollectionModel *m, const NkUiPageSize *p,
+                                       float width) {
+    CollectionTops *tops = nk_ui_screen_cache_of(ui, collection_free_tops);
+    if (!tops || tops->capacity < m->count) {
+        const size_t room = m->count + m->count / 2 + 16;
+        CollectionTops *grown = calloc(1, sizeof(*grown) + (room + 1) * sizeof(grown->row[0]));
+        if (!grown) {
+            nk_ui_report_screen_cache_error(ui);
+            return NULL;
+        }
+        if (tops) memcpy(grown, tops, sizeof(*tops) + (tops->capacity + 1) * sizeof(tops->row[0]));
+        grown->capacity = room;
+        nk_ui_set_screen_cache(ui, grown, collection_free_tops);
+        tops = grown;
+    }
+    if (tops->width != width || tops->scale != nk_ui_text_scale(ui)) {
+        memset(tops->row, 0, (tops->capacity + 1) * sizeof(tops->row[0]));
+        tops->width = width;
+        tops->scale = nk_ui_text_scale(ui);
+        tops->drawn = 0;
+    }
+    NkUiTextStyle file = scr_type(NK_UI_FONT_BODY, p->caption, 0);
+    NkUiTextStyle reason = scr_type(NK_UI_FONT_BODY_SEMIBOLD, p->body, 0);
+    const float guess = ceilf(nk_ui_line_height(ui, &reason) + nk_ui_line_height(ui, &file)) +
+                        4 + 2 * COLLECTION_ROW_PAD + 1;
+    for (size_t i = 0; i < m->count; ++i) {
+        const uint32_t key = collection_key(&m->rows[i]);
+        NkUiRect rect;
+        if (tops->row[i].key != key) {
+            tops->row[i].key = key;
+            tops->row[i].height = guess;
+        } else if (i >= tops->first && i - tops->first < tops->drawn &&
+                   nk_ui_element_rect(ui, COLLECTION_ROW_ID(i), &rect)) {
+            tops->row[i].height = rect.h + 1;
+        }
+        tops->row[i + 1].top = tops->row[i].top + tops->row[i].height;
+    }
+    return tops;
+}
+
+/* How far down the list row `line` starts. */
+static float collection_top(const CollectionTops *tops, const CollectionGrid *g, size_t line) {
+    return tops ? tops->row[line].top : line * g->height;
+}
+
+/* Page Down and the pad's triggers go through the list a screen at a time, and past its end to the
+   button under it. Home and End go to its first and its last row. Returns the row to go to. */
+static size_t collection_turn(NkUi *ui, const PlayerUiCollectionModel *m, const CollectionGrid *g, float shown) {
+    const NkUiId focus = nk_ui_focused(ui);
+    size_t at = focus >= DISC_ID_COLLECTION_ROWS ? (focus - DISC_ID_COLLECTION_ROWS) / 16u : SIZE_MAX;
+    const size_t page = (size_t)fmaxf(1, floorf(shown / g->height)) * g->columns;
+    size_t to = SIZE_MAX;
+    NkUiNavDir dir = NK_UI_DIR_NONE;
+    bool edge;
+    while ((edge = nk_ui_take_event(ui, NK_UI_EV_EDGE, &dir)) || nk_ui_take_event(ui, NK_UI_EV_PAGE, &dir)) {
+        const bool down = dir == NK_UI_DIR_DOWN || dir == NK_UI_DIR_RIGHT;
+        if (edge) to = down ? m->count - 1 : 0;
+        else if (at >= m->count) to = down ? 0 : m->count - 1;
+        else if (!down) to = at > page ? at - page : 0;
+        else if (at / g->columns < (m->count - 1) / g->columns) to = at + page < m->count ? at + page : m->count - 1;
+        else {
+            nk_ui_focus(ui, m->button || !m->looking ? PLAYER_UI_ID_DISC_PRIMARY : DISC_ID_COLLECTION + 169);
+            return SIZE_MAX;
+        }
+        at = to;
+    }
+    return to;
+}
+
+void player_ui_collection_window(NkUi *ui, PlayerUiCollectionModel *m) {
+    m->first = m->visible = 0;
+    if (m->count > COLLECTION_MAX_ROWS) m->count = COLLECTION_MAX_ROWS;
+    if (!m->rows) m->count = 0;
+    if (!m->count) return;
+    const NkUiPageSize p = nk_ui_page(m->width, m->height, nk_ui_text_scale(ui));
+    const CollectionGrid g = collection_grid(ui, m, &p);
+    CollectionTops *tops = m->details ? collection_tops(ui, m, &p, g.width) : NULL;
+    if (m->details && !tops) {
+        m->count = 0;
+        return;
+    }
+    /* The rows start under the heading, and both scroll together. */
+    NkUiRect content, rows;
+    NkUiScrollState scroll = {0};
+    float above = 0;
+    if (nk_ui_scroll_state(ui, DISC_ID_COLLECTION + 128, &scroll) &&
+        nk_ui_element_rect(ui, DISC_ID_COLLECTION + 117, &content) &&
+        nk_ui_element_rect(ui, DISC_ID_COLLECTION + 120, &rows))
+        above = rows.y - content.y;
+    const size_t turned = collection_turn(ui, m, &g, scroll.viewport);
+    if (turned < m->count) {
+        /* Its row is drawn in this frame, so it can take the focus. */
+        const size_t line = turned / g.columns;
+        scroll.offset = line ? fminf(above + collection_top(tops, &g, line), scroll.max_offset) : 0;
+        nk_ui_scroll_to(ui, DISC_ID_COLLECTION + 128, scroll.offset);
+        nk_ui_focus(ui, COLLECTION_ROW_ID(turned));
+    }
+    /* Half a screen more on either side, so that a fast scroll and a held key meet rows. */
+    const float top = scroll.offset - above - m->height / 2, bottom = scroll.offset + 1.5f * m->height;
+    const size_t total = (m->count + g.columns - 1) / g.columns;
+    size_t from = 0, to;
+    if (tops) {
+        while (from + 1 < total && tops->row[from + 1].top <= top) ++from;
+        for (to = from + 1; to < total && tops->row[to].top < bottom;) ++to;
+        tops->first = from;
+        tops->drawn = to - from;
+    } else {
+        from = top > 0 ? (size_t)(top / g.height) : 0;
+        if (from >= total) from = total - 1;
+        to = (size_t)(bottom / g.height) + 1;
+        if (to > total) to = total;
+    }
+    m->first = from * g.columns;
+    m->visible = (to < total ? to * g.columns : m->count) - m->first;
+}
+
 /* Keep the whole row tappable. The image comes from the same ICON0 cache as the library. */
-static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float width,
+static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float width, float height,
                            const PlayerUiCollectionRow *item, bool looking) {
     const NkUiTheme *theme = nk_ui_theme(ui);
-    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width), sizing_fit(), 12);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width),
+                                 item->reason ? sizing_fit() : sizing_fixed(height), 12);
     row.align_y = NK_UI_ALIGN_CENTER;
     row.padding_left = row.padding_right = 8;
-    row.padding_top = row.padding_bottom = 9;
+    row.padding_top = row.padding_bottom = COLLECTION_ROW_PAD;
     if (item->reason) {
         row.direction = NK_UI_LAYOUT_COLUMN;
         row.align_y = NK_UI_ALIGN_START;
@@ -344,10 +509,10 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
         !looking && (focus || nk_ui_hovered(ui, id)) ? theme->surface_high : 0};
     if (!nk_ui_begin_container(ui, id, &row, &style)) return false;
     if (focus) nk_ui_focus_ring(ui, id, 8);
-    float icon = p->portrait ? 72 : 90;
+    float icon = collection_icon(p);
     NkUiImageArt art = {NULL, item->icon, 1};
     nk_ui_image_art(ui, id + 1, sizing_fixed(icon), sizing_fixed(icon * 5 / 9), &art);
-    float box = fmaxf(24, nk_ui_text_scale(ui) * 20);
+    float box = collection_box(ui);
     float room = width - icon - 28 - (looking ? 0 : box + row.gap);
     NkUiLayout name = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(room), sizing_fit(), 0);
     if (nk_ui_begin_container(ui, id + 2, &name, NULL)) {
@@ -380,13 +545,19 @@ static bool collection_row(NkUi *ui, NkUiId id, const NkUiPageSize *p, float wid
     return !looking && nk_ui_take_activation(ui, id);
 }
 
-PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *m) {
+PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *model) {
+    PlayerUiCollectionModel view = *model;
+    const PlayerUiCollectionModel *m = &view;
+    if (!view.visible) player_ui_collection_window(ui, &view);
     const NkUiTheme *theme = nk_ui_theme(ui);
     PlayerUiAction answer = {0};
     const NkUiId base = DISC_ID_COLLECTION;
     float z = nk_ui_text_scale(ui);
     NkUiPageSize p = nk_ui_page(m->width, m->height, z);
-    float width = fminf(m->width - 2 * p.inset, 760 * p.base * sqrtf(z));
+    const CollectionGrid g = collection_grid(ui, m, &p);
+    float width = g.width;
+    /* Keep a press that began on Cancel out of Add when the search finishes. */
+    const NkUiId close = m->looking || m->button || m->choose ? base + 169 : PLAYER_UI_ID_DISC_PRIMARY;
     nk_ui_page_background(ui, base + 112, (NkUiRect){0,0,m->width,m->height},
                           theme->surface, NULL, !m->performance);
     NkUiLayout page = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
@@ -440,13 +611,11 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
                 {PLAYER_UI_COLLECTION_TICK, m->button ? (m->selected ? NK_UI_STR(COLLECTION_CLEAR) :
                                                                       NK_UI_STR(COLLECTION_SELECT)) : NULL},
                 {PLAYER_UI_COLLECTION_DETAILS, m->has_details ? (m->details ? NK_UI_STR(BUILD_HIDE_DETAILS) :
-                                                                             NK_UI_STR(ERROR_DETAILS)) : NULL},
-                {PLAYER_UI_COLLECTION_PREV, m->previous ? NK_UI_STR(LIBRARY_PREVIOUS) : NULL},
-                {PLAYER_UI_COLLECTION_NEXT, m->next ? NK_UI_STR(LIBRARY_NEXT) : NULL}
+                                                                             NK_UI_STR(ERROR_DETAILS)) : NULL}
             };
             NkUiLayout tools = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), 8);
             NkUiFlowRow flow;
-            if ((m->button || m->has_details || m->previous || m->next) &&
+            if ((m->button || m->has_details) &&
                 nk_ui_flow_begin(ui, &flow, base + 176, &tools, width)) {
                 for (size_t i = 0; i < sizeof(choices)/sizeof(choices[0]); i++) {
                     if (!choices[i].label) continue;
@@ -460,12 +629,28 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
             }
             NkUiLayout rows = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_fit(), 0);
             if (m->count && nk_ui_begin_container(ui, base + 120, &rows, NULL)) {
-                for (size_t i = 0; i < m->count; i++) {
-                    NkUiId id = base + i * 16;
-                    scr_rule(ui, id + 1, false, theme->line);
-                    if (collection_row(ui, id + 2, &p, width, &m->rows[i], m->looking))
-                        answer = collection_action(PLAYER_UI_COLLECTION_TICK, m->rows[i].index);
+                const CollectionTops *tops = m->details ? nk_ui_screen_cache_of(ui, collection_free_tops) : NULL;
+                const size_t end = m->first + m->visible, last = (m->count + g.columns - 1) / g.columns;
+                if (m->first)
+                    nk_ui_spacer(ui, base + 123, sizing_fixed(1),
+                                 sizing_fixed(collection_top(tops, &g, m->first / g.columns)));
+                for (size_t line = m->first; line < end; line += g.columns) {
+                    NkUiLayout across = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(width), sizing_fit(), g.gap);
+                    if (!nk_ui_begin_container(ui, COLLECTION_ROW_ID(line) + 8, &across, NULL)) continue;
+                    for (size_t i = line; i < end && i < line + g.columns; ++i) {
+                        const NkUiId id = COLLECTION_ROW_ID(i);
+                        NkUiLayout cell = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(g.column), sizing_fit(), 0);
+                        if (!nk_ui_begin_container(ui, id + 7, &cell, NULL)) continue;
+                        scr_rule(ui, id + 6, false, theme->line);
+                        if (collection_row(ui, id, &p, g.column, g.height - 1, &m->rows[i], m->looking))
+                            answer = collection_action(PLAYER_UI_COLLECTION_TICK, m->rows[i].index);
+                        nk_ui_end_container(ui);
+                    }
+                    nk_ui_end_container(ui);
                 }
+                if (end < m->count)
+                    nk_ui_spacer(ui, base + 124, sizing_fixed(1),
+                                 sizing_fixed(collection_top(tops, &g, last) - collection_top(tops, &g, end / g.columns)));
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
@@ -474,6 +659,7 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
     }
     if (!m->saving) {
         scr_rule(ui, base + 121, false, theme->line);
+        width = fminf(width, 760 * p.base * sqrtf(z));
         bool stack = m->button && width < 250 * z;
         NkUiLayout foot = layout_make(stack ? NK_UI_LAYOUT_COLUMN : NK_UI_LAYOUT_ROW,
                                       sizing_fixed(width), sizing_fit(), 10);
@@ -484,8 +670,6 @@ PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionMod
                                         stack ? width : width * .62f, m->selected ? NK_UI_BUTTON_PRIMARY :
                                         NK_UI_BUTTON_DISABLED, false))
                 answer = collection_action(m->result ? PLAYER_UI_COLLECTION_SETUP : PLAYER_UI_COLLECTION_ADD, 0);
-            /* Keep a press that began on Cancel out of Add when the search finishes. */
-            NkUiId close = m->looking || m->button || m->choose ? base + 169 : PLAYER_UI_ID_DISC_PRIMARY;
             if (scr_command(ui, close, &p, SCR_NONE, m->result ? NK_UI_STR(LIBRARY_DONE) : NK_UI_STR(DISC_CANCEL),
                             m->button && !stack ? width * .38f - 10 : width,
                             m->result && !m->button ? NK_UI_BUTTON_PRIMARY : 0, false))

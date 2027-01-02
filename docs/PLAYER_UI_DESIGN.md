@@ -226,6 +226,12 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
 - A button whose own action takes a while (REFRESH in the news) is `NK_UI_BUTTON_BUSY` meanwhile, not
   `NK_UI_BUTTON_DISABLED`: it looks turned off and a press does nothing, but it keeps the focus.
 - Back from a page or a card, focus is on the row that opened it (`player_ui_flow_focus`).
+- A page's Back is the arrow in its header (`scr_flow_back`), which takes the focus as a button does. A page with the
+  arrow has no Back button of its own: where a section below lists BACK among such a page's buttons, it is the arrow.
+  A question has no arrow and keeps its safe answer as a button, and a setup step keeps its Back.
+- The list of games and files to add scrolls, and has all of them. Where one column cannot show every game, a wide
+  window has as many columns as fit at 360 px each. Page Up, Page Down and the pad's triggers move by a screen, past the
+  end to the button under the list; Home and End go to its first and last row (`player_ui_collection_window`).
 
 ### Scrolling
 
@@ -325,10 +331,10 @@ touch never clicks. A pen can still hover. Hover never moves focus, and only the
 | Top bar / prompt bar | 64 / 56 px, separated from the body by a `line` hairline |
 | Page gutter | 32 px; 16 px below 900 px wide (`NK_UI_GUTTER`, `NK_UI_GUTTER_NARROW`) |
 | Body padding | 24 px top, 16 px bottom; 16 px between blocks |
-| Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. |
-| Game card | The disc icon and the full name share a left edge. With one to eight games, the grid centers the rows and enlarges icons up to 288 by 160 physical pixels. Only real copy information is shown. |
+| Library grid | At 100% text aim for 177 px per column including a 20 px gap, 158 px including a 16 px gap on smaller windows. In portrait use two columns with a 14 px gap where they fit. In a window larger than 1280 x 800 columns and icons grow by the smaller of width / 1280 and height / 800, to the power 0.75 (`library_growth`), whatever the display's scale. |
+| Game card | The disc icon and the full name share a left edge. Where the whole library fits on the page, its icons are as large as that allows, up to 288 by 160 px times the window's growth. With one to eight games the rows are centered. Only real copy information is shown. |
 | Title detail | 520 px aside (at most 45% of the body) and a growing column, 32 px apart; hero at 480:272 |
-| Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34 |
+| Minimum target | 44 px high (`NK_UI_CONTROL_HEIGHT`); large 52, small 34, or 44 while the player uses touch (`nk_ui_small_height`) |
 | Safe area | nothing closer than 16 px to a window edge |
 
 Layout is logical px; the UI scale (Auto follows the display, or 100/125/150/200%) gives the device density, and
@@ -1828,7 +1834,8 @@ wording, do not exist yet.
   for the Standard theme's measured pairs and known shortfalls.
 - Focus ring 14.4:1 against its dark edge on any ground, and that edge 18.7:1 on a white picture (see
   [Focus](#focus)); a stronger high-contrast ring from Settings > Accessibility or a Windows contrast theme.
-- Targets are at least 44 px high, except small controls (`NK_UI_BUTTON_SMALL`, 34 px at 100% text). A control
+- Targets are at least 44 px high. Small controls (`NK_UI_BUTTON_SMALL`) are 34 px at 100% text for a mouse or a
+  controller, and 44 px while the player uses touch. A control
   is small by one rule: it acts on one row or item of a list, pages a list, or is a secondary button beside a
   card's main actions or on a notice. A screen's or card's main actions are at least 44 px high, as are the value buttons of
   Settings > Accessibility. Under that rule, the small controls are the value, switch and - / + buttons on the rows
@@ -2132,8 +2139,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_TILE_GAP", "source": "src/ui/nk_ui_theme.h", "value": 20, "role": "gap between game cards"},
     {"name": "NK_UI_TILE_ROW_GAP", "source": "src/ui/nk_ui_theme.h", "value": 16, "role": "gap between rows"},
     {"name": "NK_UI_TILE_ASPECT", "source": "src/ui/nk_ui_theme.h", "value": 1.8, "role": "disc icon width over height"},
-    {"name": "NK_UI_TILE_MAX_ART", "source": "src/ui/nk_ui_theme.h", "value": 216, "role": "maximum icon width on the main grid"},
-    {"name": "NK_UI_TILE_DOUBLE_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 160, "role": "small library icon height limit in physical pixels"},
+    {"name": "NK_UI_TILE_MAX_ART", "source": "src/ui/nk_ui_theme.h", "value": 216, "role": "maximum icon width on the main grid of a 1280 x 800 window"},
+    {"name": "NK_UI_TILE_DOUBLE_HEIGHT", "source": "src/ui/nk_ui_theme.h", "value": 160, "role": "icon height limit when the whole library shows, in a 1280 x 800 window"},
     {"name": "NK_UI_TILE_TITLE_LINES", "source": "src/ui/nk_ui_theme.h", "value": 3, "role": "nominal caption lines for paging"},
     {"name": "NK_UI_DETAIL_ASIDE_WIDTH", "source": "src/ui/nk_ui_theme.h", "value": 520, "role": "title page hero column"},
     {"name": "NK_UI_DETAIL_GAP", "source": "src/ui/nk_ui_theme.h", "value": 32, "role": "title page column gap"},

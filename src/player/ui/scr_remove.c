@@ -335,6 +335,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                            model->logical_height > 80.0f ? model->logical_height : 800.0f,
                            640.0f);
     if (inner <= 0.0f) return result;
+    scr_flow_back(PLAYER_UI_ID_SAVES_BACK);
     scr_flow_game_title(ui, NK_UI_STR(REMOVE_SAVES_HEADING),
                         safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)));
     if (model->saves_part_unread) {
@@ -484,11 +485,6 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
                     result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                                     (PlayerUiPrimaryAction)PLAYER_UI_SAVES_OPEN_FOLDER);
                 }
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_flow_end(ui, &flow);
         }
@@ -677,7 +673,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         }
     }
     /* A Back given to the screen after its question closed (a game started)
-       still closes the card, as the Back button does. */
+       still closes the card, as its Cancel does. */
     if (result.kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
         result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
     }
@@ -686,7 +682,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
 }
 
 /* Add to Steam (#2152): what the shortcut starts and what Nakagawa changes, the account when
-   Steam has several, then Add to Steam and Back, and what the last add did. Add to Steam
+   Steam has several, then Add to Steam, and what the last add did. Add to Steam
    holds focus first: it only adds, after a backup. */
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model) {
     static const NkUiPromptItem prompts[] = {
@@ -707,25 +703,14 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
                            model->logical_height > 80.0f ? model->logical_height : 800.0f,
                            640.0f);
     if (inner <= 0.0f) return result;
+    scr_flow_back(PLAYER_UI_ID_STEAM_BACK);
     scr_flow_game_title(ui, NK_UI_STR(REMOVE_STEAM_ADD),
                         safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)));
     nk_ui_text_role(ui, FLOW_ID_LEAD,
                     NK_UI_STR(REMOVE_STEAM_ADD_NOTE),
                     NK_UI_TYPE_BODY_S, theme->muted);
     if (blocked) {
-        NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
-                                     NK_UI_SPACE_3);
         nk_ui_text_role(ui, FLOW_ID_NOTICE, model->blocked, NK_UI_TYPE_BODY_S, theme->warning);
-        if (scr_flow_foot(ui)) {
-            if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                    result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                    PLAYER_UI_PRIMARY_NONE);
-                }
-                nk_ui_end_container(ui);
-            }
-            nk_ui_end_container(ui); /* the foot */
-        }
         scr_flow_end(ui, "", prompts, 3u);
         return result;
     }
@@ -805,11 +790,6 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
             if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_FIND_ART, NK_UI_STR(STEAM_ART_FIND), 0u)) {
                 result = action(PLAYER_UI_ACTION_STEAM, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_STEAM_FIND_ART);
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_flow_end(ui, &flow);
         }
@@ -1008,6 +988,7 @@ PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel 
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f,
                                   640.0f);
     if (inner <= 0.0f) return result;
+    if (!waiting) scr_flow_back(PLAYER_UI_ID_STEAM_ART_BACK);
     scr_flow_game_title(ui, NK_UI_STR(STEAM_ART_TITLE),
                         safe_text(model->title, NK_UI_STR(REMOVE_SAVES_GAME_FALLBACK)));
     if (waiting) {
@@ -1039,8 +1020,9 @@ PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel 
         nk_ui_text_role(ui, FLOW_ID_STATUS, nk_ui_text_break(ui, model->note, &style, inner),
                         NK_UI_TYPE_BODY_S, note_rgba(theme, model->note_kind));
     }
-    /* The buttons stay in view under a long list (#4817). */
-    if (scr_flow_foot(ui)) {
+    /* The buttons stay in view under a long list (#4817), which has none of its own. */
+    if ((waiting || page->stage == NK_STEAM_ART_STAGE_ASK || page->stage == NK_STEAM_ART_STAGE_PICTURE) &&
+        scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
@@ -1076,11 +1058,12 @@ PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel 
                         result = steam_art_op(model, op);
                     }
                 }
-                label = waiting ? NK_UI_STR(STEAM_ART_CANCEL) : NK_UI_STR(STEAM_ART_BACK);
-                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
-                if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_BACK, label, 0u)) {
-                    result = action(PLAYER_UI_ACTION_BACK, model->title_index,
-                                    PLAYER_UI_PRIMARY_NONE);
+                if (waiting) {
+                    label = NK_UI_STR(STEAM_ART_CANCEL);
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, label, 0u));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_STEAM_ART_BACK, label, 0u))
+                        result = action(PLAYER_UI_ACTION_BACK, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
                 }
             }
             nk_ui_flow_end(ui, &flow);
@@ -1169,10 +1152,10 @@ static void android_ready_card(NkUi *ui, const NkUiTheme *theme, const PlayerUiA
 }
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the APK
-   chosen with Choose APK, then Build and Back. While it builds, what it is doing and Stop
+   chosen with Choose APK, then Build. While it builds, what it is doing and Stop
    build; once built, a card leading the dialog with Open folder and how to copy the export to
    the phone; after a failure, what the build said and where its log is. Without the NDK, one
-   screen says how to install it, with Check again and Back. Build holds focus once an APK is
+   screen says how to install it, with Check again. Build holds focus once an APK is
    chosen, Choose APK before that. */
 PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *model) {
     static const NkUiPromptItem prompts[] = {
@@ -1195,6 +1178,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f,
                                   640.0f);
     if (inner <= 0.0f) return result;
+    scr_flow_back(PLAYER_UI_ID_ANDROID_BACK);
     if (model->stage == PLAYER_UI_ANDROID_NDK_MISSING) {
         /* The one plain screen for a missing or wrong NDK: what is needed, that Nakagawa
            does not download it, and where to get it. */
@@ -1226,10 +1210,6 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                              NK_UI_STR(REMOVE_ANDROID_CHECK_AGAIN), check_flags)) {
                 result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                 (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_CHECK_AGAIN);
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_flow_end(ui, &flow);
         }
@@ -1305,7 +1285,7 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
         uint32_t build_flags = !has_apk || blocked ? NK_UI_BUTTON_DISABLED
                              : model->stage == PLAYER_UI_ANDROID_READY ? 0u
                                                                        : NK_UI_BUTTON_PRIMARY;
-        /* Stop build, a DANGER button, is never the first focus: Back is, while it builds. */
+        /* Stop build, a DANGER button, is never the first focus: the header's Back is, while it builds. */
         const uint32_t stop_flags = NK_UI_BUTTON_DANGER;
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             nk_ui_flow_item(ui, &flow,
@@ -1329,10 +1309,6 @@ PlayerUiAction player_ui_screen_android(NkUi *ui, const PlayerUiAndroidModel *mo
                     result = action(PLAYER_UI_ACTION_ANDROID, model->title_index,
                                     (PlayerUiPrimaryAction)PLAYER_UI_ANDROID_OP_BUILD);
                 }
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_ANDROID_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_flow_end(ui, &flow);
         }
@@ -1553,10 +1529,10 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
     body = nk_ui_type(NK_UI_TYPE_BODY_S, theme->paper);
     const bool details = model->details && model->details <= model->row_count;
     const bool fit = !details && model->row_count && scr_flow_fit_begin(ui, FLOW_ID_ROWS);
+    scr_flow_back(PLAYER_UI_ID_CHEATS_BACK);
     if (details) {
         cheat_details(ui, &model->rows[model->details - 1], inner);
-        if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_BACK, NK_UI_STR(REMOVE_BACK), 0u) ||
-            nk_ui_take_event(ui, NK_UI_EV_BACK, NULL))
+        if (nk_ui_take_event(ui, NK_UI_EV_BACK, NULL))
             result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
         scr_flow_end(ui, "", prompts, 3u);
         return result;
@@ -1611,10 +1587,6 @@ PlayerUiAction player_ui_screen_cheats(NkUi *ui, const PlayerUiCheatsModel *mode
                     result = action(PLAYER_UI_ACTION_CHEATS, model->title_index,
                                     (PlayerUiPrimaryAction)PLAYER_UI_CHEATS_ALL_OFF);
                 nk_ui_focus_changes(ui, PLAYER_UI_ID_CHEATS_ALL_OFF);
-            }
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(REMOVE_BACK), 0u));
-            if (nk_ui_button(ui, PLAYER_UI_ID_CHEATS_BACK, NK_UI_STR(REMOVE_BACK), 0u)) {
-                result = action(PLAYER_UI_ACTION_BACK, model->title_index, PLAYER_UI_PRIMARY_NONE);
             }
             nk_ui_flow_end(ui, &flow);
         }

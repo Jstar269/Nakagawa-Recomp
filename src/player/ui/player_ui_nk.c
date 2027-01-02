@@ -233,7 +233,8 @@ struct PlayerUiNk {
     bool settings_portrait;
     NkUiId settings_return;
     NkUiId section_focus, game_focus;
-    size_t collection_page;
+    PlayerUiCollectionRow *collection_rows;
+    size_t collection_capacity;
     bool collection_details, collection_setup;
     PlayerCollectionPhase collection_phase;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -1074,6 +1075,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     nk_ui_router_destroy(player->router);
     nk_cheat_panel_close(&player->cheats);
     free(player->secret_jingle);
+    free(player->collection_rows);
     free(player);
 }
 
@@ -1454,10 +1456,10 @@ static PlayerUiAction player_ui_collection(PlayerUiNk *player, PlayerApp *app, N
     PlayerUiCollectionModel m = {0};
     if (player->collection_phase != list->phase) {
         player->collection_phase = list->phase;
-        player->collection_page = 0;
         player->collection_details = false;
         player->collection_setup = false;
         /* Confirm on a fresh result goes home. It must never start a build. */
+        nk_ui_scroll_to(player->ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), 0);
         nk_ui_focus(player->ui, list->phase == PLAYER_COLLECTION_LOOKING
                         ? NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x0030a9u) : PLAYER_UI_ID_DISC_PRIMARY);
     }
@@ -1482,22 +1484,36 @@ static PlayerUiAction player_ui_collection(PlayerUiNk *player, PlayerApp *app, N
         if (games && !m.looking && !m.summary && (!m.result || m.can_setup)) m.button = list->button;
         m.has_details = games && list->count > games;
         m.details = games ? player->collection_details : list->count > 0;
-        m.previous = player->collection_page > 0;
-        size_t skip = player->collection_page * PLAYER_UI_COLLECTION_ROWS;
         bool rows = m.details || (!m.summary && (!m.result || m.can_setup));
+        if (rows && list->count > player->collection_capacity) {
+            size_t room = list->count + list->count / 2 + 16;
+            PlayerUiCollectionRow *grown = realloc(player->collection_rows, room * sizeof(*grown));
+            if (grown) {
+                player->collection_rows = grown;
+                player->collection_capacity = room;
+            } else {
+                nk_ui_report_screen_cache_error(player->ui);
+                rows = false;
+            }
+        }
+        m.rows = player->collection_rows;
         for (size_t i = 0; rows && i < list->count; i++) {
             const PlayerCollectionRow *row = list->rows[i];
             if ((row->reason != NULL) != m.details) continue;
-            if (skip) { skip--; continue; }
-            if (m.count == PLAYER_UI_COLLECTION_ROWS) { m.next = true; break; }
             const GameRecord *game = &row->game;
-            PlayerUiCollectionRow *item = &m.rows[m.count++];
+            PlayerUiCollectionRow *item = &player->collection_rows[m.count++];
             item->title = game->title_name;
             item->file = game->document_name[0] ? game->document_name : game->iso_path;
             item->reason = row->reason;
             item->ticked = row->ticked;
             item->index = i;
-            if (!item->reason) player_ui_art_get(player->art, game->iso_path, false, &item->icon, NULL);
+            item->icon = NULL;
+        }
+        player_ui_collection_window(player->ui, &m);
+        for (size_t i = m.first; i < m.first + m.visible; i++) {
+            PlayerUiCollectionRow *item = &player->collection_rows[i];
+            if (!item->reason)
+                player_ui_art_get(player->art, list->rows[item->index]->game.iso_path, false, &item->icon, NULL);
         }
     }
     PlayerUiAction action = player_ui_screen_collection(player->ui, &m);
@@ -1506,13 +1522,9 @@ static PlayerUiAction player_ui_collection(PlayerUiNk *player, PlayerApp *app, N
         case PLAYER_UI_COLLECTION_PICK_SETUP:
             player->collection_setup = true;
             player->collection_details = false;
-            player->collection_page = 0;
             break;
-        case PLAYER_UI_COLLECTION_PREV: player->collection_page--; break;
-        case PLAYER_UI_COLLECTION_NEXT: player->collection_page++; break;
         case PLAYER_UI_COLLECTION_DETAILS:
             player->collection_details = !m.details;
-            player->collection_page = 0;
             break;
         default: return action;
         }

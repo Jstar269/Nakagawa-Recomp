@@ -405,7 +405,7 @@ enum {
     NK_UI_BUTTON_PRIMARY = 1u << 1,
     NK_UI_BUTTON_DANGER = 1u << 2,
     NK_UI_BUTTON_LARGE = 1u << 3,   /* 52 px, the one main action on a screen */
-    NK_UI_BUTTON_SMALL = 1u << 4,   /* 34 px, inline and pager actions */
+    NK_UI_BUTTON_SMALL = 1u << 4,   /* inline and pager actions: nk_ui_small_height */
     NK_UI_BUTTON_GROW = 1u << 5,    /* fill the row instead of fitting the label */
     NK_UI_BUTTON_NOT_DEFAULT = 1u << 6, /* never the screen's default focus (top-bar tabs) */
     NK_UI_BUTTON_ROW = 1u << 7,         /* left/right stay in its row of buttons */
@@ -627,6 +627,8 @@ void nk_ui_set_theme(NkUi *ui, const NkUiTheme *theme);
 NkUiPromptStyle nk_ui_prompt_style(const NkUi *ui);
 /* NkUiPrefs.touch: the last press was a touch. */
 bool nk_ui_touch_input(const NkUi *ui);
+/* A small control's height: 34 px for a pointer or a pad, a normal control's 44 px for a finger. */
+float nk_ui_small_height(const NkUi *ui);
 /* A tap on a prompt bar's Back in touch mode, once per tap, read after nk_ui_end. Hosts
    route Back outside the frame (a route stack), so the host gives it as it gives the
    system's Back. The bar's other actions reach the screen as the next frame's events,

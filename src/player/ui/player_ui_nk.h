@@ -760,11 +760,10 @@ typedef enum {
 typedef enum {
     PLAYER_UI_COLLECTION_CLOSE, PLAYER_UI_COLLECTION_FOLDER, PLAYER_UI_COLLECTION_FILES,
     PLAYER_UI_COLLECTION_AGAIN, PLAYER_UI_COLLECTION_TICK, PLAYER_UI_COLLECTION_ADD,
-    PLAYER_UI_COLLECTION_SETUP, PLAYER_UI_COLLECTION_DETAILS, PLAYER_UI_COLLECTION_PREV,
-    PLAYER_UI_COLLECTION_NEXT, PLAYER_UI_COLLECTION_PENDING, PLAYER_UI_COLLECTION_PICK_SETUP
+    PLAYER_UI_COLLECTION_SETUP, PLAYER_UI_COLLECTION_DETAILS, PLAYER_UI_COLLECTION_PENDING,
+    PLAYER_UI_COLLECTION_PICK_SETUP
 } PlayerUiCollectionOp;
 
-#define PLAYER_UI_COLLECTION_ROWS 6u
 typedef struct {
     const char *title, *file, *reason;
     const struct NkUiImage *icon;
@@ -775,12 +774,17 @@ typedef struct {
 typedef struct {
     const char *line, *button;
     bool choose, again, pending, looking, saving, result, can_setup, selected;
-    bool previous, next, details, has_details;
+    bool details, has_details;
     bool performance, drop_hint, summary;
     size_t count;
-    PlayerUiCollectionRow rows[PLAYER_UI_COLLECTION_ROWS];
+    const PlayerUiCollectionRow *rows;   /* every one: the list scrolls */
+    /* From player_ui_collection_window: the rows on the screen and those just outside it. Only
+       these are drawn, and only these need an icon. */
+    size_t first, visible;
     float width, height;
 } PlayerUiCollectionModel;
+
+void player_ui_collection_window(NkUi *ui, PlayerUiCollectionModel *model);
 
 PlayerUiAction player_ui_screen_collection(NkUi *ui, const PlayerUiCollectionModel *model);
 
@@ -1506,7 +1510,7 @@ typedef enum {
     PLAYER_UI_CONTROLLER_CALIBRATION_CANCEL,
     PLAYER_UI_CONTROLLER_SHOW_CONTROLLER,    /* show and edit the controller buttons */
     PLAYER_UI_CONTROLLER_SHOW_KEYBOARD,      /* show and edit the keyboard keys (#1299) */
-    /* Mouse aiming (#1791): with the keyboard keys shown, the button beside Back opens its
+    /* Mouse aiming (#1791): with the keyboard keys shown, the button at the right opens its
        settings, which replace the cards until Done. */
     PLAYER_UI_CONTROLLER_AIM_OPEN,
     PLAYER_UI_CONTROLLER_AIM_DONE,           /* back to the keyboard keys */
@@ -1518,7 +1522,7 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
     PLAYER_UI_CONTROLLER_AIM_TARGET,         /* the mouse moves the stick, or presses buttons */
-    /* The second stick's buttons (#1791): opened with the controller buttons shown, beside Back,
+    /* The second stick's buttons (#1791): opened with the controller buttons shown,
        and from the mouse aiming settings, where Done returns to. */
     PLAYER_UI_CONTROLLER_SECOND_OPEN,
     PLAYER_UI_CONTROLLER_SECOND_DONE,
@@ -2650,8 +2654,8 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
 
 /* Add to Steam (#2152): what the shortcut is and what Nakagawa changes, the Steam account
    when there are several (each a button; the chosen one is marked Chosen, not by colour
-   alone), Add to Steam and Back, and what the last add did. Nothing is written until Add to
-   Steam is chosen. When Steam or an account is missing, `blocked` says so and only Back
+   alone), Add to Steam, and what the last add did. Nothing is written until Add to
+   Steam is chosen. When Steam or an account is missing, `blocked` says so and no button
    remains. */
 #define PLAYER_UI_STEAM_ACCOUNT_CAP 16u
 typedef struct {
@@ -2692,10 +2696,10 @@ PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel 
 NkUiId player_ui_steam_art_focus(const NkSteamArtPage *page, bool ask_replace);
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
-   Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
+   Nakagawa APK chosen (Choose APK) and Build; while it builds, what it is doing and
    Stop build; once built, Open folder, the three steps onto the phone and, behind Show
    more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
-   screen saying how to install it, with Check again and Back. */
+   screen saying how to install it, with Check again. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
     PLAYER_UI_ANDROID_BUILDING,

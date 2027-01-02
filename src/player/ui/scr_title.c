@@ -21,6 +21,7 @@
 
 #define TITLE_ID(offset) NK_UI_ID(NK_UI_ID_SCREEN_TITLE, (offset))
 #define TITLE_ID_TOP TITLE_ID(0x000010u)
+#define TITLE_ID_PROMPTS TITLE_ID(0x0005F0u)
 #define TITLE_ID_BODY TITLE_ID(0x000020u)
 #define TITLE_ID_STATUS_CARD TITLE_ID(0x000009u)
 #define TITLE_ID_STATUS_HEAD TITLE_ID(0x000024u)
@@ -1264,9 +1265,33 @@ static PlayerUiAction game_links(NkUi *ui, const PlayerUiTitleModel *m, const Nk
     return result;
 }
 
+/* What the pad's buttons do here, in the bar the library and Settings have. A phone and a keyboard
+   have none, as there. */
+static bool game_prompts_shown(NkUi *ui, const NkUiPageSize *p) {
+    return !p->portrait && !nk_ui_touch_input(ui) && nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS;
+}
+
+static void game_prompts(NkUi *ui, const NkUiPageSize *p, bool home) {
+    static const NkUiPromptItem items[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(LIBRARY_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(LIBRARY_SELECT)},
+        {NK_UI_PROMPT_ACT_OPTIONS, NK_UI_STR(GAME_OPTIONS)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(TITLE_BACK)}
+    };
+    static const NkUiPromptItem sheet[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(LIBRARY_MOVE)},
+        {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(LIBRARY_SELECT)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(TITLE_BACK)}
+    };
+    if (!game_prompts_shown(ui, p)) return;
+    if (home) nk_ui_prompt_bar(ui, TITLE_ID_PROMPTS, "", items, sizeof(items) / sizeof(items[0]));
+    else nk_ui_prompt_bar(ui, TITLE_ID_PROMPTS, "", sheet, sizeof(sheet) / sizeof(sheet[0]));
+}
+
 static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
     const PlayerUiTitle *game = m->title;
-    float w = m->logical_width, h = m->logical_height;
+    float w = m->logical_width;
+    float h = m->logical_height - (game_prompts_shown(ui, p) ? NK_UI_PROMPT_BAR_HEIGHT : 0);
     const NkUiImage *image = m->moving_icon ? m->moving_icon : game->icon;
     const NkUiImage *scene = nk_ui_high_contrast(ui) ? NULL : game->picture;
     NkUiTheme saved = *nk_ui_theme(ui);
@@ -1288,7 +1313,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
     bool bare = low && !p->large && at.max_offset < 1 && !nk_ui_high_contrast(ui);
     float foot = phone ? 0 : game_links_height(p, bare);
     float lead = p->portrait ? roundf(w * 470 / 412) : 0;   /* the phone's picture */
-    nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,h}, theme.surface, NULL, false);
+    nk_ui_page_background(ui, GAME_ID(1), (NkUiRect){0,0,w,m->logical_height}, theme.surface, NULL, false);
     if (phone) {
         /* It moves with the page, under the bar. */
         nk_ui_page_scene(ui, GAME_ID(4), (NkUiRect){0, p->bar, w, h - p->bar},
@@ -1361,6 +1386,7 @@ static PlayerUiAction game_home(NkUi *ui, const PlayerUiTitleModel *m, const NkU
             PlayerUiAction link = game_links(ui, m, p, w, bare);
             if (link.kind) result = link;
         }
+        game_prompts(ui, p, true);
         nk_ui_end_container(ui);
     }
     nk_ui_set_theme(ui, &saved);
@@ -1482,7 +1508,7 @@ static PlayerUiAction game_devices(NkUi *ui, const PlayerUiTitleModel *m,
 }
 
 /* The frame of every page of a game but its first one: Back, the page's name and the mark over a
-   panel, with the game's picture behind it. The caller ends the container. */
+   panel, with the game's picture behind it. sheet_end ends it. */
 static bool sheet_begin(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p, const char *name,
                         float width, float pad, PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -1493,7 +1519,12 @@ static bool sheet_begin(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSiz
                           gallery || devices ? NULL : m->title->picture, false);
     NkUiLayout sheet = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(width), sizing_grow(), 0);
     NkUiStyle fill = {.fill_rgba = theme->surface};
-    if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) return false;
+    NkUiLayout root = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0);
+    if (!nk_ui_begin_container(ui, GAME_ID(37), &root, NULL)) return false;
+    if (!nk_ui_begin_container(ui, GAME_ID(31), &sheet, &fill)) {
+        nk_ui_end_container(ui);
+        return false;
+    }
     NkUiLayout head = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fixed(p->bar), 10);
     head.padding_left = head.padding_right = p->portrait ? pad : pad/2;
     head.align_y = NK_UI_ALIGN_CENTER;
@@ -1512,6 +1543,12 @@ static bool sheet_begin(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSiz
     if (nk_ui_take_event(ui, NK_UI_EV_MENU, NULL))
         *result = action(PLAYER_UI_ACTION_OPEN_SETTINGS, 0u, PLAYER_UI_PRIMARY_NONE);
     return true;
+}
+
+static void sheet_end(NkUi *ui, const NkUiPageSize *p) {
+    nk_ui_end_container(ui);
+    game_prompts(ui, p, false);
+    nk_ui_end_container(ui);
 }
 
 static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const NkUiPageSize *p) {
@@ -1618,7 +1655,7 @@ static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const Nk
         }
         nk_ui_end_container(ui);
     }
-    nk_ui_end_container(ui);
+    sheet_end(ui, p);
     return result;
 }
 
@@ -2544,6 +2581,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
         }
         nk_ui_end_container(ui);
     }
-    nk_ui_end_container(ui);
+    sheet_end(ui, &p);
     return result;
 }

@@ -1368,7 +1368,7 @@ void nk_ui_button_configuration(const NkUi *ui, uint32_t flags,
         height = NK_UI_CONTROL_HEIGHT_LARGE;
         padding = ui->bar.compact ? NK_UI_SPACE_3 : primary ? 34.0f : 22.0f;
     } else if ((flags & NK_UI_BUTTON_SMALL) != 0u) {
-        height = NK_UI_CONTROL_HEIGHT_SMALL;
+        height = nk_ui_small_height(ui);
         padding = NK_UI_SPACE_3;
     }
     /* The label's own size: a larger text size grows the button around it. */
@@ -2430,6 +2430,10 @@ NkUiPromptStyle nk_ui_prompt_style(const NkUi *ui) {
 
 bool nk_ui_touch_input(const NkUi *ui) {
     return ui != NULL && ui->prefs.touch;
+}
+
+float nk_ui_small_height(const NkUi *ui) {
+    return nk_ui_touch_input(ui) ? NK_UI_CONTROL_HEIGHT : NK_UI_CONTROL_HEIGHT_SMALL;
 }
 
 void nk_ui_prompt_tap(NkUi *ui, NkUiPromptAction action) {

@@ -128,8 +128,8 @@ NkUiPageSize nk_ui_page(float width, float height, float text_scale);
 #define NK_UI_TILE_GAP 20.0f  /* gap between game cards */
 #define NK_UI_TILE_ROW_GAP 16.0f  /* gap between rows */
 #define NK_UI_TILE_ASPECT 1.8f  /* disc icon width over height */
-#define NK_UI_TILE_MAX_ART 216.0f  /* maximum icon width on the main grid */
-#define NK_UI_TILE_DOUBLE_HEIGHT 160.0f  /* twice the disc icon in physical pixels */
+#define NK_UI_TILE_MAX_ART 216.0f  /* maximum icon width on the main grid of a 1280 x 800 window */
+#define NK_UI_TILE_DOUBLE_HEIGHT 160.0f  /* twice the disc icon: the tallest when all games fit in that window */
 #define NK_UI_TILE_TITLE_LINES 3u  /* nominal page pitch, never a caption limit */
 #define NK_UI_DETAIL_ASIDE_WIDTH 520.0f  /* Title detail: hero column */
 #define NK_UI_DETAIL_GAP 32.0f

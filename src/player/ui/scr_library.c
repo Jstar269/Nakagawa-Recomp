@@ -123,10 +123,10 @@ static float library_demo_row_height(float text_scale) {
     return content > LIBRARY_DEMO_ROW_HEIGHT ? content : LIBRARY_DEMO_ROW_HEIGHT;
 }
 
-/* A control NK_UI_CONTROL_HEIGHT_SMALL high whose text is in `role`: above the design text
+/* A control nk_ui_small_height high whose text is in `role`: above the design text
    size it grows to that text's line box (nk_ui_line_box). */
-static float library_small_control(NkUiTypeRole role, float text_scale) {
-    float height = NK_UI_CONTROL_HEIGHT_SMALL;
+static float library_small_control(NkUiTypeRole role, float text_scale, bool touch) {
+    float height = touch ? NK_UI_CONTROL_HEIGHT : NK_UI_CONTROL_HEIGHT_SMALL;
     if (text_scale > 1.0f) {
         float need = ceilf(library_line(role, text_scale) * 1.5f);
         if (need > height) height = need;
@@ -140,9 +140,9 @@ static float library_small_control(NkUiTypeRole role, float text_scale) {
    buttons, with LABEL_S text (nk_ui_button_configuration). The box is worked out the way
    it is drawn at every text size: at 100% text it is 282 px, so a row of cards still fits
    under it at 1280 x 720. */
-static float library_find_height(float text_scale) {
-    float key = library_small_control(NK_UI_TYPE_BODY, text_scale);
-    float shift = library_small_control(NK_UI_TYPE_LABEL_S, text_scale);
+static float library_find_height(float text_scale, bool touch) {
+    float key = library_small_control(NK_UI_TYPE_BODY, text_scale, touch);
+    float shift = library_small_control(NK_UI_TYPE_LABEL_S, text_scale, touch);
     return NK_UI_SPACE_4 + key + NK_UI_SPACE_1 +
            (float)UI_KEYBOARD_CHAR_ROWS * (key + NK_UI_SPACE_1) + shift + NK_UI_SPACE_1;
 }
@@ -183,11 +183,20 @@ typedef struct {
     bool centered, icons_only;
 } Shelf;
 
+/* How much larger than a 1280 x 800 window this one is, 1 at least. Pictures grow with it, whatever
+   the display's scale: a 4K screen at 150% has 2560 x 1440 to fill. */
+static float library_growth(float w, float h, bool portrait) {
+    return portrait ? 1 : fmaxf(1, fminf(w / 1280, h / 800));
+}
+
 static Shelf library_shelf(float w, float h, float z, bool finding, bool list, size_t games,
-                           int icon_size) {
+                           int icon_size, bool touch) {
     NkUiPageSize p = nk_ui_page(w, h, z);
     Shelf s = {0};
     float room = w - 2 * p.inset;
+    /* A long shelf shares the room between larger pictures and more of them. */
+    const float grow = list ? 1 : powf(library_growth(w, h, p.portrait), .75f);
+    p.tile_pitch *= grow;
     s.columns = (size_t)fmaxf(2, roundf(room / p.tile_pitch));
     /* Save a third row when one extra column still leaves room for a title. */
     if (!finding && z == 1 && games > 2*s.columns && games <= 2*(s.columns + 1) &&
@@ -202,9 +211,9 @@ static Shelf library_shelf(float w, float h, float z, bool finding, bool list, s
     float head = fmaxf(p.target, ceilf(ceilf(p.heading * 1.2f) * z));
     float top = p.portrait ? 8 : h <= 600 ? 4 : roundf(18 * p.base) + 4;
     float available = h - p.bar - top - head - 22 -
-                      (finding ? library_find_height(z) - NK_UI_SPACE_4 + 12 + NK_UI_PROMPT_BAR_HEIGHT : p.launch);
+                      (finding ? library_find_height(z, touch) - NK_UI_SPACE_4 + 12 + NK_UI_PROMPT_BAR_HEIGHT : p.launch);
     float caption = list ? ceilf(57*z + 8) : nk_ui_tile_body_height(z);
-    float art = floorf(fminf(list ? 88 : NK_UI_TILE_MAX_ART, s.cell) / NK_UI_TILE_ASPECT);
+    float art = floorf(fminf(list ? 88 : NK_UI_TILE_MAX_ART * grow, s.cell) / NK_UI_TILE_ASPECT);
     float least = caption + (list ? 0 : finding ? art : floorf(art * (p.large ? .55f : p.base > 1 ? .94f : .8f)));
     s.rows = (size_t)fmaxf(1, floorf((available + s.row_gap) / (least + s.row_gap)));
     if (!list && !finding && z <= 1.5f && w >= 940 && available > 278 && s.rows < 2) s.rows = 2;
@@ -242,7 +251,7 @@ size_t player_ui_library_grid_size(float w, float h, bool finding, size_t demos,
                                    float z, bool compact, size_t *columns, float *height) {
     (void)demos; /* demos follow the shelf and scroll with it */
     (void)compact;
-    Shelf s = library_shelf(w > 80 ? w : 1280, h > 80 ? h : 800, z, finding, false, 0, 0);
+    Shelf s = library_shelf(w > 80 ? w : 1280, h > 80 ? h : 800, z, finding, false, 0, 0, false);
     if (columns) *columns = s.columns;
     if (height) *height = s.height;
     return s.columns * s.rows;
@@ -252,31 +261,36 @@ static Shelf library_layout(NkUi *ui, const PlayerUiLibraryModel *model, size_t 
     NkUiPageSize p = nk_ui_page(model->logical_width, model->logical_height, nk_ui_text_scale(ui));
     Shelf s = library_shelf(model->logical_width, model->logical_height, nk_ui_text_scale(ui),
                             model->find_open, model->list, model->game_total ? model->game_total : games,
-                            model->icon_size);
+                            model->icon_size, nk_ui_touch_input(ui));
     if (model->performance && games > s.columns * s.rows) {
         if (p.portrait || model->find_open ||
             (model->logical_width - 2*p.inset) / nk_ui_text_scale(ui) < 580)
             s = library_shelf(model->logical_width, model->logical_height - p.target, nk_ui_text_scale(ui),
-                              model->find_open, model->list, games, model->icon_size);
+                              model->find_open, model->list, games, model->icon_size, nk_ui_touch_input(ui));
     }
     if (games == 1 && !model->find_open && !model->list) s.icons_only = true;
     if (model->icon_size && !model->list) {
         s.centered = games <= s.columns;
         return s;
     }
-    if (games && games <= 8 && model->game_total <= 8 && !model->find_open && !model->list) {
+    const size_t all = model->game_total > games ? model->game_total : games;
+    if (!games || model->find_open || model->list) return s;
+    const float limit = floorf(NK_UI_TILE_DOUBLE_HEIGHT *
+                               library_growth(model->logical_width, model->logical_height, p.portrait));
+    const float caption = nk_ui_tile_body_height(nk_ui_text_scale(ui));
+    float available = s.available;
+    if (model->update_notice && *model->update_notice) available -= LIBRARY_NOTICE_ROW_HEIGHT;
+    if (!p.portrait && !nk_ui_touch_input(ui) && nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS)
+        available -= NK_UI_PROMPT_BAR_HEIGHT;
+    if (all <= 8) {
         /* One row up to four games, then two balanced rows. A narrower
            window keeps as many columns as the regular shelf can hold. */
         float room = model->logical_width - 2*p.inset;
         size_t across = games <= 4 ? games : (games + 1)/2;
         if (s.columns > across) s.columns = across;
         size_t rows = (games + s.columns - 1)/s.columns;
-        float caption = nk_ui_tile_body_height(nk_ui_text_scale(ui));
-        if (model->update_notice && *model->update_notice) s.available -= LIBRARY_NOTICE_ROW_HEIGHT;
-        if (!p.portrait && !nk_ui_touch_input(ui) && nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS)
-            s.available -= NK_UI_PROMPT_BAR_HEIGHT;
+        s.available = available;
         float space = s.available/rows - s.row_gap - caption;
-        float limit = floorf(NK_UI_TILE_DOUBLE_HEIGHT/nk_ui_density(ui));
         s.centered = true;
         if (!p.portrait) s.gap = roundf(32*p.base);
         float cell = floorf((room + s.gap)/s.columns - s.gap);
@@ -284,6 +298,27 @@ static Shelf library_layout(NkUi *ui, const PlayerUiLibraryModel *model, size_t 
         s.cell = fminf(cell, fmaxf(s.cell, floorf(s.art*NK_UI_TILE_ASPECT)));
         s.height = s.art + caption;
         if (space >= s.art) s.rows = rows;
+    } else if (!p.portrait) {
+        /* The largest pictures with which the whole library still shows at once. A filter keeps
+           their size. A library too large for that has the regular shelf, and scrolls. */
+        const float room = model->logical_width - 2*p.inset;
+        const size_t most = s.columns;
+        for (size_t across = most; across; --across) {
+            const size_t rows = (all + across - 1)/across;
+            const float cell = (room + s.gap)/across - s.gap;
+            const float art = floorf(fminf(limit, fminf(cell/NK_UI_TILE_ASPECT,
+                                                         available/rows - s.row_gap - caption)));
+            if (art <= s.art) continue;
+            s.art = art;
+            s.columns = across;
+            s.rows = rows;
+        }
+        if (s.columns != most || s.height != s.art + caption) {
+            s.cell = fminf(floorf((room + s.gap)/s.columns - s.gap), ceilf(s.art*NK_UI_TILE_ASPECT));
+            if (s.columns > 1) s.gap = floorf((room - s.columns*s.cell)/(s.columns - 1));
+            s.height = s.art + caption;
+            s.available = available;
+        }
     }
     return s;
 }
@@ -578,7 +613,7 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
             /* A key's height (ui_keyboard.c's keys), at every text size. */
             NkUiLayout field = layout_make(
                 NK_UI_LAYOUT_ROW, sizing_grow(),
-                sizing_fixed(nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text)), 0.0f);
+                sizing_fixed(nk_ui_line_box(ui, nk_ui_small_height(ui), &text)), 0.0f);
             NkUiStyle style;
             memset(&style, 0, sizeof(style));
             style.fill_rgba = theme->surface_high;

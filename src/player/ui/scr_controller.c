@@ -450,8 +450,8 @@ typedef struct {
 } ControllerAction;
 #define PAD_ACTIONS_MAX 6u
 
-/* The row of buttons under the cards, from left to right. The second stick's button and Back sit at
-   its right end, under the stick card, so Down from Calibrate reaches one of them rather than a
+/* The row of buttons under the cards, from left to right. The second stick's button sits at
+   its right end, under the stick card, so Down from Calibrate reaches it rather than a
    binding in the grid; Left and Right stay in the row. A page at a larger text size is full to its
    last line, so the row can't become two, except on a small screen, whose page scrolls
    (controller_actions_two_rows). The page of a game's own mapping has the most buttons; where they
@@ -505,8 +505,6 @@ static size_t controller_action_list(const PlayerUiControllerModel *model, bool 
             safe_text(model->second_stick, NK_UI_STR(CONTROLLER_SECOND_STICK_OFF_LABEL)),
             PLAYER_UI_CONTROLLER_SECOND_OPEN, true};
     }
-    list[count++] = (ControllerAction){PLAYER_UI_ID_CONTROLLER_BACK, NK_UI_STR(CONTROLLER_BACK),
-                                       PLAYER_UI_CONTROLLER_BACK, true};
     return count;
 }
 
@@ -1402,6 +1400,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         const float inner = scr_flow_begin_footed(ui, width, height, width);
         ControllerColumns columns;
         if (inner <= 0.0f) return result;
+        scr_flow_back(PLAYER_UI_ID_CONTROLLER_BACK);
         scr_flow_title(ui, NK_UI_STR(CONTROLLER_TITLE));
         columns = controller_columns(ui, model, inner);
         controller_mapping(ui, model, &columns, controller_tall(model, &columns, height), &result);

@@ -51,6 +51,7 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
     inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                                   model->logical_height > 80.0f ? model->logical_height : 800.0f, 760.0f);
     if (inner <= 0.0f) return result;
+    scr_flow_back(PLAYER_UI_ID_ABOUT_BACK);
     scr_flow_title(ui, NK_UI_STR(ABOUT_TITLE));
     nk_ui_text_role(ui, ABOUT_ID_VERSION, safe_text(model->version_line, "v" NK_PLAYER_VERSION),
                     NK_UI_TYPE_LABEL_L, theme->accent_dark);
@@ -85,10 +86,6 @@ PlayerUiAction player_ui_screen_about(NkUi *ui, const PlayerUiAboutModel *model)
         const NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         NkUiFlowRow flow;
         if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
-            nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ABOUT_PROMPT_BACK), NK_UI_BUTTON_PRIMARY));
-            if (nk_ui_button(ui, PLAYER_UI_ID_ABOUT_BACK, NK_UI_STR(ABOUT_PROMPT_BACK), NK_UI_BUTTON_PRIMARY)) {
-                result = action(PLAYER_UI_ACTION_OPEN_LIBRARY, 0u, PLAYER_UI_PRIMARY_NONE);
-            }
             nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(ABOUT_NOTICES), 0u));
             if (nk_ui_button(ui, PLAYER_UI_ID_ABOUT_NOTICES, NK_UI_STR(ABOUT_NOTICES), 0u)) {
                 result = action(PLAYER_UI_ACTION_OPEN_NOTICES, 0u, PLAYER_UI_PRIMARY_NONE);

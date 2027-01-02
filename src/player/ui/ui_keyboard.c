@@ -221,8 +221,8 @@ static bool character_key(NkUi *ui, NkUiId id, const char *label, bool usable, b
     memset(&layout, 0, sizeof(layout));
     layout.width = (NkUiSizing){NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     layout.height = (NkUiSizing){NK_UI_SIZE_FIXED,
-                                 compact ? NK_UI_CONTROL_HEIGHT_SMALL :
-                                     nk_ui_line_box(ui, NK_UI_CONTROL_HEIGHT_SMALL, &text), 0.0f,
+                                 compact ? nk_ui_small_height(ui) :
+                                     nk_ui_line_box(ui, nk_ui_small_height(ui), &text), 0.0f,
                                  0.0f};
     layout.direction = NK_UI_LAYOUT_ROW;
     if (nk_ui_layout_width(ui) < 600) {
