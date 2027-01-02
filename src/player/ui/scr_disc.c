@@ -482,11 +482,11 @@ void player_ui_collection_window(NkUi *ui, PlayerUiCollectionModel *m) {
     size_t from, to, at = collection_focused(ui);
     collection_range(m, &g, tops, total, scroll.offset, above, &from, &to);
     if (at != SIZE_MAX) {
-        /* A row with the focus is always drawn. */
+        /* A row with the focus is always drawn, and so is the next one each way, for a move to find. */
         const bool gone = at >= m->count;
         if (gone) at = m->count - 1;
         const size_t line = at / g.columns;
-        const bool out = line < from || line >= to;
+        const bool out = line < from + (from > 0) || line + (to < total) >= to;
         if (out && !gone && scr_scrolled_away(ui, DISC_ID_COLLECTION + 128, COLLECTION_ROW_ID(at))) {
             /* A row in the middle of the screen takes the focus. */
             const float middle = scroll.offset - above + scroll.viewport / 2;

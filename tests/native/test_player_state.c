@@ -65239,10 +65239,11 @@ static void test_collection_changes(void) {
     assert(player_collection_start(app, one, 1));
     collection_wait(app);
     assert(player_collection_add(app));
-    do {
+    /* A read in the moment the worker replaces the file can fail. */
+    for (int tries = 0; nk_library_load(disk, app->library.library_path) != NK_OK || disk->count < 3; ++tries) {
+        assert(tries < 5000);
         nk_platform_sleep_ms(2u);
-        assert(nk_library_load(disk, app->library.library_path) == NK_OK);
-    } while (disk->count < 3);
+    }
     entry = app->library.entries[0];
     strcpy(entry.last_played, "2027-01-02");
     assert(nk_library_commit_entry(&app->library, &entry, NULL) == NK_OK);

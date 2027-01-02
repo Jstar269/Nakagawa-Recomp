@@ -33236,6 +33236,31 @@ static void test_collection_focus(void) {
                 }
                 CHECK(!nk_ui_scroll_in_motion(ui), "the list comes to rest");
             }
+            /* A move against the scroll stays among the rows, near the place the player scrolled to. It went to
+               "Clear all" when the focused row was the first one drawn. */
+            for (int notches = 1; notches < 40; ++notches) {
+                const NkUiEvent home = {.type = NK_UI_EV_EDGE, .dir = NK_UI_DIR_UP, .down = true};
+                const NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
+                                         .dir = NK_UI_DIR_DOWN, .down = true};
+                const NkUiEvent up = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_UP};
+                NkUiScrollState scrolled = {0}, moved = {0};
+                nk_ui_push_event(ui, &home);
+                collection_list_frames(ui, &model, 3, NULL);
+                for (int notch = 0; notch < notches; ++notch) {
+                    nk_ui_push_event(ui, &wheel);
+                    collection_list_frames(ui, &model, 1, NULL);
+                }
+                collection_list_frames(ui, &model, 2, NULL);
+                (void)nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &scrolled);
+                if (scrolled.offset < model.height) continue;
+                nk_ui_push_event(ui, &up);
+                collection_list_frames(ui, &model, 3, NULL);
+                (void)nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &moved);
+                (void)snprintf(message, sizeof(message), "%d x %d, details %d: Up after %d notches went to %08x, %.0f to %.0f",
+                               sizes[s][0], sizes[s][1], details, notches, (unsigned)nk_ui_focused(ui), scrolled.offset,
+                               moved.offset);
+                CHECK(collection_focus_near(ui, COUNT, model.height) && moved.offset > scrolled.offset - model.height, message);
+            }
             /* From the last row, one in the middle and the first: each other window and text size. */
             static const size_t stops[] = {COUNT - 1, COUNT / 2, 3};
             for (size_t k = 0; k < 3; ++k) {
@@ -33492,9 +33517,13 @@ static void test_library_scrolls_past_focus(void) {
             CHECK(frames < 4000 || how == 3, "the library scrolls to its end");
             nk_ui_destroy(ui);
         }
-        /* Down and Up from a game that the stick or the wheel left just out of view stay among the games. */
+        /* Down and Up from a game that the stick or the wheel left just out of view stay among the games,
+           and near the place the player scrolled to. */
         for (int notches = 1; notches < 24; ++notches) {
-            for (int up = 0; up < 2; ++up) {
+            for (int way = 0; way < 4; ++way) {
+                const bool up = way % 2, back = way / 2; /* back: the move goes against the scroll */
+                NkUiScrollState scrolled = {0}, moved = {0};
+                NkUiRect box = {0}, card = {0};
                 NkUi *ui = screen_ui_create(&config);
                 CHECK(ui != NULL, "create a context for a move after a scroll");
                 if (!ui) return;
@@ -33503,7 +33532,7 @@ static void test_library_scrolls_past_focus(void) {
                 for (int frame = 0; frame < notches + 8; ++frame) {
                     NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
                                        .dir = up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN, .down = true};
-                    NkUiEvent move = {.type = NK_UI_EV_NAV, .dir = up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN};
+                    NkUiEvent move = {.type = NK_UI_EV_NAV, .dir = up != back ? NK_UI_DIR_UP : NK_UI_DIR_DOWN};
                     if (frame >= 4 && frame < notches + 4) nk_ui_push_event(ui, &wheel);
                     if (frame == notches + 5) nk_ui_push_event(ui, &move);
                     nk_ui_begin(ui, now += .016);
@@ -33517,11 +33546,15 @@ static void test_library_scrolls_past_focus(void) {
                     }
                     (void)player_ui_screen_library(ui, &model);
                     CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the library around a move");
+                    (void)nk_ui_scroll_state(ui, body, frame == notches + 4 ? &scrolled : &moved);
                 }
                 char message[160];
-                (void)snprintf(message, sizeof(message), "%d x %d: %s after %d notches went to %08x", sizes[s][0],
-                               sizes[s][1], up ? "Up" : "Down", notches, (unsigned)nk_ui_focused(ui));
+                (void)snprintf(message, sizeof(message), "%d x %d: %s after %d notches %s went to %08x, %.0f to %.0f",
+                               sizes[s][0], sizes[s][1], up != back ? "Up" : "Down", notches, up ? "up" : "down",
+                               (unsigned)nk_ui_focused(ui), scrolled.offset, moved.offset);
                 CHECK(nk_ui_focused(ui) - PLAYER_UI_ID_LIBRARY_ITEM(0) < GAMES, message);
+                CHECK(nk_ui_element_rect(ui, body, &box) && nk_ui_element_rect(ui, nk_ui_focused(ui), &card) &&
+                      fabsf(moved.offset - scrolled.offset) <= box.h + card.h, message);
                 nk_ui_destroy(ui);
             }
         }

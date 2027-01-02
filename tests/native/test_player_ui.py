@@ -17097,6 +17097,22 @@ class NativePlayerUiTests(unittest.TestCase):
             for key in focus[clicked:]:
                 self.assertIn(key - row, range(0, 16 * 120, 16), [hex(one) for one in focus])
 
+    def test_library_stays_where_the_wheel_took_it(self) -> None:
+        """#6221: in a library of hundreds of games, each turn of the wheel is followed by Up or Down. The
+        focus stays among the games on the screen. It went to the top bar, or to the library's first row."""
+        item = 0x10000
+        for key in ("KEY_UP", "KEY_DOWN"):
+            with self.subTest(key=key):
+                run = self.next_ui_run(
+                    "library", ("WAIT_LAID_OUT=15000", "KEY_DOWN", "WAIT_MS=150", "MOUSE_MOVE=640,400",
+                                *(("MOUSE_WHEEL=-7", "WAIT_MS=150", key, "WAIT_MS=150") * 9)),
+                    library_titles=250, wait_background=True, width=1280, height=720, timeout=120.0)
+                games = [int(one) - item for one in self.focus_trail(run)[1:]]
+                self.assertGreater(games[-1], 90, games)
+                for before, after in itertools.pairwise(games):
+                    self.assertIn(after, range(250), games)
+                    self.assertGreater(after, before - 22, games)
+
     def test_welcome_touch_opens_a_playable_demo_or_looks_around(self) -> None:
         """#6187: tap the real buttons with and without the two bundled packages."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:

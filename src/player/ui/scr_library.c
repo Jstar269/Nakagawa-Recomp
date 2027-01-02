@@ -390,7 +390,7 @@ static ShelfEntry *library_rows(NkUi *ui, const PlayerUiLibraryModel *m, Shelf s
     return rows->entry;
 }
 
-/* A game with the focus is always drawn. When the player scrolls away from it, a game in the middle
+/* A game with the focus is always drawn, and so is the next row each way, for a move to find. When the player scrolls away from it, a game in the middle
    of the screen takes the focus: the toolkit would pull the page back to the nearest. When the
    window or the text size changes, the page goes to it. Returns whether `offset` changed. */
 static bool library_keep_focus(NkUi *ui, const PlayerUiLibraryModel *model, Shelf s, const ShelfEntry *entry,
@@ -400,7 +400,9 @@ static bool library_keep_focus(NkUi *ui, const PlayerUiLibraryModel *model, Shel
         return false;
     const size_t games = player_ui_library_grid_count(model);
     size_t at = player_ui_library_grid_position(model, focus - PLAYER_UI_ID_LIBRARY_ITEM(0));
-    if (at >= games || (at >= model->first && at - model->first < model->visible)) return false;
+    if (at >= games) return false;
+    const size_t line = at / s.columns, from = model->first / s.columns, to = from + model->visible / s.columns;
+    if (line >= from + (from > 0) && line + (to < rows) < to) return false;
     if (!scr_scrolled_away(ui, LIBRARY_ID_BODY, focus)) {
         *offset = entry[at / s.columns].top;
         nk_ui_scroll_to(ui, LIBRARY_ID_BODY, *offset);
