@@ -474,6 +474,9 @@ CASE_ID = 345
 # 346: texels of stretched sprites, slivers under culling, edges on sixteenths, triangles with a level top (PSP-GE-SPRITE-001).
 else ifeq ($(CASE),ge-sprite-texels)
 CASE_ID = 346
+# 361: which sizes of a smoothed 2D picture at one texel a pixel are exact (PSP-GE-SPRITE-002).
+else ifeq ($(CASE),ge-sprite-sizes)
+CASE_ID = 361
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -1390,7 +1393,7 @@ else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-tall ge-mip-chains ge-ram-target ge-line-texels ge-wide-target ge-sprite-texels,$(CASE)),)
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-tall ge-mip-chains ge-ram-target ge-line-texels ge-wide-target ge-sprite-texels ge-sprite-sizes,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.

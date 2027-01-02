@@ -5365,6 +5365,28 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-SPRITE-002",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 361 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_sprite_sizes.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceKernelGetCompiledSdkVersion", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-sprite-sizes"],
+        "case_ids": [
+          "must-fail", "ctl-*", "s-*", "st-*", "mu-*", "mv-*", "i16-*", "w1-*", "muv-*", "sl-*", "so-*", "tn-*", "stu-*", "stv-*", "w1t-*", "w1u-*",
+          "rp-*", "hp-*", "cl-*", "p?-*", "t?-*", "m?-*", "stm-*", "wm-*", "again", "sz-sum", "vram-restore", "ge-sprite-sizes-done"
+        ],
+        "invariant": "#6489. For smoothed 2D pictures at one texel a pixel, record how many pixels of the middle row and of the middle column take each number of sixteenths from a neighbouring texel: 56 sizes as a sprite, a strip, mirrored, with 16-bit corners and transformed with w 1, and 16 of them in 33 more forms and places. Four linear cells of ge-sample, each as a sprite and as triangles, are the control.",
+        "issues": [6489],
+        "risk": "Game context only. No scanout, bounded lists, 544 KiB of VRAM saved and restored. Textures are in main memory. After a list that does not end nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

@@ -156,6 +156,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_LINE_TEXELS 344
 #define GE_CASE_WIDE 345
 #define GE_CASE_SPRITE_TEXELS 346
+#define GE_CASE_SPRITE_SIZES 361
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -169,7 +170,8 @@ PSP_HEAP_SIZE_KB(64);
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
                 PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
                 PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
-                PSP_ORACLE_CASE == GE_CASE_WIDE || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS)
+                PSP_ORACLE_CASE == GE_CASE_WIDE || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \
+                PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -289,6 +291,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-sprite-texels"
 #define HLE_TEST_ID "PSP-GE-SPRITE-001"
 #define HLE_LOG "host0:/ge_sprite_texels_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+#define HLE_CAMPAIGN_ID "ge-sprite-sizes"
+#define HLE_TEST_ID "PSP-GE-SPRITE-002"
+#define HLE_LOG "host0:/ge_sprite_sizes_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -408,7 +414,7 @@ int module_stop(SceSize args, void *argp)
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
     PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \
-    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \
+    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8542,6 +8548,7 @@ static int hle_run(void)
  *   ge-ram-target (343)     PSP-GE-RAMTARGET-001: where a picture or a depth buffer in main memory goes (see its section). It
  *                           writes all of VRAM.
  *   ge-wide-target (345)    PSP-GE-WIDE-001: columns past 511 and past the buffer's width (see its section). It writes all of VRAM.
+ *   ge-sprite-sizes (361)   PSP-GE-SPRITE-002: which sizes of a smoothed 2D picture show their texels exactly (see its section).
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8573,6 +8580,9 @@ static int hle_run(void)
 #elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
 #define GQ_STRIDE 512u
 #define GQ_TEX_WORDS 4736u          /* a 64x64 texture, two of 16x16 with a level 1 */
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+#define GQ_STRIDE 512u
+#define GQ_TEX_WORDS 264448u        /* a 512x512 texture, one of 16x16 and two of 32x32 */
 #elif GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 4096u
@@ -13426,6 +13436,335 @@ static int sx_run(void)
 }
 #endif /* GE_CASE_SPRITE_TEXELS */
 
+#if PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+/* ---- Smoothed 2D pictures at one texel a pixel, by size (PSP-GE-SPRITE-002, #6489) ----
+ * In PSP-GE-SAMPLE-001 a smoothed sprite of 8x8 pixels shows its texels exactly, and each row of one of 12x14 takes 1/16 of the row
+ * above. Which sizes are exact: when a side is a power of two, or only when both are? Which ones when the picture is mirrored, made of
+ * two triangles, stands elsewhere on the screen or in the texture, has 16-bit corners, or is transformed with w 1?
+ *
+ * Everything is 8888 with filter 0x101. The texture, 512x512, clamped: red is 240 in odd columns, green 240 in odd rows, blue 160 in columns with
+ * u & 2 plus 80 in rows with v & 2. So a 16th of a neighbour is 15 in red or green, and blue says which neighbour it is. Form `rp` has the
+ * first 16x16 texels of it, repeating. Before each list the picture is 0x00ffffff, which no texel gives: such a pixel is not drawn.
+ *
+ * `must-fail`: sceGeListSync of the list -1 and sceGeDrawSync in mode 2, which must be refused; the SDK version the program declares; then the
+ * pixels changed by a list without a primitive, by a sprite of width 0 and by one of 16x1.
+ * `ctl-<spr|tri>-<1to1|min20>-<u|v>-<n>`: the control, the linear cells of ge-sample with the same corners and texture: 8x8 pixels of 8x8 texels, and 12x14
+ * of 20x14. Record n has rows 3 + 4n to 6 + 4n of that case's window, word for word (not drawn: 0).
+ *
+ * `<form>-<w>x<h>`: one picture of w x h pixels, and of as many texels. sz_forms has each form's place and first texel. A picture as wide as
+ * the screen starts in column 0, one as high as it in row 0. Forms: s, a sprite; st, a strip; i16, 16-bit corners; w1, transformed;
+ * mu, mv, muv, mirrored in u, v or both; sl, two triangles of a list; so, the lower right corner first; tn, only the x corners swapped, so
+ * that u runs down the screen; stu, stv, a mirrored strip; w1t, w1u, a transformed strip and a mirrored transformed sprite; rp, above;
+ * hp, half a pixel further right and down; cl, the first two columns and rows left of and above the screen; p1 to p4, places on the screen; t1 to t8,
+ * places in the texture, and m1 to m8, the same mirrored in u and v; stm and wm, m8 as a strip and transformed. Forms s, st, i16, w1, mu and mv have
+ * all sizes, the others 16 of them.
+ * Words:
+ *   0 w | h << 16; 1 x | y << 16, the first pixel that is on the screen; 2 u | v << 16, the texture's lowest corner; 3 the form's bits;
+ *   4 pixels drawn in the picture's place; 5 pixels drawn elsewhere
+ *   6 to 14  the middle row, along x: how many pixels take n sixteenths from a neighbour, n from 0 to 16, two to a word, low half first. The last half: how
+ *            many are not drawn, or are no mix of their own texel with one neighbour across and one down
+ *   15       the first pixel, counted from the left one, that is not like the one before it (0xffff: none) | how many there are << 16
+ *   16       the first pixel's sixteenths | 0x100 if they come from the higher texel | pixels that take from the higher texel << 16
+ *   17 to 27 the same for the middle column, along y
+ *   28 to 30 all pixels, along x: with 0 sixteenths, with 1 of the lower texel, all others; 31 to 33 the same along y
+ *   34       a checksum of all its pixels
+ * `sz-sum`: lists; lists that did not end well; pictures; pixels drawn elsewhere, in all. `again`: form s once more at the end: pictures, and how many
+ * of them have another checksum.
+ *
+ * No word may differ between two boots: no time, no address and no list number is recorded.
+ *
+ * VRAM 0x100000 to 0x187fff is saved, used and put back; `vram-restore`: words that are not back. After a list that doesn't end nothing more is
+ * drawn, `skipped` says 0xfffffff5, and the program refuses to unload. 0xfffffff3: a control failed. */
+#define SZ_ROWS 272u
+#define SZ_WORDS (512u * SZ_ROWS)
+#define SZ_MARK 0x00ffffffu
+#define SZ_RING 262144u                 /* where the 16x16 texture, and the control's two of 32x32, start in s_gq.tex */
+#define SZ_CTL (SZ_RING + 256u)
+#define SZ_COUT 35u
+
+enum { SZ_MU = 1u, SZ_MV = 2u, SZ_STRIP = 4u, SZ_LIST = 8u, SZ_ORDER = 16u, SZ_TURN = 32u, SZ_S16 = 64u, SZ_XF = 128u,
+       SZ_REPEAT = 256u, SZ_HALF = 512u, SZ_ALL = 1024u };
+
+struct sz_form { char name[4]; uint16_t bits; int16_t x, y, u, v; };
+static const struct sz_form sz_forms[39] = {
+    {"s", SZ_ALL, 8, 8, 8, 8}, {"st", SZ_ALL | SZ_STRIP, 8, 8, 8, 8}, {"mu", SZ_ALL | SZ_MU, 8, 8, 8, 8}, {"mv", SZ_ALL | SZ_MV, 8, 8, 8, 8},
+    {"i16", SZ_ALL | SZ_S16, 8, 8, 8, 8}, {"w1", SZ_ALL | SZ_XF, 8, 8, 8, 8},
+    {"muv", SZ_MU | SZ_MV, 8, 8, 8, 8}, {"sl", SZ_LIST, 8, 8, 8, 8}, {"so", SZ_ORDER, 8, 8, 8, 8}, {"tn", SZ_TURN, 8, 8, 8, 8},
+    {"stu", SZ_STRIP | SZ_MU, 8, 8, 8, 8}, {"stv", SZ_STRIP | SZ_MV, 8, 8, 8, 8}, {"w1t", SZ_XF | SZ_STRIP, 8, 8, 8, 8},
+    {"w1u", SZ_XF | SZ_MU, 8, 8, 8, 8}, {"rp", SZ_REPEAT, 8, 8, 8, 8}, {"hp", SZ_HALF, 8, 8, 8, 8}, {"cl", 0u, -2, -2, 8, 8},
+    {"p1", 0u, 1, 3, 8, 8}, {"p2", 0u, 37, 5, 8, 8}, {"p3", 0u, 255, 100, 8, 8}, {"p4", 0u, 300, 171, 8, 8},
+    {"t1", 0u, 8, 8, 1, 1}, {"t2", 0u, 8, 8, 16, 16}, {"t3", 0u, 8, 8, 33, 47}, {"t4", 0u, 8, 8, 64, 128}, {"t5", 0u, 8, 8, 129, 300},
+    {"t6", 0u, 8, 8, 255, 255}, {"t7", 0u, 8, 8, 257, 129}, {"t8", 0u, 8, 8, 400, 400},
+    {"m1", SZ_MU | SZ_MV, 8, 8, 1, 1}, {"m2", SZ_MU | SZ_MV, 8, 8, 16, 16}, {"m3", SZ_MU | SZ_MV, 8, 8, 33, 47}, {"m4", SZ_MU | SZ_MV, 8, 8, 64, 128},
+    {"m5", SZ_MU | SZ_MV, 8, 8, 129, 300}, {"m6", SZ_MU | SZ_MV, 8, 8, 255, 255}, {"m7", SZ_MU | SZ_MV, 8, 8, 257, 129},
+    {"m8", SZ_MU | SZ_MV, 8, 8, 400, 400}, {"stm", SZ_STRIP | SZ_MU | SZ_MV, 8, 8, 400, 400}, {"wm", SZ_XF | SZ_MU | SZ_MV, 8, 8, 400, 400},
+};
+/* The first 16 are the ones of every form. */
+static const uint16_t sz_sizes[56][2] = {
+    {8, 8}, {14, 14}, {8, 14}, {14, 8}, {12, 14}, {16, 16}, {32, 20}, {20, 32}, {3, 3}, {7, 7}, {12, 20}, {60, 28}, {33, 33}, {100, 8}, {8, 100}, {64, 64},
+    {1, 1}, {2, 2}, {4, 4}, {5, 5}, {6, 6}, {9, 9}, {10, 10}, {11, 11}, {12, 12}, {13, 13}, {15, 15}, {17, 17}, {20, 20}, {24, 24}, {28, 28}, {30, 30},
+    {31, 31}, {32, 32}, {48, 48}, {96, 96}, {100, 100}, {200, 200}, {256, 256}, {180, 32}, {128, 27}, {256, 20}, {166, 26}, {480, 272},
+    {1, 7}, {7, 1}, {2, 3}, {3, 2}, {16, 12}, {12, 16}, {64, 30}, {30, 64}, {16, 272}, {32, 272}, {64, 272}, {480, 32},
+};
+static uint32_t s_sz_save[SZ_WORDS], s_sz_px[SZ_WORDS], s_sz_first[56], s_sz_sum[4], s_sz_why;
+
+static uint32_t sz_texel(uint32_t u, uint32_t v)
+{
+    return gq_rgba(u & 1u ? 240u : 0u, v & 1u ? 240u : 0u, (u & 2u ? 160u : 0u) + (v & 2u ? 80u : 0u), 255u);
+}
+
+static int sz_ready(void)
+{
+    return !gq_late() && !s_hle_stop_requested && !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+/* The state of every list. Textures: 0 the 512x512 one, 1 its first 16x16 texels, repeating, 2 and 3 the control's. */
+static void sz_state(uint32_t texture)
+{
+    static const uint32_t start[4] = {0u, SZ_RING, SZ_CTL, SZ_CTL + 1024u}, width[4] = {512u, 16u, 32u, 32u}, size[4] = {0x0909u, 0x0404u, 0x0505u, 0x0505u};
+    const uint32_t tex = GQ_PHYS(&s_gq.tex[start[texture]]), full = 511u | (SZ_ROWS - 1u) << 10;
+    gq_begin(3u, 3u, width[texture], 9u, 0x101u, 11u, 0u);
+    gq_w(0x9eu, 0x190000u);                     /* behind the picture; depth is neither tested nor written */
+    gq_w(0x16u, full); gq_w(0xd5u, full);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | width[texture]); gq_w(0xb8u, size[texture]);
+    if (texture == 1u) gq_w(0xc7u, 0u);
+}
+
+static void sz_vert(uint32_t bits, int u, int v, int x, int y)
+{
+    const float half = bits & SZ_HALF ? 0.5f : 0.0f;
+    if (bits & SZ_XF) {
+        gq_vert((float)u / 512.0f, (float)v / 512.0f, 0xffffffffu, (float)x / 256.0f - 1.0f, (float)y / 256.0f - 1.0f, 0.0f);
+    } else if (!(bits & SZ_S16)) {
+        gq_vert((float)u, (float)v, 0xffffffffu, (float)x + half, (float)y + half, 0.0f);
+    } else if (s_gq_v + 4u <= GQ_VTX_WORDS) {   /* u, v, the colour, x, y, z and two bytes of nothing */
+        uint32_t *const o = &s_gq.vtx[s_gq_v];
+        o[0] = ((uint32_t)u & 0xffffu) | (uint32_t)v << 16; o[1] = 0xffffffffu;
+        o[2] = ((uint32_t)x & 0xffffu) | (uint32_t)y << 16; o[3] = 0u;
+        s_gq_v += 4u;
+    }
+}
+
+/* The picture (x0, y0) to (x1, y1) with texel (u0, v0) in its first corner and (u1, v1) in its second. */
+static void sz_put(uint32_t bits, int u0, int v0, int u1, int v1, int x0, int y0, int x1, int y1)
+{
+    static const uint8_t order[6] = {0, 1, 2, 2, 1, 3};
+    const uint32_t at = GQ_PHYS(s_gq.vtx), count = bits & SZ_STRIP ? 4u : bits & SZ_LIST ? 6u : 2u;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t c = count == 6u ? order[i] : count == 4u ? i : bits & SZ_ORDER ? 3u - 3u * i : 3u * i;
+        sz_vert(bits, c & 1u ? u1 : u0, c & 2u ? v1 : v0, c & 1u ? x1 : x0, c & 2u ? y1 : y0);
+    }
+    if (!(bits & SZ_S16)) {
+        gq_prim(count == 4u ? 4u : count == 6u ? 3u : 6u, 0u);
+        return;
+    }
+    gq_w(0x12u, 0x0080011eu);                   /* through, 16-bit texels, 8888 colour, 16-bit places; a sprite */
+    gq_w(0x10u, at >> 8 & 0x000f0000u);
+    gq_w(0x01u, at);
+    gq_w(0x04u, 6u << 16 | 2u);
+}
+
+/* Runs the list, takes the picture into s_sz_px and makes it empty again. 0: nothing more may be drawn. */
+static int sz_submit(uint32_t *drawn)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    __asm__ volatile("sync" ::: "memory");
+    const int ok = gq_submit(NULL) && !s_gq_pending && s_gq_out[4] <= GQ_WAIT_FREED;
+    s_sz_sum[0]++;
+    s_sz_sum[1] += !ok;
+    if (s_gq_out[4] == GQ_WAIT_DEADLINE || s_gq_pending) s_sz_why = 5u;
+    *drawn = 0;
+    if (!ok) return 0;
+    for (uint32_t i = 0; i < SZ_WORDS; i++) {
+        const uint32_t p = s_sz_px[i] = fb[i];
+        if (p == SZ_MARK) continue;
+        fb[i] = SZ_MARK;
+        ++*drawn;
+    }
+    __asm__ volatile("sync" ::: "memory");
+    return 1;
+}
+
+static int sz_controls(void)
+{
+    static const int16_t corner[2][8] = {{4, 4, 12, 12, 8, 8, 16, 16}, {4, 4, 16, 18, 6, 8, 26, 22}};
+    uint32_t out[6], drawn;
+    hle_step("must-fail");
+    out[0] = (uint32_t)sceGeListSync(-1, 1);
+    out[1] = (uint32_t)sceGeDrawSync(2);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    for (uint32_t k = 0; k < 3u; k++) {
+        if (!sz_ready()) return 0;
+        sz_state(0u);
+        if (k != 0u) sz_put(0u, 8, 8, 24, 9, 8, 8, k == 1u ? 8 : 24, 9);
+        if (!sz_submit(&out[3u + k])) return 0;
+    }
+    const int good = (out[0] & out[1]) >> 31 != 0u && out[3] == 0u && out[4] == 0u && out[5] == 16u;
+    hle_record("must-fail", good ? "PASS" : "FAIL", 0, out, 6);
+    if (!good) { s_sz_why = 3u; return 0; }
+    for (uint32_t i = 0; i < 8u; i++) {
+        const int16_t *const c = corner[i >> 1 & 1u];
+        char name[28];
+        if (!sz_ready()) return 0;
+        sz_state(2u + (i & 1u));
+        sz_put(i & 4u ? SZ_LIST : 0u, c[4], c[5], c[6], c[7], c[0], c[1], c[2], c[3]);
+        if (!sz_submit(&drawn)) return 0;
+        for (uint32_t n = 0; n < 4u; n++) {
+            for (uint32_t k = 0; k < 64u; k++) {
+                const uint32_t p = s_sz_px[(3u + 4u * n + k / 16u) * 512u + 3u + k % 16u];
+                s_gq_row[k] = p == SZ_MARK ? 0u : p;
+            }
+            snprintf(name, sizeof(name), "ctl-%s-%s-%c-%u", i & 4u ? "tri" : "spr", i & 2u ? "min20" : "1to1", i & 1u ? 'v' : 'u', (unsigned int)n);
+            hle_record(name, gq_status(), 0, s_gq_row, 64);
+        }
+    }
+    return 1;
+}
+
+/* a and b with weights 16 - k and k, cut, in each of three bytes */
+static uint32_t sz_mix(uint32_t a, uint32_t b, uint32_t k)
+{
+    uint32_t r = 0;
+    for (uint32_t s = 0; s < 24u; s += 8u) r |= ((a >> s & 255u) * (16u - k) + (b >> s & 255u) * k) >> 4 << s;
+    return r;
+}
+
+/* What pixel p, whose own texel is (u, v), takes from a neighbour in u (got[0]) and in v (got[1]): its sixteenths, | 0x100 for the
+ * higher texel. Both are 17 when no such mix gives p. */
+static void sz_share(uint32_t p, uint32_t u, uint32_t v, uint32_t *got)
+{
+    const uint32_t red = p & 255u, green = p >> 8 & 255u;
+    got[0] = got[1] = 17u;
+    if (red % 15u != 0u || green > 240u || red > 240u) return;
+    const uint32_t k = u & 1u ? 16u - red / 15u : red / 15u, m = v & 1u ? 16u - green / 15u : green / 15u;
+    for (uint32_t i = 0; i < 4u; i++) {
+        const uint32_t across = i & 1u ? u + 1u : u - 1u, down = i & 2u ? v + 1u : v - 1u;
+        if ((k == 0u && (i & 1u) != 0u) || (m == 0u && (i & 2u) != 0u)) continue;
+        if (sz_mix(sz_mix(sz_texel(u, v), sz_texel(across, v), k), sz_mix(sz_texel(u, down), sz_texel(across, down), k), m) != (p & 0xffffffu)) continue;
+        got[0] = k | (i & 1u) << 8;
+        got[1] = m | (i & 2u) << 7;
+        return;
+    }
+}
+
+/* One line's eleven words: words 6 to 16, or 17 to 27. */
+struct sz_line { uint32_t n, last, *out; };
+static void sz_count(struct sz_line *l, uint32_t got)
+{
+    const uint32_t k = got & 31u;
+    l->out[k / 2u] += 1u << (16u * (k & 1u));
+    if (l->n == 0u) l->out[10] = got;
+    else if (got != l->last) {
+        if (l->out[9] >> 16 == 0u) l->out[9] = l->n;
+        l->out[9] += 1u << 16;
+    }
+    if (got & 0x100u) l->out[10] += 1u << 16;
+    l->last = got;
+    l->n++;
+}
+
+/* One picture. With again, only its checksum is compared with that of form s, and nothing is written. Returns 0 when nothing more may be drawn. */
+static int sz_cell(const struct sz_form *f, uint32_t size, uint32_t *again)
+{
+    const int w = sz_sizes[size][0], h = sz_sizes[size][1], turned = (f->bits & SZ_TURN) != 0u;
+    const int x = w == 480 ? 0 : f->x, y = h == 272 ? 0 : f->y, across = turned ? h : w, down = turned ? w : h;
+    const int left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
+    const uint32_t middle = (uint32_t)(top + (y + h - top) / 2), centre = (uint32_t)(left + (x + w - left) / 2);
+    uint32_t out[SZ_COUT], drawn, inside = 0, sum = 2166136261u;
+    char name[20];
+    if (!sz_ready()) return 0;
+    sz_state(f->bits & SZ_REPEAT ? 1u : 0u);
+    if (f->bits & SZ_XF) {
+        gq_transform(0);
+        gq_wf(0x42u, 256.0f); gq_wf(0x43u, 256.0f);
+        gq_w(0x4cu, (2048u - 256u) << 4); gq_w(0x4du, (2048u - 256u) << 4);
+    }
+    {
+        const int u0 = f->u + (f->bits & SZ_MU ? across : 0), u1 = f->u + (f->bits & SZ_MU ? 0 : across);
+        const int v0 = f->v + (f->bits & SZ_MV ? down : 0), v1 = f->v + (f->bits & SZ_MV ? 0 : down);
+        /* Turned, u belongs to the upper and the lower corner and v to the right and the left one: v runs to the right from v0. */
+        if (turned) sz_put(f->bits, u0, v1, u1, v0, x + w, y, x, y + h);
+        else sz_put(f->bits, u0, v0, u1, v1, x, y, x + w, y + h);
+    }
+    if (!sz_submit(&drawn)) return 0;
+    memset(out, 0, sizeof(out));
+    struct sz_line row = {0u, 0u, &out[6]}, column = {0u, 0u, &out[17]};
+    out[15] = out[26] = 0xffffu;
+    for (int py = top; py < y + h; py++) {
+        for (int px = left; px < x + w; px++) {
+            const uint32_t p = s_sz_px[(uint32_t)py * 512u + (uint32_t)px];
+            const int i = turned ? py - y : px - x, j = turned ? px - x : py - y;
+            const uint32_t u = (uint32_t)(f->u + (f->bits & SZ_MU ? across - 1 - i : i)), v = (uint32_t)(f->v + (f->bits & SZ_MV ? down - 1 - j : j));
+            uint32_t got[2] = {17u, 17u};
+            if (p != SZ_MARK) { inside++; if (again == NULL) sz_share(p, u, v, got); }
+            sum = (sum ^ p) * 16777619u;
+            if (again != NULL) continue;
+            const uint32_t a = got[turned], b = got[1 - turned];
+            if ((uint32_t)py == middle) sz_count(&row, a);
+            if ((uint32_t)px == centre) sz_count(&column, b);
+            out[a < 2u ? 28u + a : 30u]++;
+            out[b < 2u ? 31u + b : 33u]++;
+        }
+    }
+    s_sz_sum[2]++;
+    s_sz_sum[3] += drawn - inside;
+    if (again != NULL) { again[0]++; again[1] += sum != s_sz_first[size]; return 1; }
+    if (f == sz_forms) s_sz_first[size] = sum;
+    out[0] = (uint32_t)w | (uint32_t)h << 16; out[1] = (uint32_t)left | (uint32_t)top << 16; out[2] = (uint32_t)f->u | (uint32_t)f->v << 16;
+    out[3] = f->bits; out[4] = inside; out[5] = drawn - inside; out[34] = sum;
+    snprintf(name, sizeof(name), "%s-%ux%u", f->name, (unsigned int)w, (unsigned int)h);
+    hle_record(name, inside != 0u ? gq_status() : "FAIL", 0, out, SZ_COUT);
+    return 1;
+}
+
+static int sz_draw_all(void)
+{
+    uint32_t again[2] = {0u, 0u};
+    for (uint32_t i = 0; i < SZ_RING; i++) s_gq.tex[i] = sz_texel(i % 512u, i / 512u);
+    for (uint32_t i = 0; i < 256u; i++) s_gq.tex[SZ_RING + i] = sz_texel(i % 16u, i / 16u);
+    for (uint32_t i = 0; i < 2048u; i++) {      /* ge-sample's textures: blue marks the odd columns, or the odd rows */
+        const uint32_t u = i % 32u, v = i / 32u % 32u;
+        s_gq.tex[SZ_CTL + i] = gq_rgba(8u * u, 8u * v, (i < 1024u ? u : v) & 1u ? 255u : 0u, 255u);
+    }
+    if (!sz_controls()) return 0;
+    for (uint32_t f = 0; f < 39u; f++) {
+        hle_step(sz_forms[f].name);
+        for (uint32_t s = 0; s < (sz_forms[f].bits & SZ_ALL ? 56u : 16u); s++) {
+            if (!sz_cell(&sz_forms[f], s, NULL)) return 0;
+        }
+    }
+    hle_step("again");
+    for (uint32_t s = 0; s < 56u; s++) {
+        if (!sz_cell(&sz_forms[0], s, again)) return 0;
+    }
+    hle_record("again", again[1] == 0u ? "PASS" : "FAIL", 0, again, 2);
+    hle_record("sz-sum", s_sz_sum[1] == 0u ? "PASS" : "FAIL", 0, s_sz_sum, 4);
+    return 1;
+}
+
+static int sz_run(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    hle_step("vram-save");
+    if (sceGeDrawSync(1) != PSP_GE_LIST_DONE) return 0;
+    for (uint32_t i = 0; i < SZ_WORDS; i++) { s_sz_save[i] = fb[i]; fb[i] = SZ_MARK; }
+    const int go_on = sz_draw_all();
+    uint32_t back = 0xffffffffu;
+    const int idle = !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+    if (s_sz_why != 0u) s_gq_stop = 0xfffffff0u + s_sz_why;
+    if (!idle || s_sz_why == 5u) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    if (idle) {                         /* or the GE may still draw: nothing is touched */
+        hle_step("vram-restore");
+        back = 0;
+        for (uint32_t i = 0; i < SZ_WORDS; i++) fb[i] = s_sz_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < SZ_WORDS; i++) back += fb[i] != s_sz_save[i];
+    }
+    hle_record("vram-restore", back == 0u ? "PASS" : "FAIL", 0, &back, 1);
+    return go_on;
+}
+#endif /* GE_CASE_SPRITE_SIZES */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -13469,6 +13808,8 @@ static int gq_run(void)
     return ww_run();
 #elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
     return sx_run();
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+    return sz_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND

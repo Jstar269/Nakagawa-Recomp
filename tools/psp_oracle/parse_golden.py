@@ -5657,6 +5657,30 @@ def _ge_sprite_cells() -> tuple[tuple[str, int], ...]:
 _register_campaign_probe("ge-sprite-texels", "PSP-GE-SPRITE-001", _ge_sprite_cells())
 
 
+# ge-sprite-sizes (361, the same file, PSP-GE-SPRITE-002, #6489): smoothed pictures at one texel a pixel, by size.
+GE_SPRITE_SIZES = tuple(
+    "8x8 14x14 8x14 14x8 12x14 16x16 32x20 20x32 3x3 7x7 12x20 60x28 33x33 100x8 8x100 64x64 "
+    "1x1 2x2 4x4 5x5 6x6 9x9 10x10 11x11 12x12 13x13 15x15 17x17 20x20 24x24 28x28 30x30 "
+    "31x31 32x32 48x48 96x96 100x100 200x200 256x256 180x32 128x27 256x20 166x26 480x272 "
+    "1x7 7x1 2x3 3x2 16x12 12x16 64x30 30x64 16x272 32x272 64x272 480x32".split())
+
+
+def _ge_sprite_size_cells() -> tuple[tuple[str, int], ...]:
+    """The records in the order the program writes them (sz_draw_all in probe_ge_sample.c)."""
+    some = ("muv", "sl", "so", "tn", "stu", "stv", "w1t", "w1u", "rp", "hp", "cl", *(f"p{n}" for n in range(1, 5)),
+            *(f"{kind}{n}" for kind in "tm" for n in range(1, 9)), "stm", "wm")
+    return (
+        ("must-fail", 6),
+        *((f"ctl-{prim}-{scale}-{axis}-{n}", 64) for prim in ("spr", "tri") for scale in ("1to1", "min20") for axis in "uv" for n in range(4)),
+        *((f"{form}-{size}", 35) for form in ("s", "st", "mu", "mv", "i16", "w1") for size in GE_SPRITE_SIZES),
+        *((f"{form}-{size}", 35) for form in some for size in GE_SPRITE_SIZES[:16]),
+        ("again", 2), ("sz-sum", 4), ("vram-restore", 1),
+    )
+
+
+_register_campaign_probe("ge-sprite-sizes", "PSP-GE-SPRITE-002", _ge_sprite_size_cells())
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
