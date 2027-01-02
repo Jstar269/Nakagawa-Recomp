@@ -1850,7 +1850,7 @@ typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
  * comes in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise is 4 * a + r: a tick comes
  * every (0x4000 >> a) + 1 samples, and of eight ticks 4 + r step the register, always the same ones
  * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is. A key-on
- * sets which ticks step; the register has 32 bits (both PSP-SAS-014, sas_generator_takes_over).
+ * sets which ticks step; the register has 32 bits (both PSP-SAS-014, sas_voice_generates).
  *
  * PSP-measured on 2026-12-26 on one PSP-3000: every change of the first 11 and the number of them over up to 163840
  * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), statistics at ten
@@ -1880,7 +1880,7 @@ static int sas_noise_sample(SasVoice *v) {
  *   down takes one phase less than the round.
  * PSP-measured (PSP-SAS-014): with these rules every sample of every wave cell of sas-generators is the PSP's, eleven
  * arguments and seven pitches, a new argument and a new pitch while the voice sounds among them. Nothing is left open on
- * the steepest edges. The phase below 0 after another sound is told apart by the signs here (sas_generator_takes_over). */
+ * the steepest edges. The phase below 0 after another sound is told apart by the signs here (sas_voice_generates). */
 #define SAS_WAVE_ROUND 44100
 static int sas_steep_sample(SasVoice *v) {
     const int high = v->generator < (uint32_t)v->wave * (SAS_WAVE_ROUND / 100u);

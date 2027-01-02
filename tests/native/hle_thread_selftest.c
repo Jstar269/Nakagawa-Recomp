@@ -80505,7 +80505,7 @@ static void test_sas_voice_psp_sas_012_cells(void) {
  * agrees has every sample of the PSP.
  *
  * The first PCM sound has to lie where the probe had it: a noise that takes over a PCM voice steps by the bits of the
- * address the voice stands at (sas_generator_takes_over).
+ * address the voice stands at (sas_voice_generates).
  *
  * MUTANT: a PCM sound set over a playing one stops it. MUTANT: a VAG set in the release or in a pause stops it.
  * MUTANT: __sceSasSetNoise lifts the key. MUTANT: a voice whose sound was replaced in a pause ends before the pause does.
