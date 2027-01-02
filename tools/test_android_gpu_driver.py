@@ -5,7 +5,8 @@
 
 - The checks of a driver file, the saved choice and the way back after a failed start: the app's own
   GpuDrivers.java in a PC's Java, on ZIP files made here. No real driver is used.
-- What GpuDriverStart.java does in a game's process, with stand-ins for the Android classes it calls.
+- What GpuDriverStart.java does in a game's process and what the page (GpuDriverActivity.java) does, with
+  stand-ins for the Android classes they call.
 - The library that stands in for libvulkan.so, and the check that a driver lists a graphics device,
   compiled for this PC (Linux on x86-64) with stand-ins for Vulkan.
 
@@ -14,6 +15,7 @@ What needs Android itself (its linker, its libvulkan.so, a real driver) is in th
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import platform
@@ -48,6 +50,16 @@ class Probe {
             String[] c = line.split("\\t", -1);
             GpuDrivers drivers = new GpuDrivers(new File(c[1]), Integer.parseInt(c[2]), Long.parseLong(c[3]));
             String answer = "ok";
+            if (c[0].equals("steps")) {   // for the next command
+                Steps.left = Integer.parseInt(c[4]);
+                Steps.what = c[5];
+                Steps.meanwhile = () -> {
+                    try (InputStream in = new FileInputStream(c[6])) { drivers.add(in); }
+                    return null;
+                };
+                out.println("ok");
+                continue;
+            }
             try {
                 switch (c[0]) {
                     case "add": try (InputStream in = new FileInputStream(c[4])) { drivers.add(in); } break;
@@ -62,6 +74,7 @@ class Probe {
                     }); break;
                     case "choose": drivers.choose(c[4].equals("added")); break;
                     case "remove": drivers.remove(); break;
+                    case "tidy": drivers.tidy(); break;
                     case "settle": answer = String.valueOf(drivers.settle()); break;
                     case "start": answer = String.valueOf(drivers.begin(GpuDrivers.authentic(
                             c[4].equals("-") ? null : c[4], c[5].equals("-") ? null : c[5]), driver -> {
@@ -75,9 +88,11 @@ class Probe {
                 }
             } catch (GpuDrivers.RefusedException e) {
                 answer = e.reason + ": " + e.getMessage();
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException | RuntimeException | Steps.Stop e) {
                 answer = e.toString();
             }
+            Steps.left = -1;
+            Steps.stopped = false;
             GpuDrivers.Driver added = drivers.added();
             out.println(String.join("\\t", answer, added == null ? "-" : added.name,
                     drivers.chosen() ? "added" : "built-in", String.valueOf(drivers.failure()),
@@ -87,17 +102,130 @@ class Probe {
 }
 """
 
-# The Android classes GpuDriverStart.java calls, and what it uses of the app's own.
+_STEPS = """package io.github.jstar269.nakagawa;
+import java.io.*;
+import java.nio.file.*;
+import java.util.concurrent.Callable;
+/** GpuDrivers' changes to storage, counted, with something else at one of them (JavaTestCase.compile). */
+class Steps {
+    /** The app ends here: nothing that follows, in a finally either, changes storage. */
+    static class Stop extends Error { }
+    static int left = -1;
+    static String what;
+    static Callable<Void> meanwhile;
+    static boolean stopped;
+    static void step() throws IOException {
+        if (stopped) throw new Stop();
+        if (left < 0 || left-- > 0) return;
+        if (what.equals("stop")) { stopped = true; throw new Stop(); }
+        if (what.equals("full")) throw new IOException("No space left on device");
+        try { meanwhile.call(); } catch (Exception e) { throw new AssertionError(e); }
+    }
+    static void writeText(File file, String text) throws IOException {
+        try { step(); } catch (IOException e) { new FileOutputStream(file).close(); throw e; }   // full once it is there
+        ToolchainArchive.writeText(file, text);
+    }
+    static String readText(File file) { return ToolchainArchive.readText(file); }
+    static void deleteTree(File file) throws IOException {
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) deleteTree(child);
+        if (file.exists()) { step(); ToolchainArchive.deleteTree(file); }
+    }
+    static void deleteIfExists(Path file) throws IOException { if (Files.exists(file)) { step(); Files.delete(file); } }
+    static void createDirectory(Path folder) throws IOException { step(); Files.createDirectory(folder); }
+    static void createDirectories(Path folder) throws IOException { step(); Files.createDirectories(folder); }
+    static void move(Path from, Path to, CopyOption how) throws IOException { step(); Files.move(from, to, how); }
+}
+"""
+
+# The Android classes GpuDriverStart.java and GpuDriverActivity.java call, and what they use of the app's own.
 _ANDROID = {
     "android/app/Activity.java": """package android.app;
-public class Activity extends android.content.Context { }""",
+import android.content.Intent;
+public class Activity extends android.content.Context {
+    public static final int RESULT_OK = -1;
+    /** What waits for the main thread. */
+    public static final java.util.concurrent.BlockingQueue<Runnable> MAIN = new java.util.concurrent.LinkedBlockingQueue<>();
+    public android.view.View root;
+    public int asked;
+    protected void onCreate(android.os.Bundle state) { }
+    protected void onResume() { }
+    protected void onDestroy() { }
+    protected void onActivityResult(int request, int result, Intent data) { }
+    public void setTitle(int text) { }
+    public void setContentView(android.view.View view) { root = view; }
+    public void startActivityForResult(Intent intent, int request) { asked = request; }
+    public void runOnUiThread(Runnable what) { MAIN.add(what); }
+}""",
+    "android/app/ActivityManager.java": """package android.app;
+public class ActivityManager {
+    public static class RunningAppProcessInfo { public String processName; }
+    public static String[] running = {"app"};
+    public java.util.List<RunningAppProcessInfo> getRunningAppProcesses() {
+        java.util.List<RunningAppProcessInfo> all = new java.util.ArrayList<>();
+        for (String name : running) { all.add(new RunningAppProcessInfo()); all.get(all.size() - 1).processName = name; }
+        return all;
+    }
+}""",
+    "android/content/ActivityNotFoundException.java": """package android.content;
+public class ActivityNotFoundException extends RuntimeException { }""",
+    "android/content/ContentResolver.java": """package android.content;
+public class ContentResolver {
+    public java.io.InputStream openInputStream(android.net.Uri file) throws java.io.FileNotFoundException {
+        return new java.io.FileInputStream(file.path);
+    }
+}""",
     "android/content/Context.java": """package android.content;
+import io.github.jstar269.nakagawa.R;
 public class Context {
     public java.io.File getFilesDir() { return new java.io.File(System.getenv("NK_TEST_FILES")); }
     public android.content.pm.ApplicationInfo getApplicationInfo() { return new android.content.pm.ApplicationInfo(); }
+    public ContentResolver getContentResolver() { return new ContentResolver(); }
+    public android.content.res.Resources getResources() { return new android.content.res.Resources(); }
+    public String getString(int text, Object... values) { return String.format(R.TEXTS[text], values); }
+    public <T> T getSystemService(Class<T> service) {
+        try { return service.getConstructor().newInstance(); } catch (Exception e) { throw new AssertionError(e); }
+    }
+}""",
+    "android/content/Intent.java": """package android.content;
+public class Intent {
+    public static final String ACTION_VIEW = "view", ACTION_OPEN_DOCUMENT = "open", CATEGORY_OPENABLE = "openable";
+    android.net.Uri data;
+    public Intent(String action) { }
+    public Intent(Context context, Class<?> page) { }
+    public Intent(android.net.Uri data) { this.data = data; }
+    public Intent setAction(String action) { return this; }
+    public Intent addCategory(String category) { return this; }
+    public Intent setType(String type) { return this; }
+    public android.net.Uri getData() { return data; }
 }""",
     "android/content/pm/ApplicationInfo.java": """package android.content.pm;
-public class ApplicationInfo { public String nativeLibraryDir = "lib"; }""",
+public class ApplicationInfo { public String nativeLibraryDir = System.getenv("NK_TEST_FILES") + "/lib"; }""",
+    "android/content/pm/ShortcutInfo.java": """package android.content.pm;
+public class ShortcutInfo {
+    public static class Builder {
+        public Builder(android.content.Context context, String id) { }
+        public Builder setShortLabel(String text) { return this; }
+        public Builder setIcon(android.graphics.drawable.Icon icon) { return this; }
+        public Builder setIntent(android.content.Intent intent) { return this; }
+        public ShortcutInfo build() { return new ShortcutInfo(); }
+    }
+}""",
+    "android/content/pm/ShortcutManager.java": """package android.content.pm;
+public class ShortcutManager { public void pushDynamicShortcut(ShortcutInfo shortcut) { } }""",
+    "android/content/res/Resources.java": """package android.content.res;
+public class Resources {
+    public static class DisplayMetrics { public float density = 1; }
+    public DisplayMetrics getDisplayMetrics() { return new DisplayMetrics(); }
+}""",
+    "android/graphics/Insets.java": """package android.graphics;
+public class Insets { public int left, top, right, bottom; }""",
+    "android/graphics/drawable/Icon.java": """package android.graphics.drawable;
+public class Icon { public static Icon createWithResource(android.content.Context context, int id) { return null; } }""",
+    "android/net/Uri.java": """package android.net;
+public class Uri { public final String path; public Uri(String path) { this.path = path; } }""",
+    "android/os/Bundle.java": """package android.os;
+public class Bundle { }""",
     "android/os/Build.java": """package android.os;
 public class Build { public static class VERSION { public static int SDK_INT = 36; } }""",
     "android/system/Os.java": """package android.system;
@@ -111,7 +239,70 @@ public class OsConstants { public static int _SC_PAGESIZE = 1; }""",
 public class Log {
     public static int i(String tag, String text) { System.out.println("log " + text); return 0; }
     public static int w(String tag, String text) { return i(tag, text); }
+    public static int w(String tag, String text, Throwable why) { return i(tag, text); }
     public static int e(String tag, String text, Throwable why) { return i(tag, text); }
+}""",
+    "android/view/View.java": """package android.view;
+public class View {
+    public interface OnClickListener { void onClick(View view); }
+    public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View view, WindowInsets insets); }
+    public static final int ACCESSIBILITY_LIVE_REGION_POLITE = 1;
+    public final java.util.List<View> children = new java.util.ArrayList<>();
+    public boolean enabled = true, filters;
+    public int id;
+    public OnClickListener click;
+    public View(android.content.Context context) { }
+    public void addView(View view) { children.add(view); }
+    public void setId(int id) { this.id = id; }
+    public void setEnabled(boolean enabled) { this.enabled = enabled; }
+    public void setPadding(int left, int top, int right, int bottom) { }
+    public void setAccessibilityLiveRegion(int mode) { }
+    public void setFilterTouchesWhenObscured(boolean filters) { this.filters = filters; }
+    public void setOnClickListener(OnClickListener click) { this.click = click; }
+    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) { }
+    /** Every view from here down, this one first. */
+    public java.util.stream.Stream<View> all() {
+        return java.util.stream.Stream.concat(java.util.stream.Stream.of(this), children.stream().flatMap(View::all));
+    }
+}""",
+    "android/view/WindowInsets.java": """package android.view;
+public class WindowInsets {
+    public static final WindowInsets CONSUMED = null;
+    public static class Type {
+        public static int systemBars() { return 1; }
+        public static int displayCutout() { return 2; }
+    }
+    public android.graphics.Insets getInsets(int types) { return new android.graphics.Insets(); }
+}""",
+    "android/widget/TextView.java": """package android.widget;
+public class TextView extends android.view.View {
+    public String text = "";
+    public TextView(android.content.Context context) { super(context); }
+    public void setText(String text) { this.text = text; }
+    public void setText(int text) { this.text = io.github.jstar269.nakagawa.R.TEXTS[text]; }
+    public void setTextSize(float size) { }
+}""",
+    "android/widget/Button.java": """package android.widget;
+public class Button extends TextView { public Button(android.content.Context context) { super(context); } }""",
+    "android/widget/RadioButton.java": """package android.widget;
+public class RadioButton extends Button {
+    public boolean checked;
+    public RadioButton(android.content.Context context) { super(context); }
+}""",
+    "android/widget/LinearLayout.java": """package android.widget;
+public class LinearLayout extends android.view.View {
+    public static final int VERTICAL = 1;
+    public LinearLayout(android.content.Context context) { super(context); }
+    public void setOrientation(int orientation) { }
+}""",
+    "android/widget/RadioGroup.java": """package android.widget;
+public class RadioGroup extends LinearLayout {
+    public RadioGroup(android.content.Context context) { super(context); }
+    public void check(int id) { for (android.view.View view : children) ((RadioButton) view).checked = view.id == id; }
+}""",
+    "android/widget/ScrollView.java": """package android.widget;
+public class ScrollView extends android.view.View {
+    public ScrollView(android.content.Context context) { super(context); }
 }""",
     "android/widget/Toast.java": """package android.widget;
 public class Toast {
@@ -122,20 +313,77 @@ public class Toast {
         toast.text = text;
         return toast;
     }
-    public void show() { System.out.println("toast " + text); }
+    public void show() { System.out.println("toast " + io.github.jstar269.nakagawa.R.NAMES[text]); }
 }""",
     "io/github/jstar269/nakagawa/App.java": """package io.github.jstar269.nakagawa;
 class NakagawaHost { static final String TAG = "test"; }
-class R { static class string { static final int gpu_driver_toast_stopped = 1, gpu_driver_toast_failed = 2; } }
 class Game {
     public static void main(String[] args) throws Exception {
-        GpuDriverStart.begin(new android.app.Activity());
+        boolean window = System.getenv("NK_TEST_NO_WINDOW") == null;
+        GpuDriverStart.begin(new android.app.Activity(), window);
         for (String mark : args) new java.io.File(System.getenv("NK_TEST_FILES"), mark).createNewFile();
-        GpuDriverStart.begin(new android.app.Activity());   // Android starts the activity again in the same process
+        GpuDriverStart.begin(new android.app.Activity(), window);   // Android starts it again in the same process
         System.out.println("game");
     }
 }""",
+    "io/github/jstar269/nakagawa/Page.java": """package io.github.jstar269.nakagawa;
+import android.content.Intent;
+import android.view.View;
+import android.widget.*;
+import java.util.stream.Collectors;
+/** Runs the page: one action an argument, its fields split by |, and a line with what the page shows after each. */
+class Page {
+    public static void main(String[] args) throws Exception {
+        System.setOut(new java.io.PrintStream(System.out, true, "UTF-8"));
+        GpuDriverActivity page = null;
+        for (String arg : args) {
+            String[] c = arg.split("[|]");
+            switch (c[0]) {
+                case "game": android.app.ActivityManager.running = new String[] {"app", "app:title"}; break;
+                case "open": page = new GpuDriverActivity(); page.onCreate(null); page.onResume(); break;
+                case "close": page.onDestroy(); break;
+                case "picked":   // request (0 for the one the page asked with), result, file
+                    page.onActivityResult(c[1].equals("0") ? page.asked : Integer.parseInt(c[1]), Integer.parseInt(c[2]),
+                            new Intent(new android.net.Uri(c[3])));
+                    break;
+                case "checked":   // and the page does not know yet
+                    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+                        if (thread.getName().equals("gpu-driver")) thread.join();
+                    }
+                    break;
+                case "main": android.app.Activity.MAIN.take().run(); break;   // once the file is checked
+                case "press": case "covered":
+                    View to = page.root.all().filter(view -> view instanceof TextView
+                            && ((TextView) view).text.startsWith(c[1])).findFirst().get();
+                    if (to.enabled && !(c[0].equals("covered") && page.root.filters)) to.click.onClick(to);
+                    break;
+                default: throw new IllegalArgumentException(arg);
+            }
+            if (page == null) continue;
+            System.out.println(page.root.all().filter(view -> view instanceof RadioButton && ((RadioButton) view).checked)
+                    .map(view -> ((TextView) view).text).collect(Collectors.joining(",")) + "|"
+                    + page.root.all().filter(view -> view.enabled && view.click != null).count() + "|"
+                    + ((TextView) page.root.children.get(0).children.get(4)).text);
+        }
+    }
+}""",
 }
+
+
+def strings() -> dict[str, str]:
+    """The app's sentences for an added driver, by their names."""
+    return {node.get("name") or "": "".join(node.itertext()).replace("\\'", "'") for node in
+            ET.parse(MAIN / "res/values/gpu_driver_strings.xml").getroot().iter("string")}
+
+
+def resources() -> str:
+    """R.java, with each text and its name."""
+    texts = strings()
+    return ("package io.github.jstar269.nakagawa;\npublic class R {\n    static class mipmap { static int ic_launcher; }\n"
+            + "    public static class string { public static final int "
+            + ", ".join(f"{name} = {at}" for at, name in enumerate(texts)) + "; }\n"
+            + f"    public static final String[] NAMES = {{{', '.join(map(json.dumps, texts))}}};\n"
+            + f"    public static final String[] TEXTS = {{{', '.join(map(json.dumps, texts.values()))}}};\n}}\n")
 
 
 def library(*, machine: int = 183, bits: int = 2, kind: int = 3, align: int = BIG_PAGES, flags: int = 5,
@@ -189,15 +437,28 @@ class JavaTestCase(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         source = Path(folder.name) / "source"
         cls.classes = Path(folder.name) / "classes"
-        sources = {"io/github/jstar269/nakagawa/Probe.java": _PROBE, **_ANDROID}
+        ours = {f"io/github/jstar269/nakagawa/{name}.java": (JAVA / f"{name}.java").read_text(encoding="utf-8")
+                for name in ("GpuDrivers", "GpuDriverStart", "GpuDriverActivity", "ToolchainArchive")}
+        cls.adapt(ours)
+        sources = {**ours, **_ANDROID, "io/github/jstar269/nakagawa/Probe.java": _PROBE,
+                   "io/github/jstar269/nakagawa/Steps.java": _STEPS, "io/github/jstar269/nakagawa/R.java": resources()}
         for name, text in sources.items():
             (source / name).parent.mkdir(parents=True, exist_ok=True)
             (source / name).write_text(text, encoding="utf-8")
-        ours = [JAVA / f"{name}.java" for name in ("GpuDrivers", "GpuDriverStart", "ToolchainArchive")]
-        subprocess.run([javac, "-encoding", "UTF-8", "-d", str(cls.classes), *map(str, ours),
-                        *(str(source / name) for name in sources)], check=True, timeout=90)
+        subprocess.run([javac, "-encoding", "UTF-8", "-d", str(cls.classes), *(str(source / name) for name in sources)],
+                       check=True, timeout=90)
         # Newer Java for Windows deletes a read-only file only when told to; Android's always does.
         cls.java = [java, "-Djdk.io.File.allowDeleteReadOnlyFiles=true", "-cp", str(cls.classes)]
+
+    @classmethod
+    def adapt(cls, sources: dict[str, str]) -> None:
+        """Changes the app's sources where a test needs to get in between."""
+
+    @staticmethod
+    def put(sources: dict[str, str], name: str, pattern: str, text: str, times: int) -> None:
+        file = f"io/github/jstar269/nakagawa/{name}.java"
+        sources[file], found = re.subn(pattern, text, sources[file])
+        assert found >= times, f"{name}.java has {pattern} {found} times"
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory(prefix="nk-gpu-driver-")
@@ -209,8 +470,8 @@ class JavaTestCase(unittest.TestCase):
         self.drivers = self.files / "gpu-driver"
 
 
-class DriverFileTests(JavaTestCase):
-    """GpuDrivers.java: what is added, what is refused, and what a start does."""
+class ProbeTestCase(JavaTestCase):
+    """Asks GpuDrivers.java in one Java process."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -242,6 +503,10 @@ class DriverFileTests(JavaTestCase):
     def chosen(self) -> None:
         self.ask("add", package(self.zips / "good.zip"))
         self.assertEqual(self.ask("choose", "added"), ["ok", "Test driver (1.2.3)", "added", "null", "-"])
+
+
+class DriverFileTests(ProbeTestCase):
+    """GpuDrivers.java: what is added, what is refused, and what a start does."""
 
     def test_the_default_is_the_built_in_driver(self) -> None:
         self.assertEqual(self.ask("state"), ["ok", "-", "built-in", "null", "-"])
@@ -276,6 +541,10 @@ class DriverFileTests(JavaTestCase):
         self.ask("add", package(self.zips / "good.zip", meta=description(name="A\n\u202edriver\u200b" + "x" * 200)))
         shown = self.ask("state")[1]
         self.assertEqual(shown, "Adriver" + "x" * 73 + " (1.2.3)")
+        for version in (7, 7.5, True, {"major": 1}, [1], "", " \t", None):
+            with self.subTest("no text as the driver version", version=version):
+                meta = description(driverVersion=version)
+                self.assertEqual(self.ask("add", package(self.zips / "good.zip", meta=meta))[:2], ["ok", "Test driver"])
         self.ask("remove")
         bad = {
             "not JSON": b"schemaVersion = 1", "empty": b"", "an array": b"[1]", "cut off": description()[:-1],
@@ -283,6 +552,8 @@ class DriverFileTests(JavaTestCase):
             "a name twice": description()[:-1] + b', "minApi": 1}',
             "another schema": description(schemaVersion=2), "no schema": description(schemaVersion=None),
             "no name": description(name=None), "a name that is a number": description(name=5),
+            "an empty name": description(name=""), "a blank name": description(name=" \t "),
+            "a name nobody can see": description(name="\u200b\u202e"),
             "no lowest Android": description(minApi=None), "no library": description(libraryName=None),
             "a library that is not there": description(libraryName="vulkan.other.so"),
             "a library outside": description(libraryName="../vulkan.test.so"),
@@ -391,13 +662,23 @@ class DriverFileTests(JavaTestCase):
                          ["ok", "Next (1.2.3)", "built-in", "null", "-"])
 
     def test_what_an_interrupted_add_left_is_gone_after_the_next(self) -> None:
-        (self.drivers / "incoming/driver").mkdir(parents=True)
-        (self.drivers / "incoming/driver/old.so").write_bytes(b"old")
-        self.assertEqual(self.ask("add", package(self.zips / "good.zip"))[0], "ok")
-        self.assertEqual({path.name for path in (self.drivers / "driver").iterdir()}, {"record", "vulkan.test.so"})
+        """Up to 320 MB. It goes with the next add, with Remove, and as the page opens."""
+        good = package(self.zips / "good.zip")
+        for command, *fields in (("add", good), ("remove",), ("tidy",)):
+            with self.subTest(command):
+                self.ask("add", good)
+                for folder in ("incoming/driver", "previous"):
+                    (self.drivers / folder).mkdir(parents=True)
+                    (self.drivers / folder / "old.so").write_bytes(b"old")
+                (self.drivers / "incoming/driver.zip").write_bytes(b"PK")
+                self.assertEqual(self.ask(command, *fields)[0], "ok")
+                self.assertEqual({path.relative_to(self.drivers).as_posix() for path in self.drivers.rglob("*")},
+                                 set() if command == "remove" else {"driver", "driver/record", "driver/vulkan.test.so"})
 
     def test_remove(self) -> None:
         self.chosen()
+        self.start()   # no pictures: the mark stays
+        self.assertEqual(self.ask("state")[4], "trying")
         self.assertEqual(self.ask("remove"), ["ok", "-", "built-in", "null", "-"])
         self.assertEqual(list(self.drivers.iterdir()), [])
 
@@ -458,12 +739,69 @@ class DriverFileTests(JavaTestCase):
         for damage in ("driver/record", "driver/vulkan.test.so"):
             with self.subTest(damage):
                 self.chosen()
+                (self.drivers / damage).chmod(0o600)   # Windows deletes no read-only file
                 (self.drivers / damage).unlink()
                 self.assertEqual(self.ask("state")[2], "built-in")
                 self.assertEqual(self.start(), "BUILT_IN")
         self.chosen()
         (self.drivers / "driver/record").write_bytes(b"library=../../x.so\nname=\x5cu12\n")   # cut-off escape
         self.assertEqual(self.start(), "BUILT_IN")
+
+
+class StepTests(ProbeTestCase):
+    """GpuDrivers.java with something in between its changes to storage (_STEPS)."""
+
+    @classmethod
+    def adapt(cls, sources: dict[str, str]) -> None:
+        cls.put(sources, "GpuDrivers", r"\b(?:Files|ToolchainArchive)\.(?=\w+\()", "Steps.", 15)
+
+    def test_an_add_stopped_anywhere_leaves_one_whole_driver(self) -> None:
+        """The app can end at any change to storage. Then the page opens, or a game starts first."""
+        names = {"Test driver (1.2.3)": {"record", "vulkan.test.so"},
+                 "Next (1.2.3)": {"record", "vulkan.test.so", "libhelper.so"}}
+        file = package(self.zips / "next.zip", ("libhelper.so", library(names=b"\0other\0")),
+                       meta=description(name="Next"))
+        for first in ("the page opens", "a game starts"):
+            states, drivers = [], []
+            for step in itertools.count():
+                with self.subTest(first, step=step):
+                    self.ask("remove")
+                    self.chosen()
+                    self.ask("steps", str(step), "stop", "")
+                    answer = self.ask("add", file)
+                    if answer[0] == "ok":
+                        break
+                    self.assertRegex(answer[0], "Steps.Stop$")
+                    states.append({path.name for path in self.drivers.iterdir()})
+                    if first == "a game starts":
+                        chosen = (self.drivers / "use").exists()
+                        self.assertEqual(self.start(), "ADDED" if chosen else "BUILT_IN")
+                        if chosen:
+                            self.assertEqual(self.ask("state")[1], "Test driver (1.2.3)")
+                            (self.drivers / "trying").unlink()
+                    _, name, choice, *_ = self.ask("tidy")
+                    drivers.append(name)
+                    self.assertEqual({path.name for path in (self.drivers / "driver").iterdir()}, names[name])
+                    self.assertLessEqual({path.name for path in self.drivers.iterdir()}, {"driver", "use"})
+                    self.assertFalse(name.startswith("Next") and choice == "added", "the player did not choose it")
+            self.assertEqual(drivers, sorted(drivers, reverse=True), "the old driver up to one step, then the new one")
+            self.assertEqual(set(drivers), set(names))
+            for half in ({"incoming", "previous", "use"}, {"incoming", "previous"}, {"incoming", "previous", "driver"}):
+                self.assertIn(half, states)
+
+    def test_an_add_that_ends_while_a_game_starts(self) -> None:
+        """The page and the game are two processes. The new driver is not chosen, so the game does not get it."""
+        self.chosen()
+        self.ask("steps", "0", "add", package(self.zips / "next.zip", meta=description(name="Next")))
+        self.assertEqual(self.ask("start", "on", "0", ""), ["BUILT_IN", "Next (1.2.3)", "built-in", "null", "-"])
+
+    def test_a_mark_that_finds_no_room(self) -> None:
+        """The file is there before its storage is full. It is not the mark of a start that stopped."""
+        self.chosen()
+        self.ask("steps", "0", "full", "")
+        self.assertEqual(self.ask("start", "on", "0", ""), [
+            "java.io.IOException: No space left on device", "Test driver (1.2.3)", "added", "null", "-"])
+        self.assertEqual(self.start(), "ADDED", "once there is room again")
 
 
 class GameStartTests(JavaTestCase):
@@ -496,15 +834,20 @@ class GameStartTests(JavaTestCase):
         said = self.game(SR_ACE="on")
         self.assertEqual(said[0], "log GPU_DRIVER_LOADING vulkan.test.so: Test driver")
         self.assertRegex(said[1], "^log GPU_DRIVER_FAILED: the game uses the built-in driver; .*nk_gpu_driver")
-        self.assertEqual(said[2:], ["toast 2", "game"])
+        self.assertEqual(said[2:], ["toast gpu_driver_toast_failed", "game"])
         self.assertEqual(self.game(SR_ACE="on"), ["game"])
 
     def test_a_crash_is_said_at_the_next_start(self) -> None:
         self.add()
         (self.drivers / "trying").touch()
-        self.assertEqual(self.game(SR_ACE="off")[1:], ["toast 1", "game"])
+        self.assertEqual(self.game(SR_ACE="off")[1:], ["toast gpu_driver_toast_stopped", "game"])
         self.assertEqual(self.game(SR_ACE="on"), ["game"])
 
+    def test_a_run_without_a_window_says_nothing_about_a_driver(self) -> None:
+        """--sched, which adb can ask a debug build for: no picture would ever delete the mark."""
+        self.add()
+        self.assertEqual(self.game(SR_ACE="on", NK_TEST_NO_WINDOW="1"), ["game"])
+        self.assertEqual({path.name for path in self.drivers.iterdir()}, {"driver", "use"})
 
     def test_an_activity_that_starts_again_keeps_its_games_driver(self) -> None:
         """The marks of a start that worked and has shown no picture yet are not a crash in the same process."""
@@ -518,47 +861,165 @@ class GameStartTests(JavaTestCase):
         (self.drivers / "trying/in the way").mkdir(parents=True)   # the mark cannot be written or deleted
         said = self.game(SR_ACE="on")
         self.assertRegex(said[0], "^log GPU_DRIVER_MARK_FAILED: the game uses the built-in driver")
-        self.assertEqual(said[2:], ["toast 2", "game"])
+        self.assertEqual(said[1:], ["toast gpu_driver_toast_storage", "game"], "the driver was never tried")
 
 
-# What the sources under test and their stand-ins use of Vulkan, by the names and numbers of its specification: not
-# every PC and CI job that runs these tests has its headers. The Android build compiles the sources with the NDK's.
-_VULKAN = """#pragma once
+class PageTests(JavaTestCase):
+    """GpuDriverActivity.java, on a device that can use an added driver."""
+
+    @classmethod
+    def adapt(cls, sources: dict[str, str]) -> None:
+        cls.put(sources, "GpuDriverActivity", r'new File\("/dev/kgsl-3d0"\)',
+                'new File(System.getenv("NK_TEST_FILES"), "kgsl")', 1)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.strings = strings()
+        (self.files / "lib").mkdir(parents=True)
+        (self.files / "lib/libnk_gpu_driver.so").touch()
+        (self.files / "kgsl").touch()
+        self.zip = package(self.zips / "good.zip")
+
+    def page(self, *actions: str) -> list[list[str]]:
+        """After each action: the driver that is chosen, how many buttons can be pressed, and the sentence."""
+        ran = subprocess.run([*self.java, "io.github.jstar269.nakagawa.Page", *actions], check=True, timeout=60,
+                             encoding="utf-8", stdout=subprocess.PIPE, env={**os.environ, "NK_TEST_FILES": str(self.files)})
+        return [line.split("|") for line in ran.stdout.splitlines() if not line.startswith("log ")]
+
+    def test_a_file_is_added_chosen_and_removed(self) -> None:
+        said = self.strings
+        self.assertEqual(self.page("open", f"press|{said['gpu_driver_add']}", f"picked|0|-1|{self.zip}", "main",
+                                   "press|Added", f"press|{said['gpu_driver_remove']}"), [
+            ["Built-in", "2", ""], ["Built-in", "2", ""], ["Built-in", "0", said["gpu_driver_checking"]],
+            ["Built-in", "4", said["gpu_driver_done"]], ["Added: Test driver (1.2.3)", "4", ""],
+            ["Built-in", "2", said["gpu_driver_removed"]]])
+
+    def test_only_the_file_the_page_asked_for_is_added(self) -> None:
+        for answer in (f"picked|7|-1|{self.zip}", f"picked|1|0|{self.zip}", f"picked|1|1|{self.zip}"):
+            with self.subTest(answer[:12]):
+                self.assertEqual(self.page("open", answer)[1:], [["Built-in", "2", ""]])
+        self.assertFalse(self.drivers.exists())
+
+    def test_the_page_settles_a_start_that_stopped(self) -> None:
+        self.page("open", f"picked|1|-1|{self.zip}", "main", "press|Added")
+        (self.drivers / "trying").touch()
+        self.assertEqual(self.page("game", "open"), [["Added: Test driver (1.2.3)", "4", ""]], "the game still starts")
+        self.assertEqual(self.page("open"), [["Built-in", "4", self.strings["gpu_driver_stopped"]]])
+
+    def test_the_page_clears_an_interrupted_add(self) -> None:
+        for folder in ("incoming/driver", "previous"):
+            (self.drivers / folder).mkdir(parents=True)
+        self.page("open")
+        self.assertEqual([path.name for path in self.drivers.iterdir()], ["driver"])
+
+    def test_a_page_that_opens_while_a_file_is_checked_leaves_it_alone(self) -> None:
+        """Android closes the page and opens it again. The file is still being added, and its end is said there."""
+        said = self.strings
+        checking = ["", "0", said["gpu_driver_checking"]]
+        self.assertEqual(self.page("open", f"picked|1|-1|{self.zip}", "close", "open", "main")[3:],
+                         [checking, ["Built-in", "4", said["gpu_driver_done"]]])
+
+    def test_a_second_file_waits_its_turn(self) -> None:
+        other = package(self.zips / "next.zip", meta=description(name="Next"))
+        self.page("open", f"picked|1|-1|{self.zip}", "checked", f"picked|1|-1|{other}", "checked", "main")
+        self.assertIn("name=Test driver", (self.drivers / "driver/record").read_text(encoding="utf-8"))
+
+    def test_the_page_says_why_no_game_uses_the_driver(self) -> None:
+        self.page("open", f"picked|1|-1|{self.zip}", "main", "press|Added")
+        (self.drivers / "check/in the way").mkdir(parents=True)   # as with full storage, no mark can be written
+        self.assertEqual(self.page("open"), [["Added: Test driver (1.2.3)", "4", self.strings["gpu_driver_no_mark"]]])
+
+    def test_a_covered_page_takes_no_press(self) -> None:
+        self.page("open", f"picked|1|-1|{self.zip}", "main")
+        self.assertEqual([shown[0] for shown in self.page("open", "covered|Added", "press|Added")],
+                         ["Built-in", "Built-in", "Added: Test driver (1.2.3)"])
+
+
+# What nk_gpu_vulkan.c, nk_gpu_driver.cpp and the files below use of <vulkan/vulkan.h>, as Khronos has it
+# (Vulkan-Headers, vulkan_core.h), so that each PC tests the same and none needs the headers.
+_VULKAN_H = """#pragma once
+#include <stddef.h>
 #include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 #define VKAPI_ATTR
 #define VKAPI_CALL
-#define VK_NULL_HANDLE 0
-#define VK_API_VERSION_1_0 (1u << 22)
-#define VK_API_VERSION_1_1 (1u << 22 | 1u << 12)
-#define VK_API_VERSION_1_3 (1u << 22 | 3u << 12)
-#define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256
-typedef enum {
-    VK_SUCCESS = 0, VK_INCOMPLETE = 5, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_INCOMPATIBLE_DRIVER = -9,
-    VK_SUBOPTIMAL_KHR = 1000001003
-} VkResult;
-typedef enum { VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1 } VkStructureType;
+#define VKAPI_PTR
+#ifdef __cplusplus
+#define VK_NULL_HANDLE nullptr
+#else
+#define VK_NULL_HANDLE ((void *)0)
+#endif
+#define VK_MAKE_API_VERSION(variant, major, minor, patch) \\
+    ((((uint32_t)(variant)) << 29U) | (((uint32_t)(major)) << 22U) | (((uint32_t)(minor)) << 12U) | ((uint32_t)(patch)))
+#define VK_API_VERSION_1_0 VK_MAKE_API_VERSION(0, 1, 0, 0)
+#define VK_API_VERSION_1_1 VK_MAKE_API_VERSION(0, 1, 1, 0)
+#define VK_API_VERSION_1_3 VK_MAKE_API_VERSION(0, 1, 3, 0)
+#define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256U
+typedef uint32_t VkFlags, VkPipelineStageFlags, VkDependencyFlags;
 typedef struct VkInstance_T *VkInstance;
 typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
 typedef struct VkQueue_T *VkQueue;
 typedef struct VkCommandBuffer_T *VkCommandBuffer;
-typedef uint32_t VkPipelineStageFlags, VkDependencyFlags;
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
 typedef struct VkPresentInfoKHR VkPresentInfoKHR;
 typedef struct VkMemoryBarrier VkMemoryBarrier;
 typedef struct VkBufferMemoryBarrier VkBufferMemoryBarrier;
 typedef struct VkImageMemoryBarrier VkImageMemoryBarrier;
-typedef struct { VkStructureType sType; uint32_t apiVersion; } VkApplicationInfo;
-typedef struct { VkStructureType sType; const VkApplicationInfo *pApplicationInfo; } VkInstanceCreateInfo;
-typedef struct { uint32_t apiVersion; char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]; } VkPhysicalDeviceProperties;
-typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
-typedef void (*PFN_vkDestroyInstance)(VkInstance, const VkAllocationCallbacks *);
-typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
-typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
-typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
-VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR *);
-void vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t,
-                          const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t,
-                          const VkImageMemoryBarrier *);
+typedef enum VkResult {
+    VK_SUCCESS = 0, VK_INCOMPLETE = 5, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_INCOMPATIBLE_DRIVER = -9,
+    VK_SUBOPTIMAL_KHR = 1000001003, VK_RESULT_MAX_ENUM = 0x7FFFFFFF
+} VkResult;
+typedef enum VkStructureType {
+    VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
+    VK_STRUCTURE_TYPE_MAX_ENUM = 0x7FFFFFFF
+} VkStructureType;
+typedef struct VkApplicationInfo {
+    VkStructureType sType;
+    const void *pNext;
+    const char *pApplicationName;
+    uint32_t applicationVersion;
+    const char *pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} VkApplicationInfo;
+typedef struct VkInstanceCreateInfo {
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    const VkApplicationInfo *pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char *const *ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+typedef struct VkPhysicalDeviceProperties {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;   /* an enum */
+    char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint8_t pipelineCacheUUID[16];
+    uint64_t limits[63];   /* two structures that nothing here reads, in their sizes */
+    uint32_t sparseProperties[5];
+} VkPhysicalDeviceProperties;
+#define NK_VULKAN(result, name, ...) \\
+    typedef result (VKAPI_PTR *PFN_##name)(__VA_ARGS__); \\
+    VKAPI_ATTR result VKAPI_CALL name(__VA_ARGS__);
+NK_VULKAN(VkResult, vkCreateInstance, const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *)
+NK_VULKAN(void, vkDestroyInstance, VkInstance, const VkAllocationCallbacks *)
+NK_VULKAN(VkResult, vkEnumeratePhysicalDevices, VkInstance, uint32_t *, VkPhysicalDevice *)
+NK_VULKAN(void, vkGetPhysicalDeviceProperties, VkPhysicalDevice, VkPhysicalDeviceProperties *)
+NK_VULKAN(void, vkCmdPipelineBarrier, VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+          uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t,
+          const VkImageMemoryBarrier *)
+NK_VULKAN(VkResult, vkQueuePresentKHR, VkQueue, const VkPresentInfoKHR *)
+#undef NK_VULKAN
+#ifdef __cplusplus
+}
+#endif
 """
 
 
@@ -576,7 +1037,7 @@ class NativeTests(unittest.TestCase):
         cls.addClassCleanup(folder.cleanup)
         cls.work = Path(folder.name)
         (cls.work / "vulkan").mkdir()
-        (cls.work / "vulkan/vulkan.h").write_text(_VULKAN, encoding="utf-8")
+        (cls.work / "vulkan/vulkan.h").write_text(_VULKAN_H, encoding="utf-8")
         (cls.work / "nk_gpu_vulkan_functions.h").write_text("".join(
             f"NK_VULKAN_FUNCTION({name})\n" for name in (
                 "vkCreateInstance", "vkDestroyInstance", "vkEnumeratePhysicalDevices",
@@ -716,8 +1177,7 @@ class AppContractTests(unittest.TestCase):
     """What the parts of the app say of each other."""
 
     def setUp(self) -> None:
-        self.strings = {node.get("name"): "".join(node.itertext()) for node in
-                        ET.parse(MAIN / "res/values/gpu_driver_strings.xml").getroot().iter("string")}
+        self.strings = strings()
         self.page = (JAVA / "GpuDriverActivity.java").read_text(encoding="utf-8")
         self.start = (JAVA / "GpuDriverStart.java").read_text(encoding="utf-8")
 
@@ -734,7 +1194,7 @@ class AppContractTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"R\.string\.(gpu_driver_\w+)", self.page + self.start)), set(self.strings))
 
     def test_the_page_says_what_a_driver_is(self) -> None:
-        warning = (self.strings["gpu_driver_warning"] or "").replace("\\'", "'")
+        warning = self.strings["gpu_driver_warning"]
         for fact in ("is program code", "runs inside Nakagawa", "your games and saves", "downloads none"):
             self.assertIn(fact, warning)
         self.assertIn("R.string.gpu_driver_warning", self.page)
@@ -743,7 +1203,7 @@ class AppContractTests(unittest.TestCase):
     def test_a_game_looks_for_the_driver_before_its_libraries(self) -> None:
         title = (JAVA / "TitleActivity.java").read_text(encoding="utf-8")
         create = title[title.index("void onCreate("):title.index("private static boolean takeStickLock")]
-        begin = create.index("GpuDriverStart.begin(this);")
+        begin = create.index('GpuDriverStart.begin(this, Arrays.asList(mArgs).contains("--gui"));')
         self.assertLess(create.index("NakagawaHost.setenv(name, value);"), begin)
         self.assertLess(create.index("takeStickLock(getIntent())"), begin)
         self.assertLess(begin, create.index("super.onCreate(savedInstanceState);"))
@@ -756,6 +1216,10 @@ class AppContractTests(unittest.TestCase):
             self.assertRegex(self.start, rf"private static native \w+ {name}\(")
             self.assertIn(f"Java_io_github_jstar269_nakagawa_GpuDriverStart_{name}(",
                           (CPP / file).read_text(encoding="utf-8"))
+
+    def test_the_linker_was_read_where_the_page_says(self) -> None:
+        for file in (ROOT / "docs/ANDROID_GPU_DRIVER.md", CPP / "nk_gpu_vulkan.c"):
+            self.assertIn("Android 10, 11 and 14 to 17", file.read_text(encoding="utf-8"), file.name)
 
     def test_only_the_stand_in_says_it_is_libvulkan(self) -> None:
         """Under the file name libvulkan.so, Android's linker would take it for every game."""
@@ -781,6 +1245,11 @@ class AppContractTests(unittest.TestCase):
         root = ET.parse(MAIN / "AndroidManifest.xml").getroot()
         page = next(node for node in root.iter("activity") if node.get(ANDROID_NS + "name") == ".GpuDriverActivity")
         self.assertIsNone(page.get(ANDROID_NS + "process"))
+        # Any app can open it, and only as Android's settings do: with no file and no link.
+        self.assertEqual([[(part.tag, dict(part.attrib)) for part in inner] for inner in page], [[
+            ("action", {ANDROID_NS + "name": "android.intent.action.APPLICATION_PREFERENCES"}),
+            ("category", {ANDROID_NS + "name": "android.intent.category.DEFAULT"})]])
+        self.assertEqual([inner.tag for inner in page], ["intent-filter"])
         self.assertNotIn("getIntent", self.page)
         self.assertNotIn("onNewIntent", self.page)
 

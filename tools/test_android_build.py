@@ -153,6 +153,10 @@ APK_LICENCE_DIR = "assets/app/assets/licenses/"
 # The project's replacement PSP fonts and the UI fonts in the APK, each beside its OFL text (#4645).
 APK_FONT_DIR = "assets/app/font/"
 APK_UI_FONT_DIR = "assets/app/assets/fonts/ui/"
+# The libraries for a graphics driver the player adds (#6474, android/app/gpu_driver.cmake). Gradle is not asked for them
+# by name (nativeTargets): they are built because the player depends on them.
+APK_GPU_DRIVER_LIBRARIES = tuple(f"lib/arm64-v8a/lib{name}.so" for name in (
+    "hook_impl", "main_hook", "nk_gpu_driver", "nk_gpu_vulkan"))
 # Those of the SDL3 and SDL3_ttf builds the APK bundles: (path in the pinned checkout, name in the APK).
 DEPS_LICENCE_TEXTS = (
     ("SDL_ttf/LICENSE.txt", "SDL_ttf-LICENSE.txt"),
@@ -471,6 +475,14 @@ def aapt_ignored_paths(paths: Iterable[str], pattern: str) -> list[str]:
         if any(aapt_ignores(part, index < len(parts) - 1, pattern) for index, part in enumerate(parts)):
             ignored.append(path)
     return ignored
+
+
+def apk_missing_libraries(apk: Path, expected: tuple[str, ...]) -> list[str]:
+    """The expected libraries that are not in the APK as an arm64 ELF file."""
+    with zipfile.ZipFile(apk) as archive:
+        held = set(archive.namelist())
+        return [name for name in expected
+                if name not in held or archive.read(name)[:20] != _elf_header(183)[:20]]
 
 
 def apk_licence_problems(apk: Path, expected: Mapping[str, bytes | None]) -> list[str]:
@@ -1847,6 +1859,20 @@ class AndroidAppContractTests(unittest.TestCase):
         # A staging that copies CREDITS.md under NOTICE.md's name ships the wrong notice.
         swapped = {**complete, "NOTICE.md": complete["CREDITS.md"]}
         self.assertEqual(apk_licence_problems(apk(swapped), complete), ["NOTICE.md: not the expected text"])
+
+    def test_the_apk_check_names_each_missing_graphics_driver_library(self) -> None:
+        """The libraries android/app/gpu_driver.cmake builds, each missing or for another processor in turn."""
+        build = (ROOT / "android/app/gpu_driver.cmake").read_text(encoding="utf-8")
+        self.assertEqual([f"lib/arm64-v8a/lib{name}.so" for name in re.findall(r"(?m)^nk_gpu_library\((\w+)", build)],
+                         list(APK_GPU_DRIVER_LIBRARIES))
+        whole = dict.fromkeys(APK_GPU_DRIVER_LIBRARIES, _elf_header(183))
+        with tempfile.TemporaryDirectory(prefix="nk-apk-libraries-") as scratch:
+            apk = Path(scratch) / "app.apk"
+            self.assertEqual(apk_missing_libraries(_fake_apk(apk, whole), APK_GPU_DRIVER_LIBRARIES), [])
+            for name in whole:
+                for members in ({key: value for key, value in whole.items() if key != name},
+                                {**whole, name: _elf_header(62)}, {**whole, name: b""}):
+                    self.assertEqual(apk_missing_libraries(_fake_apk(apk, members), APK_GPU_DRIVER_LIBRARIES), [name])
 
     def test_the_apk_font_check_names_each_missing_ofl_text(self) -> None:
         """#4645: an APK without the OFL texts of the fonts it carries passed the APK check, and only
@@ -6843,8 +6869,8 @@ ANDROID_DEPS_DIR = "NK_ANDROID_DEPS_DIR"
 
 
 class AndroidApkLicenceTextTests(unittest.TestCase):
-    """A built APK carries every licence text, byte for byte (#4541), and the OFL text of every font it
-    carries (#4645). It runs only when
+    """A built APK carries every licence text, byte for byte (#4541), the OFL text of every font it
+    carries (#4645), and the libraries for an added graphics driver (#6474). It runs only when
     NK_ANDROID_EXPORT_APK names an APK built from this checkout (`gradle -p android assembleDebug
     -Pnk.abis=arm64-v8a`) and skips otherwise; hosted CI's android_build job runs it on the APK it
     builds (#4644). It needs only the APK, so a host without the NDK still runs it. The SDL3_ttf
@@ -6862,6 +6888,12 @@ class AndroidApkLicenceTextTests(unittest.TestCase):
         expected = apk_expected_licence_texts(Path(deps) if deps else None)
         self.assertEqual(apk_licence_problems(Path(apk), expected), [])
         self.assertEqual(apk_font_licence_problems(Path(apk), apk_project_fonts()), [])
+
+    def test_the_apk_carries_the_libraries_for_an_added_graphics_driver(self) -> None:
+        apk = os.environ.get(ANDROID_EXPORT_APK)
+        if not apk:
+            _export_not_run(self, f"{ANDROID_EXPORT_APK} names no Nakagawa APK")
+        self.assertEqual(apk_missing_libraries(Path(apk), APK_GPU_DRIVER_LIBRARIES), [])
 
 
 # Compile the real activity callbacks with a controllable UI queue and a real run file.

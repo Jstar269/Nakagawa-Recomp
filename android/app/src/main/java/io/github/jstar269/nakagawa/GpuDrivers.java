@@ -41,7 +41,8 @@ import java.util.zip.ZipFile;
  * <p>Its folder holds driver/ (the libraries and their record) and three marks, each there or not:
  * use, the player chose the added driver; trying, a game is starting with it; failed, the last start
  * with it did not work, with the reason in it, or nothing when the game just ended. A file that is
- * missing always means the built-in driver.
+ * missing always means the built-in driver. While a file is added there are two more folders: incoming/,
+ * with the file, and previous/, with the driver from before.
  */
 final class GpuDrivers {
     /** Why a file was not added. The page has a sentence for each. */
@@ -91,6 +92,8 @@ final class GpuDrivers {
 
     private final File folder;
     private final File driver;
+    private final File incoming;
+    private final File previous;
     private final File use;
     private final File trying;
     private final File failed;
@@ -102,6 +105,8 @@ final class GpuDrivers {
         this.sdk = sdk;
         this.pageSize = pageSize;
         driver = new File(folder, "driver");
+        incoming = new File(folder, "incoming");
+        previous = new File(folder, "previous");
         use = new File(folder, "use");
         trying = new File(folder, "trying");
         failed = new File(folder, "failed");
@@ -140,7 +145,7 @@ final class GpuDrivers {
     void choose(boolean addedDriver) throws IOException {
         if (addedDriver) {
             Files.deleteIfExists(failed.toPath());
-            ToolchainArchive.writeText(use, "");
+            mark(use);
         } else {
             Files.deleteIfExists(use.toPath());
         }
@@ -154,31 +159,74 @@ final class GpuDrivers {
         return failed.exists() ? ToolchainArchive.readText(failed) : null;
     }
 
+    /** Leaves {@code file} as a mark. One that could not be saved whole is no mark. */
+    private static void mark(File file) throws IOException {
+        try {
+            ToolchainArchive.writeText(file, "");
+        } catch (IOException e) {
+            file.delete();
+            throw e;
+        }
+    }
+
+    /** Whether a start could leave its mark now. While it can't, no game uses the added driver. */
+    boolean canMark() {
+        File check = new File(folder, "check");
+        try {
+            mark(check);
+            Files.deleteIfExists(check.toPath());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     void remove() throws IOException {
+        clearMarks();
+        for (File tree : new File[] {previous, driver, incoming}) ToolchainArchive.deleteTree(tree);
+    }
+
+    private void clearMarks() throws IOException {
         for (File mark : new File[] {use, trying, failed}) Files.deleteIfExists(mark.toPath());
-        ToolchainArchive.deleteTree(driver);
+    }
+
+    /**
+     * Clears what an {@link #add} that was stopped left: the driver from before comes back, unless the
+     * new one is in its place already. Call it only while no file is being added.
+     */
+    void tidy() throws IOException {
+        restore();
+        ToolchainArchive.deleteTree(previous);
+        ToolchainArchive.deleteTree(incoming);
+    }
+
+    private void restore() throws IOException {
+        if (!driver.exists() && previous.exists()) {
+            Files.move(previous.toPath(), driver.toPath(), StandardCopyOption.ATOMIC_MOVE);
+        }
     }
 
     /**
      * Adds the driver in the ZIP that {@code in} gives, in place of the one there. The choice goes back
      * to the built-in driver: each added driver is the player's to turn on. After a refusal, the driver
-     * and the choice from before are untouched.
+     * and the choice from before are untouched. Wherever this is stopped, one whole driver is left, the
+     * old or the new, and the new one is never chosen.
      */
     void add(InputStream in) throws IOException {
-        File work = new File(folder, "incoming");
-        ToolchainArchive.deleteTree(work);
-        Files.createDirectories(work.toPath());
+        tidy();
+        Files.createDirectories(incoming.toPath());
         try {
-            File zip = new File(work, "driver.zip");
+            File zip = new File(incoming, "driver.zip");
             try (OutputStream out = new FileOutputStream(zip)) {
                 copy(in, out, MAX_ZIP, null);
             }
-            File fresh = new File(work, "driver");
+            File fresh = new File(incoming, "driver");
             unpack(zip, fresh);
-            remove();
+            if (driver.exists()) Files.move(driver.toPath(), previous.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            clearMarks();
             Files.move(fresh.toPath(), driver.toPath(), StandardCopyOption.ATOMIC_MOVE);
         } finally {
-            ToolchainArchive.deleteTree(work);
+            tidy();
         }
     }
 
@@ -204,9 +252,17 @@ final class GpuDrivers {
      */
     Start begin(boolean authentic, Loader loader) throws IOException {
         if (settle()) return Start.STOPPED;
-        if (authentic || !chosen()) return Start.BUILT_IN;
-        ToolchainArchive.writeText(trying, "");
-        String reason = loader.load(added());
+        if (authentic || !use.exists()) return Start.BUILT_IN;
+        restore();
+        Driver chosen = added();
+        if (chosen == null) return Start.BUILT_IN;
+        mark(trying);
+        // The page runs in another process. An add that ended meanwhile took the choice back first.
+        if (!use.exists()) {
+            Files.deleteIfExists(trying.toPath());
+            return Start.BUILT_IN;
+        }
+        String reason = loader.load(chosen);
         if (reason == null) return Start.ADDED;
         giveUp(reason);
         return Start.FAILED;
@@ -262,25 +318,29 @@ final class GpuDrivers {
         ByteArrayOutputStream text = new ByteArrayOutputStream();
         copy(zip, entry, text, MAX_DESCRIPTION);
         Map<String, Object> meta = new Json(new String(text.toByteArray(), StandardCharsets.UTF_8)).document();
-        Object name = meta.get("name");
+        String name = text(meta.get("name"));
         Object library = meta.get("libraryName");
         Object minimum = meta.get("minApi");
-        if (!Double.valueOf(1).equals(meta.get("schemaVersion")) || !(name instanceof String)
+        if (!Double.valueOf(1).equals(meta.get("schemaVersion")) || name.isEmpty()
                 || !(minimum instanceof Double) || !(library instanceof String)
                 || !LIBRARY.matcher((String) library).matches() || !entries.containsKey(library)) {
             throw new RefusedException(Refusal.NO_DESCRIPTION, "a field of meta.json");
         }
         if ((Double) minimum > sdk) throw new RefusedException(Refusal.NEWER_ANDROID, "needs API " + minimum);
-        String version = plain(String.valueOf(meta.getOrDefault("driverVersion", "")));
+        String version = text(meta.get("driverVersion"));
         Properties record = new Properties();
         record.setProperty("library", (String) library);
-        record.setProperty("name", plain((String) name) + (version.isEmpty() ? "" : " (" + version + ")"));
+        record.setProperty("name", name + (version.isEmpty() ? "" : " (" + version + ")"));
         return record;
     }
 
-    /** A text of the file's for the page: one line, without characters that could hide or turn round the rest. */
-    private static String plain(String text) {
-        String shown = text.replaceAll("[\\p{Cntrl}\\p{Cf}\\p{Zl}\\p{Zp}]", "").trim();
+    /**
+     * A text of the file's for the page: one line, without characters that could hide or turn round the
+     * rest. "" for a field that is missing or no text.
+     */
+    private static String text(Object field) {
+        if (!(field instanceof String)) return "";
+        String shown = ((String) field).replaceAll("[\\p{Cntrl}\\p{Cf}\\p{Zl}\\p{Zp}]", "").trim();
         return shown.length() > 80 ? shown.substring(0, 80) : shown;
     }
 

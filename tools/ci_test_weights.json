@@ -239,8 +239,7 @@
     },
     {
       "tests": [
-        "test_android_gpu_driver.DriverFileTests",
-        "test_android_gpu_driver.GameStartTests"
+        "test_android_gpu_driver"
       ],
       "reason": "a JDK is required",
       "runs_in": "android_build: Run the Android tests that need a JDK or the NDK compiler",

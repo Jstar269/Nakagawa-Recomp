@@ -24,6 +24,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.function.BooleanSupplier;
 
 import io.github.jstar269.nakagawa.LauncherActivity.StickLock;
@@ -184,7 +185,8 @@ public class TitleActivity extends SDLActivity {
         if (cwd != null) Log.i(NakagawaHost.TAG, "TITLE_ACTIVITY package folder " + cwd);
         if (log != null) NakagawaHost.setenv("NK_ANDROID_LOG_FILE", log);
         Log.i(NakagawaHost.TAG, "TITLE_ACTIVITY library=" + mLibraryPath + " args=" + mArgs.length);
-        GpuDriverStart.begin(this);   // before SDL loads the libraries that need libvulkan.so (#6474)
+        // Before SDL loads the libraries that need libvulkan.so (#6474).
+        GpuDriverStart.begin(this, Arrays.asList(mArgs).contains("--gui"));
         super.onCreate(savedInstanceState);
         if (mBrokenLibraries) {
             // SDL could not load a library (its message is in the log above it) and shows its own

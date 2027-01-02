@@ -13,7 +13,8 @@ instead of the one built into the device. The app ships no driver and downloads 
 **Adding.** Only the player's own action adds a driver: **Add a driver file** on the **Graphics driver** page, then
 Android's file picker. Hold the app icon and choose **Graphics driver**, or open the page from Android's settings for
 the app. It is a page of its own (`GpuDriverActivity`), so the player's pages can link to it later with one intent. The
-page says plainly that a driver is program code that runs inside the app and can read, change or delete games and saves.
+page says plainly that a driver is program code that runs inside the app and can read, change or delete games and saves. It
+ignores a press while another app covers it.
 
 **The file.** The usual package: a ZIP with `meta.json` and one or more `.so` files beside it. `GpuDrivers` copies it
 into the app's private folder and refuses it whole, before anything in it can be used, unless all of this holds:
@@ -21,8 +22,8 @@ into the app's private folder and refuses it whole, before anything in it can be
 | Check | Limit |
 | --- | --- |
 | Size | ZIP up to 64 MiB, 64 files, 256 MiB unpacked, counted as it is written |
-| Kind | a sound ZIP, every check sum right; no name twice; no name with `..`, `\`, `:`, a control character or a leading `/` |
-| `meta.json` | up to 64 KiB of strict JSON, `schemaVersion` 1, `name`, `minApi`, and a `libraryName` that is in the ZIP |
+| Kind | a sound ZIP; the check sums of `meta.json` and of each library it unpacks are right; no name twice; no name with `..`, `\`, `:`, a control character or a leading `/` |
+| `meta.json` | up to 64 KiB of strict JSON, `schemaVersion` 1, a `name` that is not empty, `minApi`, and a `libraryName` that is in the ZIP |
 | Android | `minApi` is not above the device's |
 | Processor | every library is 64-bit ARM ELF |
 | Library | its parts lie inside the file, none is both writable and code, and its alignment covers the device's page size (16 KB on some) |
@@ -32,7 +33,9 @@ These checks find wrong and broken files. They cannot tell a good driver from a 
 
 **Where it is kept.** `gpu-driver/` in the app's private files, outside the `Nakagawa` data folder: `driver/` with the
 libraries (read-only) and a record, and three marks: `use`, `trying` and `failed`. One added driver at a time; a new one
-replaces it. A missing file always means the built-in driver.
+replaces it. A missing file always means the built-in driver. While a file is added, `incoming/` holds it and `previous/`
+the driver from before. If that is interrupted, one whole driver is left, the old or the new. The page clears the rest the
+next time it opens, and **Remove the added driver** clears it too.
 
 **Off by default.** Adding a driver does not turn it on. The choice, **Built-in** or the added one, is for all games. A
 game in Authentic always uses the built-in driver, whatever the choice. With the built-in driver the app loads none of
@@ -59,11 +62,12 @@ pictures.
 | What happens | Result |
 | --- | --- |
 | The driver does not load or lists no device | this same start goes on with the built-in driver and says so |
+| `trying` can't be written, as with full storage | the driver is not loaded: this start uses the built-in driver and says so, and so does the page; the choice stays |
 | The process or the device crashes, or the player ends a black screen, before 60 pictures | the next start uses the built-in driver and says so |
 | The game crashes or draws wrong later | no automatic way back: the player chooses **Built-in** |
 
-After either of the first two the choice is **Built-in** until the player turns the added driver on again. Ending a game in
-its first second counts as a failed start too.
+After a driver that did not load, and after a crash, the choice is **Built-in** until the player turns the added driver on
+again. Ending a game in its first second counts as a failed start too.
 
 ## Test on an Adreno device
 

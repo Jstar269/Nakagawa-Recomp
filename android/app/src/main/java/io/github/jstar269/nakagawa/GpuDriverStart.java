@@ -32,20 +32,24 @@ final class GpuDriverStart {
     /**
      * In a game's process, after the launch's variables are set and before any library is loaded: SDL
      * and the game take the libvulkan.so that is there first. Once per process, because an activity
-     * that Android starts again keeps the library its game already draws with.
+     * that Android starts again keeps the library its game already draws with. A run without a
+     * {@code window}, which only adb can ask a debug build for, shows no pictures, so it says nothing
+     * about a driver and uses the built-in one.
      */
-    static void begin(Activity title) {
+    static void begin(Activity title, boolean window) {
         if (sBegun) return;
         sBegun = true;
         GpuDrivers drivers = drivers(title);
         GpuDrivers.Start start;
         try {
-            start = drivers.begin(GpuDrivers.authentic(Os.getenv("SR_ACE"), Os.getenv("SR_EXPERIMENTAL_60HZ")),
+            start = drivers.begin(!window
+                            || GpuDrivers.authentic(Os.getenv("SR_ACE"), Os.getenv("SR_EXPERIMENTAL_60HZ")),
                     driver -> load(title.getApplicationInfo().nativeLibraryDir, driver, drivers.trying()));
         } catch (IOException e) {
             // Without its mark on storage there is no way back, so the driver is not used.
             Log.e(NakagawaHost.TAG, "GPU_DRIVER_MARK_FAILED: the game uses the built-in driver", e);
-            start = GpuDrivers.Start.FAILED;
+            Toast.makeText(title, R.string.gpu_driver_toast_storage, Toast.LENGTH_LONG).show();
+            return;
         }
         if (start == GpuDrivers.Start.STOPPED || start == GpuDrivers.Start.FAILED) {
             Log.w(NakagawaHost.TAG, "GPU_DRIVER_" + start + ": the game uses the built-in driver; "

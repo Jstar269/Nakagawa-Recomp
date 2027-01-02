@@ -52,6 +52,13 @@ does not have.
 - **No silent way back.** Upstream loads the system's own driver when the custom one does not load, and the
   app never learns of it. Here that is an error with the linker's own reason (`HookImplParams::error`), and
   the caller decides.
+- **No log lines.** Upstream's `hook_impl.cpp` writes each step to Android's log. Here the reason goes to
+  `HookImplParams::error` alone.
+- **No look at the driver file first.** Upstream's `driver.cpp` asks with `stat()` whether the custom driver is
+  there. `GpuDrivers.java` has looked already, and a missing file is the linker's error here.
+- **One copy of the hook.** Upstream's `hook_impl.cpp` also loads `libhook_impl.so` into the driver's own
+  namespace and hands it the parameters. Its file redirection and GPU memory hooks need that copy, and they are
+  gone. `driver.cpp` still loads it first into the hooks' namespace.
 - **By path, not by name.** Upstream asks for the driver by file name. A driver with the name of one that is
   already in the process, such as `vulkan.adreno.so`, would then give that one back. The full path does not.
 - **Only Vulkan drivers.** The hook passes every library whose name does not start with `vulkan.` to
@@ -63,5 +70,8 @@ does not have.
   executable for the life of the process. It then asks the same for the page of its own local variable, on
   the thread's stack, where the function that variable points to was meant. Here the function's page is
   asked for, and both pages become readable and executable only, which is all the code needs.
+- **Header notes.** Each changed file says under its copyright line what was changed. Upstream's `hook_impl.cpp` and
+  `main_hook.c` have no licence or copyright lines: the SPDX and copyright lines at their head were added here, in the
+  words of upstream's `driver.cpp`.
 - **`main_hook.c`** has the header note and an `__ANDROID__` guard, because `make contrib-check` also compiles
   each changed C file on a PC, which has no `android/dlext.h`.

@@ -7,9 +7,9 @@
  *
  * A game's library and SDL3 name libvulkan.so as a library they need. Android's linker looks for that
  * name first among the libraries already loaded in the app's own namespace (find_library_internal in
- * bionic's linker.cpp, the same from Android 10 to 17), so once GpuDriverStart has loaded this one they
- * get it, and packages built before this file existed do too. Without an added driver this library is
- * never loaded, and nothing changes.
+ * bionic's linker.cpp, read for Android 10, 11 and 14 to 17), so once GpuDriverStart has loaded this one
+ * they get it, and packages built before this file existed do too. Without an added driver this library
+ * is never loaded, and nothing changes.
  *
  * Each function jumps to the same function of the library that was given to nk_gpu_vulkan_bind, with
  * its arguments untouched. vkQueuePresentKHR also counts the pictures shown, because a start counts as

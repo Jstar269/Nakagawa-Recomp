@@ -38,6 +38,11 @@ public final class GpuDriverActivity extends Activity {
     private static final int BUILT_IN = 1;
     private static final int ADDED = 2;
 
+    // Both for the main thread only. A file that is being checked goes on when Android closes the page,
+    // and the page that is open at its end says what came of it.
+    private static boolean sChecking;
+    private static GpuDriverActivity sOpen;
+
     private GpuDrivers mDrivers;
     private RadioGroup mChoice;
     private RadioButton mBuiltIn;
@@ -45,7 +50,6 @@ public final class GpuDriverActivity extends Activity {
     private Button mAdd;
     private Button mRemove;
     private TextView mStatus;
-    private boolean mChecking;
 
     /** Android's driver interface of an Adreno chip; only such a chip has drivers to add. */
     private static boolean possible(Context context) {
@@ -92,6 +96,7 @@ public final class GpuDriverActivity extends Activity {
         mRemove = button(page, R.string.gpu_driver_remove);
         mRemove.setOnClickListener(v -> change(() -> mDrivers.remove(), R.string.gpu_driver_removed));
         ScrollView scroll = new ScrollView(this);
+        scroll.setFilterTouchesWhenObscured(true);   // no press counts while another app covers the page
         scroll.addView(page);
         // Android 15 and newer draw the page behind the system bars; older ones keep it clear themselves.
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -129,12 +134,26 @@ public final class GpuDriverActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!mChecking) show(null);
+        sOpen = this;
+        if (sChecking) showChecking();
+        else show(null);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (sOpen == this) sOpen = null;
+        super.onDestroy();
+    }
+
+    private void showChecking() {
+        for (TextView view : new TextView[] {mBuiltIn, mAdded, mAdd, mRemove}) view.setEnabled(false);
+        mStatus.setText(R.string.gpu_driver_checking);
     }
 
     /** Draws what is there now, with {@code said} or else what the last start with the added driver came to. */
     private void show(String said) {
         try {
+            mDrivers.tidy();
             if (!gameRuns()) mDrivers.settle();
         } catch (IOException e) {
             Log.w(NakagawaHost.TAG, "GPU_DRIVER_MARK_FAILED", e);   // the next game's start does it again
@@ -153,6 +172,8 @@ public final class GpuDriverActivity extends Activity {
             mStatus.setText(said);
         } else if (!possible) {
             mStatus.setText(R.string.gpu_driver_impossible);
+        } else if (mDrivers.chosen() && !mDrivers.canMark()) {
+            mStatus.setText(R.string.gpu_driver_no_mark);
         } else if (failure == null) {
             mStatus.setText("");
         } else {
@@ -200,34 +221,31 @@ public final class GpuDriverActivity extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         Uri file = request == PICK && result == RESULT_OK && data != null ? data.getData() : null;
-        if (file == null) return;
-        mChecking = true;
-        for (TextView view : new TextView[] {mBuiltIn, mAdded, mAdd, mRemove}) view.setEnabled(false);
-        mStatus.setText(R.string.gpu_driver_checking);
+        if (file == null || sChecking) return;
+        sChecking = true;
+        sOpen = this;
+        showChecking();
         new Thread(() -> {
             String said = add(file);
             runOnUiThread(() -> {
-                mChecking = false;
-                show(said);
+                sChecking = false;
+                if (sOpen != null) sOpen.show(said);
             });
         }, "gpu-driver").start();
     }
 
     private String add(Uri file) {
-        // One at a time, also when Android has started the page again meanwhile.
-        synchronized (GpuDriverActivity.class) {
-            try (InputStream in = getContentResolver().openInputStream(file)) {
-                if (in == null) throw new FileNotFoundException();
-                mDrivers.add(in);
-                return getString(R.string.gpu_driver_done);
-            } catch (GpuDrivers.RefusedException e) {
-                Log.w(NakagawaHost.TAG, "GPU_DRIVER_REFUSED " + e.reason + ": " + e.getMessage());
-                return getString(R.string.gpu_driver_refused, getString(sentence(e.reason)));
-            } catch (IOException | RuntimeException e) {
-                // The other app's own failures arrive as any exception.
-                Log.w(NakagawaHost.TAG, "GPU_DRIVER_NOT_ADDED " + e.getClass().getSimpleName());
-                return getString(R.string.gpu_driver_refused, getString(R.string.gpu_driver_storage));
-            }
+        try (InputStream in = getContentResolver().openInputStream(file)) {
+            if (in == null) throw new FileNotFoundException();
+            mDrivers.add(in);
+            return getString(R.string.gpu_driver_done);
+        } catch (GpuDrivers.RefusedException e) {
+            Log.w(NakagawaHost.TAG, "GPU_DRIVER_REFUSED " + e.reason + ": " + e.getMessage());
+            return getString(R.string.gpu_driver_refused, getString(sentence(e.reason)));
+        } catch (IOException | RuntimeException e) {
+            // The other app's own failures arrive as any exception.
+            Log.w(NakagawaHost.TAG, "GPU_DRIVER_NOT_ADDED " + e.getClass().getSimpleName());
+            return getString(R.string.gpu_driver_refused, getString(R.string.gpu_driver_storage));
         }
     }
 

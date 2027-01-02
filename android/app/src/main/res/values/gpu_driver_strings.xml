@@ -18,6 +18,7 @@
     <string name="gpu_driver_impossible">This device has no Adreno graphics chip, so it can\'t use an added driver.</string>
     <string name="gpu_driver_stopped">The last game stopped while it was starting with the added driver. Games use the built-in driver again.</string>
     <string name="gpu_driver_failed">The added driver did not start. Games use the built-in driver again. Reason: %1$s</string>
+    <string name="gpu_driver_no_mark">Nakagawa can\'t write to this device\'s storage, so games use the built-in driver.</string>
     <string name="gpu_driver_no_picker">This device has no app to choose a file with.</string>
     <!-- After "Nothing was added.", why the file was refused. -->
     <string name="gpu_driver_refused">Nothing was added. %1$s</string>
@@ -33,4 +34,5 @@
     <!-- Shown over a game as it starts, in two lines at most. -->
     <string name="gpu_driver_toast_stopped">The added graphics driver stopped the last start. Using the built-in driver.</string>
     <string name="gpu_driver_toast_failed">The added graphics driver did not start. Using the built-in driver.</string>
+    <string name="gpu_driver_toast_storage">Nakagawa can\'t write to this device\'s storage. Using the built-in graphics driver.</string>
 </resources>
