@@ -16047,6 +16047,13 @@ int main(void) { run_ge_queue_states(0); return 0; }
                 self.assertEqual((run[self._word("G_LAST")], run[self._word("G_LIMIT")]), (last, 0), cell)
         self.assertEqual(words["gqs-go-part-head-p0"][self._word("G_ORDER")], 0x62)
         self.assertEqual(words["gqs-teardown"][:4], [0, 0, 0, 0])
+        # Every pass and repeat of every cell but callback-ids, which queues no list.
+        self.assertEqual(words["gqs-teardown"][5:], [103 * (len(parse_golden.GE_QUEUE_STATES_CELLS) - 1), 0, 0xC0DE0341])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_place_that_a_refused_call_keeps_changes_no_other_cell(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._model(Path(tmp), "-DLEAK"), self._model(Path(tmp)))
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_other_consoles_give_other_records(self) -> None:

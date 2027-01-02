@@ -1650,7 +1650,7 @@ _register_campaign_probe(
     + tuple((f"gqs-{cell}-{part}", count or GE_QUEUE_STATES_WORDS.get(cell, 21 if cell.startswith("go-") else 51))
             for cell in GE_QUEUE_STATES_CELLS
             for part, count in (("p0", 0), ("p1", 0), ("p2", 0), ("rep", 11), ("odd", 0)))
-    + (("gqs-teardown", 5),),
+    + (("gqs-teardown", 8),),
 )
 # ge-queue-head (370, probe.c): #341, #2808, what 341 left open. Three records for each cell.
 GE_QUEUE_HEAD_CELLS = (

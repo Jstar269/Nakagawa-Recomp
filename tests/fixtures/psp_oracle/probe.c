@@ -13560,9 +13560,11 @@ static void run_ge_handler_calls(int emulated) {
  * words and takes about a millisecond, so a call right behind it finds it drawing. Each FINISH carries its list's
  * number, and the order in the records is the order of the finish callbacks.
  *
- * After every run of a cell the queue is emptied with sceGeBreak(1) when it isn't empty, and seen idle. Nothing blocks:
- * every wait polls, for at most 2 s (20 ms in the repeats). If the GE stays busy after the break, no further cell
- * starts and module_stop refuses. An END without its FINISH, a list stalled between the two, and a list callback id
+ * After every run of a cell the queue is emptied with sceGeBreak(1) when it isn't empty, and seen idle. Before every
+ * run a list is queued and dropped again with sceGeBreak(1), so that each run finds all 64 places: a refused
+ * sceGeListEnQueueHead keeps the place it took (ge-queue-head, 370), and without that the cells behind head-stalled had
+ * 2 of 64 (boots 778 and 802). Nothing blocks: every wait polls, for at most 2 s (20 ms in the repeats). If the GE
+ * stays busy after the break, no further cell starts and module_stop refuses. An END without its FINISH, a list stalled between the two, and a list callback id
  * outside the table are left out: they may stop the PSP. The program declares SDK 6.06. */
 #define GQS_CASE "ge-queue-states"
 #define GQS_TEST_ID "PSP-GE-QUEUE-001"
@@ -13794,6 +13796,9 @@ static uint32_t s_gqs_many[GQS_MANY][GQS_WORDS] __attribute__((aligned(64)));
 static int s_gqs_cb = -1;
 static int s_gqs_id[GQS_LISTS + 1u];
 static uint32_t s_gqs_stamp = 0x100000u;
+static uint32_t s_gqs_freed;             /* runs that began with sceGeBreak(1), */
+static uint32_t s_gqs_not_freed;         /*   how many of those a call refused, */
+static uint32_t s_gqs_not_freed_answer = GQS_UNSET;      /*   and the first refusal */
 static volatile uint32_t s_gqs_order;
 static volatile uint32_t s_gqs_finishes;
 static volatile uint8_t s_gqs_seen[GQS_MANY + 2u];
@@ -13885,6 +13890,20 @@ static void gqs_empty(uint32_t *break_answer, uint32_t *end) {
     const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
     sceKernelDelayThread(GQS_SETTLE_US);
     *end = (uint32_t)w.draw_state;
+    if (!w.idle) s_gqs_restart_needed = 1;
+}
+
+/* Gives back every place that a call before took and kept: a list that waits at its first word, then sceGeBreak(1). The
+ * queue must be empty. */
+static void gqs_free_places(void) {
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
+    int answer = sceGeListEnQueue(s_gqs_list[0], s_gqs_list[0], -1, NULL);
+    if (answer >= 0) answer = sceGeBreak(1, &param);
+    s_gqs_freed++;
+    if (answer != 0 && s_gqs_not_freed++ == 0u) s_gqs_not_freed_answer = (uint32_t)answer;
+    const GeIdleWait w = ge_wait_idle(-1, GQS_LIMIT_US);
+    sceKernelDelayThread(GQS_SETTLE_US);
     if (!w.idle) s_gqs_restart_needed = 1;
 }
 
@@ -14165,6 +14184,8 @@ static int gqs_same(const GqsCell *cell, uint32_t k, const uint32_t *a, const ui
 
 /* A cell that queues lists, with a callback id of its own. */
 static void gqs_queue_once(const GqsCell *cell, int look, uint32_t limit, uint32_t *run) {
+    gqs_free_places();
+    if (s_gqs_restart_needed) return;
     PspGeCallbackData cb = gqs_callbacks();
     const int callbacks = sceGeSetCallback(&cb);
     s_gqs_cb = callbacks;
@@ -14327,14 +14348,18 @@ static void run_ge_queue_states(int emulated) {
         gqs_park_for_restart(emulated);
     }
     /* -teardown: 0 that list's state (0 or 0x80000100), 1 the GE's, 2 how many registers are not as they were, 3 passes
-     * and repeats that did not run, 4 * us since the start. */
+     * and repeats that did not run, 4 * us since the start; 5 runs that began with sceGeBreak(1), 6 how many of them
+     * were refused it or the list for it, 7 the first refusal, or GQS_UNSET. */
     out[0] = (uint32_t)last.list_state;
     out[1] = (uint32_t)last.draw_state;
     out[2] = 0u;
     for (uint32_t k = 0; k < (uint32_t)REGS; k++) if (gqs_reg(cmds[k]) != saved[k]) out[2]++;
     out[3] = skipped;
     out[4] = gqs_time() - start;
-    emit_record_extended(emulated, GQS_TEST_ID, "gqs-teardown", "PASS", skipped, out, 5);
+    out[5] = s_gqs_freed;
+    out[6] = s_gqs_not_freed;
+    out[7] = s_gqs_not_freed_answer;
+    emit_record_extended(emulated, GQS_TEST_ID, "gqs-teardown", "PASS", skipped, out, 8);
 
     uint32_t done = 2u + (GQS_PASSES + 2u) * (uint32_t)GQS_CELLS;      /* the records above */
     emit_record_extended(emulated, GQS_TEST_ID, GQS_CASE "-done", "PASS", 0, &done, 1);
