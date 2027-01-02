@@ -1601,7 +1601,7 @@ static PlayerUiAction game_sheet(NkUi *ui, const PlayerUiTitleModel *m, const Nk
             }
             if (m->hashing)
                 snprintf(facts, sizeof(facts), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT), m->hash_percent);
-            const char *label = m->hashing ? NK_UI_STR(LIBRARY_CANCEL) :
+            const char *label = m->hashing ? NK_UI_STR(GAME_HASH_CANCEL) :
                                 m->sha256 ? NK_UI_STR(DEVLOG_COPY) : NK_UI_STR(GAME_HASH);
             game_text(ui, GAME_ID(78), m->copy_note, room, p->caption, theme->paper);
             if (m->image_path && *m->image_path &&

@@ -13,7 +13,7 @@ You can send your results with the [Smoke Test Report issue template](https://gi
 - Windows 11 x64 with current Vulkan graphics drivers.
 - The player: build it with `mingw32-make player` (which makes `build/nakagawa_player.exe`), or use the packaged `bin/nakagawa_player.exe` with the `SDL3.dll` beside it.
 - One of the project's synthetic test ISOs or a showcase demo ISO ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)). The release ZIP carries the two demo images as `bin/demos/images/TEST00007.iso` and `TEST00008.iso`; a source build writes them to `build/demos/images/` ([`SHOWCASE.md`](SHOWCASE.md#build-and-package)).
-- For **BUILD GAME**, one of: the release ZIP's `prereqs/` folder, which the player uses with no consent card and no download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)); the package's prerequisite consent and download, with an internet connection; or Python, GCC and GNU Make already on `PATH`. Step 8 starts with a clean `PATH`: from the release ZIP it uses the bundled tools, and from a source build it goes through the consent route ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)).
+- For **Set up**, one of: the release ZIP's `prereqs/` folder, which the player uses with no consent card and no download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)); the package's prerequisite consent and download, with an internet connection; or Python, GCC and GNU Make already on `PATH`. Step 8 starts with a clean `PATH`: from the release ZIP it uses the bundled tools, and from a source build it goes through the consent route ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)).
 - For Step 11, a package to start: a showcase demo from the release's **Test this device** row, or from a source checkout the display smoke fixture (`mingw32-make display-smoke`).
 
 ---
@@ -75,7 +75,7 @@ moves or deletes it.
    - Use a synthetic test image or a showcase demo image when you have one ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).
 
 **Expected result:** Pass if the player moves through its checking step (`VIEW_INSPECTING`), reads `PSP_GAME/PARAM.SFO` itself in C with no outside tools, finds the title and disc ID, and shows the game's card.
-If you added a copy of a demo that comes with Nakagawa, check that its page offers **PLAY** and that it has only one
+If you added a copy of a demo that comes with Nakagawa, check that its page offers **Play** and that it has only one
 card, under **Test this device**.
 
 ### Step 7: Encrypted executables are refused by name
@@ -88,8 +88,8 @@ card, under **Test this device**.
 
 ### Step 8: BUILD GAME and prerequisite consent
 
-1. With `PATH` limited to the Windows system folders, select a game that has no package yet and click **BUILD GAME**. A showcase demo doesn't offer it: its package is already built in the `demos` folder beside the player, so its page shows **PLAY**. Use a synthetic test image that isn't a showcase demo; if the showcase images are the only ones you have, record this step as **NOT RUN**.
-2. **From the release ZIP** (a `prereqs/` folder beside `bin/`): check that no consent card appears and that nothing is downloaded. The first build shows **Unpacking the build tools** ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): choose **CANCEL** once, check that you are back on the game's page and that `tools\` in the data folder is empty, then click **BUILD GAME** again and check that the build starts by itself after the unpacking. The build checks the bundled tools against the pinned manifest and uses them ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). Go on to item 4.
+1. With `PATH` limited to the Windows system folders, select a game that has no package yet and click **Set up**. A showcase demo doesn't offer it: its package is already built in the `demos` folder beside the player, so its page shows **Play**. Use a synthetic test image that isn't a showcase demo; if the showcase images are the only ones you have, record this step as **NOT RUN**.
+2. **From the release ZIP** (a `prereqs/` folder beside `bin/`): check that no consent card appears and that nothing is downloaded. The first build shows **Unpacking the build tools** ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): choose **CANCEL** once, check that you are back on the game's page and that `tools\` in the data folder is empty, then click **Set up** again and check that the build starts by itself after the unpacking. The build checks the bundled tools against the pinned manifest and uses them ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)). Go on to item 4.
 3. **From a source build** (no `prereqs/` folder): check that one consent card appears before anything is downloaded: it lists the first missing prerequisites, each with its version, source, download size and licence, says how many more there are, and gives the total for all of them ([#547](https://github.com/Jstar269/nakagawa-recomp/pull/547)). Choose **DOWNLOAD** and watch the progress for each item. The player downloads only the pinned entries in its manifest, from their official HTTPS sources, checks each one's size and SHA-256, installs them into the isolated user profile, and then carries on with the build.
 4. Watch the four stages (Check, Extract, Compile, Finish), the time taken, the output log and the final package check. Cancel one build with **CANCEL BUILD** (or `Esc`), check that you are back in the library, then build again and let it finish.
 
@@ -97,7 +97,7 @@ card, under **Test this device**.
 
 ### Step 9: Play the generated package
 
-1. On the showcase game's page, click **PLAY** once the package has passed its check.
+1. On the showcase game's page, click **Play** once the package has passed its check.
 2. Watch the game window and check that the demo reaches its first screen and answers its documented controls.
 
 **Expected result:** Pass if the player starts the checked package (for a showcase demo, from the `demos` folder beside the player; for a game you built yourself, from your user data), the demo shows frames, and anything unsupported stops with a named message instead of hanging or pretending to work. This proves the synthetic route only; it doesn't qualify any commercial game ([#309](https://github.com/Jstar269/nakagawa-recomp/issues/309)).

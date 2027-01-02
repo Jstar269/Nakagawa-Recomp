@@ -2652,7 +2652,7 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
     if (!nk_ui_begin_container(ui, nk_ui_child_id(id, 6u), &group, NULL)) return;
     /* ON or OFF alone is the switch's state, which a screen reader is told as such. */
     ui->access_quiet = label == NULL;
-    nk_ui_text_role(ui, id, label ? nk_ui_caps(ui, label)
+    nk_ui_text_role(ui, id, label ? label
                                   : on ? NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_ON)
                                        : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF),
                     NK_UI_TYPE_LABEL_S, disabled ? theme->dim : on ? theme->paper : theme->muted);

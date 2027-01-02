@@ -38,7 +38,7 @@ of your own, not to build the player or run its tests). The versions are floors;
 Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261203**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
-If the build tools are missing, the player's **BUILD GAME** can download the exact versions it needs, after a
+If the build tools are missing, the player's **Set up** can download the exact versions it needs, after a
 consent card lists each download ([details](#player-build-game-prerequisites)).
 
 **Which PowerShell.** Type the PowerShell commands in this guide into PowerShell 7.6+ (`pwsh`). The
@@ -52,7 +52,7 @@ report bundle) use PowerShell 7 (`pwsh`) when it is on `PATH` and fall back to W
 ## System requirements
 
 Measured on a Windows 11 x64 PC building and running Hot Shots Tennis with the player's
-**BUILD GAME**:
+**Set up**:
 
 | | Minimum | Recommended |
 | --- | --- | --- |
@@ -864,7 +864,7 @@ deadsnakes PPA; distrobox and `apt` download them, not Nakagawa.
    ```
 
 4. Close Nakagawa if it is open outside the container: one launcher at a time uses your library. Then start
-   `bin/nakagawa_player` in the container, add your disc image and select **BUILD GAME**. If no window opens there,
+   `bin/nakagawa_player` in the container, add your disc image and select **Set up**. If no window opens there,
    this builds a game from Nakagawa's title list without one: `bin/nakagawa_player --iso=<your disc image> --prepare`.
 5. When the build is done, close the player, leave the container with `exit`, and start `bin/nakagawa_player`
    as usual to play.
@@ -898,7 +898,7 @@ Record the Wine or Proton version, the graphics driver and each step's result as
 
 Known unknowns, each to be recorded by the first run rather than assumed:
 
-- **BUILD GAME.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
+- **Set up.** The player compiles a game on your machine with the bundled `prereqs/` toolchain
   (`gcc.exe` and `mingw32-make.exe`). Whether that toolchain starts under Wine, and how long a build takes
   there, has not been measured.
 - **Audio and gamepads** depend on the Wine audio driver and on SDL3's gamepad support under Wine.
@@ -1098,13 +1098,13 @@ usable is an error, never a reason to look further. A usable
 installation contains the Vulkan headers and loader import library required by the build. Do not
 copy a patch version from another machine into setup instructions.
 
-None of this applies to **BUILD GAME** from the release ZIP. The player sets `VULKAN_SDK` to the
+None of this applies to **Set up** from the release ZIP. The player sets `VULKAN_SDK` to the
 bundled `prereqs\msys64\ucrt64` folder and removes `VK_SDK_PATH`, so the title builds against the
 ZIP's own Vulkan headers and loader import library whether or not a Vulkan SDK is installed. A ZIP
 whose `prereqs` folder lacks `include\vulkan\vulkan.h` or `lib\libvulkan-1.dll.a` is refused with
 `PREREQUISITE_BUNDLE_INVALID` naming the missing file.
 
-On Windows, when **BUILD GAME** puts the per-user download's `bin` first on the build child's
+On Windows, when **Set up** puts the per-user download's `bin` first on the build child's
 `PATH`, it uses that download's Vulkan headers and loader import library, even from a source
 checkout. The player sets `VULKAN_SDK` to `<data folder>\prerequisites\msys64\ucrt64` and removes
 `VK_SDK_PATH` in the child only. A checkout using your own toolchain inherits both variables unchanged.
@@ -1839,7 +1839,7 @@ the released version, check out the `v0.1.0` tag, whose player calls itself `0.1
 3. The player checks the disc. If the game's code is encrypted, Nakagawa decrypts your own disc on your PC into that
    game's folder. If a file can't be decrypted, the player names it and the reason, and you can add a decrypted copy
    from your own disc instead.
-4. Press **BUILD GAME**, then **PLAY**. If your PC doesn't have the build tools yet, consent once and the player
+4. Press **Set up**, then **Play**. If your PC doesn't have the build tools yet, consent once and the player
    downloads the exact versions it needs.
 
 The release ZIP includes two showcase demos that need no game files. From a checkout,
@@ -2483,7 +2483,7 @@ the pipeline itself is described in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ### Player BUILD GAME prerequisites
 
-**BUILD GAME** in the native player re-runs this toolchain from inside the app, so
+**Set up** in the native player re-runs this toolchain from inside the app, so
 it needs all of the following:
 
 - `tools/nk_cli.py` reachable. The player searches, in order: the `NK_INSTALL_ROOT`

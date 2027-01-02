@@ -92,7 +92,8 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
                 if (nk_ui_begin_container(ui, scroller, &text_box, NULL)) {
                     if (scrolls) {
                         nk_ui_text_role(ui, FLOW_ID_DETAILS + 5u,
-                                        NK_UI_STR(ERROR_DETAILS_SCROLL_HINT), NK_UI_TYPE_CAPTION,
+                                        nk_ui_touch_input(ui) ? NK_UI_STR(SHARED_SWIPE_HINT)
+                                                              : NK_UI_STR(ERROR_DETAILS_SCROLL_HINT), NK_UI_TYPE_CAPTION,
                                         theme->muted);
                     }
                     nk_ui_text(ui, FLOW_ID_DETAILS + 2u,

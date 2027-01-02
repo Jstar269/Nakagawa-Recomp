@@ -47602,7 +47602,10 @@ static const char k_v010_library[] =
     "}\n";
 
 /* Every line of `before` is in `after` too. Only its end may differ: a comma, or parts of a play mode
- * that are newer than v0.1.0. */
+ * that are newer than v0.1.0. One answer changes on purpose: Online play stays on, and its card, which
+ * says more than v0.1.0's did (PLAYER_ONLINE_PLAY_CARD), opens once more. */
+#define V010_ASKED "  \"online_play_ask_again\": false"
+#define V010_ASKS_AGAIN "  \"online_play_ask_again\": true"
 static bool v010_lines_kept(const char *before, const char *after) {
     bool kept = true;
     for (const char *line = before; *line;) {
@@ -47613,6 +47616,7 @@ static bool v010_lines_kept(const char *before, const char *after) {
         char text[1024];
         assert(length < sizeof(text));
         snprintf(text, sizeof(text), "%.*s", (int)length, line);
+        if (!strcmp(text, V010_ASKED)) length = (size_t)snprintf(text, sizeof(text), "%s", V010_ASKS_AGAIN);
         const char *at = strstr(after, text);
         if (!at || !strchr(",}\n", at[length])) {
             fprintf(stderr, "FAIL: lost from a file of v0.1.0: %s\n", text);

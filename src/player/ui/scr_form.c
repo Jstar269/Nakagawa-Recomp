@@ -609,7 +609,8 @@ static bool row_to(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label
     NkUiTextStyle end = scr_type(NK_UI_FONT_BODY_MEDIUM, p->body - 1, theme->muted);
     bool destination = end_kind == SCR_LINK;
     bool toggle = end_kind == SCR_ON || end_kind == SCR_OFF;
-    float tail = toggle ? nk_ui_toggle_width(ui, value) :
+    const char *word = toggle && value ? nk_ui_caps(ui, value) : value;
+    float tail = toggle ? nk_ui_toggle_width(ui, word) :
                  value ? ceilf(nk_ui_text_width(ui, value, &end)) + 2 : 0;
     float room = width - 16 - (destination ? em + gap : 0);
     if (icon) room -= 20 + gap;
@@ -643,7 +644,7 @@ static bool row_to(NkUi *ui, NkUiId id, const NkUiPageSize *p, const char *label
         NkUiLayout slot = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(tail), sizing_fit(), 0);
         slot.align_x = NK_UI_ALIGN_END;
         if (nk_ui_begin_container(ui, nk_ui_child_id(id, 9), &slot, NULL)) {
-            nk_ui_toggle_content(ui, id, value, end_kind == SCR_ON, (flags & NK_UI_BUTTON_DISABLED) != 0);
+            nk_ui_toggle_content(ui, id, word, end_kind == SCR_ON, (flags & NK_UI_BUTTON_DISABLED) != 0);
             nk_ui_end_container(ui);
         }
     } else if (value && !stack)

@@ -3377,6 +3377,11 @@ static void settings_online_play_keep_focus_in_view(NkUi *ui, const char *const 
     memcpy(s_online_play_page.lines, now, sizeof(now));
 }
 
+/* How the rest of a card is reached: a finger has no Page Down. */
+static const char *settings_scroll_hint(const NkUi *ui) {
+    return nk_ui_touch_input(ui) ? NK_UI_STR(SHARED_SWIPE_HINT) : NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT);
+}
+
 /* A consent card's text is taller than the room at the smallest window or a larger text size, so
    it scrolls in its own box (`scroller`) between the card's first lines and its buttons: the
    buttons hold the focus, and focus on a control outside the box never moves it (#4756). Page Up
@@ -3411,7 +3416,7 @@ static bool settings_play_text_begin(NkUi *ui) {
     box.scroll = true;
     if (!nk_ui_begin_container(ui, id, &box, NULL)) return false;
     if (scrolls) {
-        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+        nk_ui_text_role(ui, SET_ID_TEXT + 0x78Du, settings_scroll_hint(ui),
                         NK_UI_TYPE_CAPTION, nk_ui_theme(ui)->muted);
     }
     return true;
@@ -3888,7 +3893,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
                 if (model->developer_mode &&
                     nk_ui_button_between(ui, PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG,
-                                         NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_F12), 0u,
+                                         player_ui_host_is_pc(model->host) ? NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG_F12)
+                                                                           : NK_UI_STR(SETTINGS_OPEN_DEVELOPER_LOG), 0u,
                                          PLAYER_UI_ID_SETTINGS_ONLINE_CHECK, 0u)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_OPEN_DEVELOPER_LOG);
                 }
@@ -3924,7 +3930,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         scr_flow_title(ui, NK_UI_STR(STEAM_ART_TITLE));
         if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
         if (scrolls) {
-            nk_ui_text_role(ui, SET_ID_TEXT + 0xBD0u, NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+            nk_ui_text_role(ui, SET_ID_TEXT + 0xBD0u, settings_scroll_hint(ui),
                             NK_UI_TYPE_CAPTION, theme->muted);
         }
         /* With a key, TURN ON can be pressed: then what is sent comes first, so that it is in view
@@ -4447,7 +4453,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (!nk_ui_begin_container(ui, consent_text, &text_box, NULL)) break;
         if (scrolls) {
             nk_ui_text_role(ui, SET_ID_TEXT + 0x7AEu,
-                            NK_UI_STR(SETTINGS_CONSENT_SCROLL_HINT),
+                            settings_scroll_hint(ui),
                             NK_UI_TYPE_CAPTION, theme->muted);
         }
         nk_ui_text_role(ui, FLOW_ID_LEAD,

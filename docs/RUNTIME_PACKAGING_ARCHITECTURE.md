@@ -56,7 +56,7 @@ The native player loads a generic runtime engine, which dynamically loads a titl
 ### Option C: Isolated Process per Title + Native Host Launcher (Adopted Architecture)
 
 > **Implementation boundary:** the public source validates and launches a prepared
-> runtime as a child process, and the library's **BUILD GAME** action creates that
+> runtime as a child process, and the library's **Set up** action creates that
 > runtime from a staged disc entry with live progress. It does not create a runtime
 > from an arbitrary ISO in one click; that, and the distribution work in Section 4,
 > remain target work.

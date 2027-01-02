@@ -684,7 +684,7 @@ offline. Nothing is sent. Code captures follow their separate rules below.
 The private `review.json` lists executable ranges, the analysis result for each address and the
 result for each capture. A known entry, an unaligned or out-of-range address, a continuation in
 another frame or code the emitter cannot translate earns no offer. A new entry that passes the
-checks or a new translatable capture sets the `rebuild` flag. Choose **REBUILD GAME** or **Add to
+checks or a new translatable capture sets the `rebuild` flag. Choose **Rebuild game** or **Add to
 queue** on the game page. Play stays available. A failed build keeps the previous verified package
 and the offer. A successful PC build clears the flag. Turning learning off stops recording and
 using the address list. Clearing the build cache removes the files and keeps the switch.

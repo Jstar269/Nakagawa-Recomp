@@ -322,7 +322,7 @@ static bool control_says(NkUi *ui, NkUiId id, const char *text) {
 static const PlayerUiTitle k_titles[] = {
     {"Synthetic Showcase Scene", "TEST00007", "Ready", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
-     "", "", "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "", "", "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -365,7 +365,7 @@ static const PlayerUiTitle k_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -377,7 +377,7 @@ static const PlayerUiTitle k_titles[] = {
 static const PlayerUiTitle k_demo_titles[] = {
     {"Synthetic Breakout Demo", "TEST00008", "Ready", "",
      "Plays a synthetic game with sound.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -391,14 +391,14 @@ static const PlayerUiTitle k_demo_titles[] = {
      NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -409,14 +409,14 @@ static const PlayerUiTitle k_demo_titles[] = {
 static const PlayerUiTitle k_demo_only_titles[] = {
     {"Synthetic Breakout Demo", "TEST00008", "Ready", "",
      "Plays a synthetic game with sound.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
      NULL, NULL, false, false, 0ul, 0ul, false, NULL, NULL, false, false, NULL, NULL, false, 0, false},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
-     "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
+     "Play", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
@@ -1105,7 +1105,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.performance_gpu_memory = "Full 32-bit color, Texture pack and 32-bit depth";
     settings.performance_cpu = "Clean pitched sound, Finer patches, Smooth far textures, Unclipped "
                                "sound and Texture scaling";
-    settings.controller_line = "keyboard and mouse";
+    settings.controller_line = "Keyboard and mouse";
     settings.saves_folder = "C:/synthetic/Nakagawa/saves";
     /* Discord status (#2259): a build that can show it on the plain page; a build that cannot,
        where the row is hidden; and a build that cannot with
@@ -3932,7 +3932,7 @@ static bool build_title_golden(char *out, size_t cap, size_t *used) {
             PlayerUiTitle running = k_titles[0];
             PlayerUiTitleModel running_model = model;
             running.package_state = live[i].state;
-            running.primary_action_label = "STOP GAME";
+            running.primary_action_label = "Stop game";
             running.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
             running_model.title = &running;
             if (!append_case(out, cap, used, live[i].name, ui, NULL, &running_model)) {
@@ -7122,22 +7122,22 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_ONLINE_PLAY, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back returns to Online and developer"},
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
-         PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON, "the card's TURN ON turns it on"},
+         PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON, "the card's Turn on turns it on"},
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
-         PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW, "the card's NOT NOW changes nothing"},
+         PLAYER_UI_SETTINGS_ONLINE_PLAY_NOT_NOW, "the card's Not now changes nothing"},
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CHANGE_SERVER,
          PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER, "the card's CHANGE SERVER opens the picker"},
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_AGREE,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_AGREE,
-         "RetroAchievements' card's AGREE AND TURN ON turns it on"},
+         "RetroAchievements' card's Agree and turn on turns it on"},
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW,
-         PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW, "RetroAchievements' card's NOT NOW changes nothing"},
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_NOT_NOW, "RetroAchievements' card's Not now changes nothing"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_USERNAME,
          PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME, "the sign-in form's Username opens its editor"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_PASSWORD,
          PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, "the sign-in form's Password opens its editor"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
-         PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT, "the filled sign-in form's SIGN IN signs in"},
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT, "the filled sign-in form's Sign in signs in"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, "the sign-in form's CANCEL leaves it"},
         {FLOW_SETTINGS_ONLINE_SIGNED_IN, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
@@ -7161,7 +7161,7 @@ static void test_settings_pages(void) {
         {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_KEY, PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,
          "API key opens its editor"},
         {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_NOT_NOW, PLAYER_UI_SETTINGS_BACK,
-         "NOT NOW leaves Steam artwork off"},
+         "Not now leaves Steam artwork off"},
         {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_TURN_OFF,
          PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF, "TURN OFF turns Steam artwork off"},
         {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_REMOVE_KEY,
@@ -7404,8 +7404,8 @@ static void test_settings_pages(void) {
               strstr(dump, "Ace features, such as 60 FPS game logic") != NULL,
           "Performance mode lists what it turns off by what that saves, and names Ace's parts");
     CHECK(flow_case_fits(FLOW_SETTINGS_PERFORMANCE, 1280, 1080, dump, sizeof(dump)) &&
-              dump_says(dump, "EXPERIMENTAL") && dump_says(dump, "DISCARD-FREE DRAWS: OFF") &&
-              dump_says(dump, "PREPARE PIPELINES: OFF") && dump_says(dump, "CHECK GRAPHICS: OFF"),
+              dump_says(dump, "EXPERIMENTAL") && dump_row(dump, "Discard-free draws: Off") &&
+              dump_row(dump, "Prepare pipelines: Off") && dump_row(dump, "Check graphics: Off"),
           "the three experimental graphics switches start off even in Performance mode");
     /* With Performance mode on the page says so, and still says when a change applies. */
     {
@@ -8025,7 +8025,7 @@ static void test_settings_pages(void) {
           "the Online play page says it is not encrypted, shows the server, the random console "
           "ID, the port offset's rule and New console ID");
     /* #1139: the consent card names the exact server, every line of the owner's wording, and
-       TURN ON, NOT NOW and CHANGE SERVER. */
+       Turn on, Not now and CHANGE SERVER. */
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
               dump_says(dump, "Nakagawa connects to relay-usa.arenaanywhere.site on ports 27312 "
                                     "and 27313."),
@@ -8045,11 +8045,11 @@ static void test_settings_pages(void) {
               "the Online play card says what is sent and who can see it");
     }
     {
-        /* #5842: with Local play on the card says that TURN ON ends it, before anything else in
+        /* #5842: with Local play on the card says that Turn on ends it, before anything else in
            the box, so at an ordinary window it is read without scrolling; at the smallest one, at
            both text sizes, the box scrolls to it. With Local play off it says nothing of it. */
-        static const char *const ends[] = {"Local play is on now. It turns off when you choose TURN ON."};
-        static const char *const words[] = {"Local play is on now.", "TURN ON."};
+        static const char *const ends[] = {"Local play is on now. It turns off when you choose Turn on."};
+        static const char *const words[] = {"Local play is on now.", "Turn on."};
         const int saved_text = g_flow_text_size_pct;
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 720, dump, sizeof(dump)) &&
                   !dump_says(dump, "Local play is on"),
@@ -8069,11 +8069,11 @@ static void test_settings_pages(void) {
     }
     CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 1280, 800, NULL, 0u) &&
               online_play_card_reads(1280, 800, 100, false),
-          "the Online play card offers TURN ON, NOT NOW and CHANGE SERVER");
+          "the Online play card offers Turn on, Not now and CHANGE SERVER");
     {
         /* #4085: Local play's card names the address and the subnet that may join, what the
-           others receive, and offers TURN ON, NOT NOW, HOST HERE and JOIN ANOTHER DEVICE at the
-           smallest window, at both text sizes; with no usable address TURN ON is disabled. */
+           others receive, and offers Turn on, Not now, HOST HERE and JOIN ANOTHER DEVICE at the
+           smallest window, at both text sizes; with no usable address Turn on is disabled. */
         const int saved_text = g_flow_text_size_pct;
         g_local_play_card_line =
             "This device hosts the room at 192.168.1.20. Devices on 192.168.1.0/24 can join, "
@@ -8127,7 +8127,7 @@ static void test_settings_pages(void) {
                   settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
                                                       FLOW_SETTINGS_ONLINE_PLAY_CARD),
                                  PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
-              "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and TURN ON ask for theirs");
+              "the Local play card's HOST HERE, JOIN ANOTHER DEVICE and Turn on ask for theirs");
         CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_PLAY_CARD, 960, 540, dump, sizeof(dump)) &&
                   dump_flow_case(FLOW_SETTINGS_ONLINE_PLAY_CARD, dump, sizeof(dump)) &&
                   dump_says(dump, NK_UI_EN_SETTINGS_ROOM_FIND_DETAIL) &&
@@ -8162,7 +8162,7 @@ static void test_settings_pages(void) {
         CHECK(!settings_op_is(activate_flow_button(PLAYER_UI_ID_ONLINE_PLAY_TURN_ON,
                                                    FLOW_SETTINGS_ONLINE_PLAY_CARD),
                               PLAYER_UI_SETTINGS_ONLINE_PLAY_TURN_ON),
-              "with no usable address the Local play card's TURN ON does nothing");
+              "with no usable address the Local play card's Turn on does nothing");
         g_local_play_card_line = NULL;
     }
     test_achievements_card_and_sign_in();
@@ -8227,11 +8227,11 @@ static void test_settings_pages(void) {
                                   "background for more than 15 seconds leaves it. While the hosting device's "
                                   "game is paused, the room waits.") == local &&
                   (local || (dump_says(dump, "how many people are playing") &&
-                             dump_says(dump, "Online play is already on, and stays on if you choose NOT NOW.") == g_online_play_already_on &&
-                             dump_says(dump, "Online play is off until you choose TURN ON.") == !g_online_play_already_on)) &&
+                             dump_says(dump, "Online play is already on, and stays on if you choose Not now.") == g_online_play_already_on &&
+                             dump_says(dump, "Online play is off until you choose Turn on.") == !g_online_play_already_on)) &&
                   (!local || (dump_says(dump, "Local play is already on") == g_online_play_already_on &&
                               dump_says(dump, "Local play is off until") == !g_online_play_already_on)),
-              "each consent card names the build ID and says what NOT NOW does");
+              "each consent card names the build ID and says what Not now does");
         CHECK(!dump_says(dump, "60 FPS") && !dump_says(dump, "cheats"),
               "no consent card names a setting that no login sends");
         /* Both sentences whole in the narrow window, at both text sizes, wherever a line breaks. */
@@ -8452,7 +8452,7 @@ static void test_settings_pages(void) {
               strstr(dump, "\"Play mode: Ace\"") != NULL &&
               strstr(dump, "\"Enhanced options\"") != NULL &&
               strstr(dump, "the game ran at 30 Hz.") != NULL &&
-              (dump_row(dump, "60 FPS game logic: Off") || strstr(dump, "\"60 FPS GAME LOGIC: OFF\"") != NULL) &&
+              (dump_row(dump, "60 FPS game logic: Off") || strstr(dump, "\"60 FPS game logic: Off\"") != NULL) &&
               strstr(dump, "Ace Mode") == NULL,
           "the title page shows Play mode, Enhanced options, the last session and "
           "Ace's 60 FPS switch");
@@ -8496,7 +8496,7 @@ static void test_settings_pages(void) {
     /* Session recording (#4969): a tall window shows the whole card, in words that wrap. */
     CHECK(flow_case_fits(FLOW_PAGE_TITLE_RECORDING, 1280, 1600, dump, sizeof(dump)) &&
               strstr(dump, "\"SESSION RECORDING\"") != NULL && strstr(dump, "\"EXPERIMENTAL\"") != NULL &&
-              strstr(dump, "\"RECORD THE NEXT SESSION: ON\"") != NULL &&
+              strstr(dump, "\"Record the next session: On\"") != NULL &&
               strstr(dump, "The last recording was cut short") != NULL && strstr(dump, "recordings/") != NULL &&
               strstr(dump, "Free space: 3.25 GB") != NULL &&
               strstr(dump, "It holds the buttons you pressed") != NULL,
@@ -9760,7 +9760,7 @@ static void test_controller_and_developer_log_pages(void) {
           "Close leaves the developer log");
     CHECK(developer_log_op_is(activate_flow_button(PLAYER_UI_ID_DEVELOPER_LOG_INSPECT, FLOW_DEVLOG),
                               PLAYER_UI_DEVELOPER_LOG_INSPECT) &&
-              flow_case_shows(FLOW_DEVLOG, 1280, 800, "LAYOUT INSPECTOR: OFF"),
+              flow_case_shows(FLOW_DEVLOG, 1280, 800, "Layout inspector: Off"),
           "the layout inspector button says it is off and turns it on");
     CHECK(dump_flow_case(FLOW_CONTROLLER, dump, sizeof(dump)) &&
               strstr(dump, "\"BUTTONS \xC2\xB7 GLOBAL MAPPING\"") != NULL &&
@@ -14062,7 +14062,7 @@ static bool online_play_card_reads(int width, int height, int text_pct, bool mus
 /* #4756: the Online play card opens with its first line showing: the card itself and its text
    start at the top, with the buttons in view, as the page first opens, with focus on each of
    its buttons in turn, and again after a visit that scrolled the text and another page between.
-   Failing before: the card scrolled as one piece and focus on NOT NOW, at its foot, scrolled it
+   Failing before: the card scrolled as one piece and focus on Not now, at its foot, scrolled it
    to the foot too, cutting off the top. */
 static bool online_play_card_opens_at_top(int width, int height, int text_pct) {
     static const NkUiId buttons[] = {PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW,
@@ -15742,7 +15742,7 @@ static bool title_play_whole(const NkUiDrawList *draw, int width, int height) {
             button = true;
         }
     }
-    return button && draw_shows_whole(draw, "PLAY", width, height);
+    return button && draw_shows_whole(draw, "Play", width, height);
 }
 
 static void test_title_android_inbox_notice(void) {
@@ -18139,7 +18139,7 @@ static void test_play_mode_button_keeps_its_place(void) {
         {"Play mode: Enhanced", NULL, "Enhanced"},
         {"Play mode: Ace", NULL, "Ace"}};
     static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}, {800, 480}};
-    static const int text_sizes[] = {100, 125, 150};
+    static const int text_sizes[] = {100, 125, 200};
     int under = 0;
     for (size_t k = 0u; k < 18u; ++k) {
         const bool cheats = k >= 9u;
@@ -19228,7 +19228,7 @@ static void check_switch(const NkUiDrawList *draw, NkUiId id, bool on, bool disa
         disabled ? theme->dim : on ? theme->paper : theme->muted);
     char label[96];
     CHECK(word && draw_text_of(draw, id, label, sizeof(label)) &&
-              (id == PLAYER_UI_ID_TITLE_60FPS ? strstr(label, ": ON") != NULL
+              (id == PLAYER_UI_ID_TITLE_60FPS ? strstr(label, ": On") != NULL
                                                 : strcmp(label, on ? "ON" : "OFF") == 0),
           "switch word reports the stored state in the matching tone");
     CHECK(track && knob && word && word->bounds[2] <= track->bounds[0] &&
@@ -19411,7 +19411,7 @@ static NkUi *settings_main_ui(int w, int h, int pct, PlayerUiSettingsModel *mode
     model->volume = 80;
     model->music_volume = 80;
     model->save_backup_keep = 5;
-    model->controller_line = "keyboard and mouse";
+    model->controller_line = "Keyboard and mouse";
     model->saves_folder = "C:/Saves";
     if (density) *density = scale.density;
     nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_ACE_OPEN);
@@ -19460,7 +19460,7 @@ static void test_settings_main_opens_at_top(int w, int h, int pct) {
     model.section = PLAYER_UI_CONTROLS;
     nk_ui_begin(ui, 0);
     (void)player_ui_screen_settings(ui, &model);
-    CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) && strstr(dump, "keyboard and mouse"),
+    CHECK(end_frame(ui) && dump_frame(ui, dump, sizeof(dump)) && strstr(dump, "Keyboard and mouse"),
           "Controls identifies the current input");
     model.section = PLAYER_UI_SAVES;
     nk_ui_begin(ui, 0);
@@ -22130,6 +22130,42 @@ typedef struct {
     bool welcome;
 } CaptureRig;
 
+/* A whole screen as the player finds it: its pixels, what the system says about its density and
+   form, and what is in the player's hands. --capture-device=<name> draws every page on one. */
+typedef struct {
+    const char *name;
+    int pixel_w, pixel_h;
+    float scale;
+    int form;
+    NkUiPromptStyle prompts;
+    bool touch;
+    NkHostKind host;
+} CaptureDevice;
+
+static const CaptureDevice k_capture_devices[] = {
+    {"computer", 1920, 1080, 1.0f, NK_DEVICE_DESKTOP, NK_UI_PROMPT_KEYCAPS, false, NK_HOST_WINDOWS},
+    {"computer-4k", 3840, 2160, 1.5f, NK_DEVICE_DESKTOP, NK_UI_PROMPT_KEYCAPS, false, NK_HOST_WINDOWS},
+    {"handheld", 1280, 800, 1.0f, NK_DEVICE_HANDHELD, NK_UI_PROMPT_LETTERS_A_SOUTH, false, NK_HOST_LINUX},
+    {"handheld-small", 960, 540, 1.0f, NK_DEVICE_HANDHELD, NK_UI_PROMPT_LETTERS_A_SOUTH, false, NK_HOST_ANDROID},
+    {"phone", 2400, 1080, 2.625f, NK_DEVICE_PHONE_OR_TABLET, NK_UI_PROMPT_KEYCAPS, true, NK_HOST_ANDROID},
+    {"phone-small", 1280, 720, 2.0f, NK_DEVICE_PHONE_OR_TABLET, NK_UI_PROMPT_KEYCAPS, true, NK_HOST_ANDROID}
+};
+static const CaptureDevice *g_capture_device;
+static NkUiPromptImages g_capture_prompts;
+
+/* The viewport the player itself sets for this device (player_ui_nk.c). */
+static NkUiViewport capture_device_viewport(const CaptureDevice *device) {
+    NkUiViewport viewport = {device->pixel_w, device->pixel_h, device->scale, 0, 100, 0.0f, 0.0f};
+    (void)player_ui_fit_viewport(&viewport, player_ui_compact(device->form, device->pixel_w / device->scale,
+                                                              device->pixel_h / device->scale));
+    return viewport;
+}
+
+static void capture_device_prefs(NkUi *ui, bool reduce_motion) {
+    nk_ui_set_prefs(ui, &(NkUiPrefs){.prompt_style = g_capture_device->prompts,
+                                      .reduce_motion = reduce_motion, .touch = g_capture_device->touch});
+}
+
 /* Lays the screen out twice (the focus graph uses the previous frame's
    rectangles), draws it and saves <directory>/<name>.bmp. */
 static bool capture_one(CaptureRig *rig, const char *name,
@@ -22146,8 +22182,12 @@ static bool capture_one(CaptureRig *rig, const char *name,
 #endif
     int written = snprintf(path, sizeof(path), "%s%c%s.bmp", rig->directory, separator, name);
     if (written <= 0 || (size_t)written >= sizeof(path)) return false;
-    for (int frame = 0; frame < 2; ++frame) {
-        nk_ui_begin(rig->ui, 37.0);
+    /* On a device each page is shown as it comes to rest: a second per frame ends every glide and fade
+       from the page before it, which the same NkUi drew. */
+    static double device_now = 37.0;
+    const int frames = g_capture_device ? 4 : 2;
+    for (int frame = 0; frame < frames; ++frame) {
+        nk_ui_begin(rig->ui, g_capture_device ? (device_now += 1.0) : 37.0);
         if (rig->collection) {
             const PlayerUiCollectionModel *model = rig->collection;
             if (rig->welcome)
@@ -22478,6 +22518,18 @@ static bool capture_question(CaptureRig *rig, const LauncherShot *shot, const Nk
 
 static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
                              const LauncherShot *shot) {
+    LauncherShot fitted = *shot;
+    NkUiViewport viewport = {shot->w, shot->h, 1, 100, shot->text, 0, 0};
+    float density = 1.0f;
+    if (g_capture_device) {
+        viewport = capture_device_viewport(g_capture_device);
+        NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        density = scale.density;
+        fitted.w = (int)scale.logical_w;
+        fitted.h = (int)scale.logical_h;
+        fitted.text = 100;
+        shot = &fitted;
+    }
     static const char *const names[] = {
         "Summer Rally: The Last Set", "Paper Planets", "Night Flight: Outer Orbit",
         "Sky Palace: Open Skies", "Circuit", "Secret Passage: Home Again",
@@ -22489,20 +22541,23 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
     NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = text};
     CaptureRig rig = {.directory = directory};
     PlayerUiTitle *games = calloc(shot->count + 1, sizeof(*games));
-    rig.surface = SDL_CreateSurface(shot->w, shot->h, SDL_PIXELFORMAT_RGBA32);
+    rig.surface = SDL_CreateSurface(viewport.pixel_w, viewport.pixel_h, SDL_PIXELFORMAT_RGBA32);
     if (rig.surface) rig.renderer = SDL_CreateSoftwareRenderer(rig.surface);
     if (rig.renderer) rig.backend = nk_ui_sdlr_create(rig.renderer, text);
     if (rig.backend) rig.ui = screen_ui_create(&config);
     if (!games || !rig.ui || !capture_gradient(&icon, 144, 80, nk_ui_image_new_serial())) goto done;
     nk_ui_round_icon(&icon);
     if (!nk_ui_image_grey(&icon, &grey)) goto done;
-    NkUiViewport viewport = {shot->w, shot->h, 1, 100, shot->text, 0, 0};
     nk_ui_set_viewport(rig.ui, &viewport);
     if (fabsf(nk_ui_text_scale(rig.ui)*100 - shot->text) > .01f) goto done;
-    nk_ui_sdlr_set_scale(rig.backend, 1);
+    nk_ui_sdlr_set_scale(rig.backend, density);
     nk_ui_set_prefs(rig.ui, &(NkUiPrefs){.prompt_style = NK_UI_PROMPT_KEYCAPS,
                                           .reduce_motion = shot->performance || strstr(shot->name, "still"),
                                           .touch = shot->w < shot->h});
+    if (g_capture_device) {
+        capture_device_prefs(rig.ui, shot->performance);
+        nk_ui_set_prompt_images(rig.ui, &g_capture_prompts);
+    }
     NkUiBarStatus *bar = nk_ui_bar_status(rig.ui);
     bar->year = 2026;
     bar->month = 12;
@@ -22710,7 +22765,8 @@ static bool capture_launcher(const char *directory, const NkUiTextBackend *text,
         library.titles = k_demo_only_titles;
         library.title_count = sizeof(k_demo_only_titles)/sizeof(k_demo_only_titles[0]);
     }
-    library.host = shot->w < shot->h ? NK_HOST_ANDROID : NK_HOST_WINDOWS;
+    library.host = g_capture_device ? g_capture_device->host :
+                   shot->w < shot->h ? NK_HOST_ANDROID : NK_HOST_WINDOWS;
     library.filters = strstr(shot->name, "-filter") != NULL;
     library.menu = strstr(shot->name, "-menu") != NULL;
     library.game_total = shot->count;
@@ -22767,7 +22823,6 @@ done:
 }
 
 static int capture_screens(const char *directory) {
-    static NkUiPromptImages prompt_images;
     NkUiImage icon_art = {0u, 0u, NULL, 0u};
     NkUiImage picture_art = {0u, 0u, NULL, 0u};
     SDL_Surface *surface = NULL;
@@ -22790,7 +22845,10 @@ static int capture_screens(const char *directory) {
                 SDL_GetError());
         return 1;
     }
-    surface = SDL_CreateSurface(1280, 800, SDL_PIXELFORMAT_RGBA32);
+    NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
+    if (g_capture_device) viewport = capture_device_viewport(g_capture_device);
+    const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+    surface = SDL_CreateSurface(viewport.pixel_w, viewport.pixel_h, SDL_PIXELFORMAT_RGBA32);
     if (surface == NULL) goto done;
     renderer = SDL_CreateSoftwareRenderer(surface);
     if (renderer == NULL) goto done;
@@ -22818,19 +22876,16 @@ static int capture_screens(const char *directory) {
     if (ui == NULL) goto done;
     backend = nk_ui_sdlr_create(renderer, &text);
     if (backend == NULL) goto done;
-    {
-        NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
-        nk_ui_set_viewport(ui, &viewport);
-        nk_ui_sdlr_set_scale(backend, 1.0f);
-    }
+    nk_ui_set_viewport(ui, &viewport);
+    nk_ui_sdlr_set_scale(backend, scale.density);
     rig.ui = ui;
     rig.backend = backend;
     rig.renderer = renderer;
     rig.surface = surface;
     rig.directory = directory;
     /* The player draws the embedded Kenney glyphs; so do the captures. */
-    if (nk_ui_prompt_images_load(&prompt_images) == 0u) goto done;
-    nk_ui_set_prompt_images(ui, &prompt_images);
+    if (nk_ui_prompt_images_load(&g_capture_prompts) == 0u) goto done;
+    nk_ui_set_prompt_images(ui, &g_capture_prompts);
 
     static const LauncherShot shots[] = {
         {"prefs-search", 1280, 800, 100, PLAYER_UI_GAMES, false, false},
@@ -22961,6 +23016,59 @@ static int capture_screens(const char *directory) {
         {"zoom-phone", 412, 915, 200, 0, false, false}
     };
     static const char *const stages[] = {"welcome", "choice", "search", "review", "result", "details"};
+    /* The pages a device shows, each once: the sizes above are for the layout's edges. */
+    static const LauncherShot pages[] = {
+        {"shelf", 0, 0, 0, 13, false, false}, {"shelf-empty", 0, 0, 0, 0, false, false},
+        {"shelf-one", 0, 0, 0, 1, false, false}, {"shelf-300", 0, 0, 0, 300, false, false},
+        {"shelf-demos", 0, 0, 0, 0, false, false}, {"shelf-list", 0, 0, 0, 13, false, true},
+        {"shelf-filter", 0, 0, 0, 13, false, false}, {"shelf-find", 0, 0, 0, 1, false, false},
+        {"shelf-menu", 0, 0, 0, 13, false, false}, {"shelf-notice", 0, 0, 0, 13, false, false},
+        {"shelf-icons", 0, 0, 0, 50, false, false}, {"shelf-performance", 0, 0, 0, 13, true, false},
+        {"whole-titles", 0, 0, 0, 13, false, false},
+        {"game-home", 0, 0, 0, 1, false, false}, {"game-new", 0, 0, 0, 1, false, false},
+        {"game-busy", 0, 0, 0, 1, false, false}, {"game-running", 0, 0, 0, 1, false, false},
+        {"game-running-stall", 0, 0, 0, 1, false, false}, {"game-performance", 0, 0, 0, 1, true, false},
+        {"game-menu", 0, 0, 0, 1, false, false}, {"game-options", 0, 0, 0, 1, false, false},
+        {"game-older", 0, 0, 0, 1, false, false}, {"game-older-options", 0, 0, 0, 1, false, false},
+        {"game-devices", 0, 0, 0, 1, false, false}, {"game-note", 0, 0, 0, 1, false, false},
+        {"game-copy", 0, 0, 0, 1, false, false}, {"game-copy-progress", 0, 0, 0, 1, false, false},
+        {"game-gallery", 0, 0, 0, 1, false, false}, {"game-result", 0, 0, 0, 1, false, false},
+        {"game-discs", 0, 0, 0, 1, false, false},
+        {"prefs-sections", 0, 0, 0, PLAYER_UI_SECTIONS, false, false},
+        {"prefs-games", 0, 0, 0, PLAYER_UI_GAMES, false, false},
+        {"prefs-display", 0, 0, 0, PLAYER_UI_DISPLAY, false, false},
+        {"prefs-controls", 0, 0, 0, PLAYER_UI_CONTROLS, false, false},
+        {"prefs-sound", 0, 0, 0, PLAYER_UI_SOUND, false, false},
+        {"prefs-library", 0, 0, 0, PLAYER_UI_LIBRARY, false, false},
+        {"prefs-access", 0, 0, 0, PLAYER_UI_ACCESS, false, false},
+        {"prefs-saves", 0, 0, 0, PLAYER_UI_SAVES, false, false},
+        {"prefs-connections", 0, 0, 0, PLAYER_UI_CONNECTIONS, false, false},
+        {"prefs-device", 0, 0, 0, PLAYER_UI_DEVICE, false, false},
+        {"prefs-performance", 0, 0, 0, PLAYER_UI_GAMES, true, false},
+        {"prefs-search", 0, 0, 0, PLAYER_UI_GAMES, false, false},
+        {"prefs-own", 0, 0, 0, PLAYER_UI_GAMES, false, false}
+    };
+    if (g_capture_device) {
+        static const char *const *const groups[] = {stages, surfaces};
+        static const size_t counts[] = {sizeof(stages) / sizeof(stages[0]), sizeof(surfaces) / sizeof(surfaces[0])};
+        for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); ++i)
+            if (!capture_launcher(directory, &text, &pages[i])) goto done;
+        for (size_t g = 0; g < 2; ++g)
+            for (size_t i = 0; i < counts[g]; ++i) {
+                char label[80];
+                LauncherShot shot = {label, 0, 0, 0, 13, false, false};
+                snprintf(label, sizeof(label), g == 0 ? "folder-%s-page" : "%s-page", groups[g][i]);
+                if (g == 0 || strncmp(label, "game-", 5) == 0) shot.count = 1;
+                if (!capture_launcher(directory, &text, &shot)) goto done;
+            }
+        capture_device_prefs(ui, false);
+        g_flow_width = scale.logical_w;
+        g_flow_height = scale.logical_h;
+        g_flow_host = g_capture_device->host;
+        memset(&title, 0, sizeof(title));
+        title.title = &title_fixture;
+        goto flows;
+    }
     for (size_t i = 0; i < sizeof(stages) / sizeof(stages[0]); ++i) {
         for (size_t j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j) {
             char label[80];
@@ -23115,7 +23223,7 @@ static int capture_screens(const char *directory) {
         PlayerUiTitleModel running_title = title;
         running.library_status = "Running";
         running.package_state = PLAYER_UI_PACKAGE_RUNNING;
-        running.primary_action_label = "STOP GAME";
+        running.primary_action_label = "Stop game";
         running.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
         running_title.title = &running;
         running_title.title_index = 0u;
@@ -23127,6 +23235,7 @@ static int capture_screens(const char *directory) {
         running_title.now_s = 0.4;
         if (!capture_one(&rig, "title-game-starting", NULL, &running_title)) goto done;
     }
+flows:
     {
         static const struct { FlowCase which; const char *name; NkUiId focus; } flows[] = {
             {FLOW_BUILD, "flow-build-running", PLAYER_UI_ID_BUILD_ACTION},
@@ -23271,11 +23380,16 @@ static int capture_screens(const char *directory) {
         memset(&about, 0, sizeof(about));
         about.version_line = line;
         about.build_commit = "0123abc";
-        about.logical_width = 1280.0f;
-        about.logical_height = 800.0f;
+        about.logical_width = scale.logical_w;
+        about.logical_height = scale.logical_h;
         g_about_case = &about;
         nk_ui_focus(ui, PLAYER_UI_ID_TAB_ABOUT);
         if (!capture_one(&rig, "about", NULL, NULL)) goto done;
+        if (g_capture_device) {
+            g_about_case = NULL;
+            ok = true;
+            goto done;
+        }
         capture_prefs(ui, NK_UI_PROMPT_LETTERS_A_SOUTH, false);
         nk_ui_focus(ui, PLAYER_UI_ID_ABOUT_NOTICES);
         if (!capture_one(&rig, "about-controller", NULL, NULL)) goto done;
@@ -23338,7 +23452,7 @@ done:
     }
     nk_ui_sdlr_destroy(backend);
     nk_ui_destroy(ui);
-    nk_ui_prompt_images_free(&prompt_images);
+    nk_ui_prompt_images_free(&g_capture_prompts);
     free(icon_art.rgba_pm);
     free(picture_art.rgba_pm);
     nk_ui_ttf_destroy(ttf);
@@ -23566,8 +23680,8 @@ static void test_title_local_play_address_gone(void) {
               warning ? "a lost Local play address is a warning" : "a Local play room is a fact");
     }
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(dump_says(dump, gone) && strstr(dump, "\"PLAY\"") != NULL,
-          "the page says that this device's address changed, beside PLAY");
+    CHECK(dump_says(dump, gone) && strstr(dump, "\"Play\"") != NULL,
+          "the page says that this device's address changed, beside Play");
     nk_ui_destroy(ui);
 }
 
@@ -23612,7 +23726,7 @@ static void test_title_enhancement_card(void) {
     }
     (void)dump_frame(ui, dump, sizeof(dump));
     CHECK(strstr(dump, "60 FPS game logic: Off") != NULL ||
-              strstr(dump, "60 FPS GAME LOGIC: OFF") != NULL,
+              strstr(dump, "60 FPS game logic: Off") != NULL,
           "the card's switch says 60 FPS game logic is off");
     /* The sentence wraps; its lines are dumped one by one. */
     CHECK(dump_says(dump, NK_UI_EN_TITLE_ENHANCEMENT_60HZ_DETAIL),
@@ -23679,7 +23793,7 @@ static void test_title_enhancement_card(void) {
 
     title.enhancement_on = true;
     title.enhancement_problem = "Its enhancement package is missing.";
-    title.primary_action_label = "ENHANCEMENT UNAVAILABLE";
+    title.primary_action_label = "Enhancement unavailable";
     title.primary_action_enabled = false;
     title.primary_action = PLAYER_UI_PRIMARY_NONE;
     nk_ui_begin(ui, 0.0);
@@ -23840,7 +23954,7 @@ static void test_title_unknown_game_has_no_expect_card(void) {
                 title.compatibility_category = NULL;
                 title.package_state = (PlayerUiPackageState)state;
                 if (state == PLAYER_UI_PACKAGE_RUNNING) {
-                    title.primary_action_label = "STOP GAME";
+                    title.primary_action_label = "Stop game";
                     title.primary_action = PLAYER_UI_PRIMARY_STOP_GAME;
                 }
                 memset(&model, 0, sizeof(model));
@@ -24609,6 +24723,27 @@ static void test_wizard_steps_match_the_route(void) {
 
 /* #5508: chip labels fit at every text size in the smallest window. A chip grows with words too
    long for it and takes the room from the others, so equally wide chips are part of the fit. */
+/* A step's box holds its content: the copying step's bar was as wide as the page beside its panel and
+   pushed the step chips and the box over the panel's edge. The chips end where the step before has them. */
+static void test_wizard_steps_end_at_one_edge(void) {
+    static const struct { int w, h; } sizes[] = {{1200, 540}, {960, 540}, {960, 600}, {1920, 1080}, {2560, 1440}};
+    static const FlowCase steps[] = {FLOW_WIZ_CHOSEN, FLOW_WIZ_COPYING, FLOW_WIZ_VERIFY, FLOW_WIZ_GUIDED, FLOW_WIZ_BLOCKED};
+    static char dump[CASE_DUMP_CAP];
+    for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+        int first = 0;
+        for (size_t k = 0u; k < sizeof(steps) / sizeof(steps[0]); ++k) {
+            char message[96];
+            int left = 0, right = 0;
+            (void)snprintf(message, sizeof(message), "step page %zu ends its chips where the others do at %d x %d", k,
+                           sizes[i].w, sizes[i].h);
+            CHECK(dump_flow_case_sized(steps[k], sizes[i].w, sizes[i].h, dump, sizeof(dump)) &&
+                      dump_row_x_extent(dump, NK_UI_ID(NK_UI_ID_SCREEN_WIZARD, 0x000001u) + 5u, &left, &right), message);
+            if (k == 0u) first = right;
+            CHECK(right == first, message);
+        }
+    }
+}
+
 static void test_wizard_chips_hold_their_words(void) {
     static const FlowCase cases[] = {FLOW_WIZ_CHOOSE, FLOW_WIZ_VERIFY,
         FLOW_WIZ_LOOK, FLOW_WIZ_PAD, FLOW_WIZ_NAME, FLOW_WIZ_UPDATES, FLOW_WIZ_PLAY};
@@ -25535,10 +25670,10 @@ static void test_find_artwork(void) {
         g_flow_text_size_pct = pct;
         CHECK(flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "Turn on") &&
                   flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "Not now"),
-              "TURN ON and NOT NOW show whole before any scroll");
+              "Turn on and Not now show whole before any scroll");
         g_flow_text_size_pct = saved;
     }
-    /* Once a key is there TURN ON can be pressed, so what is sent shows beside it before any
+    /* Once a key is there Turn on can be pressed, so what is sent shows beside it before any
        scroll: its heading and the first line, which names the host and the key, with the longest
        sentence about where the key is kept under it.
        Failing before: at 150% only the top edge of the list's box showed. */
@@ -25565,7 +25700,7 @@ static void test_find_artwork(void) {
             const bool turn_on = draw_button_on_screen(draw, PLAYER_UI_ID_STEAM_ART_TURN_ON, w, h);
             if (!heading || !first || !turn_on) {
                 fprintf(stderr, "FAIL: %dx%d at %d%%: heading %d, the first line of what is sent %d, "
-                        "TURN ON %d in view whole\n", w, h, pct, heading, first, turn_on);
+                        "Turn on %d in view whole\n", w, h, pct, heading, first, turn_on);
                 ++failures;
             }
             if (ui != NULL) nk_ui_destroy(ui);
@@ -26732,7 +26867,7 @@ static void test_cheats_panel(void) {
     (void)player_ui_screen_cheats(ui, &cheats);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL && strstr(dump, "CHEATS: ON") != NULL &&
+    CHECK(strstr(dump, "Synthetic Untested Fixture") != NULL && strstr(dump, "Cheats: On") != NULL &&
               strstr(dump, "TEST00001.ini") != NULL,
           "the panel names the game, the file and the Cheats setting");
     CHECK(strstr(dump, "Synthetic counter stays full") != NULL && strstr(dump, "Synthetic timer stops") != NULL &&
@@ -26885,7 +27020,7 @@ static void test_cheats_panel(void) {
     (void)player_ui_screen_cheats(ui, &cheats);
     (void)end_frame(ui);
     (void)dump_frame(ui, dump, sizeof(dump));
-    CHECK(strstr(dump, "CHEATS: OFF") != NULL && strstr(dump, "Nothing here applies") != NULL,
+    CHECK(strstr(dump, "Cheats: Off") != NULL && strstr(dump, "Nothing here applies") != NULL,
           "with the setting off the panel says nothing here applies");
     cheats.rows = NULL;
     cheats.row_count = 0u;
@@ -28371,10 +28506,10 @@ static void test_build_queue_screens(void) {
         }
         (void)dump_frame(ui, dump, sizeof(dump));
         {
-            const char *build = strstr(dump, "\"BUILD GAME\"");
+            const char *build = strstr(dump, "\"Set up\"");
             const char *add = strstr(dump, "\"Add to queue\"");
             CHECK(build != NULL && add != NULL && build < add,
-                  "Add to queue sits after BUILD GAME");
+                  "Add to queue sits after Set up");
         }
         CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_TITLE_PRIMARY,
               "BUILD GAME keeps the default focus");
@@ -28521,7 +28656,7 @@ static void test_disc_verify_line_badge_and_note(void) {
         title.disc_check_note = "Disc check: not in the disc list. That doesn't mean it's bad: it "
                                 "is only not shown to be retail, and its disc ID isn't one the "
                                 "list names.";
-        title.primary_action_label = "PLAY";
+        title.primary_action_label = "Play";
         title.primary_action = PLAYER_UI_PRIMARY_PLAY;
         title.primary_action_enabled = true;
         title.package_state = PLAYER_UI_PACKAGE_READY;
@@ -29272,7 +29407,7 @@ static void test_android_inbox_page(void) {
         CHECK(draw_text_is(draw, NK_UI_ID(NK_UI_ID_SCREEN_TITLE, 0x0000D6u), folder) ==
                   (model.inbox_folder != NULL), "the inbox path is its own detail line when available");
         CHECK(!dump_says(dump, "Copy the build to this device."), "inbox advice replaces generic transfer steps");
-        CHECK(!strstr(dump, NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE) && (strstr(dump, "IMPORT AND PLAY") != NULL) == ready &&
+        CHECK(!strstr(dump, NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE) && (strstr(dump, "Import and play") != NULL) == ready &&
                   game.primary_action_enabled == ready &&
                   game.primary_action == (ready ? PLAYER_UI_PRIMARY_PLAY : PLAYER_UI_PRIMARY_NONE),
               "only a complete copy offers Import and play, never Build package");
@@ -29614,7 +29749,7 @@ static void test_android_exported_file_page(void) {
     game.package_state = PLAYER_UI_PACKAGE_MISSING;
     player_ui_package_action(&game, false, NK_RUNTIME_PACKAGE_MISSING, true, false);
     act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
-    CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY && !strstr(dump, "IMPORT AND PLAY"),
+    CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY && !strstr(dump, "Import and play"),
           "Import and play waits while Add copies the file");
     model.android_file_working = NULL;
     act = android_fonts_frame(ui, &model, NULL, PLAYER_UI_ID_TITLE_PRIMARY, dump, sizeof(dump));
@@ -29636,8 +29771,8 @@ static void test_android_exported_file_page(void) {
         nk_ui_focus(ui, 0u);
         (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
         (void)android_fonts_frame(ui, &ready, NULL, 0u, dump, sizeof(dump));
-        CHECK(strstr(dump, "\"PLAY\"") != NULL && strstr(dump, "\"Choose exported file\"") != NULL,
-              "an installed game's page offers PLAY and Choose exported file");
+        CHECK(strstr(dump, "\"Play\"") != NULL && strstr(dump, "\"Choose exported file\"") != NULL,
+              "an installed game's page offers Play and Choose exported file");
         CHECK(strstr(dump, "package-import") == NULL, "and no import folder");
         act = android_fonts_frame(ui, &ready, NULL, PLAYER_UI_ID_TITLE_ANDROID_FILE, dump, sizeof(dump));
         CHECK(act.kind == PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE && act.title_index == 3u,
@@ -30018,7 +30153,7 @@ static void test_package_actions_by_host(NkUi *ui) {
             CHECK(act.kind != PLAYER_UI_ACTION_PRIMARY, "Confirm cannot start a phone build");
             player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+            CHECK(dump_says(dump, "Import and play") && !dump_says(dump, advice),
                   "an import arriving on the open card clears the transfer note");
             game = k_titles[1];
             player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, false, false);
@@ -30026,13 +30161,13 @@ static void test_package_actions_by_host(NkUi *ui) {
             CHECK(dump_says(dump, advice), "a card without a diagnostic explains the transfer");
             player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
-            CHECK(dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+            CHECK(dump_says(dump, "Import and play") && !dump_says(dump, advice),
                   "an available import also replaces the default transfer sentence");
             game.library_status_detail = "Status: Not prepared";
             player_ui_package_action(&game, can_build, NK_RUNTIME_PACKAGE_MISSING, true, false);
             (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_PLAY && game.primary_action_enabled &&
-                      dump_says(dump, "IMPORT AND PLAY") && !dump_says(dump, advice),
+                      dump_says(dump, "Import and play") && !dump_says(dump, advice),
                   "an available package still imports without asking for a copy");
         } else {
             CHECK(game.primary_action == PLAYER_UI_PRIMARY_BUILD && game.primary_action_enabled &&
@@ -30256,7 +30391,7 @@ static void test_host_words_on_android(void) {
     title.vulkan_missing = true;
     (void)android_fonts_frame(ui, &title, NULL, 0u, dump, sizeof(dump));
     CHECK(dump_says(dump, "This device can't run games yet: it needs Vulkan 1.1.") &&
-              strstr(dump, "\"PLAY\"") != NULL,
+              strstr(dump, "\"Play\"") != NULL,
           "a game's page says that the device has no Vulkan 1.1");
     title.vulkan_missing = false;
     title.host = NK_HOST_WINDOWS;
@@ -31792,8 +31927,8 @@ static void test_missing_file_name_stays_in_its_box(void) {
 /* #1316: RetroAchievements' consent card and sign-in form are launcher pages, not a Windows
    message box and the Windows credential dialog. The card names both hosts and every item the
    consent covers, whole, at the smallest window with Larger text; its buttons are AGREE AND TURN
-   ON and NOT NOW. The form shows the username and one star for each password character, and its
-   SIGN IN waits for both. The password editor shows stars, never the password. */
+   ON and Not now. The form shows the username and one star for each password character, and its
+   Sign in waits for both. The password editor shows stars, never the password. */
 /* Whether a dump's text, every drawn run's text in order joined by spaces, holds `sentence`:
    a wrapped paragraph reads whole even where its box's border is dumped between its lines. */
 static bool dump_text_says(const char *dump, const char *sentence) {
@@ -31895,7 +32030,7 @@ static void test_achievements_card_and_sign_in(void) {
     /* The Windows message box this card replaces was wider than the screen, its buttons and even
        its title bar's off the edge, so Enter (its default) agreed with no choice in sight. The
        card shows both choices whole on its first frame, before any scroll, at every window and
-       text size; the UI test (test_player_ui.py) shows its focus starts on NOT NOW. */
+       text size; the UI test (test_player_ui.py) shows its focus starts on Not now. */
     static const int card_sizes[][3] = {
         {960, 540, 100}, {960, 540, 150}, {1280, 720, 100}, {1280, 720, 150},
         {1920, 1080, 100}, {1920, 1080, 150}
@@ -31913,7 +32048,7 @@ static void test_achievements_card_and_sign_in(void) {
             fprintf(stderr, "  at %d x %d, %d%% text\n", card_sizes[i][0], card_sizes[i][1],
                     card_sizes[i][2]);
         }
-        CHECK(both, "the consent card shows AGREE AND TURN ON and NOT NOW whole on its first "
+        CHECK(both, "the consent card shows Agree and turn on and Not now whole on its first "
                     "frame, before any scroll");
     }
     static const char *const card_says[] = {
@@ -31932,7 +32067,7 @@ static void test_achievements_card_and_sign_in(void) {
         "Hardcore is not available. Achievements are off while cheats are on or with 60 FPS game "
         "logic.",
         "Nakagawa never sends your game files, your saves, the game's memory",
-        "RetroAchievements stays off until you choose AGREE AND TURN ON."
+        "RetroAchievements stays off until you choose Agree and turn on."
     };
     /* Whole on one screen at 1920 x 1080, so the dump holds every line; at smaller windows the
        card scrolls, and flow_case_text_whole below reads it to its end. */
@@ -31947,7 +32082,7 @@ static void test_achievements_card_and_sign_in(void) {
     CHECK(says_all && strstr(dump, "\"Agree and turn on\"") != NULL &&
               strstr(dump, "\"Not now\"") != NULL,
           "RetroAchievements' consent card says every host and item sent, with AGREE AND TURN "
-          "ON and NOT NOW");
+          "ON and Not now");
     /* The last word of each of the card's long lines, which no wrap splits (flow_case_text_whole
        looks for 8 at most). */
     static const char *const card_ends[] = {
@@ -31972,7 +32107,7 @@ static void test_achievements_card_and_sign_in(void) {
     CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
                                               FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN),
                          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT),
-          "a filled sign-in form's SIGN IN signs in");
+          "a filled sign-in form's Sign in signs in");
     g_ra_form_empty = true;
     CHECK(flow_case_fits(FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, 960, 540, dump, sizeof(dump)) &&
               dump_row(dump, "Username: Enter") &&
@@ -31980,7 +32115,7 @@ static void test_achievements_card_and_sign_in(void) {
               activate_flow_button(PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN,
                                    FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN).kind ==
                   PLAYER_UI_ACTION_NONE,
-          "an empty sign-in form's SIGN IN does nothing");
+          "an empty sign-in form's Sign in does nothing");
     g_ra_form_empty = false;
     /* #5595: the signed-in row's button says what a press does, not the account's name, which
        starts the sentence instead. */
@@ -32044,7 +32179,7 @@ static void test_achievements_card_and_sign_in(void) {
               "Shift gives the digits' row its symbols, upper-case letters, and ' its colon");
     }
     {
-        /* The form's helpers: SIGN IN takes the password once and wipes the form's copy. */
+        /* The form's helpers: Sign in takes the password once and wipes the form's copy. */
         PlayerUiSignInForm form;
         char user[PLAYER_UI_RA_USERNAME_MAX + 1u];
         char pass[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -32056,12 +32191,12 @@ static void test_achievements_card_and_sign_in(void) {
               "the form counts the password's characters, not its bytes");
         CHECK(player_ui_sign_in_take(&form, user, sizeof(user), pass, sizeof(pass)) &&
                   strcmp(user, "player_one") == 0 && strcmp(pass, "p\xc3\xa4ss word") == 0,
-              "SIGN IN takes the username and the password");
+              "Sign in takes the username and the password");
         for (size_t i = 0u; i < sizeof(form.password); ++i) wiped = wiped && form.password[i] == 0;
         CHECK(wiped && strcmp(form.username, "player_one") == 0,
               "taking the password wipes every byte of the form's copy; the username stays");
         CHECK(!player_ui_sign_in_take(&form, user, sizeof(user), pass, sizeof(pass)),
-              "a second SIGN IN has no password to send: it is sent once");
+              "a second Sign in has no password to send: it is sent once");
         (void)snprintf(form.password, sizeof(form.password), "%s", "secret");
         CHECK(!player_ui_sign_in_take(&form, user, 4u, pass, sizeof(pass)) &&
                   form.password[0] == 0,
@@ -32854,6 +32989,16 @@ int main(int argc, char **argv) {
             write = true;
         } else if (strncmp(argv[i], "--capture-dir=", 14u) == 0) {
             capture_dir = argv[i] + 14u;
+#if defined(NK_UI_SCREEN_CAPTURE) && defined(NK_UI_WITH_SDL) && defined(NK_UI_WITH_SDL_TTF)
+        } else if (strncmp(argv[i], "--capture-device=", 17u) == 0) {
+            for (size_t d = 0; d < sizeof(k_capture_devices) / sizeof(k_capture_devices[0]); ++d)
+                if (strcmp(argv[i] + 17u, k_capture_devices[d].name) == 0) g_capture_device = &k_capture_devices[d];
+            if (g_capture_device == NULL || capture_dir == NULL) {
+                fprintf(stderr, "FAIL: --capture-device takes a known name after --capture-dir\n");
+                return 2;
+            }
+            return capture_screens(capture_dir);
+#endif
         }
     }
     library[0] = '\0';
@@ -33004,6 +33149,7 @@ int main(int argc, char **argv) {
     test_android_ready_card_deep_path_and_widths();
     test_build_for_other_devices_only_in_options();
     test_wizard_steps_match_the_route();
+    test_wizard_steps_end_at_one_edge();
     test_wizard_chips_hold_their_words();
     test_outcome_lines_take_their_colour();
     test_cancel_job_questions();

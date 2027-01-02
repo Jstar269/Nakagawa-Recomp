@@ -182,7 +182,7 @@ bool nk_ui_button_between(NkUi *ui, NkUiId id, const char *label, uint32_t flags
 
 float nk_ui_toggle_width(NkUi *ui, const char *label) {
     NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_LABEL_S, 0u);
-    const char *word = label ? nk_ui_caps(ui, label) : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF);
+    const char *word = label ? label : NK_UI_STR(OVERLAY_SETTINGS_TOGGLE_OFF);
     return ceilf(nk_ui_text_width(ui, word, &text)) + NK_UI_SPACE_2 + NK_UI_TOGGLE_WIDTH + 2 * NK_UI_SPACE_1;
 }
 

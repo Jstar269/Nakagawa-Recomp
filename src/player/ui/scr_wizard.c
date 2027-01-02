@@ -33,13 +33,19 @@ static void wizard_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole rol
     }
 }
 
+/* A step's box has an edge in its tone, on a side panel too (scr_wizard_box_begin), so its content has
+   less room than the page. */
+static float wizard_box_room(float inner) {
+    return inner - 32.0f;
+}
+
 /* The same for text that can hold a word wider than the step's box, `inner` wide less its
    padding: a game's name with no spaces, or a folder. */
 static void wizard_long_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole role,
                              uint32_t rgba, float inner) {
     const NkUiTextStyle style = nk_ui_type(role, rgba);
     if (text != NULL && text[0] != '\0') {
-        nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + k), nk_ui_text_break(ui, text, &style, scr_flow_box_room(inner)),
+        nk_ui_text(ui, (NkUiId)(WIZ_ID_TEXT + k), nk_ui_text_break(ui, text, &style, wizard_box_room(inner)),
                    &style);
     }
 }
@@ -248,7 +254,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         bool chosen = model->has_iso && model->iso_selected;
         if (scr_wizard_box_begin(ui, chosen ? theme->ready : 0u)) {
             if (model->import_line != NULL) {
-                if (scr_import_line(ui, model->import_line, scr_flow_box_room(inner))) {
+                if (scr_import_line(ui, model->import_line, wizard_box_room(inner))) {
                     result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
                 }
             } else if (chosen) {
@@ -260,7 +266,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                     path.wrap = true;
                     nk_ui_text(ui, WIZ_ID_TEXT + 4u,
                                nk_ui_text_clamp_path(ui, safe_text(model->iso_path, ""), &path,
-                                                     scr_flow_box_room(inner), 2), &path);
+                                                     wizard_box_room(inner), 2), &path);
                 }
                 wizard_text(ui, 5u, safe_text(model->status_message, NK_UI_STR(WIZARD_READY_TO_VERIFY)),
                             NK_UI_TYPE_BODY_S, theme->ready);
@@ -271,7 +277,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 if (model->status_message != NULL && model->status_message[0] != '\0') {
                     NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
                     nk_ui_text(ui, WIZ_ID_TEXT + 5u,
-                               nk_ui_text_break(ui, model->status_message, &status, scr_flow_box_room(inner)),
+                               nk_ui_text_break(ui, model->status_message, &status, wizard_box_room(inner)),
                                &status);
                 } else {
                     wizard_text(ui, 5u,
@@ -371,8 +377,8 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             /* A guided step says it in the guide itself. */
             if (!guided) wizard_long_text(ui, 2u, note, NK_UI_TYPE_BODY_S, note_tone, inner);
-            scr_input_note(ui, model->input_note, scr_flow_box_room(inner));
-            if (scr_import_line(ui, model->import_line, scr_flow_box_room(inner))) {
+            scr_input_note(ui, model->input_note, wizard_box_room(inner));
+            if (scr_import_line(ui, model->import_line, wizard_box_room(inner))) {
                 result = action(PLAYER_UI_ACTION_CANCEL_IMPORT, 0u, PLAYER_UI_PRIMARY_NONE);
             }
             if (blocked && !model->extracting && !guided) {
@@ -389,19 +395,19 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             }
             if (model->extracting) {
                 wizard_text(ui, 3u, line, NK_UI_TYPE_DATA, theme->paper);
-                nk_ui_progress_bar(ui, WIZ_ID_TEXT + 0x30u, scr_flow_box_room(inner),
+                nk_ui_progress_bar(ui, WIZ_ID_TEXT + 0x30u, wizard_box_room(inner),
                                    (float)model->extraction_percent / 100.0f, 0.0);
                 {
                     NkUiTextStyle file = nk_ui_type(NK_UI_TYPE_DATA, theme->dim);
                     nk_ui_text(ui, WIZ_ID_TEXT + 4u,
                                nk_ui_text_clamp(ui, safe_text(model->current_file,
                                                               NK_UI_STR(WIZARD_DISC_FILE_FALLBACK)),
-                                                &file, scr_flow_box_room(inner), 1), &file);
+                                                &file, wizard_box_room(inner), 1), &file);
                 }
             } else if (guided) {
                 /* The files take the room the check rows had; the rows come
                    back once Check again lets the disc in. */
-                scr_input_guide_box(ui, WIZ_ID_GUIDE, &model->input_guide, scr_flow_box_room(inner),
+                scr_input_guide_box(ui, WIZ_ID_GUIDE, &model->input_guide, wizard_box_room(inner),
                                 model->logical_height >= 800.0f ? PLAYER_UI_INPUT_FILES
                                 : model->logical_height >= 680.0f ? 2u : 1u);
             } else {
@@ -433,7 +439,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         }
                         nk_ui_text(ui, base + 3u,
                                    nk_ui_text_break(ui, safe_text(check->message, ""), &msg,
-                                                    scr_flow_box_room(inner) - status_w - name_w -
+                                                    wizard_box_room(inner) - status_w - name_w -
                                                         2.0f * NK_UI_SPACE_3), &msg);
                         nk_ui_end_container(ui);
                     }

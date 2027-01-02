@@ -160,8 +160,8 @@ Those operations require separate, transactional workflows with their own proven
 
 ## Commands the doctor sits beneath
 
-Importing a disc, building a package and starting a game are done in the player (**BUILD GAME**,
-**PLAY**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
+Importing a disc, building a package and starting a game are done in the player (**Set up**,
+**Play**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
 preflight. These questions about the workspace stay open:
 
 1. bind the disc ID/version read from `PARAM.SFO` to every derived input;

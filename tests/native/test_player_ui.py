@@ -18685,7 +18685,9 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.run_player(
             "build-preflight-encrypted",
             ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "RELEASE_BUILD_DISC", "WAIT_MS=200",
-             "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x2007}", *self.CLICK, "WAIT_MS=200"),
+             # Check again is on the page behind More details.
+             "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x2041}", *self.CLICK, "WAIT_LAID_OUT=5000",
+             f"MOUSE_ON={0x2007}", *self.CLICK, "WAIT_MS=200"),
             build_preflight="encrypted", env_extra=self.HOLD_BUILD_DISC)
         frames = run["frames"]
         assert isinstance(frames, list)
@@ -19325,7 +19327,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assert_next_ui_active(str(run["stdout"]))
         frames = run["frames"]
         assert isinstance(frames, list)
-        before = [frame for frame in frames if frame["next_primary_label"] == "PLAY"]
+        before = [frame for frame in frames if frame["next_primary_label"] == "Play"]
         self.assertTrue(before, "the synthetic ready package offers PLAY")
         self.assertEqual(before[-1]["next_focus"], self.TITLE_PRIMARY,
                          "opening a title focuses PLAY, not the LIBRARY tab")
@@ -19370,7 +19372,7 @@ class NativePlayerUiTests(unittest.TestCase):
         labels = [frame["next_primary_label"] for frame in frames]
         self.assertTrue(any(label.startswith("disabled:") for label in labels),
                         f"PLAY was never off while the check ran: {sorted(set(labels))}")
-        self.assertEqual(frames[-1]["next_primary_label"], "PLAY", run["stdout"])
+        self.assertEqual(frames[-1]["next_primary_label"], "Play", run["stdout"])
         self.assertEqual(frames[-1]["next_focus"], self.TITLE_PRIMARY,
                          "PLAY has focus once the package check turns it on")
 
@@ -19414,7 +19416,7 @@ class NativePlayerUiTests(unittest.TestCase):
         after = frames[-1]
         self.assertEqual(after["package_building"], "0")
         self.assertEqual(after["next_route"], "2")
-        self.assertEqual(after["next_primary_label"], "PLAY")
+        self.assertEqual(after["next_primary_label"], "Play")
         self.assertEqual(after["next_primary"], "1")  # PLAYER_UI_PRIMARY_PLAY
 
     def test_title_page_queues_a_version_while_another_one_builds(self) -> None:
@@ -19486,7 +19488,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("1", [frame.get("rebuild_banner", "0") for frame in after],
                       "the library line stays")
         titled = [frame for frame in after
-                  if frame["next_route"] == "2" and frame["next_primary_label"] == "PLAY"]
+                  if frame["next_route"] == "2" and frame["next_primary_label"] == "Play"]
         self.assertTrue(titled, run["stdout"])
         self.assertEqual(titled[0]["next_detail"], self.OUTDATED_LABEL)
         self.assertEqual(titled[0]["next_package"], self.PACKAGE_READY)
@@ -21492,7 +21494,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     last = frames[-1]
                     if ready:
                         self.assertFalse(witness.exists(), run["stdout"])
-                        self.assertEqual(last["next_primary_label"], "PLAY", run["stdout"])
+                        self.assertEqual(last["next_primary_label"], "Play", run["stdout"])
                     elif last["view"] == "prereq_consent" or last["error"] == "BUILD_TOOLCHAIN_MISSING":
                         self.skipTest("the host lacks the build tools")
                     else:
@@ -22078,7 +22080,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(self.focus_trail(run)[-1], self.TITLE_PLAY_MODE)
                 frames = run["frames"]
                 assert isinstance(frames, list)
-                self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                self.assertEqual(frames[-1]["next_primary_label"], "Play")
                 self.assertEqual(self.play_badges(run, "TEST00006"),
                                  [("Ace", "Ace")] + ([("none", "Library default")]
                                                      if activate else []))
@@ -23372,7 +23374,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assert_started(frames, False, str(screens))
                 self.assertEqual(screens[-1], self.TITLE_VIEW)
                 self.assertNotIn(self.ONLINE_UPDATE_VIEW, screens)
-                self.assertEqual(frames[-1]["next_primary_label"], "PLAY")
+                self.assertEqual(frames[-1]["next_primary_label"], "Play")
 
     def test_an_older_yes_to_online_play_sees_the_card_once_more(self) -> None:
         """#5839/#4952: card 2, 3 or 4 meets the current card once at a game start. A newest-card

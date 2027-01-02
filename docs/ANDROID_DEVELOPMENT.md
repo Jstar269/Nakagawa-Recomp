@@ -57,10 +57,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
 4. **Copy the exported file.** Copy the `.nkandroid` file there to the handheld, for example by USB.
    Open the same game in the app. Match the play mode and any custom Ace parts.
    Use **Choose exported file** and pick that file. The app adds the package to its inbox. The page
-   then shows **IMPORT AND PLAY** as below.
+   then shows **Import and play** as below.
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
-   **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
+   **Import and play** if it appears; if the installed package is ready, choose **Play**. Before a build is
    added, the app asks **Add this game build?**, because such a file is a program: choose **Add** only if you made
    it yourself. For an exported file the question comes when you choose the file. **Cancel** changes nothing.
    Import does not
@@ -105,7 +105,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
    the game. A controller's **Back** button is PSP Select by default. Choose **Resume** to continue, or save
    in the game first and then choose **Quit to library** and confirm. If you can return to the launcher that
-   started the game, the game page offers **STOP GAME**.
+   started the game, the game page offers **Stop game**.
    It does not save for you. If the game is saving, let it finish before stopping.
    Before leaving the PC behind, check that the game opens, the controls respond, and you can load a save.
 7. **Bring a save from a folder.** Stop the game, open its **Saves** page, and choose **Add a save**.
@@ -877,7 +877,7 @@ library passes the same ELF, dependency and symbol check as the CI showcase libr
 On a physical device, four retail games have started from unchanged exports and reached their first screens. In
 December 2026 the four were built on Windows from `b903b0e6f` (with the PATH workaround of
 [#4576](https://github.com/Jstar269/Nakagawa-Recomp/issues/4576)), copied to one phone (a Pixel 11 Pro Fold with
-Android 17, folded, and the CI debug APK of the same commit) and imported there with **IMPORT AND PLAY**, with no
+Android 17, folded, and the CI debug APK of the same commit) and imported there with **Import and play**, with no
 file in the export edited and nothing else in the app's data touched. Each started and reached its first screens:
 *LittleBigPlanet* (UCUS-98744) its language selection, *Hot Shots Tennis: Get a Grip* (UCUS-98701) its first logo,
 *Gran Turismo* (UCUS-98632) its legal notice and *Star Wars Battlefront: Elite Squadron* (ULUS-10390) its title
@@ -917,7 +917,7 @@ adb push "<pc-data>/exports/android/<disc-id>/title-input-identities/<disc-id>" 
 `<pc-data>` is the PC's Nakagawa data folder. Both folders come from the export, not from the PC's own
 `packages/` and `title-input-identities/` folders beside it.
 
-Open the matching disc's title card. Choose **IMPORT AND PLAY** if it appears. It is offered only once the
+Open the matching disc's title card. Choose **Import and play** if it appears. It is offered only once the
 package check finishes, for a library disc without the selected build and with a completion manifest
 in the inbox. If the matching package is already ready, the button is **Play** unless a replacement is
 offered. Only **Replace and play** replaces an installed package ([below](#import-a-pc-package-for-a-disc-in-the-library)). A
@@ -1000,7 +1000,7 @@ build is in it, so the page says nothing about one, and the player's log says on
 **Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. The
 one exception is a build that was unpacked from an exported file after **Add**: that answer covers one try to
 import that very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a
-build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of
+build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **Play** of
 an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
@@ -1965,7 +1965,7 @@ change around Pause. In portrait the pad area is below the picture.
 | --- | --- |
 | Launcher library | An APK built with `nk.demos` lists the showcase demos and Play starts them from the files folder: checked on the PC against the same packages, and in the emulator under ARM translation, where both start, run and return to their detail page with exit code 0 ([Run in the emulator](#run-in-the-emulator)); no device has run it. Such an APK is for local use only until it is audited for build paths ([Build](#build)); its demo packages carry none, and the trimmed packages have not run in the emulator. Other bundled titles (`nk.titles`) are not listed; they start from `adb` (above). |
 | Disc import | The app reads a seekable ISO in place with lasting read access. Otherwise a background copy checks the provider's length when available and checks the local write against the bytes received. See [Picked discs and fonts](#picked-discs-and-fonts) for cancellation, recovery and removal. The Android picker round trip has not been run on a device. |
-| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the selected arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. On a Retroid Pocket, Tennis switched between both builds and shared a save, but Ace slowed down in rallies. **IMPORT AND PLAY** is offered for a matching library disc without the selected build. Disc setup remains a separate step. |
+| Packages from a PC | Experimental: `nk_cli.py build-package --target android` builds the selected arm64 package on a PC into an export folder laid out as the app's inbox ([above](#build-the-package-on-the-pc-experimental)); four retail games built this way have been imported on one phone and reached their first screens; none was played beyond those screens in that test. On a Retroid Pocket, Tennis switched between both builds and shared a save, but Ace slowed down in rallies. **Import and play** is offered for a matching library disc without the selected build. Disc setup remains a separate step. |
 | Android TV | The app has an entry with its own banner for the TV's home screen; the same entry stays the phone's. The app doesn't ask for a touch screen, but it needs a 64-bit system with Vulkan 1.1, which many TVs don't have. Nobody has run it on a TV or on a TV emulator yet: the entry, moving through every screen with a remote and a controller, and the edges of the picture are still to be checked ([#3897](https://github.com/Jstar269/nakagawa-recomp/issues/3897)). |
 | Building on the device | The package route and its process rules are in place. The compiler, Make and Python it needs are not in the default APK; `-Pnk.toolchain` bundles them for arm64-v8a, and nothing runs them yet. |
 | Lifecycle | The presenter replaces a lost Vulkan surface: when Android destroys the window surface it makes a new surface and swapchain for the same window, and while the title is in the background it holds frames back instead of turning the renderer terminal. Checked by host selftests on Windows and Linux, and in the emulator with an earlier revision of the change ([#3144](https://github.com/Jstar269/nakagawa-recomp/pull/3144); its final revision, with the pause-menu fix, did not run there) (`nk.demos` APK under ARM translation, software GPU; no device): after Home and a return to the title's own task (Recents, or `am start` of `TitleActivity`), and after screen off and on, the picture comes back with one replacement line each time, where the build before this change went terminal (`swapchain acquire failed`) and stayed black. Reopening the app from its launcher icon after Home starts a second launcher instance and leaves the title stopped in the background. Rotation resizes the same surface and does not use this path. While the app is in the background the scheduler holds the game: no guest time, VBLANK or alarm passes for the time away, its sound is held once, and a pause menu left open stays open on return. The same holds during text entry or a dialog, and when the background and return events come in one event poll or in two, with SDL holding its event pump until the return. SDL sends these events to event watches only and queues none, so the window's watch takes them ([#5929](https://github.com/Jstar269/nakagawa-recomp/issues/5929)). Closing the title while it is in the background ends the hold, and the game gets its usual time to finish. Losing focus alone does not pause the game. Checked by host selftests only; the scheduler's background hold has not run on a device. |

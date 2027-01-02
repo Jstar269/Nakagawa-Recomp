@@ -17,8 +17,8 @@
 > images receive program-header, entry, load-range, and BSS geometry checks;
 > retail `~PSP` containers are recognized but their encrypted inner ELF remains
 > a separate decryption capability. The library card drives the same route
-> without scripts: **BUILD GAME** runs `tools/nk_cli.py build-package` with
-> live stage progress, and **PLAY** starts a validated package (or a
+> without scripts: **Set up** runs `tools/nk_cli.py build-package` with
+> live stage progress, and **Play** starts a validated package (or a
 > non-experimental catalog title's developer runtime,
 > [#483](https://github.com/Jstar269/nakagawa-recomp/pull/483)).
 
