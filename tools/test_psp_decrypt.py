@@ -1398,9 +1398,13 @@ class TestBuiltinTables(unittest.TestCase):
         rows = {int(name.rsplit(".", 1)[1]) for name in self.values
                 if name.startswith("kirk.keyvault.")}
         # The recipes' rows, plus the three the DRM BB MAC and cipher use for PSN
-        # UMD images (amctrl: 0x38, 0x39, 0x63) and the type-2 MAC's row (#5126).
+        # UMD images (amctrl: 0x38, 0x39, 0x63), the type-2 MAC's row (#5126) and
+        # the rows of the save modes 1, 3 and 5 (#2577), which open no game file.
         self.assertEqual(rows, used | {NP_MAC_ROW, NP_CIPHER_ROW, NP_WRAP_ROW,
-                                       CONSOLE_MAC_ROW})
+                                       CONSOLE_MAC_ROW} | SAVE_ROWS)
+        self.assertFalse(SAVE_ROWS & (used | {recipe["code"] for recipe in libraries.values()}))
+        self.assertEqual({name for name in self.values if name.startswith("savedata.")},
+                         {f"savedata.mask_{number}" for number in range(2, 8)})
         self.assertEqual({name for name in self.values if name.startswith("amctrl.")},
                          set(NP_VALUES))
         self.assertTrue(all(len(self.values[name]) == 16 for name in NP_VALUES))
@@ -2162,6 +2166,8 @@ class TestKeystoreTextErasure(unittest.TestCase):
 NP_MAC_ROW = 0x38      # MAC type 3 (fixed key)
 NP_CIPHER_ROW = 0x39   # cipher type 1 (fixed key)
 NP_WRAP_ROW = 0x63     # BB MAC wrap and keystream
+# Encrypted saves (#2577): a hash, a header and a data row for each of the modes 1, 3 and 5.
+SAVE_ROWS = {0x03, 0x04, 0x53, 0x0C, 0x0E, 0x57, 0x10, 0x12, 0x64}
 NP_SECTOR = 2048
 NP_VALUES = ("amctrl.loc_1CD4", "amctrl.loc_1CE4", "amctrl.loc_1CF4")
 

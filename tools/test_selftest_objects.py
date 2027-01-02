@@ -126,8 +126,8 @@ class SelftestObjectTests(unittest.TestCase):
 
     def test_an_unchanged_second_build_compiles_and_links_nothing(self) -> None:
         first = self.build("unchanged")
-        self.assertEqual(len(self.compiles(first)), 99, "one compile per selftest source")
-        self.assertEqual(len(set(self.compiles(first))), 99, "every source has its own object")
+        self.assertEqual(len(self.compiles(first)), 100, "one compile per selftest source")
+        self.assertEqual(len(set(self.compiles(first))), 100, "every source has its own object")
         self.assertEqual(len(self.links(first)), 1)
         response = self.tmp / "unchanged" / "ci" / "selftest-obj" / "hle_thread_selftest" / "link.rsp"
         listed = response.read_text(encoding="utf-8").split()
@@ -154,19 +154,19 @@ class SelftestObjectTests(unittest.TestCase):
         probe = "HLE_THREAD_SELFTEST_FLAGS=-DNK_PROBE_FLAG"
         calls = self.build("flag", "hle-thread-selftest-build", probe)
         compiled = [call for call in calls if call.startswith("compile ") and "/selftest-obj/" in call]
-        self.assertEqual(len(compiled), 99, "an object compiled without the define must not be linked")
+        self.assertEqual(len(compiled), 100, "an object compiled without the define must not be linked")
         self.assertTrue(all(call.endswith("-DNK_PROBE_FLAG") for call in compiled), compiled[:3])
         self.assertEqual(self.compiles(self.build("flag", "hle-thread-selftest-build", probe)), [])
-        self.assertEqual(len(self.compiles(self.build("flag"))), 99, "dropping the define recompiles too")
+        self.assertEqual(len(self.compiles(self.build("flag"))), 100, "dropping the define recompiles too")
 
     def test_another_compiler_recompiles_every_object(self) -> None:
         self.build("compiler")
-        self.assertEqual(len(self.compiles(self.build("compiler", cc="cc_b.py"))), 99)
+        self.assertEqual(len(self.compiles(self.build("compiler", cc="cc_b.py"))), 100)
 
     def test_the_same_compiler_at_another_version_recompiles_every_object(self) -> None:
         """The runtime profile names the compiler's identity, so an upgrade under one name counts."""
         self.build("version")
-        self.assertEqual(len(self.compiles(self.build("version", version="2"))), 99)
+        self.assertEqual(len(self.compiles(self.build("version", version="2"))), 100)
 
     def test_a_harness_copy_older_than_the_objects_is_compiled(self) -> None:
         """The cosim scheduler mutants name harness copies, all written before any lane built.
@@ -192,7 +192,7 @@ class SelftestObjectTests(unittest.TestCase):
     def test_a_dry_run_writes_nothing(self) -> None:
         self.build("dry", "-n", "hle-thread-selftest-build")
         self.assertFalse((self.tmp / "dry" / "ci" / "selftest-obj").exists())
-        self.assertEqual(len(self.compiles(self.build("dry"))), 99, "a dry run must not make a build look done")
+        self.assertEqual(len(self.compiles(self.build("dry"))), 100, "a dry run must not make a build look done")
 
     def test_another_title_configuration_recompiles_the_title_objects(self) -> None:
         build_dir = (self.tmp / "title" / "ci").as_posix()
