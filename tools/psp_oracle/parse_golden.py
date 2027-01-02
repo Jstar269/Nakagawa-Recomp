@@ -1660,7 +1660,7 @@ GE_QUEUE_HEAD_CELLS = (
 _register_campaign_probe(
     "ge-queue-head", "PSP-GE-QUEUE-002",
     (("gqh-setup", 11),)
-    + tuple((f"gqh-{cell}-p{k}", {"places": 20, "head": 42, "sync": 51}[cell.split("-")[0]])
+    + tuple((f"gqh-{cell}-p{k}", {"places": 20, "head": 42, "sync": 52}[cell.split("-")[0]])
             for cell in GE_QUEUE_HEAD_CELLS for k in range(3))
     + (("gqh-teardown", 7),),
 )

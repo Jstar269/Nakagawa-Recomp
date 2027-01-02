@@ -15898,6 +15898,13 @@ static int sceGeDrawSync(int how) {
 #ifdef LAG
     if (!m_n && m_now - m_ended < LAG) return 2;
 #endif
+#ifdef AHEAD
+    if (m_n && m_list[m_queue[0]].stall != m_list[m_queue[0]].pc) return 0;
+#endif
+#ifdef FLICKER
+    static uint32_t asked;
+    if (!m_n) return asked++ % 3 == 0;
+#endif
     return !m_n ? 0 : m_list[m_queue[0]].state == 4 ? 2 : shown(&m_list[m_queue[0]]);
 }
 static int sceGeBreak(int mode, PspGeBreakParam *param) {
@@ -16070,7 +16077,7 @@ class GeQueueHeadProbeTests(unittest.TestCase):
 
     NAMES = ("P_FREED", "P_FIRST", "P_STEPS", "P_AGAIN", "P_LAST", "P_WORDS", "W_FREED", "W_FIRST", "W_LAST", "W_REPEATS",
              "W_LIMIT", "W_OTHER", "W_OTHER_ANSWER", "W_OTHER_AT", "W_ORDER", "W_ORDER_ODD", "W_ROWS", "W_ROWS_LOST",
-             "W_ROW", "W_WORDS", "W_RUN", "W_ZERO", "W_LATE", "W_LATE_US", "W_BACK", "W_SYNC_WORDS")
+             "W_ROW", "W_WORDS", "W_RUN", "W_ZERO", "W_LATE", "W_LATE_US", "W_BACK", "W_SAW", "W_SYNC_WORDS")
     UNSET, REFUSED, FULL, TAKEN = 0xC0DE0370, 0x800001FE, 0x80000022, 0x1D000003
     TAIL = r"""
 static const uint32_t *m_place(uintptr_t at, int bits) {
@@ -16198,13 +16205,13 @@ int main(void) { NAMES run_ge_queue_head(0); printf("LEFT %d %d\n", m_frees, m_n
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
     def test_the_sync_cells_tell_drawing_from_a_late_answer(self) -> None:
-        names = ("W_LIMIT", "W_ROWS_LOST", "W_BACK", "W_LATE", "W_LATE_US")
+        names = ("W_LIMIT", "W_ROWS_LOST", "W_BACK", "W_LATE", "W_LATE_US", "W_SAW")
         with tempfile.TemporaryDirectory() as tmp:
             # A 2 only while the list runs.
             _lines, at, words = self._model(Path(tmp))
             for cell in ("sync", "sync-list", "sync-one", "sync-5", "sync-20", "sync-100", "sync-long"):
                 run = words[f"gqh-{cell}-p0"]
-                self.assertEqual([run[at[name]] for name in names], [self.UNSET, 0, 0, 0, 0], cell)
+                self.assertEqual([run[at[name]] for name in names], [self.UNSET, 0, 0, 0, 0, 0], cell)
                 rows = self._rows(run, at)
                 self.assertEqual(sum(row[3] for row in rows), 100)
                 for answer, _before, after, *_rest in rows:
@@ -16219,8 +16226,15 @@ int main(void) { NAMES run_ge_queue_head(0); printf("LEFT %d %d\n", m_frees, m_n
             run = words["gqh-sync-p0"]
             self.assertEqual([(row[0], row[2] >> 16 & 15) for row in self._rows(run, at)], [(2, 2)])
             self.assertGreater(run[at["W_LATE"]], 100)
+            self.assertEqual(run[at["W_SAW"]], 1)
             self.assertTrue(8 <= run[at["W_LATE_US"]] <= 13 and 11 <= run[at["W_ZERO"]] <= 15)
             self.assertEqual({row[0] for row in self._rows(words["gqh-sync-20-p0"], at)}, {0})
+            # One that says 0 while a list still runs, and one that answers 1, then 0, 0 and 1 in turn.
+            _lines, at, words = self._model(Path(tmp), "-DAHEAD")
+            self.assertEqual([words["gqh-sync-long-p0"][at[name]] for name in ("W_SAW", "W_LATE", "W_BACK")], [2, 0, 0])
+            _lines, at, words = self._model(Path(tmp), "-DFLICKER")
+            self.assertEqual(words["gqh-sync-p0"][at["W_SAW"]], 13)
+            self.assertGreater(words["gqh-sync-p0"][at["W_BACK"]], 100)
             # A GE that stays busy.
             lines, at, words = self._model(Path(tmp), "-DBUSY")
             self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])

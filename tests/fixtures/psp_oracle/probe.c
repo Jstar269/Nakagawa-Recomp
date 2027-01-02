@@ -14455,19 +14455,20 @@ enum {
     GQH_W_FIRST,          /* the free places before the first repeat, */
     GQH_W_LAST,           /*   and after the last */
     GQH_W_REPEATS,
-    GQH_W_LIMIT,          /* the repeat whose wait reached its limit, or GQH_UNSET */
+    GQH_W_LIMIT,          /* the repeat whose wait, or questions in a sync cell, reached the limit, or GQH_UNSET */
     GQH_W_OTHER,          /* repeats in which one of the other calls was refused, */
     GQH_W_OTHER_ANSWER,   /*   its answer the first time, */
     GQH_W_OTHER_AT,       /*   and that repeat; or GQH_UNSET */
     GQH_W_ORDER,          /* the finish callbacks of the first repeat, from left to right: 0x312 is C, A, B */
     GQH_W_ORDER_ODD,      /* repeats with another order */
-    GQH_W_ROWS,           /* how many different rows there were, 6 kept */
+    GQH_W_ROWS,           /* how many different rows were kept, 6 at most; there were more when the next word isn't 0 */
     GQH_W_ROWS_LOST,      /* repeats whose row wasn't kept */
     GQH_W_ROW,            /* each row: the answer (C's id reads 0x1D000003), BEFORE, AFTER, how many repeats gave just
                            * these three, and the first of them in bits 0-15 and the last in bits 16-31 */
     GQH_W_WORDS = GQH_W_ROW + 5 * (int)GQH_ROWS,
-    /* Only a sync cell. Its words marked * are times and differ in any run. Its rows, LATE and BACK count a race: they
-     * may differ too, so two runs agree when they lead to the same rule. In the other cells every word is an answer. */
+    /* Only a sync cell. Its words marked * are times and differ in any run. Its rows, LATE and BACK count a race and
+     * may differ too. SAW says what the rule is: two runs must agree in it. The rows of -100 and -long aren't a race:
+     * the list has long ended, or draws for a millisecond. In the other cells every word is an answer. */
     GQH_W_RUN = GQH_W_WORDS,                                 /* * us from the release to the last finish callback: the
                                                               *   least, the middle and the most */
     GQH_W_ZERO = GQH_W_RUN + 3,                              /* * us from there to the first 0, in the same way;
@@ -14475,6 +14476,8 @@ enum {
     GQH_W_LATE = GQH_W_ZERO + 3,                             /* answers other than 0 to a question put after that callback */
     GQH_W_LATE_US,        /* * the latest of them, in us after it */
     GQH_W_BACK,           /* answers other than 0 after a 0 */
+    GQH_W_SAW,            /* what came at least once: bit 0 LATE, bit 1 a 0 while the last finish callback hadn't come
+                           * even behind the question, bit 2 BACK, bit 3 an answer other than 0 and 2 */
     GQH_W_SYNC_WORDS
 };
 
@@ -14742,11 +14745,17 @@ static int gqh_sync_once(const GqhCell *cell, uint32_t n, uint32_t *run) {
             const uint32_t after = gqh_memory(3u);
             gqh_note(run, n, (uint32_t)answer, before, (after & ~(15u << (4u * last))) | gqh_list_state(last));
         }
+        if (answer != 0 && answer != 2) run[GQH_W_SAW] |= 8u;
         if (answer == 0) {
+            if (s_gqh_finishes <= last) run[GQH_W_SAW] |= 2u;
             if (zeros++ == 0u) zero = now;
         } else {
-            if (zeros != 0u) run[GQH_W_BACK]++;
+            if (zeros != 0u) {
+                run[GQH_W_BACK]++;
+                run[GQH_W_SAW] |= 4u;
+            }
             if (came > last) {
+                run[GQH_W_SAW] |= 1u;
                 const uint32_t late = now - s_gqh_finish_at;
                 run[GQH_W_LATE]++;
                 if (late > run[GQH_W_LATE_US]) run[GQH_W_LATE_US] = late;
@@ -14754,7 +14763,9 @@ static int gqh_sync_once(const GqhCell *cell, uint32_t n, uint32_t *run) {
         }
         if (now - start >= GQH_REPEAT_LIMIT_US) break;
     }
-    if (!gqh_finish(run, n, 0, 0u) || zeros == 0u) return 0;
+    const int ended = gqh_finish(run, n, 0, 0u);
+    if (zeros <= GQH_MORE) run[GQH_W_LIMIT] = n;
+    if (!ended || zeros <= GQH_MORE) return 0;
     gqh_sorted(times[0], n, s_gqh_finish_at - start);
     gqh_sorted(times[1], n, zero - s_gqh_finish_at);
     for (uint32_t i = 0; i < 2u; i++) {
@@ -14773,7 +14784,7 @@ static uint32_t gqh_words(const GqhCell *cell) {
 static void gqh_repeats(const GqhCell *cell, uint32_t *run) {
     static const uint8_t counts[] = {GQH_W_REPEATS, GQH_W_OTHER, GQH_W_ORDER_ODD, GQH_W_ROWS, GQH_W_ROWS_LOST};
     for (uint32_t k = 0; k < sizeof(counts); k++) run[counts[k]] = 0u;
-    if (cell->kind == GQH_SYNC) run[GQH_W_LATE] = run[GQH_W_LATE_US] = run[GQH_W_BACK] = 0u;
+    if (cell->kind == GQH_SYNC) run[GQH_W_LATE] = run[GQH_W_LATE_US] = run[GQH_W_BACK] = run[GQH_W_SAW] = 0u;
     run[GQH_W_FIRST] = gqh_count_places();
     for (uint32_t n = 0u; n < GQH_REPEATS; n++) {
         if (!(cell->kind == GQH_SYNC ? gqh_sync_once(cell, n, run) : gqh_head_once(cell, n, run))) return;
