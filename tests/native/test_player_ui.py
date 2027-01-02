@@ -20510,7 +20510,7 @@ class NativePlayerUiTests(unittest.TestCase):
             _, _, _, saved = self.update_question_run(
                 "WAIT_MS=2500", env_extra={"NK_UI_TEST_START_PICTURE": "1", "NK_UI_TEST_ANDROID_TITLE": "1",
                                            "NK_UI_TEST_ENTER_AT_FOCUS": "4418"})
-            self.assertIs(saved[0], True, "Enter answers the question under the picture")
+            self.assertEqual(saved, (True, True), "Enter says Yes; closing the window at the end would say No")
 
     def test_android_page_says_what_the_real_import_folder_holds(self) -> None:
         """#4932: from the folder on disk to the words on the page, through the inspection the app
