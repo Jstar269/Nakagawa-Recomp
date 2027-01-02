@@ -677,6 +677,12 @@ static void test_controls_names_and_numbers_the_pads(void) {
           "pad names: Controls opens");
     pad_press(ids[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (uint32_t)ids[1]);
     CHECK(settle() && strcmp(g_model.controller_name, second) == 0, "pad names: the second pad has number 2");
+    /* The menu over a running game (#5853) takes its frame from nk_overlay_host_build. */
+    float density = 1.0f;
+    g_model.controller_name[0] = '\0';
+    CHECK(nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density) != NULL &&
+              strcmp(g_model.controller_name, second) == 0,
+          "pad names: the menu over a running game has the name too");
     pad_press(ids[0], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (uint32_t)ids[0]);
     CHECK(settle() && strcmp(g_model.controller_name, first) == 0, "pad names: the first pad has number 1");
     if (pads[1] != NULL) SDL_CloseGamepad(pads[1]);
