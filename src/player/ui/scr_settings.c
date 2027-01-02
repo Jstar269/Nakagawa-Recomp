@@ -1267,13 +1267,13 @@ static void settings_accessibility(NkUi *ui, const PlayerUiSettingsModel *model,
     }
     if (scr_wizard_box_begin(ui, 0u)) {
         const WizardRow rows[] = {
-            {NK_UI_STR(SETTINGS_INTERFACE), safe_text(model->interface_size, NK_UI_STR(SETTINGS_AUTOMATIC)),
+            {NK_UI_STR(PREF_INTERFACE), safe_text(model->interface_size, NK_UI_STR(SETTINGS_AUTOMATIC)),
                 interface_line},
             {NK_UI_STR(SETTINGS_TEXT_SIZE), safe_text(model->text_size, NK_UI_STR(SETTINGS_STANDARD)),
              NK_UI_STR(SETTINGS_ACCESSIBILITY_TEXT_SIZE_EXPLANATION)},
-            {NK_UI_STR(SETTINGS_CONTRAST), safe_text(model->high_contrast_choice, NK_UI_STR(SETTINGS_AUTOMATIC)),
+            {NK_UI_STR(PREF_HIGH_CONTRAST), safe_text(model->high_contrast_choice, NK_UI_STR(SETTINGS_AUTOMATIC)),
                 contrast_line},
-            {NK_UI_STR(SETTINGS_MOTION), safe_text(model->reduce_motion_choice, NK_UI_STR(SETTINGS_AUTOMATIC)),
+            {NK_UI_STR(PREF_REDUCE_MOTION), safe_text(model->reduce_motion_choice, NK_UI_STR(SETTINGS_AUTOMATIC)),
                 motion_line},
             {NK_UI_STR(SETTINGS_THEME), safe_text(model->launcher_theme, NK_UI_STR(SETTINGS_STANDARD)),
              NK_UI_STR(SETTINGS_ACCESSIBILITY_THEME_EXPLANATION)}

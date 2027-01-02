@@ -7390,11 +7390,11 @@ static void test_settings_pages(void) {
           "Sound shows the current level");
     g_settings_section = -1;
     CHECK(flow_case_fits(FLOW_SETTINGS_ACCESSIBILITY, 960, 540, dump, sizeof(dump)) &&
-              dump_row(dump, "Interface: 125%") &&
+              dump_row(dump, "Interface size: 125%") &&
               dump_row(dump, "Text size: Larger") &&
               strstr(dump, "size.\"") != NULL &&
-              dump_row(dump, "Contrast: Automatic") &&
-              dump_row(dump, "Motion: On") &&
+              dump_row(dump, "High contrast: Automatic") &&
+              dump_row(dump, "Reduce motion: On") &&
               strstr(dump, "Windows: 150%.\"") != NULL &&
               strstr(dump, "Windows: off.\"") != NULL &&
               strstr(dump, "Animations in Windows: on.\"") != NULL &&
