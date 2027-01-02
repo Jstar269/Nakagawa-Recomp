@@ -2985,9 +2985,11 @@ class AndroidBuildWiringTests(unittest.TestCase):
 
     def test_each_smoke_ends_its_step_with_its_own_exit_code(self) -> None:
         """The two steps run with stand-ins for the emulator, adb and Python. The second runs only after a
-        green first one, on an emulator without the app.
+        green first one, on an emulator without the app. The stand-in for Python waits for the background
+        emulator, as the real smoke outlasts its start, so the log is complete when the step reads it.
 
-        Mutants killed: the first step's status dropped (|| true), and a failed uninstall passed over."""
+        Mutants killed: the first step's status dropped (|| true), a failed uninstall passed over, and the
+        emulator's last lines not shown after a failed smoke."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -3005,12 +3007,13 @@ class AndroidBuildWiringTests(unittest.TestCase):
                         (root / tool).parent.mkdir()
                         (root / tool).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8", newline="\n")
                         (root / tool).chmod(0o755)
-                    stub = f'python3() {{ echo "$*" >> "$RUNNER_TEMP/calls"; return {status}; }}\n'
+                    stub = f'python3() {{ wait; echo "$*" >> "$RUNNER_TEMP/calls"; return {status}; }}\n'
                     done = subprocess.run(
                         [bash, "--noprofile", "--norc", "-e", "-c", stub + _step_script(step)], capture_output=True,
                         text=True, env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "ANDROID_HOME": _bash_path(tmp)},
                         timeout=60)
                     self.assertEqual(done.returncode, uninstall or status, done.stdout + done.stderr)
+                    self.assertEqual("the emulator speaks" in done.stderr, step is first and status != 0, done.stderr)
                     calls = (root / "calls").read_text(encoding="utf-8").splitlines()
                     if step is second:
                         self.assertEqual(calls.pop(0), "adb uninstall io.github.jstar269.nakagawa")
@@ -3038,7 +3041,8 @@ class AndroidBuildWiringTests(unittest.TestCase):
     def test_the_emulator_job_warns_about_another_revision_and_goes_on(self) -> None:
         """The install step run with stand-ins for the SDK's tools, on an image that sets XDG_CONFIG_HOME
         as GitHub's do. The avdmanager stand-in puts the device where command-line tools 20.0 do, and the
-        next step must get the same folder, or its emulator does not know the device."""
+        next step must get the same folder, or its emulator does not know the device. It reads the answer
+        it is given, as the real one does: if it ended first, SIGPIPE could stop the step's echo."""
         bash, reason = _step_bash()
         if bash is None:
             self.skipTest(reason)
@@ -3055,6 +3059,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
                 tools = root / "cmdline-tools" / "latest" / "bin"
                 tools.mkdir(parents=True)
                 for tool, body in (("sdkmanager", "exit 0"), ("avdmanager", (
+                        'read -r answer && [ "$answer" = no ] || exit 1\n'
                         'avds="${XDG_CONFIG_HOME:-$HOME}/.android/avd"\n'
                         '[ ! -d "${ANDROID_AVD_HOME:-}" ] || avds=$ANDROID_AVD_HOME\n'
                         'mkdir -p "$avds/nk-smoke.avd"\n'
@@ -3069,7 +3074,7 @@ class AndroidBuildWiringTests(unittest.TestCase):
                        "XDG_CONFIG_HOME": _bash_path(root / ".config"), "GITHUB_ENV": _bash_path(github_env)}
                 env.pop("ANDROID_AVD_HOME", None)
                 done = subprocess.run([bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True,
-                                      env=env, timeout=60)
+                                      stdin=subprocess.DEVNULL, env=env, timeout=60)
                 self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 [config] = root.rglob("config.ini")
                 self.assertEqual(github_env.read_text(encoding="utf-8").strip(),
