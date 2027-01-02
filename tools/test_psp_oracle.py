@@ -23706,7 +23706,7 @@ static void sceKernelDcacheWritebackInvalidateAll(void) {}
 static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked") ? 2 : 1; }
 static int s_modules[3], s_loaded;
 static int sceUtilityLoadAvModule(int m) { called(); printf("load %d\n", m); s_modules[s_loaded++] = m; return 0; }
-static int sceUtilityUnloadAvModule(int m) { printf("unload %d\n", m); if (!s_loaded || s_modules[--s_loaded] != m) exit(6); return 0; }
+static int sceUtilityUnloadAvModule(int m) { called(); printf("unload %d\n", m); if (!s_loaded || s_modules[--s_loaded] != m) exit(6); return 0; }
 static int s_sdk, s_cpu = 222, s_bus = 111, s_edram;
 int nkSdkVersion(void) { return s_sdk; }
 int nkSdkDeclare606(int version) { return s_sdk = version, 0; }
