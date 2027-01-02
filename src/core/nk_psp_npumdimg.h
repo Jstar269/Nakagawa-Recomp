@@ -62,6 +62,7 @@ typedef struct NkPbpInfo {
     char disc_version[16]; /* PARAM.SFO DISC_VERSION */
     char category[8];      /* PARAM.SFO CATEGORY */
     char title[128];       /* PARAM.SFO TITLE (UTF-8) */
+    int disc_id_mismatch;  /* conversion read a different DISC_ID from the ISO */
 } NkPbpInfo;
 
 typedef struct NkNpumdimgCallbacks {
@@ -101,7 +102,7 @@ void nk_npumdimg_close(NkNpumdimg *img);
 /* Check an ISO image: a valid ISO9660 primary volume descriptor and a
  * PSP_GAME/PARAM.SFO whose DISC_ID equals expected_disc_id. */
 int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
-                          const char *expected_disc_id);
+                          const char *expected_disc_id, int *disc_id_mismatch);
 
 /* File forms (UTF-8 paths).  nk_npumdimg_convert_file writes the whole
  * inner ISO to "<iso_path>.converting", checks it with
@@ -113,7 +114,7 @@ int nk_npumdimg_convert_file(NkPspCtx *ctx, const char *pbp_path,
                              const NkNpumdimgCallbacks *callbacks,
                              NkPbpInfo *info);
 int nk_npumdimg_check_iso_file(NkPspCtx *ctx, const char *iso_path,
-                               const char *expected_disc_id);
+                               const char *expected_disc_id, int *disc_id_mismatch);
 
 /* The two readers the disc-file boundary (nk_psp_container.c) shares with
  * this file.  nk_psp_sfo_string copies one PARAM.SFO string value, 0 when
