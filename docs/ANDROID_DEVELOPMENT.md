@@ -817,6 +817,7 @@ command names no NDK or APK.
 | Soft shadows | Ace timing build with declared shadows. None ships yet. | `src/player/player_state.c:2151` |
 | Unclipped sound, texture scaling, Smart 2D filter, 32-bit depth, picture shape | Standard | `src/player/player_state.c:2157-2186` |
 | Low latency, HDR output, fast forward speed | Standard. The first two need display support. | `src/player/player_state.c:2187-2198` |
+| Brightness, contrast, saturation, gamma, glow | Standard | `src/rt/gpu_sdl3vk/picture_pass.c` |
 | Smooth lines | Runtime in Ace above 1x | `src/player/player_state.c:2199` |
 | Sharp game text, sharper movies, movie captions | Standard. Captions need `captions.txt`. | `src/player/player_state.c:2206-2216` |
 | Presets and render scale | Standard, within the device's limits | `src/player/player_state.c:5810-5846` |

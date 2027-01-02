@@ -9186,6 +9186,308 @@ out:
     fprintf(stderr, "gpu capture selftest: composed window %s\n", ok ? "OK" : "failed");
     return ok;
 }
+
+#ifdef SR_VIDEOREC_SELFTEST
+/* ---- the picture controls in the window, and nowhere else (#2580) ------------------------------
+ * A gradient through the production present, read back from the window. Neutral controls make no pass
+ * and leave the window's bytes as they were; the pass itself, run with neutral terms, leaves them
+ * too. Every other value gives exactly picture_apply's picture, which is checked apart against the
+ * documented formula in double precision, and the capture, the recording, the UI pass and the frame
+ * the game drew keep their own bytes. */
+static uint32_t s_picture_src[PSP_W * PSP_H], s_picture_want[PSP_W * PSP_H];
+
+/* The window's pixel at the middle of the frame's pixel x, y, as 0xRRGGBB. */
+static uint32_t picture_test_window(const Sdl3VkPresentPlan *plan, int x, int y) {
+    const uint8_t *p = (const uint8_t *)s_window_pixels.map +
+        ((size_t)(plan->y + (2 * y + 1) * plan->h / (2 * PSP_H)) * s_swap_ext.width +
+         (size_t)(plan->x + (2 * x + 1) * plan->w / (2 * PSP_W))) * 4u;
+    const int rgba = s_swap_fmt == VK_FORMAT_R8G8B8A8_UNORM;
+    return (uint32_t)p[rgba ? 0 : 2] << 16 | (uint32_t)p[1] << 8 | p[rgba ? 2 : 0];
+}
+
+static int picture_test_compare(const char *what, const uint32_t *want) {
+    const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, (int)s_swap_ext.width,
+                                                      (int)s_swap_ext.height);
+    for (int y = 0; y < PSP_H; y++)
+        for (int x = 0; x < PSP_W; x++) {
+            const uint32_t got = picture_test_window(&plan, x, y), w = want[y * PSP_W + x] & 0xFFFFFFu;
+            if (got == w) continue;
+            fprintf(stderr, "picture: %s: the window has %06x at %d,%d, want %06x\n", what, (unsigned)got, x,
+                    y, (unsigned)w);
+            return 0;
+        }
+    return 1;
+}
+
+/* The documented formula without glow, in double precision, apart from picture_controls.h's table and
+ * integers: one level of rounding is allowed between the two. */
+static int picture_test_formula(const PictureControls *c, uint32_t from, uint32_t to) {
+    double v[3];
+    for (int i = 0; i < 3; i++) {
+        v[i] = pow((from >> (16 - 8 * i) & 255u) / 255.0, 100.0 / c->gamma) * c->brightness / 100.0;
+        v[i] = fmin(fmax((v[i] - 0.5) * c->contrast / 100.0 + 0.5, 0.0), 1.0);
+    }
+    const double luma = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+    for (int i = 0; i < 3; i++) {
+        const double want = fmin(fmax(luma + (v[i] - luma) * c->saturation / 100.0, 0.0), 1.0) * 255.0;
+        if (fabs(want - (double)(to >> (16 - 8 * i) & 255u)) > 1.0) return 0;
+    }
+    return 1;
+}
+
+static int picture_test_upload(CapTestImage *t, const uint32_t *px) {
+    uint8_t *dst = (uint8_t *)t->staging_map;
+    for (size_t i = 0; i < (size_t)t->w * (size_t)t->h; i++) {
+        dst[i * 4u + 0u] = (uint8_t)(px[i] >> 16);
+        dst[i * 4u + 1u] = (uint8_t)(px[i] >> 8);
+        dst[i * 4u + 2u] = (uint8_t)px[i];
+        dst[i * 4u + 3u] = 0xFF;
+    }
+    return cap_test_image_submit(t);
+}
+
+static int sdl3vk_picture_selftest(void) {
+    static const PictureControls neutral = PICTURE_NEUTRAL;
+    static const struct { const char *what; PictureControls c; } cases[] = {
+        { "brightness 50%", { 50, 100, 100, 100, 0 } },   { "brightness 150%", { 150, 100, 100, 100, 0 } },
+        { "contrast 50%", { 100, 50, 100, 100, 0 } },     { "contrast 150%", { 100, 150, 100, 100, 0 } },
+        { "saturation 0%", { 100, 100, 0, 100, 0 } },     { "saturation 200%", { 100, 100, 200, 100, 0 } },
+        { "gamma 0.5", { 100, 100, 100, 50, 0 } },        { "gamma 2.0", { 100, 100, 100, 200, 0 } },
+        { "glow 25%", { 100, 100, 100, 100, 25 } },       { "glow 100%", { 100, 100, 100, 100, 100 } },
+        { "all but glow", { 115, 90, 140, 120, 0 } },     { "all", { 115, 90, 140, 120, 60 } } };
+    static uint32_t big[4 * PSP_W * PSP_H], big_want[4 * PSP_W * PSP_H], grid[2 * PICTURE_GRID_CELLS];
+    const int scaling0 = s_scaling;
+    const Sdl3VkShowPass show0 = s_show_pass;
+    int (*const ui0)(const Sdl3VkUiPass *) = s_ui_pass;
+    int win_w = 0, win_h = 0, ok = 1;
+    if (!s_window_readable) {
+        fprintf(stderr, "picture: SKIP (surface lacks TRANSFER_SRC)\n");
+        return 1;
+    }
+    (void)SDL_GetWindowSize(s_win, &win_w, &win_h);
+    (void)SDL_SetWindowSize(s_win, 2 * PSP_W, 2 * PSP_H);
+    (void)SDL_SyncWindow(s_win);
+    sdl3vk_set_show_pass(NULL);
+    sdl3vk_set_ui_pass(NULL);
+    sdl3vk_set_picture(NULL);
+    s_scaling = SDL3VK_SCALING_INTEGER;     /* each pixel of the frame is a block of the window's */
+    /* Bands of a full ramp, 0 to 255 and on, in red, green, blue, grey and two mixed colours. */
+    for (int y = 0; y < PSP_H; y++)
+        for (int x = 0; x < PSP_W; x++) {
+            static const uint8_t mix[6][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 1, 1 }, { 1, 2, 0 }, { 0, 2, 1 } };
+            const uint8_t *m = mix[y * 6 / PSP_H];
+            const uint32_t v = (uint32_t)x & 255u;
+            uint32_t p = 0xFF000000u;
+            for (int i = 0; i < 3; i++) p |= (m[i] == 2 ? 255u - v : m[i] * v) << (16 - 8 * i);
+            s_picture_src[y * PSP_W + x] = p;
+        }
+    for (int y = 0; y < 2 * PSP_H; y++)
+        for (int x = 0; x < 2 * PSP_W; x++)
+            big[y * 2 * PSP_W + x] = s_picture_src[(y / 2) * PSP_W + x / 2] ^ (uint32_t)((x ^ y) & 1) * 0x040201u;
+    CapTestImage ge, scaled;
+    memset(&ge, 0, sizeof ge);
+    memset(&scaled, 0, sizeof scaled);
+    CapBuffer enc[2];
+    memset(enc, 0, sizeof enc);
+    const size_t window_bytes = (size_t)2 * PSP_W * 2 * PSP_H * 4u;
+    uint8_t *before = (uint8_t *)malloc(window_bytes);
+    if (!before || !create_swapchain() || s_swap_ext.width * s_swap_ext.height * 4u > window_bytes ||
+        !cap_ensure(&s_window_pixels, s_swap_ext.width, s_swap_ext.height) ||
+        !cap_test_image_create(&ge, PSP_W, PSP_H) || !picture_test_upload(&ge, s_picture_src) ||
+        !cap_test_image_create(&scaled, 2 * PSP_W, 2 * PSP_H) || !picture_test_upload(&scaled, big)) {
+        fprintf(stderr, "picture: setup failed (window %ux%u)\n", s_swap_ext.width, s_swap_ext.height);
+        ok = 0;
+        goto out;
+    }
+    const size_t shown_bytes = (size_t)s_swap_ext.width * s_swap_ext.height * 4u;
+
+    /* Off, neutral, and the pass run with neutral terms: the same bytes, and no pass until the last. */
+    if (!window_pixels(sdl3vk_present_rgba(s_picture_src)) || !picture_test_compare("off", s_picture_src)) ok = 0;
+    memcpy(before, s_window_pixels.map, shown_bytes);
+    sdl3vk_set_picture(&neutral);
+    if (!window_pixels(sdl3vk_present_rgba(s_picture_src)) || s_picture ||
+        memcmp(before, s_window_pixels.map, shown_bytes) != 0) {
+        fprintf(stderr, "picture: neutral controls made a pass or changed the window\n");
+        ok = 0;
+    }
+    s_picture_terms = picture_terms(&neutral);
+    for (int gpu = 0; gpu < 2; gpu++) {
+        s_picture_on = 1;
+        if (!window_pixels(gpu ? sdl3vk_present_image_ex((void *)ge.img, PSP_W, PSP_H)
+                               : sdl3vk_present_rgba(s_picture_src)) ||
+            !s_picture || s_last_blit.src == ge.img || memcmp(before, s_window_pixels.map, shown_bytes) != 0) {
+            fprintf(stderr, "picture: the pass with neutral terms changed a %s frame\n", gpu ? "GE" : "CPU");
+            ok = 0;
+        }
+    }
+
+    for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const PictureControls *c = &cases[k].c;
+        const PictureTerms terms = picture_terms(c);
+        picture_apply(&terms, s_picture_src, s_picture_want, PSP_W, PSP_H, grid);
+        int off = 0, changed = 0;
+        for (int i = 0; i < PSP_W * PSP_H; i++) {
+            if (!c->glow && !picture_test_formula(c, s_picture_src[i], s_picture_want[i])) off++;
+            if (s_picture_want[i] != s_picture_src[i]) changed++;
+        }
+        if (off || changed < PSP_W * PSP_H / 4) {
+            fprintf(stderr, "picture: %s: %d pixels are not the formula's, %d changed\n", cases[k].what, off,
+                    changed);
+            ok = 0;
+        }
+        sdl3vk_set_picture(c);
+        for (int gpu = 0; gpu < 2; gpu++)
+            if (!window_pixels(gpu ? sdl3vk_present_image_ex((void *)ge.img, PSP_W, PSP_H)
+                                   : sdl3vk_present_rgba(s_picture_src)) ||
+                !picture_test_compare(cases[k].what, s_picture_want)) ok = 0;
+    }
+
+    /* A 2x frame fills the window pixel for pixel, and grows the image; the 1x frame after it uses a
+     * corner of that image. */
+    const PictureTerms all = picture_terms(&cases[11].c);
+    sdl3vk_set_picture(&cases[11].c);
+    picture_apply(&all, big, big_want, 2 * PSP_W, 2 * PSP_H, grid);
+    picture_apply(&all, s_picture_src, s_picture_want, PSP_W, PSP_H, grid);
+    const int exact = s_swap_ext.width == 2u * PSP_W && s_swap_ext.height == 2u * PSP_H;
+    if (!window_pixels(sdl3vk_present_image_ex((void *)scaled.img, 2 * PSP_W, 2 * PSP_H))) ok = 0;
+    const int rgba = s_swap_fmt == VK_FORMAT_R8G8B8A8_UNORM;
+    for (int i = 0; exact && i < 4 * PSP_W * PSP_H; i++) {
+        const uint8_t *p = (const uint8_t *)s_window_pixels.map + (size_t)i * 4u;
+        const uint32_t got = (uint32_t)p[rgba ? 0 : 2] << 16 | (uint32_t)p[1] << 8 | p[rgba ? 2 : 0];
+        if (got == (big_want[i] & 0xFFFFFFu)) continue;
+        fprintf(stderr, "picture: 2x: the window has %06x at pixel %d, want %06x\n", (unsigned)got, i,
+                (unsigned)big_want[i] & 0xFFFFFFu);
+        ok = 0;
+        break;
+    }
+    const VkImage grown = s_last_blit.src;
+    if (!window_pixels(sdl3vk_present_rgba(s_picture_src)) || s_last_blit.src != grown ||
+        !picture_test_compare("1x after 2x", s_picture_want)) ok = 0;
+
+    /* A capture is the guest's frame, a recording is the one made without controls, and what the UI
+     * pass draws keeps its colour. */
+    static uint32_t px[PSP_W * PSP_H];
+    cap_test_fill_cpu(px, PSP_W, PSP_H);
+    if (!sr_capture_arm("selftest_picture.ppm") || sdl3vk_present_rgba(px) != 1 || sr_capture_result() != 1 ||
+        !cap_test_verify_ppm("selftest_picture.ppm", PSP_W, PSP_H)) {
+        fprintf(stderr, "picture: a capture is not the guest's frame\n");
+        ok = 0;
+    }
+    (void)remove("selftest_picture.ppm");
+    uint8_t *rec[2] = { (uint8_t *)malloc(window_bytes), (uint8_t *)malloc(window_bytes) };
+    int filter[2] = { -1, -1 };
+    if (!rec[0] || !rec[1] || !sr_videorec_test_start("selftest_videorec_picture", "raw")) {
+        fprintf(stderr, "picture: the recording did not start\n");
+        ok = 0;
+    } else {
+        s_rec_state = -1;           /* rec_on() asks the recorder again */
+        for (int k = 0; k < 2; k++) {
+            sdl3vk_set_picture(k ? &cases[11].c : NULL);
+            if (!test_rec_case(ge.img, SDL3VK_SCALING_SHARP, NULL, 2 * PSP_W, 2 * PSP_H, rec[k], &filter[k])) {
+                fprintf(stderr, "picture: a present was not recorded\n");
+                ok = 0;
+            }
+        }
+        if (memcmp(rec[0], rec[1], window_bytes) != 0 || filter[0] != filter[1]) {
+            fprintf(stderr, "picture: the controls changed the recording\n");
+            ok = 0;
+        }
+    }
+    free(rec[0]);
+    free(rec[1]);
+    s_scaling = SDL3VK_SCALING_INTEGER;
+    sr_videorec_test_reset();
+    (void)wait_all_present_frames();
+    s_rec_state = -1;
+    s_rec_w = s_rec_h = 0;
+    rec_image_free(&s_rec_target);
+    rec_image_free(&s_rec_pre);
+    {
+        static const char *const files[] = { "record.json", "record.json.tmp", "video.bgr0", "audio.wav",
+                                             "frames.csv", "logic.srt" };
+        char p[96];
+        for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+            snprintf(p, sizeof p, "selftest_videorec_picture/%s", files[i]);
+            (void)remove(p);
+        }
+        (void)cap_test_rmdir("selftest_videorec_picture");
+    }
+    sdl3vk_set_picture(&cases[0].c);
+    sdl3vk_set_ui_pass(test_ui_pass);
+    const Sdl3VkPresentPlan plan = sdl3vk_window_plan(PSP_W, PSP_H, (int)s_swap_ext.width,
+                                                      (int)s_swap_ext.height);
+    if (!window_pixels(sdl3vk_present_rgba(s_picture_src)) ||
+        picture_test_window(&plan, PSP_W / 2, PSP_H / 2) != 0xFF00FFu) {
+        fprintf(stderr, "picture: the controls changed what the UI pass drew\n");
+        ok = 0;
+    }
+    sdl3vk_set_ui_pass(NULL);
+
+    /* HDR: the window under the controls is, code for code, the HDR window of the changed picture. */
+    static const VkSurfaceFormatKHR hdr10[] = {
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT } };
+    s_hdr_color_spaces = s_test_hdr_stand_in = 1;
+    s_test_surface_pairs = hdr10;
+    s_test_surface_pair_n = 1;
+    s_hdr_nits = 300;
+    if (!create_swapchain() || sdl3vk_hdr_state() != SDL3VK_HDR_ON) {
+        fprintf(stderr, "picture: no HDR swapchain\n");
+        ok = 0;
+    } else {
+        for (int k = 0; k < 2; k++) {
+            sdl3vk_set_picture(k ? &cases[11].c : NULL);
+            if (sdl3vk_present_rgba(k ? s_picture_src : s_picture_want) != 1 || !hdr_test_read(&enc[k])) {
+                fprintf(stderr, "picture: an HDR present was not read back\n");
+                ok = 0;
+            }
+        }
+        if (enc[0].map && enc[1].map && memcmp(enc[0].map, enc[1].map, shown_bytes) != 0) {
+            fprintf(stderr, "picture: HDR output is not the changed picture's\n");
+            ok = 0;
+        }
+    }
+    s_test_surface_pairs = NULL;
+    s_test_surface_pair_n = 0;
+    s_test_hdr_stand_in = 0;
+    s_hdr_nits = s_hdr_color_spaces = s_hdr_failed = 0;
+    if (!create_swapchain()) ok = 0;
+
+    /* A device that cannot make the pass shows the game as it drew, and is not asked again. */
+    (void)wait_all_present_frames();
+    picture_destroy(s_picture);
+    s_picture = NULL;
+    const uint32_t family = s_qfam;
+    sdl3vk_set_picture(&cases[11].c);
+    s_qfam = UINT32_MAX;
+    const int refused = window_pixels(sdl3vk_present_rgba(s_picture_src)) && s_picture_failed && !s_picture;
+    s_qfam = family;
+    if (!refused || !window_pixels(sdl3vk_present_rgba(s_picture_src)) || s_picture ||
+        memcmp(before, s_window_pixels.map, shown_bytes) != 0) {
+        fprintf(stderr, "picture: a refused pass did not leave the window as without controls\n");
+        ok = 0;
+    }
+    s_picture_failed = 0;
+    if (ok) printf("gpu capture selftest: picture controls OK (%zu settings exact in the window of CPU and GE "
+                   "frames, in HDR too; neutral, captures and recordings unchanged)\n",
+                   sizeof cases / sizeof cases[0]);
+out:
+    (void)wait_all_present_frames();
+    sdl3vk_set_picture(NULL);
+    cap_free_buffer(&enc[0]);
+    cap_free_buffer(&enc[1]);
+    cap_free_buffer(&s_window_pixels);
+    cap_test_image_destroy(&ge);
+    cap_test_image_destroy(&scaled);
+    free(before);
+    s_scaling = scaling0;
+    sdl3vk_set_show_pass(show0);
+    sdl3vk_set_ui_pass(ui0);
+    (void)SDL_SetWindowSize(s_win, win_w, win_h);
+    (void)SDL_SyncWindow(s_win);
+    if (!create_swapchain()) ok = 0;
+    return ok;
+}
+#endif
 #endif
 
 static int sdl3vk_capture_selftest_body(const char *root) {
@@ -11615,6 +11917,9 @@ static int sdl3vk_capture_selftest_body(const char *root) {
     if (!sdl3vk_low_latency_selftest()) ok = 0;
 #ifdef SR_VIDEOREC_SELFTEST
     if (!sdl3vk_hdr_selftest()) ok = 0;
+#ifdef SR_WINDOW_SELFTEST
+    if (!sdl3vk_picture_selftest()) ok = 0;
+#endif
 #endif
     if (!sdl3vk_present_completed_selftest()) ok = 0;
 

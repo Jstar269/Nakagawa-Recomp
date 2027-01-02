@@ -105,6 +105,16 @@ static const char *const k_enhanced_texscale_labels[] = {"2x", "3x", "4x", "5x",
 static const char *const k_enhanced_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 static const char *const k_enhanced_hdr_labels[] = {"200 nits", "300 nits", "400 nits", "Off"};
 static const char *const k_enhanced_ffspeed_labels[] = {"2x", "3x", "4x", "5x", "6x", "8x"};
+static const char *const k_enhanced_light_labels[] = {
+    "100%", "105%", "110%", "115%", "120%", "125%", "130%", "135%", "140%", "145%", "150%",
+    "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"};
+static const char *const k_enhanced_saturation_labels[] = {
+    "100%", "110%", "120%", "130%", "140%", "150%", "160%", "170%", "180%", "190%", "200%",
+    "0%", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%"};
+static const char *const k_enhanced_gamma_labels[] = {
+    "1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0",
+    "0.5", "0.6", "0.7", "0.8", "0.9"};
+static const char *const k_enhanced_glow_labels[] = {"25%", "50%", "75%", "100%", "Off"};
 enum { AUTO_LOAD_CHOICE, ACE_WAITS_CHOICE, LOAD_OFF_CHOICE };
 static const char *const k_enhanced_load_labels[] = {
     NK_UI_STR(ADAPTER_LOADING_AUTOMATIC), NK_UI_STR(ADAPTER_LOADING_SHORT_WAITS),
@@ -141,10 +151,16 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_LINES] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_GLYPHS] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_MOVIE] = ENHANCED_WORDS(k_enhanced_movie_labels),
-    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_BRIGHTNESS] = ENHANCED_WORDS(k_enhanced_light_labels),
+    [PLAYER_PART_CONTRAST] = ENHANCED_WORDS(k_enhanced_light_labels),
+    [PLAYER_PART_SATURATION] = ENHANCED_WORDS(k_enhanced_saturation_labels),
+    [PLAYER_PART_GAMMA] = ENHANCED_WORDS(k_enhanced_gamma_labels),
+    [PLAYER_PART_GLOW] = ENHANCED_WORDS(k_enhanced_glow_labels)};
 #undef ENHANCED_WORDS
-/* The most words any part has, for the stays-put test's steps. */
-enum { ENHANCED_MAX_WORDS = 6 };
+/* The most words any part has, for the stays-put test's steps, and the most value boxes a row
+   draws: a part with more choices shows "< value >" and has no boxes. */
+enum { ENHANCED_MAX_WORDS = 21, ENHANCED_MOST_BOXES = 8 };
 static const char *const k_enhanced_library_modes[] = {
     NK_UI_STR(ADAPTER_MODE_AUTHENTIC), NK_UI_STR(ADAPTER_MODE_ENHANCED)
 };
@@ -162,6 +178,7 @@ static bool g_enhanced_texpack_chosen;  /* a game's Enhanced page has a texture 
 static int g_enhanced_tab;
 static int g_enhanced_tab_chosen = -1; /* the tab the page last handed back */
 static NkUiId g_enhanced_focus_id;
+static bool g_enhanced_colors_changed;  /* Reset colors has something to put back */
 /* A graphics preset's note for Settings > Enhanced (NULL: Medium, with no note set). */
 static const char *g_enhanced_preset_note;
 /* A part's sentence instead of the fixture's (NULL keeps it): Supersampling's warning. */
@@ -897,6 +914,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
                   : NK_UI_STR(ADAPTER_MODE_LIBRARY_DESCRIPTION);
         settings.enhanced_row_count = PLAYER_PART_COUNT;
         settings.enhanced_tab = g_enhanced_tab;
+        settings.colors_changed = g_enhanced_colors_changed;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
         settings.render_scale_value = title ? "Library (2x)" : NULL;
@@ -5959,6 +5977,9 @@ static const struct {
       PLAYER_PART_TEXPACK, PLAYER_PART_TWIN, PLAYER_PART_SSAA, PLAYER_PART_MIPS,
       PLAYER_PART_TEXSCALE, PLAYER_PART_SMART2D, PLAYER_PART_DEPTH, PLAYER_PART_TEXT,
       PLAYER_PART_GLYPHS, PLAYER_PART_MOVIE, PLAYER_PART_HDR}},
+    {"COLOR", 5,
+     {PLAYER_PART_BRIGHTNESS, PLAYER_PART_CONTRAST, PLAYER_PART_SATURATION, PLAYER_PART_GAMMA,
+      PLAYER_PART_GLOW}},
     {"MOTION", 2, {PLAYER_PART_SMOOTH, PLAYER_PART_LATENCY}},
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
@@ -6251,7 +6272,7 @@ static bool enhanced_row_shows(FlowCase which, NkUiId row, int part, const char 
     char got_value[96] = "";
     int marked = 0;
     bool shows;
-    for (int box = -2; draw != NULL && box < (part >= 0 ? 8 : 0); ++box) {
+    for (int box = -2; draw != NULL && box < (part >= 0 ? (int)ENHANCED_MOST_BOXES : 0); ++box) {
         /* -2: the row's name; -1: its "< value >" box; 0 and up: a value box of the part. */
         const NkUiId text_id = box == -2 ? nk_ui_child_id(row, 2u)
                                : box == -1 ? (toggle ? row : nk_ui_child_id(row, 8u))
@@ -6931,7 +6952,7 @@ static void test_settings_pages(void) {
               strstr(dump, "python tools/nk_cli.py report --title TEST00001") != NULL &&
               strstr(dump, "\"CREATE THE REPORT\"") == NULL,
           "without Python the Problem report page gives the command and offers no Create");
-    /* Settings > Enhanced (#2055): the graphics preset and the play mode above six category
+    /* Settings > Enhanced (#2055): the graphics preset and the play mode above seven category
        tabs, the active tab's parts one row each with all of a part's values, and one panel
        with the focused row's name, value and whole description. */
     g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
@@ -6955,7 +6976,7 @@ static void test_settings_pages(void) {
               strstr(dump, "The game's speed and frame rate") == NULL,
           "unfocused rows do not repeat their descriptions");
     /* Every tab, on the library's page, with the library Authentic and on a game's page: the
-       strip names the six tabs, the tab lists its parts by name, and focusing a part's row
+       strip names the seven tabs, the tab lists its parts by name, and focusing a part's row
        puts that part's name, value and whole sentence in the panel, word for word, at every
        text size, with the reason under it where the row is dimmed. Nothing on the page ends
        in an ellipsis. (Before the tabs each row carried its own sentence, and this was one
@@ -6972,13 +6993,14 @@ static void test_settings_pages(void) {
                 g_enhanced_focus_id = 0u;
                 CHECK(dump_flow_case_sized(pages[page], 1600, 1200, dump, sizeof(dump)) &&
                           strstr(dump, "\"PICTURE\"") != NULL &&
+                          strstr(dump, "\"COLOR\"") != NULL &&
                           strstr(dump, "\"MOTION\"") != NULL &&
                           strstr(dump, "\"SOUND\"") != NULL &&
                           strstr(dump, "\"CONTROLS\"") != NULL &&
                           strstr(dump, "\"ON-SCREEN\"") != NULL &&
                           strstr(dump, "\"ADVANCED\"") != NULL &&
                           strstr(dump, "\xE2\x80\xA6\"") == NULL,
-                      "every tab of Settings > Enhanced names the six tabs and cuts nothing");
+                      "every tab of Settings > Enhanced names the seven tabs and cuts nothing");
                 for (int row = 0; row < k_enhanced_shown[tab].count; ++row) {
                     int part = k_enhanced_shown[tab].parts[row];
                     char library[48];
@@ -7046,7 +7068,9 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_GLYPHS) == 0x468Eu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_MOVIE) == 0x468Fu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_CAPTIONS) == 0x4690u &&
-              PLAYER_PART_COUNT == 30,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_BRIGHTNESS) == 0x4691u &&
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_GLOW) == 0x4695u &&
+              PLAYER_PART_COUNT == 35,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -7056,6 +7080,8 @@ static void test_settings_pages(void) {
     for (int i = 0; i < PLAYER_PART_COUNT; ++i) {
         NkUiId row = PLAYER_UI_ID_ENHANCED_PART(i);
         int words = k_enhanced_words[i].count;
+        /* More choices than boxes: the row shows "< value >", clicked by its arrows below. */
+        const bool boxes = words <= ENHANCED_MOST_BOXES, title_boxes = words < ENHANCED_MOST_BOXES;
         int marked = 0;
         PlayerUiAction part;
         char message[220];
@@ -7105,7 +7131,23 @@ static void test_settings_pages(void) {
         /* Library (Automatic) needs the stepper. With Library (Off) each value
            has its own button, so we can check every click on the game's page. */
         if (i == PLAYER_PART_LOAD) g_library_load = k_enhanced_load_labels[LOAD_OFF_CHOICE];
-        for (int word = 0; word < words; ++word) {
+        for (int arrow = 0; arrow < 2 && !boxes; ++arrow) {
+            part = enhanced_send(FLOW_SETTINGS_ACE, nk_ui_child_id(row, 5u + (uint32_t)arrow),
+                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
+                      part.title_index == (size_t)i &&
+                      part.choice_index == (marked + (arrow ? 1 : words - 1)) % words,
+                  "a click on an arrow of a long row sets the value beside the marked one");
+            part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, nk_ui_child_id(row, 5u + (uint32_t)arrow),
+                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
+                      part.title_index == (size_t)i && part.choice_index == (arrow ? 0 : words - 1),
+                  "and on a game's page the first or the last value, beside the library's");
+            CHECK(enhanced_send(FLOW_SETTINGS_ACE_OFF, nk_ui_child_id(row, 5u + (uint32_t)arrow),
+                                NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE).kind == PLAYER_UI_ACTION_NONE,
+                  "with the library Authentic a click on an arrow changes nothing");
+        }
+        for (int word = 0; word < words && title_boxes; ++word) {
             if (k_enhanced_words[i].labels != k_enhanced_switch_labels) {
                 part = enhanced_send(FLOW_SETTINGS_ACE, ENHANCED_TEST_CHOICE_ID(i, word),
                                      NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
@@ -7131,8 +7173,10 @@ static void test_settings_pages(void) {
                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE).kind == PLAYER_UI_ACTION_NONE,
                   "with the library Authentic a click on a value changes nothing");
         }
-        part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, 0),
-                             NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+        if (title_boxes) {
+            part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, 0),
+                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+        }
         if (enhanced_part_is_ace_only(i)) {
             /* Before the tabs an Ace-only row could be set on a game's page in any mode; the
                tabs dim it until the game's mode is Ace. So outside Ace the row is inert (and
@@ -7145,8 +7189,8 @@ static void test_settings_pages(void) {
                                     NK_UI_DIR_RIGHT).kind == PLAYER_UI_ACTION_NONE,
                   "on a game's page outside Ace an Ace-only part's row changes nothing");
         } else {
-            CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
-                      part.title_index == (size_t)i && part.choice_index == -1,
+            CHECK(!title_boxes || (settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
+                                   part.title_index == (size_t)i && part.choice_index == -1),
                   "on a game's page the first value is the library's: it clears the game's own");
             part = activate_flow_button(row, FLOW_SETTINGS_ACE_TITLE);
             CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART) &&
@@ -7164,13 +7208,15 @@ static void test_settings_pages(void) {
         CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART) &&
                   part.title_index == (size_t)i,
               "in Ace every part's row on a game's page steps that part");
-        part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, 0),
-                             NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
-        CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
-                  part.title_index == (size_t)i && part.choice_index == -1,
-              "in Ace the first value of every part on a game's page is the library's: it "
-              "clears the game's own");
-        for (int word = 0; word < words; ++word) {
+        if (title_boxes) {
+            part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, 0),
+                                 NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+            CHECK(settings_op_is(part, PLAYER_UI_SETTINGS_SET_ENHANCED_PART) &&
+                      part.title_index == (size_t)i && part.choice_index == -1,
+                  "in Ace the first value of every part on a game's page is the library's: it "
+                  "clears the game's own");
+        }
+        for (int word = 0; word < words && title_boxes; ++word) {
             part = enhanced_send(FLOW_SETTINGS_ACE_TITLE, ENHANCED_TEST_CHOICE_ID(i, word + 1),
                                  NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
             (void)snprintf(message, sizeof(message),
@@ -7265,6 +7311,34 @@ static void test_settings_pages(void) {
                                    "PSP timing matches original frame rate. No extra cap "
                                    "shows every frame.", NULL, true),
               "focusing Frame pacing shows its value and what it changes");
+        /* Reset colors (#2580), the Color tab's last row: what it does, and whether there is
+           anything to do. */
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_RESET_COLORS;
+        g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_COLOR;
+        for (int changed = 0; changed < 2; ++changed) {
+            static const int text_sizes[] = {100, 150};
+            const char *value = changed ? "" : "Nothing to reset";
+            const int saved_text = g_flow_text_size_pct;
+            g_enhanced_colors_changed = changed != 0;
+            CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_RESET_COLORS,
+                                                      FLOW_SETTINGS_ACE),
+                                 PLAYER_UI_SETTINGS_RESET_COLORS) &&
+                      settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_RESET_COLORS,
+                                                          FLOW_SETTINGS_ACE_TITLE),
+                                     PLAYER_UI_SETTINGS_RESET_COLORS),
+                  "Reset colors resets the page's colors, the library's and a game's");
+            for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+                g_flow_text_size_pct = text_sizes[t];
+                CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE, 960, 540, "Reset colors", value,
+                                           NK_UI_STR(SETTINGS_RESET_COLORS_LIBRARY), NULL, true) &&
+                          enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 960, 540, "Reset colors",
+                                               value, NK_UI_STR(SETTINGS_RESET_COLORS_GAME), NULL,
+                                               true),
+                      "focusing Reset colors says what it puts back, or that there is nothing to");
+            }
+            g_flow_text_size_pct = saved_text;
+        }
+        g_enhanced_colors_changed = false;
         g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_PICTURE;
     }
@@ -7282,7 +7356,7 @@ static void test_settings_pages(void) {
                                           NK_UI_DIR_RIGHT, NK_UI_DIR_RIGHT);
         CHECK(settings_op_is(both, PLAYER_UI_SETTINGS_CYCLE_PRESET) && both.choice_index > 0,
               "Right on Graphics preset with a shoulder in the same frame still steps it");
-        CHECK(g_enhanced_tab_chosen == PLAYER_UI_ENHANCED_GROUP_MOTION,
+        CHECK(g_enhanced_tab_chosen == PLAYER_UI_ENHANCED_GROUP_COLOR,
               "and the shoulder still moves to the next tab");
         g_enhanced_tab_chosen = -1;
     }
@@ -10960,7 +11034,7 @@ static EnhancedRowPlaces enhanced_row_places(FlowCase which) {
                 places.name[row][1] = cmd->bounds[1];
             }
             for (int choice = 0; !value_box && row >= 2 && row < ENHANCED_PLACE_ROWS - 1 &&
-                                 choice < ENHANCED_MAX_WORDS + 1; ++choice) {
+                                 choice < (int)ENHANCED_MOST_BOXES; ++choice) {
                 value_box = cmd->element_id == ENHANCED_TEST_CHOICE_ID(row - 2, choice);
             }
             if (!value_box ||
@@ -11028,7 +11102,7 @@ static void test_enhanced_target_sizes(void) {
                         row_height = high;
                     }
                     for (int choice = 0; !value_box && row >= 2 && row < ENHANCED_PLACE_ROWS - 1 &&
-                                         choice < ENHANCED_MAX_WORDS + 1; ++choice) {
+                                         choice < (int)ENHANCED_MOST_BOXES; ++choice) {
                         value_box = cmd->element_id == ENHANCED_TEST_CHOICE_ID(row - 2, choice);
                     }
                     if (value_box && (box_height < 0 || high < box_height)) box_height = high;
@@ -11918,6 +11992,10 @@ static void test_enhanced_walk_at_every_text_size(void) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_PACING;
                     names[count++] = "Frame pacing";
                 }
+                if (tab == PLAYER_UI_ENHANCED_GROUP_COLOR) {
+                    stops[count] = PLAYER_UI_ID_SETTINGS_RESET_COLORS;
+                    names[count++] = "Reset colors";
+                }
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
                     stops[count] = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
@@ -12077,8 +12155,9 @@ static void test_enhanced_selected_value_styles(void) {
                     nk_ui_destroy(ui);
                     continue;
                 }
-                if (title && (part == PLAYER_PART_LOAD || part == PLAYER_PART_HDR)) {
-                    /* #5067: on a game's page the values of Loading speed and HDR output do not
+                if (boxes > ENHANCED_MOST_BOXES ||
+                    (title && (part == PLAYER_PART_LOAD || part == PLAYER_PART_HDR))) {
+                    /* A part with more choices than boxes shows "< value >" on both pages. #5067: on a game's page the values of Loading speed and HDR output do not
                        fit beside the name and its EXPERIMENTAL tag, so the row shows "< value >"
                        (the stepper form the owner's decision names), with the value it marks in
                        that box. */
@@ -14276,12 +14355,13 @@ static void test_enhanced_cut_value_click_at_rest(void) {
 
 /* The kinds of rows an Enhanced tab lists: each asks by itself whether the list's edge cuts it. */
 enum { ENHANCED_CUT_PART, ENHANCED_CUT_PACING, ENHANCED_CUT_RENDER_SCALE, ENHANCED_CUT_PACK_CHOOSE,
-       ENHANCED_CUT_PACK_ZIP, ENHANCED_CUT_PACK_REMOVE, ENHANCED_CUT_KINDS };
+       ENHANCED_CUT_PACK_ZIP, ENHANCED_CUT_PACK_REMOVE, ENHANCED_CUT_RESET_COLORS,
+       ENHANCED_CUT_KINDS };
 static NkUiId enhanced_cut_row_id(int row, int *kind) {
     static const NkUiId others[] = {
         PLAYER_UI_ID_SETTINGS_PACING, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
         PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE, PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP,
-        PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE};
+        PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE, PLAYER_UI_ID_SETTINGS_RESET_COLORS};
     *kind = row < PLAYER_PART_COUNT ? ENHANCED_CUT_PART : ENHANCED_CUT_PACING + row - PLAYER_PART_COUNT;
     return row < PLAYER_PART_COUNT ? PLAYER_UI_ID_ENHANCED_PART(row) : others[row - PLAYER_PART_COUNT];
 }
@@ -14302,7 +14382,7 @@ static bool enhanced_row_drawn(const NkUiDrawList *draw, NkUiId id) {
 static void test_enhanced_cut_row_is_blank_at_rest(void) {
     static const char *const kinds[ENHANCED_CUT_KINDS] = {
         "a part", "Frame pacing", "a game's Render scale", "Texture pack", "Add a texture pack",
-        "Remove texture pack"};
+        "Remove texture pack", "Reset colors"};
     static const struct { FlowCase which; int w; int h; int text; } windows[] = {
         {FLOW_SETTINGS_ACE, 960, 540, 150}, {FLOW_SETTINGS_ACE_TITLE, 960, 540, 150},
         {FLOW_SETTINGS_ACE_TITLE, 1280, 800, 125}};
@@ -19582,22 +19662,22 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004687u, 124, 778, 771, 822},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x004688u, 124, 823, 771, 867},
     {FLOW_SETTINGS_ACE, 0, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
-    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x004548u, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 1, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
-    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004549u, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004685u, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x004548u, 124, 373, 771, 417},
     {FLOW_SETTINGS_ACE, 2, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
-    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x00454Du, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x004549u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x004685u, 124, 418, 771, 462},
     {FLOW_SETTINGS_ACE, 3, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
-    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004545u, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x004546u, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x00454Du, 124, 373, 771, 417},
     {FLOW_SETTINGS_ACE, 4, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Au, 124, 373, 771, 417},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Bu, 124, 418, 771, 462},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x00454Eu, 124, 463, 771, 507},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004683u, 124, 508, 771, 552},
-    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004684u, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004545u, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x004546u, 124, 418, 771, 462},
     {FLOW_SETTINGS_ACE, 5, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x00454Au, 124, 373, 771, 417},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x00454Bu, 124, 418, 771, 462},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x00454Eu, 124, 463, 771, 507},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x004683u, 124, 508, 771, 552},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x004684u, 124, 553, 771, 597},
+    {FLOW_SETTINGS_ACE, 6, 1280, 720, 100, 0x60000021u, 80, 81, 1200, 648},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x00462Fu, 243, 208, 327, 241},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x004634u, 243, 320, 327, 353},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 100, 0x004635u, 243, 358, 327, 391},
@@ -19633,22 +19713,22 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004687u, 93, 583, 578, 616},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x004688u, 93, 617, 578, 650},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x004548u, 93, 279, 578, 312},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004549u, 93, 279, 578, 312},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004685u, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x004548u, 93, 279, 578, 312},
     {FLOW_SETTINGS_ACE, 2, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x00454Du, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x004549u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x004685u, 93, 313, 578, 346},
     {FLOW_SETTINGS_ACE, 3, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004545u, 93, 279, 578, 312},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x004546u, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x00454Du, 93, 279, 578, 312},
     {FLOW_SETTINGS_ACE, 4, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Au, 93, 279, 578, 312},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Bu, 93, 313, 578, 346},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x00454Eu, 93, 347, 578, 380},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004683u, 93, 381, 578, 414},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004684u, 93, 414, 578, 447},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004545u, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x004546u, 93, 313, 578, 346},
     {FLOW_SETTINGS_ACE, 5, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x00454Au, 93, 279, 578, 312},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x00454Bu, 93, 313, 578, 346},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x00454Eu, 93, 347, 578, 380},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x004683u, 93, 381, 578, 414},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x004684u, 93, 414, 578, 447},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 100, 0x60000021u, 60, 60, 900, 486},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x00462Fu, 243, 236, 327, 269},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x004634u, 243, 349, 327, 382},
     {FLOW_CONTROLLER_AIM_ON, -1, 960, 540, 150, 0x004635u, 243, 386, 327, 419},
@@ -19684,22 +19764,22 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004687u, 93, 669, 629, 707},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x004688u, 93, 708, 629, 745},
     {FLOW_SETTINGS_ACE, 0, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x004548u, 93, 325, 629, 363},
-    {FLOW_SETTINGS_ACE, 1, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004549u, 93, 325, 629, 363},
-    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004685u, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x004548u, 93, 325, 629, 363},
     {FLOW_SETTINGS_ACE, 2, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
-    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x00454Du, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x004549u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x004685u, 93, 363, 629, 401},
     {FLOW_SETTINGS_ACE, 3, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004545u, 93, 325, 629, 363},
-    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x004546u, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x00454Du, 93, 325, 629, 363},
     {FLOW_SETTINGS_ACE, 4, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Au, 93, 325, 629, 363},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Bu, 93, 363, 629, 401},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x00454Eu, 93, 402, 629, 439},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004683u, 93, 440, 629, 477},
-    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004684u, 93, 478, 629, 516},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004545u, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x004546u, 93, 363, 629, 401},
     {FLOW_SETTINGS_ACE, 5, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x00454Au, 93, 325, 629, 363},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x00454Bu, 93, 363, 629, 401},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x00454Eu, 93, 402, 629, 439},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x004683u, 93, 440, 629, 477},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x004684u, 93, 478, 629, 516},
+    {FLOW_SETTINGS_ACE, 6, 960, 540, 150, 0x60000021u, 60, 73, 900, 473},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x00462Fu, 162, 218, 218, 240},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x004634u, 162, 293, 218, 315},
     {FLOW_CONTROLLER_AIM_ON, -1, 640, 480, 150, 0x004635u, 162, 318, 218, 340},
@@ -19735,22 +19815,22 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004687u, 62, 443, 425, 468},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x004688u, 62, 468, 425, 493},
     {FLOW_SETTINGS_ACE, 0, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
-    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x004548u, 62, 213, 425, 238},
-    {FLOW_SETTINGS_ACE, 1, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
-    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004549u, 62, 213, 425, 238},
-    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004685u, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x004548u, 62, 213, 425, 238},
     {FLOW_SETTINGS_ACE, 2, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
-    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x00454Du, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x004549u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x004685u, 62, 239, 425, 264},
     {FLOW_SETTINGS_ACE, 3, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
-    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004545u, 62, 213, 425, 238},
-    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x004546u, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x00454Du, 62, 213, 425, 238},
     {FLOW_SETTINGS_ACE, 4, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Au, 62, 213, 425, 238},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Bu, 62, 239, 425, 264},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x00454Eu, 62, 264, 425, 289},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004683u, 62, 290, 425, 315},
-    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004684u, 62, 315, 425, 340},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004545u, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x004546u, 62, 239, 425, 264},
     {FLOW_SETTINGS_ACE, 5, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x00454Au, 62, 213, 425, 238},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x00454Bu, 62, 239, 425, 264},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x00454Eu, 62, 264, 425, 289},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x004683u, 62, 290, 425, 315},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x004684u, 62, 315, 425, 340},
+    {FLOW_SETTINGS_ACE, 6, 640, 480, 150, 0x60000021u, 40, 45, 600, 439},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x00200Au, 604, 477, 758, 521},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x00200Bu, 770, 477, 941, 521},
     {FLOW_PAGE_TITLE_ACE, -1, 1280, 720, 100, 0x002009u, 953, 477, 1175, 521},

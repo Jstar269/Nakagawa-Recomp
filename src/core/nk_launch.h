@@ -104,6 +104,9 @@ typedef struct {
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
     int movie_upscale;    /* NK_MOVIE_UPSCALE_*; prepare_session defaults to OFF */
     int hdr_nits;         /* SR_HDR: white in cd/m2 for HDR10 output (#2298), 0 off; exported as low_latency is */
+    /* SR_PICTURE (#2580): how the window shows the game's colors, in percent. prepare_session leaves
+       them neutral (100, and 0 for the glow), which exports "off", as an authentic session does. */
+    int picture_brightness, picture_contrast, picture_saturation, picture_gamma, picture_glow;
     bool low_latency;     /* SR_LOW_LATENCY=on (#2299); always exported, "off" for an authentic session;
                              the launcher's own SR_LOW_LATENCY=measure is kept in any other */
     /* How many times normal speed fast forward runs at (docs/ENHANCEMENT_CONTRACT.md 10.15), 2 to

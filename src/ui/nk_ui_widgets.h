@@ -253,6 +253,9 @@ int nk_ui_top_bar(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count
    shoulder-button navigation. `height` is the tab strip's logical height. */
 int nk_ui_section_tabs(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
                        float height);
+/* The same with `pad` on either side of each name, for a strip that is short of room. */
+int nk_ui_section_tabs_padded(NkUi *ui, NkUiId id, const NkUiSection *sections, size_t count,
+                              float height, float pad);
 
 typedef struct {
     NkUiPromptAction action;

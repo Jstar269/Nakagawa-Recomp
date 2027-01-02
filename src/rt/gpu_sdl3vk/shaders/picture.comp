@@ -1,0 +1,93 @@
+#version 450
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026 the Nakagawa Recomp authors */
+/* picture.comp - brightness, contrast, saturation, gamma and glow of the shown picture
+ * (gpu_sdl3vk/picture_pass.c, #2580). The arithmetic is src/rt/picture_controls.h's, line for line
+ * and in integers, so the window shows what that header computes, on every GPU: a change here is a
+ * change there. push.stage is the step: 0 the glow's cells, 1 and 2 the two directions of its blur,
+ * 3 the picture, in place. Without glow only step 3 runs. */
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D picture;
+const int GRID_CELLS = 256 * 68;
+layout(set = 0, binding = 1, std430) buffer Terms {
+    uint tone[128];                  /* two of the table's 256 values a word, the even one low */
+    uint grid[2 * GRID_CELLS];
+};
+layout(push_constant) uniform Push {
+    int stage;
+    int w, h;                        /* the picture in the image's top left corner */
+    int cell, step_, grid_w, grid_h;
+    int saturation, glow;            /* in 1/256 */
+} push;
+
+const int ONE = 65280;
+const int GLOW_FROM = 160;
+
+int toned(int c) { return int(tone[c >> 1] >> (16 * (c & 1)) & 0xffffu); }
+
+ivec3 toned_at(vec4 texel) {
+    ivec3 c = ivec3(texel.rgb * 255.0 + 0.5);
+    return ivec3(toned(c.r), toned(c.g), toned(c.b));
+}
+
+ivec3 cell_at(int base, int x, int y) {
+    uint p = grid[base + y * push.grid_w + x];
+    return ivec3(p & 1023u, p >> 10 & 1023u, p >> 20 & 1023u);
+}
+
+void cell_set(int base, ivec2 at, ivec3 v) {
+    grid[base + at.y * push.grid_w + at.x] = uint(v.r) | uint(v.g) << 10 | uint(v.b) << 20;
+}
+
+ivec3 glow_cell(ivec2 at) {
+    ivec3 sum = ivec3(0);
+    int n = 0;
+    for (int y = at.y * push.cell + push.step_ / 2; y < min((at.y + 1) * push.cell, push.h); y += push.step_)
+        for (int x = at.x * push.cell + push.step_ / 2; x < min((at.x + 1) * push.cell, push.w); x += push.step_) {
+            ivec3 v = (toned_at(imageLoad(picture, ivec2(x, y))) + 128) >> 8;
+            sum += v * max(max(v.r, max(v.g, v.b)) - GLOW_FROM, 0);
+            n++;
+        }
+    int full = (255 - GLOW_FROM) * max(n, 1);
+    return (sum * 4 + full / 2) / full;
+}
+
+ivec3 glow_blur(int base, ivec2 at, ivec2 along) {
+    const int weight[5] = int[5](70, 56, 28, 8, 1);
+    ivec3 sum = ivec3(128);
+    for (int k = -4; k <= 4; k++) {
+        ivec2 from = clamp(at + k * along, ivec2(0), ivec2(push.grid_w, push.grid_h) - 1);
+        sum += cell_at(base, from.x, from.y) * weight[abs(k)];
+    }
+    return sum >> 8;
+}
+
+ivec3 glow_at(ivec2 at) {
+    ivec2 last = ivec2(push.grid_w, push.grid_h) - 1;
+    ivec2 u = clamp((2 * at + 1) * 128 / push.cell - 128, ivec2(0), last * 256);
+    ivec2 a = u >> 8, b = min(a + 1, last), f = u & 255;
+    ivec3 top = cell_at(0, a.x, a.y) * (256 - f.x) + cell_at(0, b.x, a.y) * f.x;
+    ivec3 low = cell_at(0, a.x, b.y) * (256 - f.x) + cell_at(0, b.x, b.y) * f.x;
+    return (top * (256 - f.y) + low * f.y + 512) >> 10;
+}
+
+void main() {
+    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (push.stage < 3) {
+        if (at.x >= push.grid_w || at.y >= push.grid_h) return;
+        if (push.stage == 0) cell_set(0, at, glow_cell(at));
+        else if (push.stage == 1) cell_set(GRID_CELLS, at, glow_blur(0, at, ivec2(1, 0)));
+        else cell_set(0, at, glow_blur(GRID_CELLS, at, ivec2(0, 1)));
+        return;
+    }
+    if (at.x >= push.w || at.y >= push.h) return;
+    vec4 texel = imageLoad(picture, at);
+    ivec3 v = toned_at(texel);
+    if (push.glow != 0) {
+        uvec3 add = uvec3((glow_at(at) * push.glow + 128) >> 8);
+        v += ivec3((add * uvec3(ONE - v) + uint(ONE / 2)) / uint(ONE));
+    }
+    int luma = (218 * v.r + 732 * v.g + 74 * v.b + 512) >> 10;
+    ivec3 n = max(luma * (256 - push.saturation) + v * push.saturation, ivec3(0));
+    imageStore(picture, at, vec4(vec3(min((n + 32768) >> 16, ivec3(255))) / 255.0, texel.a));
+}

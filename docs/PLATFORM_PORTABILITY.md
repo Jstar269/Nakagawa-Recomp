@@ -761,6 +761,7 @@ The tests below are acceptance criteria for GL. Named Vulkan cells need to run a
 | Sharper movies (FSR 1) | Vulkan | Movie detection and FSR 1 | Extra passes at output size | Normal presentation | Check CPU and GE movie frames and reject a partial match |
 | Sharper movies (Anime4K) | Vulkan | Compute and temporary images | 2x passes then FSR 1 if needed | Normal presentation | Compare 2x stages and output at a separate recording size |
 | Low latency | Vulkan | Present IDs and nonblocking display completion queries | Poll queue per frame | Normal present order | Drain a persistent FIFO delay and leave transient stalls alone |
+| Picture controls | Port | Integer arithmetic over a copy of the shown picture | One pass, four with Glow | Show the game's own colours | Compare a ramp with `picture_controls.h` byte for byte and check a clean capture and recording |
 | HDR output | Vulkan | HDR10 surface and PQ conversion | Final full-frame pass | SDR | Measure black and selected white including UI, check SDR recording |
 | Window scaling | Port | Upload filter exists, sharp scaling needs an intermediate | Blit or two passes | Direct fit | Compare integer, sharp and bilinear corners on both APIs |
 | VSync | Port | Selectable swap interval | Possible queue delay | Report actual interval | Toggle and measure swaps without blocking guest progress |

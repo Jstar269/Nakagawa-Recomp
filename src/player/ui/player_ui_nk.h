@@ -978,15 +978,17 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
     PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
-    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
+    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY,        /* Play with PSP and PPSSPP players (#4952) */
+    PLAYER_UI_SETTINGS_RESET_COLORS              /* an Enhanced page's Color tab: Reset colors */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 30
+#define PLAYER_UI_ENHANCED_ROWS 35
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
+    PLAYER_UI_ENHANCED_GROUP_COLOR,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
     PLAYER_UI_ENHANCED_GROUP_SOUND,
     PLAYER_UI_ENHANCED_GROUP_CONTROLS,
@@ -1012,6 +1014,11 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_GLYPHS, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_MOVIE, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
     X(PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE) \
+    X(PLAYER_PART_BRIGHTNESS, PLAYER_UI_ENHANCED_GROUP_COLOR) \
+    X(PLAYER_PART_CONTRAST, PLAYER_UI_ENHANCED_GROUP_COLOR) \
+    X(PLAYER_PART_SATURATION, PLAYER_UI_ENHANCED_GROUP_COLOR) \
+    X(PLAYER_PART_GAMMA, PLAYER_UI_ENHANCED_GROUP_COLOR) \
+    X(PLAYER_PART_GLOW, PLAYER_UI_ENHANCED_GROUP_COLOR) \
     X(PLAYER_PART_SMOOTH, PLAYER_UI_ENHANCED_GROUP_MOTION) \
     X(PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION) \
     X(PLAYER_PART_SAS, PLAYER_UI_ENHANCED_GROUP_SOUND) \
@@ -1151,6 +1158,7 @@ typedef struct {
     /* A title's page only (texpack_row): the Texture pack folder row, its pack's name and texture
        count or "None", and, with a pack chosen, a Remove row. */
     bool texpack_row;
+    bool colors_changed;             /* Reset colors has something to put back */
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
@@ -2021,6 +2029,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */
     PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE = 0x4535u, /* a title's Enhanced page: Render scale */
     PLAYER_UI_ID_SETTINGS_TEXPACK_ZIP = 0x4713u, /* a title's Enhanced page: Add a texture pack (.zip) */
+    PLAYER_UI_ID_SETTINGS_RESET_COLORS = 0x4716u, /* an Enhanced page's Color tab: Reset colors */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS = 0x455Cu,    /* Settings > Online: RA opt-in */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT = 0x455Du,
     PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW = 0x455Fu,      /* RA's card: NOT NOW */

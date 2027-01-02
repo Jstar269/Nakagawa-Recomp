@@ -494,6 +494,13 @@ int  sdl3vk_present_frame_kind(void);
  * says; record.json names the filter each frame was made with. */
 void sdl3vk_set_record_upscale_pass(Sdl3VkUpscalePass pass);
 
+/* The brightness, contrast, saturation, gamma and glow the window shows the game with (#2580,
+ * ../picture_controls.h), from the next present on. Of the game's picture only: the HUD, the in-game UI
+ * and the pause menu keep their colours, and captures and recordings the guest's. NULL or neutral
+ * controls record nothing into a present. */
+struct PictureControls;
+void sdl3vk_set_picture(const struct PictureControls *controls);
+
 /* Pumps the SDL event loop without presenting a frame. Returns 0 on quit, 1 otherwise. */
 int  sdl3vk_poll(void);
 /* Nonzero while the game is paused (the pause overlay): the display may sleep then, as it may

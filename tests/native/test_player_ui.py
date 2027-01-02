@@ -8181,11 +8181,13 @@ class NativePlayerUiTests(unittest.TestCase):
         "preset": str(0x4510),
         "ace_mode": str(0x4542),
         "enhanced_picture": str((0x63 << 24) + 0x500),
-        "enhanced_motion": str((0x63 << 24) + 0x504),
-        "enhanced_sound": str((0x63 << 24) + 0x508),
-        "enhanced_controls": str((0x63 << 24) + 0x50C),
-        "enhanced_on_screen": str((0x63 << 24) + 0x510),
-        "enhanced_advanced": str((0x63 << 24) + 0x514),
+        "enhanced_color": str((0x63 << 24) + 0x504),
+        "enhanced_motion": str((0x63 << 24) + 0x508),
+        "enhanced_sound": str((0x63 << 24) + 0x50C),
+        "enhanced_controls": str((0x63 << 24) + 0x510),
+        "enhanced_on_screen": str((0x63 << 24) + 0x514),
+        "enhanced_advanced": str((0x63 << 24) + 0x518),
+        "reset_colors": str(0x4716),
         "pacing": str(0x4502), "texpack_choose": str(0x455A), "title_render_scale": str(0x4535),
         "texpack_remove": str(0x455B), "texpack_zip": str(0x4713),
         "launcher_music": str(0x4557), "music_volume_down": str(0x4558),
@@ -11019,11 +11021,11 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_motion_tab_changes_frame_pacing(self) -> None:
         """Frame pacing keeps its fps_cap values under Enhanced > Motion: E moves from Picture
-        to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
+        past Color to the Motion tab, Down from the tab is Smooth motion, Low latency and then Frame pacing,
         and the select button, Right or Left switches it between PSP timing and no extra cap."""
         focus = self.SETTINGS_FOCUS
         to_pacing = (("WAIT_MS=100",) + ("KEY_DOWN",) * 4 +
-                     ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100") +
+                     ("KEY_RETURN", "WAIT_MS=120", "KEY_E", "WAIT_MS=100", "KEY_E", "WAIT_MS=100") +
                      ("KEY_DOWN", "WAIT_MS=50") * 3)
         for name, keys, saved_cap in (("select", ("KEY_RETURN",), 0), ("right", ("KEY_RIGHT",), 0),
                                       ("left twice", ("KEY_LEFT", "WAIT_MS=80", "KEY_LEFT"), -1)):
@@ -11032,8 +11034,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings", to_pacing + keys + ("WAIT_MS=120", "KEY_ESCAPE", "WAIT_MS=120"),
                     settings={"fps_cap": -1, "enhanced": {"default": "enhanced"}},
                 )
-                self.assertEqual(self.focus_trail(run)[-6:],
-                                 [focus["preset"], focus["enhanced_motion"],
+                self.assertEqual(self.focus_trail(run)[-7:],
+                                 [focus["preset"], focus["enhanced_color"], focus["enhanced_motion"],
                                   self.enhanced_row_focus(5), self.enhanced_row_focus(23),
                                   focus["pacing"], focus["ace_open"]],
                                  "the shoulder key focuses Motion; its rows are under it")
@@ -11543,18 +11545,20 @@ class NativePlayerUiTests(unittest.TestCase):
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
         ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 27, 28, 24)),
+        ("Color", (30, 31, 32, 33, 34)),
         ("Motion", (5, 23)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3, 29)),
         ("Advanced", (7, 8, 11, 16, 17, 25, 26)),
     )
-    ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
+    ENHANCED_TABS = ("enhanced_picture", "enhanced_color", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
                            "pad", "shadow", "peak", "texscale", "smart2d", "depth",
-                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie", "captions")
+                           "wideshape", "latency", "hdr", "ffspeed", "lines", "glyphs", "movie", "captions",
+                           "brightness", "contrast", "saturation", "gamma", "glow")
     ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
@@ -11686,6 +11690,7 @@ class NativePlayerUiTests(unittest.TestCase):
             layouts[-1]["groups"].split(";"),
             [
                 "Picture:af,wide,upscale,texpack,twin,ssaa,mips,texscale,smart2d,depth,text,glyphs,movie,hdr",
+                "Color:brightness,contrast,saturation,gamma,glow",
                 "Motion:smooth,latency",
                 "Sound:sas,peak",
                 "Controls:stick",
@@ -11758,7 +11763,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(trail[-len(expected):], expected,
                          "every row of every tab, in the order shown, and nothing else")
         self.assertEqual([layout["tab"] for layout in self.enhanced_layouts(run)],
-                         ["0", "1", "2", "3", "4", "5"])
+                         ["0", "1", "2", "3", "4", "5", "6"])
 
         changed = self.next_ui_run(
             "settings",
@@ -11779,6 +11784,45 @@ class NativePlayerUiTests(unittest.TestCase):
         enhanced = saved.get("enhanced")
         assert isinstance(enhanced, dict)
         self.assertEqual(enhanced.get("af"), "4")
+
+    def test_next_ui_color_tab_sets_and_resets_the_colors(self) -> None:
+        """#2580: with a controller alone, the Color tab sets the library's colors and a game's own,
+        and its last row, Reset colors, puts them back: neutral for the library, the library's for a
+        game. Focus stays on the row, and a second press changes nothing."""
+        right, left = ("PAD_DPAD_RIGHT", "WAIT_MS=60"), ("PAD_DPAD_LEFT", "WAIT_MS=60")
+        down, color = ("PAD_DPAD_DOWN", "WAIT_MS=50"), ("PAD_RIGHT_SHOULDER", "WAIT_MS=80")
+        library = self.OPEN_ENHANCED + color + down + right * 2 + down + left + down * 2 + right + down + right
+        reset = down + ("PAD_SOUTH", "WAIT_MS=100") * 2
+        leave = ("PAD_EAST", "WAIT_MS=150")
+        for page, view, opening, kwargs in (
+                ("library", "settings", library, {}),
+                ("TEST00005", "library",
+                 (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+                  "WAIT_MS=250") + library[len(self.OPEN_ENHANCED):], {"wait_background": True})):
+            settings = {"fps_cap": -1, "enhanced": {"default": "enhanced", "contrast": "120"},
+                        "title_play": {"TEST00005": {"mode": "enhanced", "twin": "on"}}}
+            want = {"brightness": "105" if page != "library" else "110",
+                    "contrast": "115" if page == "library" else "95",
+                    "gamma": "100" if page != "library" else "110",
+                    "glow": "25"}
+            with self.subTest(page=page):
+                chosen = self.next_ui_run(view, opening + leave, settings=settings, **kwargs)
+                saved = chosen["settings"]
+                assert isinstance(saved, dict), chosen["stdout"]
+                own = saved["enhanced"] if page == "library" else saved["title_play"][page]
+                self.assertEqual({key: own.get(key) for key in want}, want, chosen["stdout"])
+                self.assertNotIn("saturation", own)
+                undone = self.next_ui_run(view, opening + reset + leave, settings=settings, **kwargs)
+                row = self.SETTINGS_FOCUS["reset_colors"]
+                self.assertEqual(self.focus_trail(undone)[-2], row, "the focus stays on Reset colors")
+                saved = undone["settings"]
+                assert isinstance(saved, dict), undone["stdout"]
+                own = saved["enhanced"] if page == "library" else saved["title_play"][page]
+                for key in ("brightness", "contrast", "saturation", "gamma", "glow"):
+                    self.assertNotIn(key, own, "Reset colors puts it back")
+                if page != "library":
+                    self.assertEqual(own, {"mode": "enhanced", "twin": "on"}, "and nothing else")
+                    self.assertEqual(saved["enhanced"]["contrast"], "120", "the library's stays")
 
     def test_next_ui_enhanced_dpad_walk_reaches_every_row_without_changing_values(self) -> None:
         """Review #2644 D2: a controller's d-pad alone walks Settings > Enhanced, on the
@@ -11902,7 +11946,7 @@ class NativePlayerUiTests(unittest.TestCase):
             ("Authentic", "settings", self.OPEN_ENHANCED + down * 3, library, {}, 0, "af"),
             ("Smooth motion", "settings", self.OPEN_ENHANCED + down * 4, smooth, {}, 4, "wide"),
             ("Ace only", "library",
-             title_open + ("PAD_RIGHT_SHOULDER", "WAIT_MS=80") * 5 + down * 2, title,
+             title_open + ("PAD_RIGHT_SHOULDER", "WAIT_MS=80") * 6 + down * 2, title,
              {"wait_background": True}, 8, "cull"),
         )
         presses = ("PAD_DPAD_RIGHT", "WAIT_MS=80", "PAD_DPAD_LEFT", "WAIT_MS=80",
@@ -11964,7 +12008,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertTrue(layouts, run["stdout"])
         tabs = [layout["tab"] for layout in layouts]
         self.assertTrue(all(tab in tabs for tab in ("0", "1", "2")), tabs)
-        self.assertEqual(tabs[-1], "1", "Q returns from Sound to Motion")
+        self.assertEqual(tabs[-1], "1", "Q returns from Motion to Color")
         before_json = before["settings_json"]
         after_json = run["settings_json"]
         self.assertIsInstance(before_json, bytes, "the baseline settings file was written")
@@ -11975,11 +12019,14 @@ class NativePlayerUiTests(unittest.TestCase):
     # text size). The window sizes are the design size, the smallest supported one and 1080p.
     ENHANCED_SCREENSHOTS = (
         ("enhanced-library-picture", "library", 0, 1280, 720, 100),
-        ("enhanced-library-motion", "library", 1, 1280, 720, 100),
-        ("enhanced-title-sound", "title", 2, 1280, 720, 100),
-        ("enhanced-title-controls", "title", 3, 1280, 720, 100),
-        ("enhanced-ace-on-screen", "ace", 4, 1280, 720, 100),
-        ("enhanced-ace-advanced", "ace", 5, 1280, 720, 100),
+        ("enhanced-library-color", "library", 1, 1280, 720, 100),
+        ("enhanced-library-color-150pct", "library", 1, 1280, 720, 150),
+        ("enhanced-title-color-960x540", "title", 1, 960, 540, 100),
+        ("enhanced-library-motion", "library", 2, 1280, 720, 100),
+        ("enhanced-title-sound", "title", 3, 1280, 720, 100),
+        ("enhanced-title-controls", "title", 4, 1280, 720, 100),
+        ("enhanced-ace-on-screen", "ace", 5, 1280, 720, 100),
+        ("enhanced-ace-advanced", "ace", 6, 1280, 720, 100),
         ("enhanced-library-picture-960x540", "library", 0, 960, 540, 100),
         ("enhanced-library-picture-150pct", "library", 0, 1280, 720, 150),
         ("enhanced-library-picture-1920x1080", "library", 0, 1920, 1080, 100),
@@ -21066,11 +21113,13 @@ class NativePlayerUiTests(unittest.TestCase):
         return str(0x4543 + part if part < 13 else 0x4680 + part - 13)
 
     def enhanced_tab_rows(self, tab: int, own_page: bool) -> list[str]:
-        """One tab's rows as the page lists them, top to bottom: its parts, then Frame pacing
-        on Motion and, on a game's own page, Render scale and the texture pack's folder and .zip rows on
+        """One tab's rows as the page lists them, top to bottom: its parts, then Reset colors on
+        Color, Frame pacing on Motion and, on a game's own page, Render scale and the texture pack's folder and .zip rows on
         Picture."""
         rows = [self.enhanced_row_focus(part) for part in self.ENHANCED_GROUPS[tab][1]]
         if tab == 1:
+            rows.append(self.SETTINGS_FOCUS["reset_colors"])
+        if tab == 2:
             rows.append(self.SETTINGS_FOCUS["pacing"])
         if tab == 0 and own_page:
             rows.append(self.SETTINGS_FOCUS["title_render_scale"])
@@ -22265,7 +22314,7 @@ class NativePlayerUiTests(unittest.TestCase):
         stick = self.enhanced_row_focus(self.ENHANCED_PART_KEYS.index("stick"))
         dimmed = self.next_ui_run(
             "library",
-            to_mode + ("KEY_DOWN", "WAIT_MS=80") + ("KEY_E", "WAIT_MS=80") * 3 +
+            to_mode + ("KEY_DOWN", "WAIT_MS=80") + ("KEY_E", "WAIT_MS=80") * 4 +
             ("KEY_DOWN", "WAIT_MS=80", "KEY_RIGHT", "WAIT_MS=120", "KEY_RETURN", "WAIT_MS=120") +
             leave,
             wait_background=True, settings=settings)
@@ -25199,7 +25248,7 @@ class PlayerUiStringSourceTests(unittest.TestCase):
         "nk_ui_hero", "nk_ui_label", "nk_ui_prompt_bar", "nk_ui_status_pill",
         "nk_ui_tag", "nk_ui_text", "nk_ui_text_break", "nk_ui_text_clamp",
         "nk_ui_text_role", "nk_ui_text_width", "nk_ui_add_tile", "nk_ui_tile",
-        "nk_ui_top_bar", "nk_ui_section_tabs", "scr_flow_end", "scr_flow_eyebrow",
+        "nk_ui_top_bar", "nk_ui_section_tabs", "nk_ui_section_tabs_padded", "scr_flow_end", "scr_flow_eyebrow",
     })
     # Strings passed to these calls are consumed as keys/paths or diagnostic records.
     NON_COPY_CALLS = frozenset({

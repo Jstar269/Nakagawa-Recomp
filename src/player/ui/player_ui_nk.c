@@ -1780,6 +1780,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         player_ui_fill_texpack_zip(player, app, game, info, model);
     }
     model->enhanced_tab = player->enhanced_tab;
+    model->colors_changed = player_app_enhanced_page_picture_changed(app);
     model->enhanced_row_count = 0;
     /* The library's value as a session uses it: the graphics preset's where it sets the
        part (#2150), which the library page names, "On (Ultra)". */

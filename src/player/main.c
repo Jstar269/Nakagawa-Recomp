@@ -5290,6 +5290,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_RESET_COLORS: player_app_enhanced_page_reset_picture(app); break;
         case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             player_app_enhanced_page_step_render_scale(app, choice_index);
             break;

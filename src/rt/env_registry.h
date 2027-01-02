@@ -262,6 +262,7 @@
     X("SR_PERF_JSON", "path", "unset: no JSON performance file", "perf.c", "File path to which the performance recorder writes its JSON report.") \
     X("SR_PERF_RUN_ID", "string", "unset", "perf.c", "Unique opaque run ID for SR_PERF_WINDOWS, matched against stderr and the JSON summary.") \
     X("SR_PERF_WINDOWS", "string", "unset", "perf.c", "Comma-separated begin-end route step ordinal pairs for load and A/B measurement. Requires a JSON output and a run ID.") \
+    X("SR_PICTURE", "string", "off", "gui.c", "Brightness, contrast, saturation, gamma and glow of the window's picture as name=percent parts, or off. Enhanced and Ace only; bad values are refused.") \
     X("SR_PIXWHO", "list", "unset", "ge.c", "Comma pair x,y selecting a pixel whose writers are reported.") \
     X("SR_PPM_DUMP", "path", "unset (no dump)", "driver.c", "Output file path for a 64x64 PPM dump of the framebuffer at exit.") \
     X("SR_PRESENT_SCALING", "string", "sharp", "gpu_sdl3vk/sdl3vk.c", "Present scaling mode: sharp, integer or bilinear; unknown values warn and use sharp.") \

@@ -25,6 +25,7 @@
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "hdr_pass.h"
+#include "picture_pass.h"
 #include "../osk_overlay.h"
 #include "../dialog_ui.h"   /* DialogHitMap */
 #include "nk_platform.h"
@@ -742,6 +743,12 @@ static uint64_t s_present_submitted;  /* present submissions made, the newest on
 static uint64_t s_present_completed;  /* sdl3vk_present_completed */
 static Sdl3VkUpscalePass s_upscale_pass;
 static Sdl3VkUpscalePass s_rec_upscale_pass;  /* the recording's own upscaler (#2138) */
+/* The picture controls (#2580): their terms, and the pass, made on the first present that needs it.
+ * s_picture_failed: it could not be made or not hold the picture, so this device shows frames
+ * without them. */
+static int          s_picture_on, s_picture_failed;
+static PictureTerms s_picture_terms;
+static PicturePass *s_picture;
 static int s_upscale_cpu_frame;  /* the last source present's SDL3VK_FRAME_*, for the held presents */
 static int s_present_movie;      /* sdl3vk_set_present_movie: the next GPU image is a movie frame */
 /* What the last present's frame blit read: its source image and size, its place in the window and
@@ -796,6 +803,11 @@ static void present_frame_submitted(PresentFrame *f) {
 
 void sdl3vk_set_upscale_pass(Sdl3VkUpscalePass pass) {
     s_upscale_pass = pass;
+}
+
+void sdl3vk_set_picture(const PictureControls *controls) {
+    s_picture_on = controls && !picture_is_neutral(controls);
+    if (s_picture_on) s_picture_terms = picture_terms(controls);
 }
 
 void sdl3vk_set_present_movie(int movie) { s_present_movie = movie ? 1 : 0; }
@@ -6600,6 +6612,21 @@ static void present_android_requests(void) {}
 static void android_requests_reset(void) {}
 #endif
 
+/* `show` under the picture controls, or `show` itself: with neutral ones nothing is made or recorded.
+ * A device that cannot do it says so once, and the game is shown as it drew. */
+static VkImage picture_show(VkCommandBuffer cmd, VkImage show, int w, int h) {
+    if (!s_picture_on || s_picture_failed) return show;
+    char error[96] = "no image of the picture's size could be made";
+    if (!s_picture) s_picture = picture_create(s_pdev, s_dev, s_qfam, error, sizeof error);
+    if (s_picture && (picture_fits(s_picture, w, h) ||
+                      (wait_all_present_frames() && picture_resize(s_picture, w, h))))
+        return picture_record(s_picture, cmd, show, w, h, &s_picture_terms);
+    s_picture_failed = 1;
+    fprintf(stderr, "sdl3vk: the picture controls are unavailable (%s); the window shows the game as it "
+                    "drew\n", error);
+    return show;
+}
+
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload,
                           const OskHitMap *cpu_keyboard) {
     static OskHitMap ace_keyboard;
@@ -6779,6 +6806,10 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
         if (!show) { why = "nothing to show"; goto fail_acquired; }
 
+        /* The window alone shows the picture under its controls: the recording below still takes
+         * `show`, and the capture src. */
+        const VkImage window_show = picture_show(cmd, show, showw, showh);
+
         /* fb image -> swapchain, aspect-correct letterbox blit, clear of a display cutout. */
         int dw = (int)s_swap_ext.width, dh = (int)s_swap_ext.height;
         Sdl3VkPresentPlan plan = sdl3vk_window_plan(showw, showh, dw, dh);
@@ -6798,7 +6829,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         }
-        VkImage blit_src = show;
+        VkImage blit_src = window_show;
         int bw = showw, bh = showh;
         VkImageBlit blt = {0};
         blt.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -6812,8 +6843,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         /* Only a place at least as large on both axes and larger on one: EASU enlarges, it is not a
          * downscaler. */
         if (s_upscale_pass && plan.w >= showw && plan.h >= showh && (plan.w > showw || plan.h > showh))
-            upscaled = (VkImage)s_upscale_pass((void *)cmd, (void *)show, showw, showh, plan.w, plan.h,
-                                               s_upscale_cpu_frame, NULL);
+            upscaled = (VkImage)s_upscale_pass((void *)cmd, (void *)window_show, showw, showh, plan.w,
+                                               plan.h, s_upscale_cpu_frame, NULL);
         if (upscaled) {
             blit_src = upscaled;
             bw = plan.w;
@@ -6827,7 +6858,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             blt.srcOffsets[1].x = showw;         blt.srcOffsets[1].y = showh;
             blt.dstOffsets[1].x = s_prescale.w;  blt.dstOffsets[1].y = s_prescale.h;
-            vkCmdBlitImage(cmd, show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vkCmdBlitImage(cmd, window_show, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            s_prescale.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                            1, &blt, VK_FILTER_NEAREST);
             barrier(cmd, s_prescale.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -8445,6 +8476,9 @@ static void vulkan_stop(void) {
     prescale_free();
     hdr_destroy(s_hdr);
     s_hdr = NULL;
+    picture_destroy(s_picture);
+    s_picture = NULL;
+    s_picture_failed = 0;
     /* A recorded picture no VBLANK has written yet goes to the recorder before its buffer goes. */
     if (s_rec_pending) {
         if (s_dev && !sdl3vk_device_lost()) sr_videorec_resolve_pending();
