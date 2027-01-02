@@ -1254,6 +1254,16 @@ class LinuxInstallTests(unittest.TestCase):
 
         self.assertEqual(stage(), ["libSDL3.so.0", "libSDL3_ttf.so.0"])
         (target / "libSDL3.so.0").write_bytes(b"stale")
+
+        def interrupt(source, destination):
+            Path(destination).write_bytes(b"EL")
+            raise OSError("interrupted library")
+
+        with mock.patch.object(shutil, "copyfile", interrupt), self.assertRaisesRegex(
+                stage_runtime_dlls.StageError, "interrupted library"):
+            stage()
+        self.assertEqual((target / "libSDL3.so.0").read_bytes(), b"stale")
+        self.assertEqual(list(target.glob("*.tmp")), [])
         stage()
         self.assertEqual((target / "libSDL3.so.0").read_bytes(), self.sdl3_bytes)
 
