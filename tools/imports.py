@@ -649,8 +649,8 @@ def main(argv):
         sys.stderr.write(f"imports: invalid base address: {base_hex}\n")
         return 2
 
-    elf = Elf(elf_path, base=base_val)
     try:
+        elf = Elf(elf_path, base=base_val)
         stubs, findings = _import_model(elf)
     except ValueError as exc:
         sys.stderr.write(f"imports: {exc}\n")

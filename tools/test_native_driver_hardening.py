@@ -815,6 +815,17 @@ int main(int argc, char **argv) {{
         return driver_main(7, argv_fake);
     }}
 
+    if (strcmp(mode, "image_entry") == 0) {{
+        if (argc < 4) return 99;
+        char *argv_fake[] = {{ "driver", "--image", argv[2], "0x08000008", argv[3], "none", "none" }};
+        return driver_main(7, argv_fake);
+    }}
+
+    if (strcmp(mode, "no_arguments") == 0) {{
+        char *argv_fake[] = {{ "driver" }};
+        return driver_main(1, argv_fake);
+    }}
+
     if (strcmp(mode, "image_unregistered_nid") == 0) {{
         /* The trace-comparison run (no --sched) reaches an unregistered NID: the stop returns
          * to the driver, which reclaims nested frames, still checks its expectations and ends
@@ -1302,6 +1313,22 @@ int main(int argc, char **argv) {{
             # 6. Valid --image load
             valid_img = subprocess.run([str(exe), "image_valid", str(sample_img)], capture_output=True, text=True)
             self.assertEqual(valid_img.returncode, 0, valid_img.stderr + valid_img.stdout)
+
+            # readelf prints a PRX's entry as an offset from the load base. The refusal names the
+            # address to use, and only when a function starts there.
+            for given, advised in (("0x8", True), ("0x20", False), ("0x08000020", False)):
+                with self.subTest(entry=given):
+                    refused = subprocess.run([str(exe), "image_entry", str(sample_img), given],
+                                             capture_output=True, text=True)
+                    self.assertEqual(refused.returncode, 2, refused.stderr)
+                    self.assertIn(f"no recompiled function at entry 0x{int(given, 16):08x} ", refused.stderr)
+                    self.assertEqual("start the program at 0x08000010" in refused.stderr, advised, refused.stderr)
+
+            # Started with nothing, as a first try usually is, it says how a built game is played.
+            usage = subprocess.run([str(exe), "no_arguments"], capture_output=True, text=True)
+            self.assertEqual(usage.returncode, 2, usage.stderr)
+            self.assertIn("usage: driver <elf> ", usage.stderr)
+            self.assertIn("<base-hex> <entry-hex> none none --gui", usage.stderr)
 
             line = "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off"
             self.check_authentic_limits(exe, sample_img, line)

@@ -128,6 +128,9 @@ ifneq ($(filter run,$(MAKECMDGOALS)),)
 $(error run starts a host executable, and NK_TARGET=android links $(TITLE_OUTPUT), a shared library only TitleActivity loads; install the APK and start the title on the device)
 endif
 endif
+# The in-game menu, the cheats marker and the other text over the picture need the UI fonts. The
+# launcher names their folder; here it is this checkout, unless SR_UI_ROOT already names one.
+run: export SR_UI_ROOT ?= $(CURDIR)
 run: all
 	$(TITLE_RUN) --image $(BUILD_DIR)/$(GAME_NAME)_image.bin $(GAME_BASE) $(GAME_ENTRY) none none --gui
 

@@ -1691,8 +1691,12 @@ def main(argv):
         sys.stderr.write(f"prxload: invalid base address: {base_hex}\n")
         return 2
 
-    prx = Prx(elf_path, base, psp_header=psp_header)
-    n = prx.relocate()
+    try:
+        prx = Prx(elf_path, base, psp_header=psp_header)
+        n = prx.relocate()
+    except ValueError as exc:
+        sys.stderr.write(f"prxload: {exc}\n")
+        return 1
     bss_note = (
         f" psp_bss=0x{prx.psp_bss_size:x}" if prx.psp_segment_sizes is not None else ""
     )

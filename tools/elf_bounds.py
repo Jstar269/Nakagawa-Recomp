@@ -22,6 +22,14 @@ MAX_ELF_IMAGE_BYTES = 256 * 1024 * 1024
 SHF_ALLOC = 0x2
 #: Section types a PSP loader reads: SHT_RELA, SHT_REL and the two PSP relocation formats.
 LOADER_SECTION_TYPES = frozenset({4, 9, 0x700000A0, 0x700000A1})
+#: What to give instead of a PSP program file that is easily taken for the ELF, by its first bytes.
+_ENCRYPTED_ADVICE = ". This program is encrypted: docs/PORTING.md step 2 says where the decrypted one comes from"
+NOT_AN_ELF_ADVICE = {
+    b"\0PBP": ". This is an EBOOT.PBP, which packs the program with its pictures: give the .elf or .prx it was "
+              "packed from. For a game, docs/PORTING.md step 2 says where the decrypted one comes from",
+    b"~PSP": _ENCRYPTED_ADVICE,
+    b"~SCE": _ENCRYPTED_ADVICE,
+}
 
 
 def checked_span(total: int, offset: int, size: int, label: str) -> None:
@@ -64,7 +72,7 @@ def validate_elf32_envelope(data: bytes, path: str = "<memory>") -> dict:
     if total < ELF32_HEADER_SIZE:
         raise ValueError(f"{path}: truncated ELF32 header")
     if data[:4] != b"\x7fELF":
-        raise ValueError(f"{path}: not an ELF")
+        raise ValueError(f"{path}: not an ELF{NOT_AN_ELF_ADVICE.get(bytes(data[:4]), '')}")
     if data[4] != 1 or data[5] != 1:
         raise ValueError(f"{path}: only little-endian ELF32 input is supported")
 

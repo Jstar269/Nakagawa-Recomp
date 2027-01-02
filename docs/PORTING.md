@@ -15,6 +15,58 @@ is engineering work, not a supported one-command workflow. The main title-specif
 
 Everything else (runtime, codegen, GPU backend) is shared.
 
+## Try it first, without a game
+
+This builds a small PSP program of this project, gives it a name and a C file of your own, and starts it. It needs no
+game. Run the commands from the repository's folder, on Linux after the
+[Linux prerequisites](LINUX_DEVELOPMENT.md#prerequisites) with PSPDEV, on Windows after
+[Setup](SETUP.md#prerequisites) with
+[WSL 2 and PSPDEV](SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev). On Windows, step 1 runs in Ubuntu, with `make`
+installed there and the `export` line of the Linux prerequisites, and step 3 runs in PowerShell.
+
+1. Build the PSP program into a folder beside the repository:
+
+   ```bash
+   mkdir -p ../my-port/program
+   make -f "$PWD/tests/fixtures/profile_zero/Makefile" -C ../my-port/program \
+       VPATH="$PWD/tests/fixtures/profile_zero" TARGET=profile_zero_guest EBOOT.PBP
+   ```
+
+2. Save this as `../my-port/start.c`:
+
+   ```c
+   #include "nk_port.h"
+   #include <stdio.h>
+
+   int nk_port_start(const NkPort *port) {
+       (void)port;
+       printf("my port starts\n");
+       return 0;
+   }
+   ```
+
+3. Build the port and start it:
+
+   ```bash
+   make -j4 run GAME_NAME=my-port GAME_ELF=../my-port/program/profile_zero_guest.prx \
+       GAME_BASE=0x08804000 GAME_ENTRY=0x08804150 \
+       APP_NAME="Example Port" APP_ID=Example.Port \
+       NK_PORT_API=1 NK_PORT_SOURCES=../my-port/start.c
+   ```
+
+   In PowerShell:
+
+   ```powershell
+   mingw32-make -j4 run GAME_NAME=my-port GAME_ELF=../my-port/program/profile_zero_guest.prx `
+       GAME_BASE=0x08804000 GAME_ENTRY=0x08804150 `
+       APP_NAME="Example Port" APP_ID=Example.Port `
+       NK_PORT_API=1 NK_PORT_SOURCES=../my-port/start.c
+   ```
+
+A window named "Example Port" shows a red triangle, and the terminal says `my port starts`. Close the window to end it.
+The steps below do the same with a game. [A port's own code](#a-ports-own-code) says what your C file can do, and
+[Give your build its own name](FORKING.md#give-your-build-its-own-name) what the two names change.
+
 ## Step 1: Choose a versioned public title manifest
 
 Start with a checked-in, versioned manifest under `assets/titles/`. It is the
@@ -41,6 +93,8 @@ python tools/title_codegen_plan.py assets/titles/hst-ucus98701.json `
   --psp-header=place_game_here/EXTRACTED/PSP_GAME/SYSDIR/EBOOT.BIN `
   --manager-plan
 ```
+
+The manifest of your own port can stay in your port's folder: every command here takes its path.
 
 The manifest is not a storage location for absolute paths, usernames, hashes,
 keys, retail bytes, routes, saves, or oracle evidence. Those are private
@@ -133,15 +187,17 @@ You need four values:
 | `GAME_NAME` | Short identifier (e.g. `hst` for Hot Shots Tennis). Used in build dir names. |
 | `GAME_ELF` | Path to the decrypted ELF (e.g. `place_game_here/EBOOT.elf`). |
 | `GAME_BASE` | Base address where the ELF loads. Check the ELF header or Ghidra. PSP default: `0x08804000`. Some games use `0`. |
-| `GAME_ENTRY` | Entry point address (first PC value). Found in ELF header or Ghidra. |
+| `GAME_ENTRY` | Entry point address (first PC value). The build prints it: `loaded base=0x08804000 entry=0x08804150`. |
 
 ### Finding the base address and entry point
 
 **From the ELF header** (using `readelf` or a hex editor):
 
 ```bash
-readelf -h place_game_here/EBOOT.elf | grep "Entry point"
+readelf -h place_game_here/EBOOT.elf | grep -E "Type|Entry point"
 ```
+
+For a PRX (type `ffa0`) this entry counts from the base: `0x150` with the base `0x08804000` is `GAME_ENTRY=0x08804150`.
 
 **From Ghidra:**
 
@@ -208,8 +264,10 @@ partition based below the runtime's stacks (an image linked low)
 ## Step 5: Build
 
 ```bash
-mingw32-make GAME_NAME=mygame GAME_ELF=place_game_here/EBOOT.elf GAME_BASE=0x08804000 GAME_ENTRY=0x08804000
+mingw32-make GAME_NAME=mygame GAME_ELF=place_game_here/EBOOT.elf GAME_BASE=0x08804000 GAME_ENTRY=0x08804150
 ```
+
+On Linux the command is `make`. The build ends with `Build finished: build/mygame/mygame` (`mygame.exe` on Windows).
 
 Use `tools/nk_manager.ps1 -TitleManifest` with the title's validated manifest and
 explicit private bindings. The canonical manager supports generic title planning;
@@ -221,7 +279,28 @@ The first build can be substantially slower than a runtime-only rebuild because 
 
 ## Step 6: Run and observe
 
-Launch the resulting executable with the arguments and private inputs required by the port. If you
+Add the goal `run` to the line of Step 5: it builds what changed and starts the game in a window. Or start the program
+yourself:
+
+```bash
+SR_UI_ROOT="$PWD" PSP_ISO=/path/to/your/game.iso \
+    build/mygame/mygame --image build/mygame/mygame_image.bin 0x08804000 0x08804150 none none --gui
+```
+
+In PowerShell:
+
+```powershell
+$env:SR_UI_ROOT = $PWD; $env:PSP_ISO = "C:\path\to\your\game.iso"
+build\mygame\mygame.exe --image build/mygame/mygame_image.bin 0x08804000 0x08804150 none none --gui
+```
+
+- The two numbers are `GAME_BASE` and `GAME_ENTRY`. `none none` leaves out the two instruction traces.
+- `--gui` opens a window. `--sched` in its place runs the game without one.
+- `PSP_ISO` names the game's disc image. A program that reads nothing from a disc needs none.
+- `SR_UI_ROOT` names a folder with `assets/fonts/ui`, here the repository. Without it the game runs, but it has no
+  in-game menu. `make run` sets it.
+
+[`DEBUGGING.md`](DEBUGGING.md) lists the other variables. If you
 have deliberately generalized the manager for the new title, its diagnostic profiles can then be
 used as the front end.
 
@@ -313,6 +392,11 @@ it.
 What a port should know:
 
 - `nk_port.h` is the only header offered. The runtime's other headers and functions change without notice.
+- **Name.** `APP_NAME` and `APP_ID` on the same line name the window and the program
+  ([Give your build its own name](FORKING.md#give-your-build-its-own-name)).
+- **Settings and saves.** A port has no settings file of its own yet. A game started without the launcher reads the
+  `SR_*` variables, so start your port from a small script that sets them. Saves go to the folder `memstick` in the
+  folder you start it from; `SR_MEMSTICK` names another one.
 - Only a run with `--sched` or `--gui` starts a port. A direct run of the program ends with `PORT_NEEDS_SCHEDULER`.
 - Leave the two variables out when you run a self-test target: those programs don't link with them set.
 - Only Make's build of a title reads them. CMake and the New 3DS build (`mk/lite_3ds.mk`) don't yet: there a port's files
@@ -324,8 +408,12 @@ What a port should know:
 - Without the variables nothing of this is in the build: it is byte for byte the same.
 - A port's files are linked with GPL-3.0-or-later code. Never put anything taken from the game into them.
 
-Own menu pages, taking over an input and calling C code from inside the game's code are not offered; whether they will
-be is open ([#5999](https://github.com/Jstar269/nakagawa-recomp/issues/5999)).
+Own menu pages, taking over an input and calling C code from inside the game's code are not offered yet
+([#5999](https://github.com/Jstar269/nakagawa-recomp/issues/5999) has the plan).
+
+To change the game's own instructions, build a package with a
+[private code patch](TITLE_CODEGEN_PLAN.md#private-code-patches). It replaces single instruction words, counts as a
+cheat while it runs, and can't be joined with a port's own files yet.
 
 ## Step 8: Extend translation only with evidence
 

@@ -107,7 +107,21 @@ Run both recipes in a folder outside the repository, so the downloaded source is
 Install PSPDEV v20261203 at `/usr/local/pspdev` (the official
 `pspdev-ubuntu-latest-x86_64.tar.gz` release asset); CI downloads its archive from
 `assets/upstream/pspdev.evidence.json` and verifies the digest recorded in
-`assets/upstream/pspdev.lock.json`.
+`assets/upstream/pspdev.lock.json`. These commands, run from the
+repository's folder, do the same:
+
+```bash
+pin() { python -c "import json; print(json.load(open('assets/upstream/pspdev.evidence.json'))['archive']['$1'])"; }
+curl -fL -o ../pspdev.tar.gz "$(pin download_url)"
+echo "$(pin local_sha256)  ../pspdev.tar.gz" | sha256sum -c
+sudo tar -xzf ../pspdev.tar.gz -C /usr/local
+```
+
+A PSP program's own makefile looks for these tools on `PATH`. Set this in each terminal that builds one:
+
+```bash
+export PSPDEV=/usr/local/pspdev PATH="$PATH:/usr/local/pspdev/bin"
+```
 
 Run `python tools/nk_doctor.py --scope build`. Windows 11 x64 is supported. Linux x64 is
 Experimental. On Linux, `build`, `run` and `all` check GCC, GNU Make, Python 3.14 or 3.15,

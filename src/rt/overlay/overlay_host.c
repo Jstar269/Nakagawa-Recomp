@@ -210,6 +210,12 @@ static NkUiTtf *open_fonts(const char *ui_root, char *error, size_t error_size) 
         return NULL;
     }
     if (!register_fonts(ttf, roots, root_count, error, error_size)) {
+        /* The launcher names its folder; a run started by hand often has none (docs/PORTING.md). The
+           reason in `error` can be drawn over the picture, so this advice goes to the log alone. */
+        if (ui_root == NULL || ui_root[0] == '\0') {
+            fprintf(stderr, "UI_FONTS_NOT_FOUND: SR_UI_ROOT names no folder; a run started without the "
+                            "player needs one that holds assets/fonts/ui, such as the source tree\n");
+        }
         nk_ui_ttf_destroy(ttf);
         return NULL;
     }
