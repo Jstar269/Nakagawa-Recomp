@@ -23635,6 +23635,9 @@ int main(int argc, char **argv) {
             self.assertEqual(self._rows(runs["wild"])[name][-1], "2", name)
         for name in ("end-ms", "end-font", "end-root"):
             self.assertEqual(rows[name][2:], ["1e", "0", "7", "0"], name)
+        # A PSP that stops in a listing has to say in which: each has its own step.
+        self.assertEqual([line[5:] for line in runs["good"] if line.startswith(("step zeros-", "step filled-"))],
+                         [f"{fill}-{name}" for name in ("font", "ms", "root", "game") for fill in ("zeros", "filled")])
         # 11 entries and ends with the filled one, three calls after an end; a clean end, and nothing was written.
         self.assertEqual(runs["good"][-2:], ["filled 11 after 3", self.CLEAN_END])
         self.assertFalse([line for line in runs["good"] if line.startswith(("write", "activate", "deactivate"))])

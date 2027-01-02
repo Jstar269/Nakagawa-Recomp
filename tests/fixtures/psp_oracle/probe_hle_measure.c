@@ -15915,7 +15915,9 @@ static int hle_run(void)
      entry before it uses any, so it follows nothing that was filled. At the end of a list it sets its pointer to the next
      record to 0, and the next call reads a byte there. The saved registers fit that read: $ra still points behind the call
      that clears the entry, and the register that holds this pointer was 0.
-   That is read, not measured: 353 measures it.
+   - That function, built from the source and run by this project's guest interpreter, writes the same entries for fills of
+     0, 0x33, 0xCC and 0xFF. Its call after the end stops nothing there, because this runtime has memory at address 0.
+   That is read, not measured on a PSP: 353 measures it.
 
    So 350 passes only an entry of zeros and one of values that the public headers allow, and it asks nothing after the end
    of a list. 353 MAY HANG: it does both of the things above, the call after the end of the disc's list last of all. It runs
