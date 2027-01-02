@@ -1573,8 +1573,8 @@ $(HIDDEN_WINDOW_TARGETS) fsr3-pass-selftest hle-dialog-render-selftest: export G
 # destination-read paths and with the native twin, and at scale 4 without the key; the lines case runs once
 # with the key at scale 1, where every line must still be ge.c's.
 # pixel-light (the part light=pixel, #6401) runs alone on a line with the key at scales 1, 2 and 4, on both
-# destination-read paths, with depth=32, with the native twin, with supersampling and with a pipeline for each
-# state, and on a line with light=off.
+# destination-read paths, with depth=32, with the native twin, with supersampling, with a pipeline for each
+# state and under the validation layer, and on a line with light=off.
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The pipeline
 # gpu-coherence-twin-mutants (below) proves the twin cells kill the twin's mutants. The whole suite
 # runs twice more with the discard-free pipelines on (`--kill-variants 1`, #2578) and the list of pipelines made
@@ -1863,6 +1863,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pixel-light on --twin native --scale 2 --case pixel-light
 	$(GPU_COHERENCE_RUN) --pixel-light on --ssaa 2 --case pixel-light
 	$(GPU_COHERENCE_RUN) --pixel-light on --special 2 --case pixel-light
+	$(GPU_COHERENCE_RUN) --validation --pixel-light on --case pixel-light
 	$(GPU_COHERENCE_RUN) --pixel-light off --case pixel-light
 	$(GPU_COHERENCE_RUN) --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt
 	$(GPU_COHERENCE_RUN) --depth 32 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s1.txt

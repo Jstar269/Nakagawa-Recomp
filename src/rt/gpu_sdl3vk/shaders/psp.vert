@@ -29,6 +29,7 @@ layout(location = 10) in vec3 in_lnrm;   /* its unit normal there, */
 layout(location = 11) in vec4 in_lcol;   /* UNORM8 RGBA: its colour before the light, */
 layout(location = 12) in vec4 in_lface;  /* UNORM8: 1 for each lamp it faces */
 layout(location = 13) in uint in_lamps;  /* the draw's record in psp.frag's u_lamps, or none */
+layout(location = 14) in float in_lrw;   /* its 1/w. A projected texture puts q there in in_pos.w (ge_gpu.c tri_project) */
 #endif
 
 layout(location = 0) noperspective out vec2  v_uv;
@@ -40,7 +41,7 @@ layout(location = 6) flat out vec2 v_vtxa;  /* the provoking vertex's position, 
 layout(location = 5) noperspective out vec3 v_highlight;
 layout(location = 7) flat out uvec4 v_plane[3];
 #ifdef SR_PIXEL_LIGHT
-layout(location = 10) noperspective out vec3 v_lpos;   /* over w, as u and v are */
+layout(location = 10) noperspective out vec4 v_lpos;   /* over w, and 1/w itself */
 layout(location = 11) noperspective out vec3 v_lnrm;   /* over w */
 layout(location = 12) noperspective out vec3 v_lcol;
 layout(location = 13) noperspective out vec4 v_lface;
@@ -67,8 +68,8 @@ void main() {
     v_plane[1] = in_plane_v;
     v_plane[2] = in_plane_q;
 #ifdef SR_PIXEL_LIGHT
-    v_lpos  = in_lpos * in_pos.w;
-    v_lnrm  = in_lnrm * in_pos.w;
+    v_lpos  = vec4(in_lpos, 1.0) * in_lrw;
+    v_lnrm  = in_lnrm * in_lrw;
     v_lcol  = in_lcol.rgb;
     v_lface = in_lface;
     /* The draw's firstInstance is where its batch's records start. 0xFFFFFFFF: the corners' own light stays. */

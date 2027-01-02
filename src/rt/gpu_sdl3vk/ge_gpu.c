@@ -289,8 +289,9 @@ _Static_assert(GEGPU_PRESENT_DISPLAY_BUSY == SDL3VK_PRESENT_DISPLAY_BUSY &&
  * under F_LODFRAG carries its level of detail there instead (tri_lod_box), so the shaders take the
  * 16 bytes as raw bits. */
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba, highlight; float box[4]; uint32_t plane[4]; } GpuVert;
-/* What a vertex of a PipeKey.light batch has besides (psp.vert, locations 9 to 13). */
-typedef struct { GeLightVtx at; uint32_t lamps; } GpuLightVert;
+/* What a vertex of a PipeKey.light batch has besides (psp.vert, locations 9 to 14). `rw`: the corner's 1/w, which GpuVert.rw
+ * is not for a projected texture (tri_project). */
+typedef struct { GeLightVtx at; uint32_t lamps; float rw; } GpuLightVert;
 
 /* fragment push constants (must match psp.frag PC block; 128 bytes = the guaranteed
  * VK minimum maxPushConstantsSize) */
@@ -3323,7 +3324,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     for (uint32_t i = 0; i < 3; i++)
         bind[i] = (VkVertexInputBindingDescription){ i, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
     bind[3] = (VkVertexInputBindingDescription){ 3, sizeof(GpuLightVert), VK_VERTEX_INPUT_RATE_VERTEX };   /* k->light */
-    VkVertexInputAttributeDescription at[14] = {
+    VkVertexInputAttributeDescription at[15] = {
         { 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0 },
         { 1, 0, VK_FORMAT_R32G32_SFLOAT,       16 },
         { 2, 0, VK_FORMAT_R32_SFLOAT,          24 },
@@ -3338,6 +3339,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
         { 11, 3, VK_FORMAT_R8G8B8A8_UNORM,   (uint32_t)offsetof(GpuLightVert, at.rgba) },
         { 12, 3, VK_FORMAT_R8G8B8A8_UNORM,   (uint32_t)offsetof(GpuLightVert, at.face) },
         { 13, 3, VK_FORMAT_R32_UINT,         (uint32_t)offsetof(GpuLightVert, lamps) },
+        { 14, 3, VK_FORMAT_R32_SFLOAT,       (uint32_t)offsetof(GpuLightVert, rw) },
     };
     /* GeTnlVtx for psp_tnl.vert */
     VkVertexInputBindingDescription tbind = { 0, sizeof(GeTnlVtx), VK_VERTEX_INPUT_RATE_VERTEX };
@@ -3353,7 +3355,7 @@ static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkP
     VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     vi.vertexBindingDescriptionCount = k->tnl ? 1u : k->light ? 4u : 3u;
     vi.pVertexBindingDescriptions = k->tnl ? &tbind : bind;
-    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : k->light ? 14u : 9u;
+    vi.vertexAttributeDescriptionCount = k->tnl ? 7u : k->light ? 15u : 9u;
     vi.pVertexAttributeDescriptions = k->tnl ? tat : at;
 
     VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -14035,10 +14037,10 @@ static void sprite_neighbours(uint32_t first, const float *x, const float *y) {
 /* Whether the light can differ between this triangle's pixels from what blending its corners' gives. It can't on a flat
  * surface under lamps without a place: each corner has the same light. A corner behind the eye (ge.c tri_projectable)
  * leaves no place to work it out for, and one further away than light_word_ok's bound could overflow. */
-static int tri_light_varies(const GePixelLight *p, const GeVtx *A, const GeVtx *B, const GeVtx *C) {
+static int tri_light_varies(const GePixelLight *p, const GeVtx *A, const GeVtx *B, const GeVtx *C, const float rw[3]) {
     const GeVtx *const v[3] = { A, B, C };
     for (int i = 0; i < 3; i++) {
-        if (!(v[i]->rw > 0.0f)) return 0;
+        if (!(rw[i] > 0.0f)) return 0;
         for (int k = 0; k < 3; k++)
             if (!(fabsf(v[i]->light.pos[k]) < 0x1p40f)) return 0;
     }
@@ -14046,13 +14048,14 @@ static int tri_light_varies(const GePixelLight *p, const GeVtx *A, const GeVtx *
            memcmp(A->light.nrm, C->light.nrm, sizeof A->light.nrm) != 0;
 }
 
-/* The triangle whose vertices were just put: gives batch `b` the light for every pixel, if its draw has it. A
+/* The triangle whose vertices were just put: gives batch `b` the light for every pixel, if its draw has it. `rw` is the
+ * corners' 1/w, as GeVtx.rw holds it before tri_project. A
  * triangle that needs none goes into such a batch too when one is open, marked to keep its corners' light, so that a
  * mesh of both kinds stays one batch. After ensure_room, which leaves room for both. */
-static void tri_light(Batch *b, const GeVtx *A, const GeVtx *B, const GeVtx *C) {
+static void tri_light(Batch *b, const GeVtx *A, const GeVtx *B, const GeVtx *C, const float rw[3]) {
     const GePixelLight *p = ge_pixel_light();
     if (!p) return;
-    const int varies = tri_light_varies(p, A, B, C);
+    const int varies = tri_light_varies(p, A, B, C, rw);
     if (!varies) {
         const Batch *last = s_wing_dst ? (s_nwbatch ? &s_wbatch[s_nwbatch - 1] : NULL) : s_nbatch ? &s_batch[s_nbatch - 1] : NULL;
         if (!last || !last->key.light) return;
@@ -14065,9 +14068,9 @@ static void tri_light(Batch *b, const GeVtx *A, const GeVtx *B, const GeVtx *C) 
     }
     b->key.light = 1;
     b->light_first = s_nlight;
-    s_light_vcpu[s_nlight++] = (GpuLightVert){ A->light, set };
-    s_light_vcpu[s_nlight++] = (GpuLightVert){ B->light, set };
-    s_light_vcpu[s_nlight++] = (GpuLightVert){ C->light, set };
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ A->light, set, rw[0] };
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ B->light, set, rw[1] };
+    s_light_vcpu[s_nlight++] = (GpuLightVert){ C->light, set, rw[2] };
 }
 
 static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
@@ -14076,6 +14079,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     { const GeVtx *vv[3] = { A, B, C };
       if (!hook_finite(vv, 3)) return cpu_profile_hook_leave(1); }
     const int projected = persp && C->proj;
+    const float rw[3] = { A->rw, B->rw, C->rw };   /* tri_project below puts q in its place */
     int proj_reason = -1;
     GeVtx proj[3];
     if (__builtin_expect(C->proj, 0) && persp && s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr) {
@@ -14175,7 +14179,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
     }
-    if (__builtin_expect(s_light != 0, 0)) tri_light(&b, A, B, C);
+    if (__builtin_expect(s_light != 0, 0)) tri_light(&b, A, B, C, rw);
     cpu_profile_vertex_done(vertex_started, 3);
     append(&b, first, 3);
     if (s_scale > 1 && !s_wing_dst && !persp && A->rw == 1 && B->rw == 1 && C->rw == 1)
@@ -17782,12 +17786,18 @@ static int gegpu_init_parts(void) {
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
     /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). They hold no
-     * blending, so they serve a device that sets culling and depth alone as well. With depth=32 a leaning depth test (PipeKey.zbias) is a
-     * second kind of each. */
+     * blending, so they serve a device that sets culling and depth alone as well. Light for every pixel (#6401) has shaders of its own, so
+     * one more. With depth=32 a leaning depth test (PipeKey.zbias) is a second kind of each. */
     for (int lean = 0; s_dyn_state && lean <= s_depth32; lean++) {
         PipeKey key = clear_key;
         key.zbias = (uint8_t)lean;
         int made = !lean || s_dyn_state != 2 || pipe_get(&key);
+        if (s_light && s_dyn_state == 2) {
+            PipeKey lit = key;
+            lit.nokill = 0;
+            lit.light = 1;
+            made = pipe_get(&lit) && made;
+        }
         for (int zshader = 0; s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++) made = pipe_get_rmw(&key, zshader) && made;
         if (!made) fprintf(stderr, "gegpu: pipeline warmup failed; first use will retry\n");
     }

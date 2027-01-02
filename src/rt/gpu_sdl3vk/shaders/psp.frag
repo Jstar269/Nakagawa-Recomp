@@ -44,7 +44,7 @@ layout(location = 7) flat in uvec4 v_plane[3];
 #ifdef SR_PIXEL_LIGHT
 /* Light for every pixel (docs/ENHANCEMENT_CONTRACT.md 10.30; ge_gpu.c, psp_light_frag.inc): the corner's place,
  * normal and colour before the light, and the lamps of its draw. */
-layout(location = 10) noperspective in vec3 v_lpos;    /* over w */
+layout(location = 10) noperspective in vec4 v_lpos;    /* over w, and 1/w itself: v_rw is over q under a projected texture */
 layout(location = 11) noperspective in vec3 v_lnrm;    /* over w */
 layout(location = 12) noperspective in vec3 v_lcol;    /* not over w: a PSP blends colours straight across the screen */
 layout(location = 13) noperspective in vec4 v_lface;   /* how much of the triangle faces each lamp: 1 or 0 at a corner */
@@ -537,7 +537,7 @@ GE_POW_FN float ge_light_pow(float x, float e) {
  * one that does not, which would end it here along a hard line. So it fades over the strip where the light only grazes
  * the surface (the cosine within 1/8 of 0), through the blend of what the corners got, and a corner keeps its own. */
 void pixel_light(out vec3 rgb, out vec3 highlight) {
-    vec3 pos = v_lpos / v_rw, n = v_lnrm / v_rw;
+    vec3 pos = v_lpos.xyz / v_lpos.w, n = v_lnrm / v_lpos.w;
     float nn = dot(n, n);
     if (nn > 0.0) n /= sqrt(nn);
     int update = u_lamps.s[v_lamps].mat_update;

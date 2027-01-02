@@ -3862,7 +3862,7 @@ games it lights only the characters, and in a game without lamps it does nothing
   (`abs(N·L) < 1/8`) the highlight fades, through the blend of what the three corners got, and each corner keeps its own. The edge of
   a spot lamp's cone stays as sharp as the game set it.
 - **What keeps the corners' light:** through mode, sprites, lines, points, clears, flat shading, a draw without normals
-  or without a lamp that reaches it, and a flat surface under directional lamps without a highlight, where both ways
+  or without a lamp that reaches it, and a flat surface under directional lamps, where both ways
   agree. Also a draw with a color test, which picks pixels by colour and could lose others; a triangle with a corner
   behind the eye; a strip that goes on after its lamps changed; a draw that the software renderer makes; and every draw
   while smooth motion makes in-between pictures, which are drawn from the corners' colours.
@@ -3870,8 +3870,8 @@ games it lights only the characters, and in a game without lamps it does nothing
   alpha test and blending come after it and are what they were.
 - **Cost.** With the part off: none on the graphics card, where the shaders and the vertices are the same bytes. Each
   corner that `ge.c` holds is 32 bytes larger: 80,000 lit triangles took `ge.c` alone 14.3 ms instead of 13.8 on one
-  cloud processor, and unlit ones the same time as before. With it on: 36 more bytes for each corner drawn, one 480-byte
-  record for each set of lamps in a batch, about 45 MB of buffers, and the formula once for each pixel of a lit
+  cloud processor, and unlit ones the same time as before. With it on: 40 more bytes for each corner drawn, one 480-byte
+  record for each set of lamps in a batch, about 50 MB of buffers, and the formula once for each pixel of a lit
   triangle, for each lamp. A draw that reads the colours below it takes the snapshot path, also where the interlock path
   is on. `SR_GPU_TNL=1` hands lit draws back to the processor. No graphics card, phone or handheld has been measured.
 - **Ray traced light.** The two never run together. `light` is one key with one value: traced light

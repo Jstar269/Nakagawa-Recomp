@@ -7854,6 +7854,7 @@ static int model_to_through(const ModelVtx *m,Vtx *v){
         s_stat.nonfinite++;return 0;
     }
     v->x=m->x;v->y=m->y;v->z=m->z;v->rw=1;v->u=m->u;v->v=m->v;v->fog=1;v->proj=0;v->rq=1;v->highlight=0u;
+    memset(&v->light,0,sizeof v->light);
     v->r=m->r;v->g=m->g;v->b=m->b;v->a=m->a;
     return 1;
 }
