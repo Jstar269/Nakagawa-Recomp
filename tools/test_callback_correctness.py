@@ -303,8 +303,9 @@ class CallbackDispatchBehaviourTests(unittest.TestCase):
 /* This helper-only ABI probe intentionally does not link recomp.c; it tests
  * argument and register marshalling. Boundary-floor behavior is exercised by
  * aot-return-boundary-thread-selftest, which links the real implementation. */
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
-    (void)scope;
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    (void)scope; (void)interrupted_sp; (void)handler_sp;
 }
 int sr_aot_return_boundary_scope_end(CpuState *cpu,
                                      const SrAotReturnBoundaryScope *scope,

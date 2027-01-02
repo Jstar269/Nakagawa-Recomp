@@ -9,12 +9,14 @@
     "serial": "UCUS98701"
   },
   "project": "Nakagawa Recomp",
-  "status": "in-progress",
+  "status": "released",
   "targets": [
-    "Windows"
+    "Windows",
+    "Linux",
+    "Android"
   ],
   "toolchain": "Nakagawa",
-  "approach": "General PSP static recompiler: game code translated ahead of time to C, linked with a native runtime and a Vulkan player. This is its first maintainer-tested title.",
+  "approach": "Static recompiler for PSP games in general: on a PC, add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
   "maintainers": [
     {
       "name": "Jstar269",
@@ -33,7 +35,8 @@
   ],
   "help": [
     "Clay-based player UI",
-    "Linux, macOS and Android ports",
+    "Testing on Linux and Android",
+    "A macOS port",
     "PSP hardware measurements",
     "Testing more PSP titles"
   ],
@@ -43,5 +46,5 @@
     "vulkan",
     "sdl3"
   ],
-  "notes": "Part of the Nakagawa family. Bring your own copy of the game: nothing is downloaded. Nakagawa decrypts your own disc locally with the public game key tables PPSSPP ships, and it is built to refuse PSP system software when opening a game; no game data, firmware or console-bound keys are included. Other PSP titles are Experimental or Untested until the maintainer tests them. Contributions welcome."
+  "notes": "The first playable game. On Windows: full matches and Story Mode on the North American disc, with an optional 60 FPS Ace mode. Linux and Android are Experimental; for Android, a PC builds the game first. In Europe the game is called Everybody's Tennis. You can add any PSP disc image you own, but most other games are untested or stop early. Nakagawa decrypts your own disc locally with the public game key tables PPSSPP ships, and it is built to refuse PSP system software when opening a game; no game data, firmware or console-bound keys are included. Contributions welcome."
 }

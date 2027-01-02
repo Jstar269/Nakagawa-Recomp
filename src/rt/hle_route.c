@@ -1814,7 +1814,7 @@ void sr_ctrl_sample(void) {
     /* With a sampling cycle the samples due before this VBLANK keep the previous input, and
      * the VBLANK itself latches none. */
     if (s_ctrl_sampling_cycle) ctrl_cycle_catch_up();
-    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, input_id };
+    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, 0u, input_id };
     s_ctrl_live_remapped = remapped;   /* counted when a guest sample takes it (hle_input.c) */
     /* Host-side only (late pad sampling, ace.h): when the host input behind this sample was
      * polled, whether the keyboard took it, and the buttons it carries from the pulses consumed
@@ -2732,7 +2732,7 @@ static void ge_call_guest(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, ui
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     uint32_t callback_fatal_target = 0u;
     int callback_fatal = hle_dispatch_guest_scoped(
-        s, fn, "GE guest callback", &callback_fatal_target);
+        s, fn, save.r[29], "GE guest callback", &callback_fatal_target);
     if (ge_log_on())
         fprintf(stderr, "GE_CALL_GUEST: fn=0x%08x returned, v0=0x%08x\n", fn, s->r[2]);
     memcpy(s, &save, sizeof(CpuState));

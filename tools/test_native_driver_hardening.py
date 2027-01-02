@@ -28,21 +28,13 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
     def check_authentic_limits(self, exe, image, line):
-        # PSP-GE-RASTER-001 and PSP-GE-FAMILY-001 in HARDWARE_ORACLE.md. The player guide
-        # and the actual driver log must both name every window the Vulkan tests allow to differ.
-        header = (RT_DIR / "gpu_sdl3vk/ge_gpu.h").read_text(encoding="utf-8")
-        cells = []
+        # The raster, highlight and DXT windows now require exact PSP results.
         drawing = ["AUTHENTIC: Vulkan colours can differ by 1 or 2 steps per channel."]
-        for table, step in (("k_gr_vk_divergent", "Blending and texture colours"),
-                            ("k_gf_vk_near", "Highlights"), ("k_dxt_vk_near", "DXT alpha")):
-            block = header.split(f"{table}[] = {{", 1)[1].split("};", 1)[0]
-            names = re.findall(r'"([a-z0-9-]+)"', block)
-            cells.extend(names)
-            for i in range(0, len(names), 5):
-                drawing.append(f"AUTHENTIC: {step}: " + " ".join(names[i:i + 5]))
         page = (ROOT / "docs/YOUR_OWN_GAMES.md").read_text(encoding="utf-8")
         section = page.split("## Authentic limits", 1)[1].split("\n## ", 1)[0]
-        self.assertEqual(re.findall(r"`([a-z0-9-]+)`", section), cells)
+        self.assertIn(drawing[0].removeprefix("AUTHENTIC: "), section)
+        for heading in ("Blending and texture colours", "Highlights", "DXT alpha"):
+            self.assertNotIn(heading, section)
 
         for spec, timing in (("off", "0"), ("off", "1"), ("off", "10"),
                              (f"{line};tier=enhanced", "0"), (f"{line};tier=ace", "1")):
@@ -55,7 +47,7 @@ class TestNativeDriverHardening(unittest.TestCase):
                     self.assertIn("ACE_MODE: on", run.stderr)
                     self.assertEqual(notes, [])
                     continue
-                self.assertEqual(len(notes), 10)
+                self.assertEqual(len(notes), 4)
                 self.assertEqual(notes, drawing + [
                     "AUTHENTIC: The CPU follows host time.",
                     "AUTHENTIC: The GE uses the PSP timing model." if timing == "1" else

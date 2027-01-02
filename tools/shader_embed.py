@@ -115,8 +115,7 @@ def compile_shader(
 #  - clip-space depth runs from -1 to 1, and `precise` goes: neither language has it, and the
 #    vertex route it keeps in step with (psp_tnl.vert) is the Vulkan renderer's;
 #  - dFdxFine and dFdyFine become dFdx and dFdy, whose precision the driver chooses;
-#  - bitfieldExtract, umulExtended and ldexp, which neither language has, become the functions of
-#    GL_BITS_AT and GL_WIDE below;
+#  - bitfieldExtract, which neither language has, becomes the functions of GL_BITS_AT below;
 #  - specialization constants become plain ones with their defaults, which are the general shader's (OpenGL has no
 #    pipeline made for one draw state);
 #  - no texture has a second view of its bytes as words, and GLSL ES 3.00 has no textureGather: whole_texel makes
@@ -138,15 +137,6 @@ GL_BITS_AT = "".join(
     f"{kind} bits_at({kind} value, int offset, int bits) {{\n"
     f"    return bits == 0 ? {zero} : (value << (32 - offset - bits)) >> (32 - bits);\n}}\n"
     for kind, zero in (("int", "0"), ("uint", "0u")))
-# GLSL 4.50's umulExtended for two values at once, from 16-bit halves whose products and sums fit in
-# 32 bits, and its ldexp for a value whose result stays a normal number.
-GL_WIDE = (
-    "void umul_wide(uvec2 a, uvec2 b, out uvec2 hi, out uvec2 lo) {\n"
-    "    uvec2 al = a & 0xFFFFu, ah = a >> 16, bl = b & 0xFFFFu, bh = b >> 16;\n"
-    "    uvec2 m = ah * bl + (al * bl >> 16), n = al * bh + (m & 0xFFFFu);\n"
-    "    hi = ah * bh + (m >> 16) + (n >> 16);\n"
-    "    lo = a * b;\n}\n"
-    "float scaled(float value, int by) { return value * uintBitsToFloat(uint(by + 127) << 23); }\n")
 GL_WHOLE_TEXEL = (
     "uint whole_texel(ivec2 i, int level) {\n"
     "    uvec4 c = uvec4(texelFetch(u_tex, i, level) * 255.0 + vec4(0.5));\n"
@@ -163,7 +153,7 @@ GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
         (r"in_pos\.z \* \(1\.0 / 65535\.0\)", "in_pos.z * (2.0 / 65535.0) - 1.0", 1),
     ),
     "frag": (
-        (r"^#version 450\n", GL_BITS_AT + GL_WIDE, 1),
+        (r"^#version 450\n", GL_BITS_AT, 1),
         (r"^layout\(location = \d+\) (?:noperspective )?(flat )?in ", r"\1in ", 8),
         (r"^layout\(set = \d+, binding = \d+\) uniform sampler2D ", "uniform sampler2D ", 3),
         (r"^layout\(set = 0, binding = 1\) uniform usampler2D u_words;\n", "", 1),
@@ -173,8 +163,6 @@ GL_REWRITES: dict[str, tuple[tuple[str, str, int], ...]] = {
         (r"^layout\(push_constant\) uniform ", "layout(std140) uniform ", 1),
         (r"\bdFd([xy])Fine\(", r"dFd\1(", 4),
         (r"\bbitfieldExtract\(", "bits_at(", 6),
-        (r"\bumulExtended\(", "umul_wide(", 1),
-        (r"\bldexp\(", "scaled(", 1),
     ),
 }
 
@@ -231,7 +219,7 @@ def regenerate(
     manifest = {
         "schema_version": 1,
         "compiler": {
-            "name": Path(glslc).name,
+            "name": "glslc",
             "version": compiler_version,
             "target_environment": TARGET_ENV,
             "options": [f"--target-env={TARGET_ENV}"],

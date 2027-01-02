@@ -7,55 +7,39 @@
 // 256-segment piecewise-linear setup reciprocal framework, and the integer
 // colour-factor product.
 //
-// This is a standalone reference module.  It is not wired into the production
-// renderer; integration and an old-versus-new differential proof are a later,
-// separately scheduled step.  Nothing here is PSP-measured.  Rules stated by
-// the #696 behavioural contract are labelled SPEC_ASSUMPTION (#343 oracle
-// pending); choices the contract leaves open are explicit SrGeRasterParams
-// readings labelled SPEC_AMBIGUITY.  No result is a hardware-accuracy claim.
+// This standalone model is not wired into the renderer. The #696 rules and
+// readings below cite the PSP cells in docs/HARDWARE_ORACLE.md. Each result
+// covers only the states drawn. Other readings remain available for comparison.
 //
-// Contract rules modelled (all SPEC_ASSUMPTION (#343 oracle pending)):
-//   R1  screen coordinates live on a fixed 12.4 grid, 16 subpixel units per
-//       pixel;
-//   R2  coverage follows a top-left fill convention: a sample exactly on an
-//       edge belongs to the triangle only when that edge is a top edge (exactly
-//       horizontal, with the interior below it) or a left edge (not horizontal,
-//       with the interior to its right);
-//   R3  depth, colour, fog and texture coordinates are interpolated by
-//       screen-linear affine planes, not perspective-correct Z/W evaluation;
-//   R4  each plane is anchored on the long edge;
-//   R5  the triangle-area division uses a 256-segment piecewise-linear
-//       reciprocal, "with starting values rounded down to multiples of 16";
-//   R6  colour factors multiply as ((2*x + 1) * (2*s + 1)) >> 10;
-//   R7  the inverse factor 1 - 2*alpha is not clamped to zero at that stage.
+// R1, A1  PSP-GE-FAMILY-003 sn-tri-thr-* pins a sixteenth-pixel grid,
+//         rounded down in through mode. sn-tri-xf-* also shows a cut before
+//         the viewport addition. No cell establishes the model's full
+//         unsigned 12.4 range or how to snap arbitrary host inputs.
+// R2, A2  PSP-GE-FAMILY-003 sn-tri-* and sn-end-tri-* include the top and
+//         left edges at pixel centres and exclude the bottom and right.
+//         PSP-GE-RASTER-001 e-tri1, e-tri3 and e-tri5 reject bottom-right fill.
+// R3      PSP-GE-EXACT-006 gourw shows screen-linear colour. persp0 and
+//         persp1 show perspective texture coordinates. The planes model
+//         u/w, v/w and 1/w before division. No cell settles a common
+//         interpolation rule for depth, colour, fog and texture coordinates.
+// R4, A4  PSP-GE-EXACT-007 gt-* starts colour at the end of the long edge
+//         opposite the middle vertex in x. Only gt-0 puts it on the left.
+// A3      No cell selects the start of a vertical long edge.
+// R5      No cell establishes a 256-segment linear approximation to the
+//         reciprocal of the area. Callers supply the coefficients.
+// A5      No cell says whether to round table bases, input or plane start
+//         down to a multiple of 16.
+// A6      PSP-GE-EXACT-006 gour-span and gour-tri* and PSP-GE-EXACT-007
+//         gt-* fit colour steps floored to 1/1024 per pixel. No cell fixes
+//         the model's per-subpixel gradient width for every attribute.
+// A7      No cell fixes the position bits or interpolation within a segment.
+//         The model subtracts the shifted slope times position from the base.
+// R6      PSP-GE-EXACT-001 s-*, d-* and PSP-GE-RASTER-001 b-* give
+//         ((2*x + 1) * (2*abs(s) + 1)) >> 10 for the magnitude.
+// R7, A8  PSP-GE-RASTER-001 b-2sa-2isa, b-2isa-2sa and b-2da-2ida use
+//         255 - 2*alpha without clamping. Apply the sign after R6.
 //
-// Readings the contract does not determine (SPEC_AMBIGUITY):
-//   A1  how a host coordinate snaps to 12.4 (truncate, floor or nearest) and
-//       the representable range (modelled as unsigned 0 .. 0xFFFF);
-//   A2  where in a pixel coverage is sampled (corner or centre);
-//   A3  which end starts a vertical long edge;
-//   A4  which end of the long edge anchors a plane: case 289 (ge_shared.h
-//       GePlane) starts opposite the middle vertex in x. Only one of its
-//       triangles has the middle vertex on the left.
-//   A5  what "starting values rounded down to multiples of 16" applies to: the
-//       reciprocal table's segment start values, the reciprocal's input, or the
-//       plane's start value at the anchor — all three readings are selectable;
-//   A6  the rounding of a plane gradient (toward zero or toward minus infinity)
-//       and its fixed-point width;
-//   A7  the in-segment position width of the setup reciprocal and its
-//       interpolation form (modelled like the #695 reciprocal:
-//       y = base - ((slope * t) >> slope_shift), product truncated);
-//   A8  the integer domain of "1" in 1 - 2*alpha (255 or 256), and how a
-//       negative inverse factor enters the colour product (modelled with an
-//       explicit floor so the result does not depend on the host's signed
-//       shift).
-//   The full setup-reciprocal coefficient table is not specified; callers
-//   supply it and this module ships none.
-//
-// Hardware-oracle cells needed before any of this can be called measured
-// (design only; #343 owns the corpus).  Every cell draws with the vertex
-// pipeline in pre-transformed (through) mode, depth/alpha tests off, and reads
-// back a small framebuffer window.
+// Proposed probes for the model (P1 to P9), separate from the records above.
 //   P1  (R1, A1) a vertex at x = 10 + k/32 pixel for k = 0..31: the first k
 //       whose triangle edge moves by one subpixel reveals truncate, floor or
 //       nearest snapping.
@@ -79,7 +63,7 @@
 //   P8  (R6) blend-factor sweep: source colour x and fixed factor s for every
 //       x, s in 0..255 using a constant-colour blend mode; compare against
 //       ((2x+1)(2s+1))>>10, x*s/255 and (x*s)>>8.
-//   P9  (R7, A8) alpha 0..255 with an inverse-alpha factor: values above 128
+//   P9  (R7, A8) alpha 0..255 with an inverse-alpha factor: values from 128
 //       show whether the factor went negative (darkening below the clamped
 //       result) and whether "1" is 255 or 256.
 //
@@ -93,8 +77,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define SR_GE_SUBPIXELS 16      /* SPEC_ASSUMPTION (#343 oracle pending), R1 */
-#define SR_GE_COORD_MAX 0xFFFFu /* SPEC_AMBIGUITY A1: unsigned 12.4 range */
+#define SR_GE_SUBPIXELS 16      /* R1: PSP-GE-FAMILY-003 */
+#define SR_GE_COORD_MAX 0xFFFFu /* A1: model range */
 
 /* Status flags; every entry point ORs what it did. */
 #define SR_GE_RASTER_FLAG_INEXACT 0x01u    /* rounding discarded nonzero bits */
@@ -232,11 +216,11 @@ uint32_t sr_ge_plane_eval(const SrGePlane* plane, int32_t x, int32_t y, int64_t*
    out of range. */
 uint32_t sr_ge_color_mul(uint32_t x, uint32_t s);
 
-/* ONE - 2*alpha, unclamped, for alpha 0..255 and one = 255 or 256 (A8);
+/* ONE - 2*alpha, unclamped, for alpha 0..255 and one = 255 (PSP) or 256 (comparison);
    returns INT32_MIN for an argument out of range. */
 int32_t sr_ge_inverse_factor(uint32_t alpha, uint32_t one);
 
-/* floor(((2x + 1)(2s + 1)) / 1024) for x in 0..255 and a signed factor s in
+/* R6 magnitude with the sign of s, for x in 0..255 and a signed factor s in
    -512..512 (A8).  Returns INT32_MIN for an argument out of range. */
 int32_t sr_ge_color_mul_signed(uint32_t x, int32_t s);
 

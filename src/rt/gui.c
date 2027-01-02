@@ -529,7 +529,9 @@ static int pause_mark_act(NkOverlayAction action, FILE *log, uint32_t vblank) {
  * the scale picked. The launcher reads the event and keeps the scale for this game, so its next start
  * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force: the row says what
  * the player can do, and the renderer has logged the exact reason. */
-_Static_assert(NK_OVERLAY_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX, "the row offers every scale the renderer has");
+_Static_assert(NK_OVERLAY_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX && NK_RENDER_SCALE_MAX == GEGPU_RENDER_SCALE_MAX &&
+                   NK_OVERLAY_RENDER_SCALE_COUNT == NK_RENDER_SCALE_CHOICE_COUNT,
+               "the row offers the launcher's scales, up to the renderer's highest");
 static const char *s_pause_render_scale_note;   /* NULL: the last change was taken */
 
 static void gui_pause_render_scale(int scale) {

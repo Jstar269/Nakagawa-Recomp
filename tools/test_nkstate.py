@@ -330,6 +330,11 @@ class SaveStateWiringTest(unittest.TestCase):
         for number, command, linked in links:
             self.assertIn("src/rt/nkstate.c", linked, f"mk/selftests.mk:{number}: {command[:160]}")
 
+    def test_direct_pad_uses_the_version_checked_before_restore(self) -> None:
+        direct = (ROOT / "src/rt/state_direct.c").read_text(encoding="utf-8")
+        self.assertIn('{"CTRL", "pad", NKSTATE_CTRL_VERSION, walk_save, walk_load, &s_ctrl_walk}', direct)
+        self.assertIn("#define NKSTATE_CTRL_VERSION 2u", NKSTATE_H)
+
     def test_the_state_segment_is_pinned(self) -> None:
         self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
         self.assertIn("#define NKSTATE_RPLY_VERSION 1u", self.REPLAY_H)
@@ -436,7 +441,7 @@ class WalkedVariableTests(unittest.TestCase):
     #: DIRECT_HOST_ONLY.
     NOT_HELD: dict[str, str] = {
         "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
-        "the scheduler resumes outside a thread": "s_cur",
+        "the scheduler resumes outside threads and interrupt handlers": "s_cur s_interrupted",
         "the start arguments of a program, kept on the host only until its first thread has them; no thread runs before that": (
             "s_root_args s_root_args_size"),
         "lengths of the configured route and the executable's fixed variable tables": (
@@ -527,6 +532,7 @@ class WalkedVariableTests(unittest.TestCase):
             "sr_run_end_note sr_sched_on sr_sched_pause_host sr_sched_resume_thread sr_sched_state_detach "
             "sr_sched_state_due"),
         "for tests alone": (
+            "s_2d_disabled s_2d_paths "
             "s_audio_wait_late_us s_ge_test_left_hook sr_hle_test_ge_between_reads "
             "s_test_rename_checks s_test_rename_grow_check s_test_rename_leaf_alloc_fails s_test_rename_wait_fails "
             "s_audio_wait_hook s_audio_wait_total_us s_ctrl_test_lx s_ctrl_test_ly s_ctrl_test_stick "
@@ -540,6 +546,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_tr_world_drop sr_ge_texture_sample_hook sr_test_scanout_comparisons"),
         "counts, reports, captures and switches of the developer's tools, and tables or buffers filled before "
         "each use": (
+            "s_draw_tex "
             "s_exdata_missing "
             "s_atex s_tnl_window g_cc sr_service_call s_zbuf_refused_base s_zbuf_refused_stride "
             "s_atrac_aa3_named s_prim_last s_prim_uv s_texcache s_texcache_clock s_texcache_n s_texcache_on "

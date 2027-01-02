@@ -480,6 +480,8 @@ extern volatile int g_sr_vram_read_pending;
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width);
 void sr_ge_vram_write_prepare(uint32_t physical_addr, uint32_t width);
 void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width);
+/* Standalone CPU tests link just the checked accessors, without ge.c. */
+int sr_ge_vram_store_word(uint32_t addr, uint32_t value) __attribute__((weak));
 /* Watch CPU stores in the visible rows of one validated GPU scanout.
  * first/end are canonical VRAM addresses, end exclusive. Zero disables it.
  * Rearming after an accepted present clears the previous write indication. */
@@ -1121,8 +1123,8 @@ static inline __attribute__((noinline)) void sr_w32_pc_slow(uint32_t a, uint32_t
 #endif
 
 /* The accessors guest code calls on every load and store. Main RAM with no store
- * instrumentation armed is a plain host access, small enough to inline; everything else
- * (VRAM, the GE status word, out-of-range addresses, watches) takes the *_slow body. */
+ * instrumentation armed is a plain host access. The GE can also accept an aligned
+ * VRAM word directly. All other accesses take the *_slow body. */
 static inline uint32_t sr_ram_offset(uint32_t a) { return SR_PHYS(a) - SR_RAM_BASE; }
 /* No store instrument armed: one load of their armed word (debug.h, #3978). */
 static inline int sr_store_plain(void) {
@@ -1156,6 +1158,9 @@ static inline void sr_w16_pc(uint32_t a, uint16_t v, uint32_t pc) {
 static inline void sr_w32_pc(uint32_t a, uint32_t v, uint32_t pc) {
     const uint32_t o = sr_ram_offset(a);
     if (__builtin_expect(o <= SR_GUEST_RAM_SIZE - 4u && sr_store_plain(), 1)) { memcpy(g_mem + o, &v, 4); return; }
+    /* All four views preserve the low five bits, so an aligned word stays in one page. */
+    if (sr_vram_cpu_aperture(a) && !(a & 3u) && sr_store_plain() &&
+        sr_ge_vram_store_word && sr_ge_vram_store_word(a, v)) return;
     sr_w32_pc_slow(a, v, pc);
 }
 static inline void sr_w8 (uint32_t a, uint8_t v) { sr_w8_pc(a, v, 0); }
@@ -1825,6 +1830,9 @@ typedef struct SrModuleSpan {
     uint32_t end;
 } SrModuleSpan;
 
+/* Capture limits only. These spans grant no execution authority. */
+void sr_code_capture_slots_register(const SrModuleSpan *slots, uint32_t count);
+
 /* A variable a module imports from another module's library, and the words its loader
  * patches with the variable's address (tools/imports.py variable_imports). kind is the PSP
  * reference type: 2 the whole word, 5 a HI16 immediate, 6 a LO16 immediate. The sites are in
@@ -1873,6 +1881,7 @@ typedef struct SrModuleCode {
      * and only that, identifies it (tools/codegen.py translate_runtime_module). */
     const SrModuleSpan *overlay_check_spans;
     uint32_t noverlay_check_spans;
+    uint32_t is_capture;              /* A recording owns only its translated spans. */
 } SrModuleCode;
 
 typedef enum SrModuleBindResult {
@@ -2238,9 +2247,12 @@ void     dispatch_from_host(CpuState *s, uint32_t entry);
  * caller's explicit resume PC. This state is separate from CpuState: it is not
  * guest architecture and does not change the generated CpuState ABI. */
 typedef struct SrAotReturnBoundary {
+    struct SrPcRead *pc_reads; /* unchecked calls only, for rejection (#6332) */
     CpuState *state;
     uint32_t resume_pc;
     uint32_t has_resume_pc;
+    uint32_t left_sp;          /* with SR_BOUNDARY_SP_OUT: where $sp was when it left the call's frame;
+                                * with SR_BOUNDARY_SP_RETURNED: the guest's $sp at the return */
     uint64_t observed_target;  /* bit 32 marks a captured target, including target 0 */
     uint32_t call_sp;          /* guest $sp at the call, after its delay slot: the callee's entry $sp */
     uint32_t dispatch_owned;   /* begun by dispatch_call_aot, whose caller ignores the end result */
@@ -2288,6 +2300,18 @@ typedef struct SrAotReturnBoundary {
  * Only a refusal's text reads this. */
 #define SR_BOUNDARY_INTERPRETED 0x40u
 #define SR_BOUNDARY_RESUMING 0x80u  /* Load under a resumed guest stack */
+#define SR_BOUNDARY_SP_OUT 0x100u     /* $sp is on another stack; the frame's bottom is left_sp */
+#define SR_BOUNDARY_SP_HANDED 0x200u  /* a stack switch crossed a tail transfer */
+#define SR_BOUNDARY_SP_OWED 0x1000u   /* a tail transfer still owed the frame's restore */
+#define SR_BOUNDARY_SP_SPLIT 0x400u   /* another piece than the one that left came back, now or earlier */
+#define SR_BOUNDARY_SP_RETURNED 0x800u /* such a call's last piece returned; left_sp is the guest's $sp there */
+
+/* Inline calls keep the image live without becoming native resume points. */
+typedef struct {
+    struct { uint32_t pc, sp; size_t previous; } *links;   /* where each returns to, and $sp there */
+    size_t count, capacity;
+} SrInlineCalls;
+extern SrInlineCalls sr_inline_calls;
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2304,6 +2328,9 @@ typedef struct {
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
     SrModuleBases module_bases; /* which image of a module loaded twice its bodies run in (#3974) */
     struct SrSuspendedStack *suspended;
+    SrInlineCalls inline_calls;
+    struct SrAotReturnBoundaryScope *scope;
+    uint32_t guest_top;
 } SrAotReturnBoundaryStack;
 
 /* A same-fiber callback or interrupt may run while caller frames are suspended.
@@ -2312,9 +2339,12 @@ typedef struct {
  * dispatcher or the interpreter), so sr_resume_describe counts the open scopes and refuses the
  * thread while there is one (#2172). The nested entries that open none (sr_call_body, the
  * COSIM guest lane) begin a call record it refuses by its shape. */
-typedef struct {
+typedef struct SrAotReturnBoundaryScope {
     size_t depth;
     size_t previous_floor;
+    struct SrAotReturnBoundaryScope *previous;
+    uint32_t interrupted_sp, interrupted_top;   /* the interrupted code's live stack */
+    uint32_t handler_sp;                        /* where the handler's own begins */
 } SrAotReturnBoundaryScope;
 
 #ifdef SR_VERIFY
@@ -2339,6 +2369,7 @@ extern SrAotReturnBoundary *sr_aot_return_boundary_top;
 int sr_aot_return_boundary_begin(CpuState *s, uint32_t resume_pc,
                                  uint32_t call_pc, uint32_t has_resume_pc);
 int sr_aot_return_boundary_end(CpuState *s);
+void sr_note_pc_read(const CpuState *s, uint32_t link);
 /* A computed TAIL transfer (dispatch_tail_step) onto the resume PC of the innermost live call
  * that has it, before any dispatch-owned call, with $sp exactly that call's entry $sp: that
  * call's return. Latches the target on the top call, whose end check unwinds to it, and
@@ -2353,7 +2384,9 @@ void sr_aot_return_boundary_stack_destroy(SrAotReturnBoundaryStack *stack);
  * switched out; NULL names the running fiber. */
 int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, uint32_t start,
                                         uint32_t end);
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope);
+/* `interrupted_sp` is $sp before the handler's stack was installed, `handler_sp` the handler's first. */
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp);
 int sr_aot_return_boundary_scope_end(CpuState *s,
                                      const SrAotReturnBoundaryScope *scope,
                                      const char *owner);
@@ -2372,10 +2405,8 @@ int sr_aot_return_boundary_encloses_resume(CpuState *s, uint32_t target, uint32_
 /* 1 when a stack switch returns to its parent, or a callback or interrupt
  * handler runs and `sp` is in a frame of the code it interrupted.
  * `entry_sp` is the $sp the handler was entered at if it has no linked call yet. That code goes on
- * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301).
- * 0 also for a frame that the interpreter runs outside that code's outermost call record: the
- * interpreter keeps none for a function the host enters or for a call it makes inline. */
-int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp);
+ * by itself after the handler, so a return there, a throw's or a longjmp's, is none (#4301). */
+int sr_aot_return_boundary_in_interrupted_code(const CpuState *s, uint32_t entry_sp, uint32_t sp, int left_frame);
 
 /* Record an interpreted `jr $ra` target on the innermost live linked call of `s`, as
  * SR_AOT_RETURN_CAPTURE does for a native one, so that call's end check resolves it as it
@@ -2563,6 +2594,107 @@ static inline void sr_resume_park(CpuState *s, uint32_t body, uint32_t pc, uint3
 static inline void sr_resume_unpark(CpuState *s) {
     SrAotReturnBoundary *boundary = sr_aot_return_boundary_top;
     if (boundary != NULL && boundary->state == s) boundary->flags &= ~SR_BOUNDARY_PARKED;
+}
+
+/* The register `word` copies into `*dest`, or 0 when it copies none: an ADDI or ADDIU, which may
+ * add an offset, an ORI or XORI with 0, a sum, difference, OR or XOR with $zero, an AND or OR of
+ * a register with itself, or a shift by 0. _copy_source in tools/codegen.py is the same list for
+ * generated code (tools/test_codegen_entry_semantics.py compares them). */
+static inline uint32_t sr_copy_source(uint32_t word, uint32_t *dest) {
+    const uint32_t op = word >> 26, fn = word & 0x3Fu;
+    const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u;
+    *dest = op ? rt : (word >> 11) & 31u;
+    if (op == 0x08u || op == 0x09u || ((op == 0x0Du || op == 0x0Eu) && (word & 0xFFFFu) == 0u)) return rs;
+    if (op != 0u) return 0u;
+    if ((fn == 0x20u || fn == 0x21u || fn == 0x25u || fn == 0x26u) && (rs == 0u || rt == 0u)) return rs | rt;
+    if (((fn == 0x22u || fn == 0x23u) && rt == 0u) || ((fn == 0x24u || fn == 0x25u) && rs == rt)) return rs;
+    return (fn == 0x00u || fn == 0x02u || fn == 0x03u) && (word & 0x03E007C0u) == 0u ? rt : 0u;
+}
+
+/* Whether `word` gives $sp a new value: every instruction whose destination is $sp, except the adjustments
+ * of a frame by name: `addiu`, `addi`, `addu`, `add` and `and` with $sp, `subu` and `sub` from $sp, a shift
+ * of $sp by a constant, and an `ins` that clears up to 16 of its lowest bits. The destination is the field
+ * that the instruction writes. A load's address register is no part of it, so `lw sp, 16(sp)` counts, and so
+ * does a write that keeps some bits of $sp (`lwl`, or an `ins` of another register). Where $sp landed then
+ * decides what the write means (sr_note_stack_set). _replaces_sp in tools/codegen.py is the same rule for
+ * generated code, and tools/test_codegen_entry_semantics.py holds both to answers worked out by hand. */
+static inline int sr_replaces_sp(uint32_t word) {
+    const uint32_t op = word >> 26, fn = word & 0x3Fu;
+    const uint32_t rs = (word >> 21) & 31u, rt = (word >> 16) & 31u, rd = (word >> 11) & 31u;
+    if (op == 0x1Fu && fn == 0x20u) return rd == 29u;   /* wsbh, wsbw, seb, seh, bitrev */
+    if (op != 0u) {
+        if (rt != 29u) return 0;
+        if (op == 0x08u || op == 0x09u) return rs != 29u;
+        if (op == 0x1Fu) return fn == 0x00u || (fn == 0x04u && (rs != 0u || (word & 0x87C0u) != 0u));   /* ext, ins */
+        return (op >= 0x0Au && op <= 0x0Fu) || (op >= 0x20u && op <= 0x26u) || op == 0x30u || op == 0x38u ||
+               (op == 0x10u && rs == 0u) || (op == 0x11u && (rs == 0u || rs == 2u)) ||   /* mfc0, mfc1, cfc1 */
+               (op == 0x12u && rs == 3u);                                               /* mfv, mfvc */
+    }
+    /* The functions that write rd: shifts, jalr, movz, movn, mfhi, mflo, clz, clo, add to nor, slt to min. */
+    if (rd != 29u || (UINT64_C(0x00003CFF00C50EDF) >> fn & 1u) == 0u) return 0;
+    if (fn == 0x00u || fn == 0x02u || fn == 0x03u) return rt != 29u || rs != 0u;
+    if (fn == 0x20u || fn == 0x21u || fn == 0x24u) return rs != 29u && rt != 29u;
+    return (fn != 0x22u && fn != 0x23u) || rs != 29u;
+}
+
+/* A stack switch split by a tail transfer (#6201). A move of $sp out of the call's frame starts one,
+ * and left_sp is the frame's bottom until a move comes back into it. Each switch has its own bottom:
+ * the frame may have grown since the last one. A switch that starts and ends in the same body needs
+ * no help. */
+static inline void sr_stack_reentry(SrAotReturnBoundary *call, uint32_t after) {
+    if (after < call->left_sp || after > call->call_sp) return;
+    if (call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED))
+        call->flags |= SR_BOUNDARY_SP_SPLIT;
+    call->flags &= ~(SR_BOUNDARY_SP_OUT | SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED);
+}
+
+/* Arithmetic can bring a later piece back too. Check the resulting $sp at
+ * the next set, handoff or return, without marking ordinary frame adjustments. */
+static inline void sr_stack_adjusted(SrAotReturnBoundary *call, uint32_t sp) {
+    if (call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_OWED))
+        sr_stack_reentry(call, sp);
+}
+
+static inline void sr_note_stack_set(const CpuState *s, uint32_t before) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || !call->has_resume_pc) return;
+    sr_stack_adjusted(call, before);
+    const uint32_t after = s->r[29];
+    if (call->flags & SR_BOUNDARY_SP_OUT) {
+        if (call->flags & SR_BOUNDARY_SP_OWED) {
+            call->flags &= ~SR_BOUNDARY_SP_OWED;
+            call->flags |= SR_BOUNDARY_SP_HANDED;
+        }
+        sr_stack_reentry(call, after);
+    } else if (before <= call->call_sp && (after < before || after > call->call_sp)) {
+        call->left_sp = before;
+        call->flags |= SR_BOUNDARY_SP_OUT;
+    }
+}
+
+static inline void sr_note_stack_handoff(CpuState *s, int owes) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || !(call->flags & SR_BOUNDARY_SP_OUT)) return;
+    sr_stack_adjusted(call, s->r[29]);
+    if (!(call->flags & SR_BOUNDARY_SP_OUT)) return;
+    /* A move into $sp can be an alloca. If the piece still owes its frame,
+     * wait for another stack write before treating it as a switch. */
+    if (!(call->flags & SR_BOUNDARY_SP_HANDED))
+        call->flags |= owes ? SR_BOUNDARY_SP_OWED : SR_BOUNDARY_SP_HANDED;
+}
+
+/* The end of such a call: keep the $sp the guest returned with, before the last piece or the drain
+ * puts back one that was right for a piece alone. */
+static inline void sr_note_stack_return(const CpuState *s) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (!call || call->state != s || !call->observed_target) return;
+    /* A handed stack already keeps the guest return. Only an owed
+     * restore still needs proof that arithmetic brought the frame back. */
+    if (call->flags & SR_BOUNDARY_SP_OWED) sr_stack_reentry(call, s->r[29]);
+    if (!(call->flags & (SR_BOUNDARY_SP_HANDED | SR_BOUNDARY_SP_SPLIT)) ||
+        (call->flags & SR_BOUNDARY_SP_RETURNED)) return;
+    call->left_sp = s->r[29];
+    call->flags |= SR_BOUNDARY_SP_RETURNED;
 }
 
 /* Generated `jr $ra` captures before its delay slot. Keep the hot transfer path
@@ -4038,7 +4170,7 @@ static inline uint32_t sr_callback_dispatch_one(CpuState *cpu, uint32_t entry, i
     if (entry == 0u) sr_null_code_entry(cpu, "callback");
     CpuState save = *cpu;
     SrAotReturnBoundaryScope boundary_scope;
-    sr_aot_return_boundary_scope_begin(&boundary_scope);
+    sr_aot_return_boundary_scope_begin(&boundary_scope, save.r[29], save.r[29]);
     sr_callback_pack_args(cpu, notify_count, notify_arg, common_arg);
     /* PSP callbacks are nested calls on the interrupted thread. In particular, $gp
      * is inherited from that live context; the kernel does not install a

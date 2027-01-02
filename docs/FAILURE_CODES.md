@@ -94,6 +94,7 @@ The **Where** column of each table names the places a code can appear:
 | `ISO_CORRUPT` | player | The picked file is not a PSP disc image. |
 | `LIBRARY_RECORD_INVALID` | report | A record in the bring-up library holds a field Nakagawa cannot read, such as a `disc_key_version` other than 0, 1 or 2; the run's output names the record and the field. |
 | `MODIFIED_DUMP_CFW_LOADER` | report | The disc image was modified by a custom-firmware patch; its real executable needs a decrypted copy. |
+| `PBP_DISC_ID_MISMATCH` | player | The package and its disc image have different disc IDs. Add the game's disc image instead. |
 | `PBP_HEADER_TRUNCATED` | report, route, disc, player | The PlayStation Store package (PBP) ends inside its header. |
 | `PBP_OFFSETS_INVALID` | report, route, disc, player | The PBP's section offsets are out of order or outside the file. |
 | `PBP_PACKAGE_UNSUPPORTED` | report, route, disc, player | The PBP is neither a PSN release of a UMD game nor homebrew, the only kinds Nakagawa converts. A package whose program is encrypted and whose `DATA.PSAR` holds data that is not a disc image is refused this way before any key is read ([Encrypted executables](SETUP.md#encrypted-executables)). |

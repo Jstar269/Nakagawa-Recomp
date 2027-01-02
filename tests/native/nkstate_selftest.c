@@ -487,6 +487,22 @@ static void test_refusals(void) {
     char detail[256];
     NkStateFile f;
 
+    /* #6245. CPU sorts before CTRL. A rejected pad layout must not even load the CPU. */
+    {
+        CpuState cpu = {0};
+        NkStateExporter state[3];
+        bind_exporters(&cpu, state);
+        state[2] = (NkStateExporter){"CTRL", "pad", 1u, buf_save, never_load, g_seg_a};
+        NkStateBuf old = make_image(&self, state, 3u);
+        state[2].version = NKSTATE_CTRL_VERSION;
+        NkStateExpect current = {&self, 1, state, 3u};
+        cpu.hi = 42u;
+        NkStateStatus st = nkstate_restore(old.data, old.len, &current, detail, sizeof detail);
+        CHECK(st == NKSTATE_SEGMENT_VERSION && strstr(detail, "'CTRL' version 1") && cpu.hi == 42u,
+              "old pad state gave %s (%s), hi=%u", nkstate_status_name(st), detail, cpu.hi);
+        nkstate_buf_free(&old);
+    }
+
     /* The normal and extended PSP profiles have equal backing, but different stacks. */
     NkStateExporter ram = {NKSTATE_PAGES_TAG, "guest memory", 64u, buf_save, never_load, g_seg_a};
     NkStateBuf saved = make_image(&self, &ram, 1u);

@@ -1149,9 +1149,9 @@ class NkCliProgressTests(unittest.TestCase):
         refuses is refused for its own reason whatever state that library is in: damaged
         (which used to answer first, as LINUX_BUNDLED_SDL3_UNUSABLE), or sound (and then
         nothing is copied for a game that will not be built)."""
-        from test_iso_parity import linux_install_with_sdl3
+        from test_iso_parity import LINUX_LIBRARY, linux_install_with_sdl3
 
-        for library in (b"truncated", b"\x7fELF" + b"library bytes"):
+        for library in (b"truncated", LINUX_LIBRARY + b"library bytes"):
             with self.subTest(library=library), \
                     tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
                 install_bin = linux_install_with_sdl3(Path(tmpdir), library=library)
@@ -1429,19 +1429,21 @@ class NkCliProgressTests(unittest.TestCase):
     def test_four_first_builds_at_once_each_get_the_whole_sdl3(self) -> None:
         """#5958: the shared SDL3 folder is whole for each build that uses it, on an empty
         cache and where a folder marked complete lacks files."""
+        from test_iso_parity import LINUX_LIBRARY
         from test_package_cache import in_four_processes
 
         with tempfile.TemporaryDirectory(prefix="nk_cli_sdl3_test_") as tmpdir:
             tmp = Path(tmpdir).resolve()
             headers = tmp / "install" / "include" / "SDL3"
             headers.mkdir(parents=True)
+            (headers / "SDL.h").write_text("/* SDL.h */\n", encoding="ascii")
             for index in range(60):
                 # Declarations, as in a real header: 500 equal comment lines cost Microsoft
                 # Defender about 10 s in each open of some of these files.
                 (headers / f"SDL_{index}.h").write_text("".join(
                     f"extern int SDL_Synthetic{index}_{line}(void);\n" for line in range(100)),
                     encoding="ascii")
-            (tmp / "install" / "libSDL3.so.0").write_bytes(b"\x7fELF" + bytes(1 << 20))
+            (tmp / "install" / "libSDL3.so.0").write_bytes(LINUX_LIBRARY + bytes(1 << 20))
             for name, copy in (("linux", _copy_linux_sdl3), ("android", _copy_android_sdl3)):
                 roots = [tmp / f"{name}-{index}" for index in range(20)]
                 for root in roots:
@@ -2192,6 +2194,10 @@ class NkCliVramTests(unittest.TestCase):
         struct.pack_into("<H", image, 112 ^ 0x2040, 0x7F00)
         struct.pack_into("<H", image, 112, 0xFF00)
         add("depth", 112, 1, 1, 1, "DEPTH16", [(127, 127, 127, 255)], kind="depth")
+        # PSP-GE-DEPTHMAP-001 puts 8888 pixel 16 at offset 0x2000.
+        struct.pack_into("<H", image, 0x2000, 0xAB00)
+        add("depth8888", 32, 1, 1, 1, "DEPTH16", [(171, 171, 171, 255)], kind="depth")
+        surfaces[-1]["depth_8888"] = True
         palette_hex = palette.hex()
         surfaces.append({
             "name": "clut_preview", "kind": "palette", "addr": "0x04000000",
@@ -2345,7 +2351,8 @@ class NkCliVramTests(unittest.TestCase):
         header = source.index('"\\"depth_buffer\\":{')
         self.assertIn('\\"width\\":480,', source[header:header + 120])
         call = source.index('"depth_buffer", "depth",')
-        self.assertIn("ge.zbp, 480u, 272u,", source[call:call + 120])
+        self.assertIn("depth_addr = ge_vram_view_fold(ge.zbp)", source)
+        self.assertIn("depth_addr, 480u, 272u,", source[call:call + 120])
 
     def test_vram_capture_is_gated_on_a_presented_frame(self) -> None:
         # #3650: the presenter can decline a frame after every check the display makes, so a

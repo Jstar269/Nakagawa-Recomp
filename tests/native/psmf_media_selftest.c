@@ -81,6 +81,7 @@ int sr_hle_test_psmf_summary_rejects_truncation(void);
 void sr_hle_test_psmf_log_tick(uint32_t guest);
 void sr_hle_test_psmf_log_release(uint32_t guest);
 void sr_hle_test_psmf_release_slot(unsigned i);
+void sr_hle_test_register_mpeg_create_handlers(void);
 void sr_hle_test_register_mpeg_ring_handlers(void);
 void sr_hle_test_register_mpeg_es_handlers(void);
 void sr_hle_test_register_mpeg_movie_handlers(void);
@@ -268,6 +269,12 @@ static int select_platform_backend(void) {
 /* ---- guest arena ------------------------------------------------------------------------ */
 /* The linked production runtime owns memory, scheduler, and debug state. This
  * fixture installs only its flat synthetic arena into that runtime memory. */
+
+/* The media fixtures share an initialised library until their next reset. */
+static uint32_t fixture_mpeg_create(uint32_t desc, uint32_t data, uint32_t ring, uint32_t width) {
+    if (!mpeg_is_init()) CHECK(mpeg_init() == 0u, "movie fixture: initialise MPEG");
+    return mpeg_create(desc, data, 0x10000u, ring, width, 0u, 0u);
+}
 
 static uint32_t guest_mpeg_import(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2,
                                   uint32_t a3, uint32_t a4) {
@@ -2411,7 +2418,7 @@ static void test_mpeg_ps_demux_error_fails_closed(void) {
     MEM_W32(ERR_RING + RB_gp, 0u);
     memset(SR_HOST(ERR_RING_DATA), 0, 2u * MPEG_PACKET_SIZE);
     MEM_W32(ERR_DESC, 0u);
-    CHECK(mpeg_create(ERR_DESC, ERR_DATA, 0x10000u, ERR_RING, 64u, 0u, 0u) == 0u,
+    CHECK(fixture_mpeg_create(ERR_DESC, ERR_DATA, ERR_RING, 64u) == 0u,
           "demux error fixture creates an MPEG ring context");
     Mpeg *ctx = mpeg_find(ERR_DESC);
     CHECK(ctx != NULL, "demux error fixture finds its MPEG context");
@@ -2463,7 +2470,7 @@ static void test_mpeg_ps_demux_error_fails_closed(void) {
     static const uint8_t malformed_ps[] = {0x00u, 0x00u, 0x01u, 0x01u};
     memcpy(SR_HOST(ERR_RING_DATA), malformed_ps, sizeof(malformed_ps));
     MEM_W32(ERR_DESC, 0u);
-    CHECK(mpeg_create(ERR_DESC, ERR_DATA, 0x10000u, ERR_RING, 64u, 0u, 0u) == 0u,
+    CHECK(fixture_mpeg_create(ERR_DESC, ERR_DATA, ERR_RING, 64u) == 0u,
           "malformed-PS fixture creates an MPEG ring context");
     ctx = mpeg_find(ERR_DESC);
     CHECK(ctx != NULL, "malformed-PS fixture finds its MPEG context");
@@ -2644,7 +2651,7 @@ static void test_mpeg_ycbcr_measured_contract(void) {
     };
     const uint32_t full_size = 195968u, small_size = 3200u, dest_bytes = 64u * 32u * 4u;
     MEM_W32(YM_DESC, 0u);
-    CHECK(mpeg_create(YM_DESC, YM_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr: a decoder-less context");
+    CHECK(fixture_mpeg_create(YM_DESC, YM_DATA, 0, 64u) == 0, "ycbcr: a decoder-less context");
     Mpeg *ctx = mpeg_find(YM_DESC);
     CHECK(ctx != NULL, "ycbcr: the context is found");
     if (!ctx) return;
@@ -2816,7 +2823,7 @@ static void test_mpeg_ycbcr_measured_contract(void) {
     CHECK(copied, "ycbcr: every sample lands in the copy's own planes");
     CHECK(guest_mpeg_import(NID_COPY_YCBCR, YM_DESC, YM_COPY, YM_FULL, 0u, 0u) == SCE_MPEG_ERROR_INVALID_VALUE,
           "ycbcr: CopyYCbCr refuses a source with no decoded picture");
-    mpeg_finish();
+    mpeg_reset();
     CHECK(ycbcr_find(YM_DESC, YM_SMALL) == NULL, "ycbcr: teardown frees the host YCbCr slots");
 }
 
@@ -2831,7 +2838,7 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
         YR_MODE = 0x08b50100u, YR_DEST = 0x08b60000u, YR_SMALL = 0x08b40000u,
     };
     MEM_W32(YR_DESC, 0u);
-    CHECK(mpeg_create(YR_DESC, YR_DATA, 0x10000u, 0, 512u, 0, 0) == 0, "csc-range: a decoder-less context");
+    CHECK(fixture_mpeg_create(YR_DESC, YR_DATA, 0, 512u) == 0, "csc-range: a decoder-less context");
     CHECK(mpeg_avc_init_ycbcr(YR_DESC, 1u, 480u, 272u, YR_BUF) == 0,
           "csc-range: a 480x272 buffer initializes");
     ref_ycbcr_fill(YR_BUF, 480u, 224u, 0, 0u, 0u, 0u);   /* the measured picture size, 480x224 */
@@ -2864,11 +2871,11 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
     CHECK(guest_mpeg_import(NID_CSC, YR_DESC, YR_BUF, YR_RANGE, 512u, YR_DEST) == 0u &&
               ref_csc_matches(YR_BUF, YR_DEST, 512u, 16u, 64u, 64u),
           "csc-range: a nonzero y does not move the source rows");
-    mpeg_finish();
+    mpeg_reset();
 
     /* The 16-bit pixel modes: a 64x32 picture, stride 128; first its upper half, then the whole. */
     MEM_W32(YR_DESC, 0u);
-    CHECK(mpeg_create(YR_DESC, YR_DATA, 0x10000u, 0, 128u, 0, 0) == 0, "csc-16bit: a decoder-less context");
+    CHECK(fixture_mpeg_create(YR_DESC, YR_DATA, 0, 128u) == 0, "csc-16bit: a decoder-less context");
     CHECK(mpeg_avc_init_ycbcr(YR_DESC, 1u, 64u, 32u, YR_SMALL) == 0, "csc-16bit: a 64x32 buffer initializes");
     ref_ycbcr_fill(YR_SMALL, 64u, 32u, 0, 0u, 0u, 0u);
     for (int cell = 0; cell < 6; cell++) {
@@ -2902,7 +2909,7 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
         CHECK(alpha_clear, "csc-16bit: the 5551 alpha bit and the 4444 alpha nibble are 0, as measured");
         CHECK(rest_kept, "csc-16bit: the pixels between blocks and past the range keep their old bytes");
     }
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* #302: YCbCr modes 2 and 3 (see mpeg_avc_init_ycbcr).  A mode-2 buffer is a 128-byte handle: Init writes
@@ -2915,7 +2922,7 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
         M2_AU = 0x08c50300u, M2_MODE = 0x08c50400u,
     };
     MEM_W32(M2_DESC, 0u);
-    CHECK(mpeg_create(M2_DESC, M2_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr-m2: a context");
+    CHECK(fixture_mpeg_create(M2_DESC, M2_DATA, 0, 64u) == 0, "ycbcr-m2: a context");
     Mpeg *ctx = mpeg_find(M2_DESC);
     if (!ctx) return;
     /* PSP-MPEG-YCBCR-001, boot 416, yc-qsize-m3. These are queries only. */
@@ -2982,7 +2989,7 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     CHECK(guest_mpeg_import(NID_STOP_YCBCR, M2_DESC, M2_PTR, M2_INIT, 0u, 0u) == PSP_MPEG_INVALID &&
               guest_bytes_are(M2_M3, 64u * 64u, 0x10u),
           "ycbcr-m3: a stop on a mode-3 buffer is refused as not measured and writes nothing");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* #302: the recorded colours of probe case 262 (hle-mpeg-ycbcr, boot 416, PSP-3000).  Each picture of its movie
@@ -3051,7 +3058,7 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
         {2u, 3u, 0x66a07ae2u, 0x92u, 0x742e00u, 0xa35c11u, 0x2a8c00u, "ycbcr-rec: mode 2 converts picture 3 as the direct decode was recorded (yc-direct-picture)"},
     };
     MEM_W32(RC_DESC, 0u);
-    CHECK(mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0, "ycbcr-rec: a context");
+    CHECK(fixture_mpeg_create(RC_DESC, RC_DATA, 0, 512u) == 0, "ycbcr-rec: a context");
     MEM_W32(RC_MODE, 0u);
     MEM_W32(RC_MODE + 4u, 3u);
     CHECK(guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u, "ycbcr-rec: 8888 output");
@@ -3150,7 +3157,7 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
     sr_movie_set_tracking(0);
     set_range(RC_RANGE, 0, 0, 480, 272);
     /* A game keeps its mode-2 buffer for the next movie: the new handle knows no Init for it. */
-    CHECK(mpeg_delete(RC_DESC) == 0u && mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
+    CHECK(mpeg_delete(RC_DESC) == 0u && fixture_mpeg_create(RC_DESC, RC_DATA, 0, 512u) == 0 &&
               guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u &&
               ycbcr_header_read(RC_BUF, &layout) && layout.plane[0] == 2u &&
               ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == PSP_MPEG_INVALID &&
@@ -3159,7 +3166,7 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 3u, 480u, 272u, RC_BUF) == 0u &&
               rec_hash(RC_BUF + 128u, 0x2fd00u - 128u) == 0xd684e7c5u && guest_bytes_are(RC_BUF, 128u, 0x10u),
           "ycbcr-rec: Init in mode 3 leaves the recorded black frame (yc-m3-after-init)");
-    mpeg_finish();
+    mpeg_reset();
     CHECK(!s_ycbcr[0].picture && !s_ycbcr[1].picture, "ycbcr-rec: the end of sceMpeg frees the pictures");
 }
 
@@ -3194,7 +3201,7 @@ static void test_mpeg_csc_recorded_16bit(void) {
         { "csc16-fw256", 0u,   0,  0, 240, 160,  256u, 0x05070u, 0x151b11eau },
     };
     MEM_W32(RP_DESC, 0u);
-    CHECK(mpeg_create(RP_DESC, RP_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
+    CHECK(fixture_mpeg_create(RP_DESC, RP_DATA, 0, 512u) == 0 &&
               guest_mpeg_import(NID_INIT_YCBCR, RP_DESC, 1u, 480u, 272u, RP_BUF) == 0u, "csc16-rec: a 480x272 buffer");
     MEM_W32(RP_BUF, 272u / 16u);
     MEM_W32(RP_BUF + 4u, 480u / 16u);
@@ -3255,7 +3262,7 @@ static void test_mpeg_csc_recorded_16bit(void) {
               memcmp(apart, SR_HOST(RP_DEST), sizeof(apart)) == 0 &&
               guest_bytes_are(RP_DEST + sizeof(apart), RP_BYTES - (uint32_t)sizeof(apart), 0xa5u),
           "csc16-rec: a range that starts inside a column gives 16 pixels at 0, 32 at 32 and 16 at 96");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* #302: a real decode into a mode-2 buffer writes only the measured header (word 0 = height / 16,
@@ -3275,7 +3282,7 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
     CHECK(built, "ycbcr-m2-decode: the textured I_PCM stream builds");
     if (!built) return;
     MEM_W32(D2_DESC, 0u);
-    CHECK(mpeg_create(D2_DESC, D2_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr-m2-decode: a context");
+    CHECK(fixture_mpeg_create(D2_DESC, D2_DATA, 0, 64u) == 0, "ycbcr-m2-decode: a context");
     Mpeg *ctx = mpeg_find(D2_DESC);
     if (!ctx) return;
     ctx->streamWidth = 64u;
@@ -3287,7 +3294,7 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
     ctx->streamEnded = 1;
     if (ctx->h264 < 0) {
         media_skip("the mode-2 decode needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     for (int i = 0; i < FIX_PICTURES; i++)
@@ -3354,7 +3361,7 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
           "ycbcr-m2-decode: a CSC of the decoded mode-2 buffer gives the decoded picture");
     CHECK(ctx->picDelivered == 1u && ctx->picRejected == 0u,
           "ycbcr-m2-decode: the picture is counted as delivered");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* A picture's time for the A/V measurement is looked up by its bytes.  Identical pictures
@@ -3401,7 +3408,7 @@ static void test_mpeg_ycbcr_guest_decode(void) {
     if (!built) return;
 
     MEM_W32(TD_DESC, 0u);
-    CHECK(mpeg_create(TD_DESC, TD_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr-decode: a context");
+    CHECK(fixture_mpeg_create(TD_DESC, TD_DATA, 0, 64u) == 0, "ycbcr-decode: a context");
     Mpeg *ctx = mpeg_find(TD_DESC);
     if (!ctx) return;
     ctx->streamWidth = width;
@@ -3415,7 +3422,7 @@ static void test_mpeg_ycbcr_guest_decode(void) {
     if (ctx->h264 < 0 || ref < 0) {
         media_skip("the YCbCr decode layout needs a real H.264 backend\n");
         if (ref >= 0) sr_h264_destroy(ref);
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     for (int i = 0; i < FIX_PICTURES; i++)
@@ -3525,7 +3532,7 @@ static void test_mpeg_ycbcr_guest_decode(void) {
     CHECK(ctx->picDelivered == 2u && ctx->picRejected == 1u && mpeg_pictures_add_up(ctx),
           "ycbcr-decode: the picture DecodeStopYCbCr handed over is counted as delivered");
     sr_h264_destroy(ref);
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* After sceMpegAvcDecodeStopYCbCr (via_flush 0) or sceMpegAvcDecodeFlush (via_flush 1) in
@@ -3552,7 +3559,7 @@ static void test_mpeg_ycbcr_restart_after_stop(int via_flush) {
     RS_CHECK(built, "ycbcr-restart (%s): the textured I_PCM stream builds");
     if (!built) return;
     MEM_W32(RS_DESC, 0u);
-    RS_CHECK(mpeg_create(RS_DESC, RS_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr-restart (%s): a context");
+    RS_CHECK(fixture_mpeg_create(RS_DESC, RS_DATA, 0, 64u) == 0, "ycbcr-restart (%s): a context");
     Mpeg *ctx = mpeg_find(RS_DESC);
     if (!ctx) return;
     ctx->streamWidth = 64u;
@@ -3561,7 +3568,7 @@ static void test_mpeg_ycbcr_restart_after_stop(int via_flush) {
     ctx->h264Init = 1;
     if (ctx->h264 < 0) {
         media_skip("the YCbCr restart contract needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     MEM_W32(RS_MODE, 0u);
@@ -3625,7 +3632,7 @@ static void test_mpeg_ycbcr_restart_after_stop(int via_flush) {
                 tag[via_flush], init[0], init[1], init[2], init[3], status, ctx->h264Frames,
                 ctx->ycbcrAuCount);
 #undef RS_CHECK
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* A host decoder that falls behind the PSP's one-unit lag hands its pictures over one by one, one for each
@@ -3649,7 +3656,7 @@ static void test_mpeg_ycbcr_catch_up(int several) {
     CU_CHECK(built, "ycbcr-catch-up (%s): the textured I_PCM stream builds");
     if (!built) return;
     MEM_W32(CU_DESC, 0u);
-    CU_CHECK(mpeg_create(CU_DESC, CU_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "ycbcr-catch-up (%s): a context");
+    CU_CHECK(fixture_mpeg_create(CU_DESC, CU_DATA, 0, 64u) == 0, "ycbcr-catch-up (%s): a context");
     Mpeg *ctx = mpeg_find(CU_DESC);
     if (!ctx) return;
     ctx->streamWidth = 64u;
@@ -3660,7 +3667,7 @@ static void test_mpeg_ycbcr_catch_up(int several) {
     if (ctx->h264 < 0 || ref < 0) {
         media_skip("the YCbCr catch-up needs a real H.264 backend\n");
         if (ref >= 0) sr_h264_destroy(ref);
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     /* The reference: the picture the call must hand over, decoded on its own. */
@@ -3737,7 +3744,7 @@ static void test_mpeg_ycbcr_catch_up(int several) {
              "ycbcr-catch-up (%s): the MPEG_PICTURES line carries the tally");
 #undef CU_CHECK
     sr_h264_destroy(ref);
-    mpeg_finish();
+    mpeg_reset();
 }
 
 #define NID_MPEG_AVC_DECODE 0x0e3c2e9du
@@ -3757,14 +3764,14 @@ static void test_mpeg_units_without_a_picture_are_counted(int ycbcr) {
         NP_INIT = 0x08170000u, NP_AU = 0x08180000u,
     };
     MEM_W32(NP_DESC, 0u);
-    CHECK(mpeg_create(NP_DESC, NP_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "no-picture: a context");
+    CHECK(fixture_mpeg_create(NP_DESC, NP_DATA, 0, 64u) == 0, "no-picture: a context");
     Mpeg *ctx = mpeg_find(NP_DESC);
     if (!ctx) return;
     ctx->h264 = sr_h264_create();
     ctx->h264Init = 1;
     if (ctx->h264 < 0) {
         media_skip("the count of units without a picture needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     /* Two units went out and nothing of them reached the decoder; then the stream ended. */
@@ -3786,14 +3793,14 @@ static void test_mpeg_units_without_a_picture_are_counted(int ycbcr) {
     CHECK(n > 0 && (size_t)n < sizeof(line) && strstr(line, " units=2 decoded=0 ") != NULL &&
               strstr(line, " held=0 no_picture=2 ") != NULL,
           "no-picture: the MPEG_PICTURES line counts both units as having no picture");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* The PCM access-unit and AU-mode boundaries of sceMpeg. */
 static void test_mpeg_pcm_and_au_mode(void) {
     enum { PM_DESC = 0x08100000u, PM_DATA = 0x08110000u, PM_SIZE = 0x08120000u };
     MEM_W32(PM_DESC, 0u);
-    CHECK(mpeg_create(PM_DESC, PM_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "MPEG PCM fixture creates a context");
+    CHECK(fixture_mpeg_create(PM_DESC, PM_DATA, 0, 64u) == 0, "MPEG PCM fixture creates a context");
     CHECK(mpeg_query_pcm_es_size(PM_DESC, PM_SIZE + 0x20u, PM_SIZE + 0x24u) == 0 &&
               MEM_R32(PM_SIZE + 0x20u) == 320u && MEM_R32(PM_SIZE + 0x24u) == 320u,
           "MPEG PCM size query returns the documented fixed sizes");
@@ -3821,7 +3828,7 @@ static void test_mpeg_pcm_and_au_mode(void) {
      * unregistered, stay refused, and so does an id handed out with every stream slot full. */
     enum { PM_DESC_B = 0x08130000u, PM_DATA_B = 0x08140000u };
     MEM_W32(PM_DESC_B, 0u);
-    CHECK(mpeg_create(PM_DESC_B, PM_DATA_B, 0x10000u, 0, 64u, 0, 0) == 0,
+    CHECK(fixture_mpeg_create(PM_DESC_B, PM_DATA_B, 0, 64u) == 0,
           "MPEG AU mode fixture creates a second context");
     CHECK(mpeg_change_get_au_mode(PM_DESC_B, pcm_sid, MPEG_AU_MODE_DECODE) ==
                   SCE_MPEG_ERROR_INVALID_VALUE &&
@@ -3836,7 +3843,7 @@ static void test_mpeg_pcm_and_au_mode(void) {
               mpeg_change_get_au_mode(PM_DESC_B, over_sid, MPEG_AU_MODE_DECODE) ==
                   SCE_MPEG_ERROR_INVALID_VALUE,
           "MPEG AU mode refuses an id given with every stream slot full");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* Userdata imports, through the production NIDs: a title asks for the sizes when it sets a movie
@@ -3849,7 +3856,7 @@ static void test_mpeg_userdata_imports(void) {
     };
     const uint32_t sentinel = 0xA5A5A5A5u;
     MEM_W32(UD_DESC, 0u);
-    CHECK(mpeg_create(UD_DESC, UD_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "MPEG userdata fixture creates a context");
+    CHECK(fixture_mpeg_create(UD_DESC, UD_DATA, 0, 64u) == 0, "MPEG userdata fixture creates a context");
     CHECK(guest_mpeg_import(NID_QUERY, UD_DESC, UD_OUT, UD_OUT + 4u, 0u, 0u) == 0u &&
               MEM_R32(UD_OUT) == 0xA0000u && MEM_R32(UD_OUT + 4u) == 0xA0000u,
           "MPEG userdata size query returns 0xA0000 for the ES and the output");
@@ -3875,7 +3882,7 @@ static void test_mpeg_userdata_imports(void) {
     CHECK(guest_mpeg_import(NID_GET_AU, 0u, sid, UD_OUT + 16u, UD_OUT + 8u, 0u) == UINT32_MAX &&
               MEM_R32(UD_OUT + 8u) == sentinel,
           "MPEG userdata AU refuses a bad handle and writes nothing");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* ---- movie frame writers behind the swizzled VRAM mirrors (#1049) ------------------------
@@ -3943,7 +3950,7 @@ static void test_mpeg_csc_swizzled_vram_mirrors(void) {
     };
 
     MEM_W32(MC_DESC, 0u);
-    CHECK(mpeg_create(MC_DESC, MC_DATA, 0x10000u, 0, CSC_W, 0, 0) == 0,
+    CHECK(fixture_mpeg_create(MC_DESC, MC_DATA, 0, CSC_W) == 0,
           "mirror CSC fixture creates a context");
     CHECK(mpeg_avc_init_ycbcr(MC_DESC, 1u, CSC_W, CSC_H, MC_YCBCR) == 0,
           "mirror CSC fixture initializes a YCbCr allocation");
@@ -3996,7 +4003,7 @@ static void test_mpeg_csc_swizzled_vram_mirrors(void) {
             }
         }
     }
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* sceMpegAvcDecode's blank-frame path (no picture decoded yet) clears the whole buffer. */
@@ -4011,7 +4018,7 @@ static void test_mpeg_avc_decode_clear_in_vram_mirrors(void) {
     static uint8_t image[VRAM_PHYS_BYTES];
     static const uint8_t zero = 0u;
     MEM_W32(MD_DESC, 0u);
-    CHECK(mpeg_create(MD_DESC, MD_DATA, 0x10000u, 0, 64u, 0, 0) == 0,
+    CHECK(fixture_mpeg_create(MD_DESC, MD_DATA, 0, 64u) == 0,
           "mirror AvcDecode fixture creates a context");
     Mpeg *ctx = mpeg_find(MD_DESC);
     CHECK(ctx != NULL, "mirror AvcDecode fixture finds its context");
@@ -4022,7 +4029,7 @@ static void test_mpeg_avc_decode_clear_in_vram_mirrors(void) {
     ctx->h264Init = 1;
     if (ctx->h264 < 0) {
         media_skip("sceMpegAvcDecode blank-frame clear needs a decoder instance\n");
-        mpeg_finish();
+        mpeg_reset();
         return;
     }
     for (int mode = 3; mode >= 0; mode -= 3) {
@@ -4046,7 +4053,7 @@ static void test_mpeg_avc_decode_clear_in_vram_mirrors(void) {
                       "touching only the destination's physical bytes");
         }
     }
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* ---- a decoder that holds one picture back (#5854) ------------------------------------------
@@ -4097,7 +4104,7 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
     sr_hle_test_register_mpeg_es_handlers();
     CHECK(sr_h264_select_backend_object(&s_hb_backend), "held-back: the test decoder is selected");
     MEM_W32(HB_DESC, 0u);
-    CHECK(mpeg_create(HB_DESC, HB_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "held-back: a context");
+    CHECK(fixture_mpeg_create(HB_DESC, HB_DATA, 0, 64u) == 0, "held-back: a context");
     Mpeg *ctx = mpeg_find(HB_DESC);
     if (!ctx) { CHECK(0, "held-back: the context is found"); goto done; }
     ctx->streamWidth = ctx->streamHeight = 64u;
@@ -4187,12 +4194,12 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
 
     /* PSP-MPEG-YCBCR-001, boot 416, yc_mode_one in probe_hle_measure.c. Queue enough
      * pictures that the host never has to wait. Only the first unit has a time. */
-    mpeg_finish();
+    mpeg_reset();
     enum { HB_RING = 0x083d0000u, HB_PACK = 0x083e0000u, HB_YC = 0x083f0000u };
     sr_hle_test_register_mpeg_ring_handlers();
     MEM_W32(HB_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(HB_RING, 1u, HB_PACK, MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
-              mpeg_create(HB_DESC, HB_DATA, 0x10000u, HB_RING, 64u, 0, 0) == 0u, "boot 416: a fresh stream");
+              fixture_mpeg_create(HB_DESC, HB_DATA, HB_RING, 64u) == 0u, "boot 416: a fresh stream");
     ctx = mpeg_find(HB_DESC);
     if (!ctx) { CHECK(0, "boot 416: the context is found"); goto done; }
     ctx->streamWidth = ctx->streamHeight = 64u;
@@ -4247,7 +4254,7 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
                   ctx->ycbcrAuCount == 1u && ctx->ycbcrAuPts[ctx->ycbcrAuHead] == 90000 + i * videoTimestampStep,
               "held-back: each queued unit keeps its playback time");
 done:
-    mpeg_finish();
+    mpeg_reset();
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
     CHECK(select_platform_backend(), "held-back: the FFmpeg backend is selected again");
@@ -4268,7 +4275,7 @@ static void test_mpeg_direct_after_stop_and_flush(int flush) {
     sr_hle_test_register_mpeg_es_handlers();
     CHECK(sr_h264_select_backend_object(&s_hb_backend), "direct-after: the test decoder is selected");
     MEM_W32(DS_DESC, 0u);
-    CHECK(mpeg_create(DS_DESC, DS_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "direct-after: a context");
+    CHECK(fixture_mpeg_create(DS_DESC, DS_DATA, 0, 64u) == 0, "direct-after: a context");
     Mpeg *ctx = mpeg_find(DS_DESC);
     if (!ctx) { CHECK(0, "direct-after: the context is found"); goto done; }
     ctx->streamWidth = ctx->streamHeight = 64u;
@@ -4315,13 +4322,13 @@ static void test_mpeg_direct_after_stop_and_flush(int flush) {
     CHECK(DS_DIRECT(stop, 4) && DS_DIRECT(stop, 0), "direct-after: DecodeStop gives the last picture once");
     CHECK(ctx->h264Frames == 4 && ctx->h264Units == 4 && ctx->picDelivered == (flush ? 4u : 3u) &&
               mpeg_pictures_add_up(ctx), "direct-after: every picture is counted once");
-    mpeg_finish();
+    mpeg_reset();
 
     /* The movie stops and its feed opens again: the dropped picture goes with the decoder's reset, whether the
      * drained decoder has it or not, and the first picture of the opened feed is not taken for it. */
     for (int gone = 0; gone < 2; gone++) {
         MEM_W32(DS_DESC, 0u);
-        CHECK(mpeg_create(DS_DESC, DS_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "direct-after: a second context");
+        CHECK(fixture_mpeg_create(DS_DESC, DS_DATA, 0, 64u) == 0, "direct-after: a second context");
         ctx = mpeg_find(DS_DESC);
         if (!ctx) { CHECK(0, "direct-after: the second context is found"); goto done; }
         ctx->h264 = sr_h264_create();
@@ -4335,12 +4342,12 @@ static void test_mpeg_direct_after_stop_and_flush(int flush) {
         CHECK(ycbcr_carry_held(ctx) == 1 && !ctx->ycbcrStale && !ctx->ycbcrCarry && ctx->h264Frames == ctx->h264Units &&
                   ctx->picStale == (gone ? 0u : 1u) && ctx->unitsNoPicture == gone && mpeg_pictures_add_up(ctx),
               "direct-after: nothing is owed or stale when the feed opens again");
-        mpeg_finish();
+        mpeg_reset();
     }
 #undef DS_DIRECT
 #undef DS_UNIT
 done:
-    mpeg_finish();
+    mpeg_reset();
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
     CHECK(select_platform_backend(), "direct-after: the FFmpeg backend is selected again");
@@ -4673,7 +4680,7 @@ static void av_write_cstr(uint32_t addr, const char *s) {
 #define LC_PLAYERS 0x08610000u          /* control blocks for the lifecycle cycles */
 
 static void lc_prepare_guest(void) {
-    (void)mpeg_init();                        /* scePsmfPlayerCreate needs it */
+    if (!mpeg_is_init()) CHECK(mpeg_init() == 0u, "player: initialise MPEG");
     MEM_W32(AV_CREATE + 0, 0x08700000u);      /* player read buffer (never dereferenced here) */
     MEM_W32(AV_CREATE + 4, 0x00285800u);      /* the size scePsmfPlayerCreate requires */
     MEM_W32(AV_CREATE + 8, 0x30u);            /* priority inside the accepted range */
@@ -5636,7 +5643,7 @@ static void test_movie_provenance_mpeg_csc(void) {
     if (!es_len) return;
     sr_movie_set_tracking(1);
     MEM_W32(MC_DESC, 0u);
-    CHECK(mpeg_create(MC_DESC, MC_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "movie-csc: the context is created");
+    CHECK(fixture_mpeg_create(MC_DESC, MC_DATA, 0, 64u) == 0, "movie-csc: the context is created");
     Mpeg *ctx = mpeg_find(MC_DESC);
     if (!ctx) { CHECK(0, "movie-csc: the context is found"); sr_movie_set_tracking(0); return; }
     static const char track[] = "nakagawa-captions 1\nmovie "
@@ -5801,7 +5808,7 @@ static void test_movie_provenance_mpeg_csc(void) {
           "movie-csc: 16-bit blocks with gaps between them are not noted");
     CHECK(mpeg_delete(MC_DESC) == 0u && !sr_movie_find_pixel(MC_DEST, 128u, 3u, NULL, NULL, NULL),
           "movie-csc: sceMpegDelete forgets the context's pictures");
-    mpeg_finish();
+    mpeg_reset();
     sr_movie_set_tracking(0);
 }
 
@@ -5992,7 +5999,7 @@ static void test_player_av_presentation_timing(int layout) {
     s_av_ckpt_n = 0; s_av_eof_seen = 0;
     s_av_seen_summaries = sr_hle_test_psmf_summary_count();
 
-    (void)mpeg_init();
+    if (!mpeg_is_init()) CHECK(mpeg_init() == 0u, "player: initialise MPEG");
     MEM_W32(AV_CREATE + 0, 0x08700000u);      /* player read buffer (never dereferenced here) */
     MEM_W32(AV_CREATE + 4, 0x00285800u);      /* the size scePsmfPlayerCreate requires */
     MEM_W32(AV_CREATE + 8, 0x30u);            /* priority inside the accepted range */
@@ -6968,7 +6975,7 @@ static void test_mpeg_avc_decode_detail(void) {
     memcpy(SR_HOST(DD_HDR + 4u), "0015", 4u);
     free(image);
     MEM_W32(DD_DESC, 0u);
-    CHECK(mpeg_create(DD_DESC, DD_DATA, 0x10000u, 0u, 512u, 0u, 0u) == 0u &&
+    CHECK(fixture_mpeg_create(DD_DESC, DD_DATA, 0u, 512u) == 0u &&
               mpeg_query_stream_offset(DD_DESC, DD_HDR, DD_OFF) == 0u,
           "decode-detail: a context analyses the header");
     memset(SR_HOST(DD_DETAIL), 0xa5, 64u);
@@ -7084,7 +7091,7 @@ static void test_mpeg_looped_stream_feeds_past_header_size(uint32_t lead, int st
     MEM_W32(LP_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(LP_RING, 2u * packets, LP_RING_DATA,
                                     2u * packets * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
-              mpeg_create(LP_DESC, LP_DATA, 0x10000u, LP_RING, 512u, 0u, 0u) == 0u &&
+              fixture_mpeg_create(LP_DESC, LP_DATA, LP_RING, 512u) == 0u &&
               mpeg_query_stream_offset(LP_DESC, LP_HDR, LP_OFF) == 0u,
           "mpeg-loop: the ring, the context and the header are set up");
     uint32_t avc = mpeg_regist_stream(LP_DESC, MPEG_AVC_STREAM, 0u);
@@ -7095,7 +7102,7 @@ static void test_mpeg_looped_stream_feeds_past_header_size(uint32_t lead, int st
           "mpeg-loop: the first pass is put into the ring");
     if (!ctx || ctx->h264 < 0) {
         media_skip("the looped sceMpeg stream needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         free(image);
         return;
     }
@@ -7110,7 +7117,7 @@ static void test_mpeg_looped_stream_feeds_past_header_size(uint32_t lead, int st
               "mpeg-loop: the second pass is put past the header's stream size");
     looped_stream_run(LP_DESC, LP_RING, avc, atrac, LP_AU, LP_ATTR, LP_AAU, LP_PTR, LP_INIT, LP_OUT,
                       packets, lead, stop ? LP_YCPTR : 0u);
-    mpeg_finish();
+    mpeg_reset();
     free(image);
 }
 
@@ -7156,7 +7163,7 @@ static void test_mpeg_ringbuffer_available_needs_a_live_context(void) {
     CHECK(mpeg_ringbuffer_available_size(RA_RING) == 0x1ffu,
           "mpeg-avail: packetsAvail at 1 reads 0x1ff free (avail.expected:21)");
     (void)mpeg_delete(RA_DESC);
-    (void)mpeg_finish();
+    CHECK(mpeg_finish() == 0u, "mpeg: the idle library finishes");
 }
 
 static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
@@ -7185,7 +7192,7 @@ static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
     MEM_W32(LU_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(LU_RING, packets, LU_RING_DATA,
                                     packets * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
-              mpeg_create(LU_DESC, LU_DATA, 0x10000u, LU_RING, 512u, 0u, 0u) == 0u &&
+              fixture_mpeg_create(LU_DESC, LU_DATA, LU_RING, 512u) == 0u &&
               mpeg_query_stream_offset(LU_DESC, LU_HDR, LU_OFF) == 0u,
           "mpeg-last: the ring, the context and the header are set up");
     uint32_t avc = mpeg_regist_stream(LU_DESC, MPEG_AVC_STREAM, 0u);
@@ -7193,7 +7200,7 @@ static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
     CHECK(mpeg_ringbuffer_put(NULL, LU_RING, packets, packets) == packets, "mpeg-last: the whole movie goes in");
     if (!ctx || ctx->h264 < 0) {
         media_skip("the last access unit needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         free(image);
         return;
     }
@@ -7221,9 +7228,9 @@ static void test_mpeg_last_unit_keeps_its_ring_packets(void) {
               pic.stride == 512u && pic.width == ctx->streamWidth && pic.height == ctx->streamHeight &&
               pic.owner == LU_DESC,
           "movie provenance: sceMpegAvcDecode notes the 8888 picture it wrote, with the context's handle");
-    mpeg_finish();
+    mpeg_reset();
     CHECK(!sr_movie_find_pixel(LU_FRAME, 512u, 3u, NULL, NULL, NULL),
-          "movie provenance: sceMpegFinish forgets every context's pictures");
+          "movie provenance: reset forgets every context's pictures");
     sr_movie_set_tracking(0);
     free(image);
 }
@@ -7361,7 +7368,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
     MEM_W32(EF_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(EF_RING, ring_packets, EF_RING_DATA,
                                     ring_packets * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
-              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u,
+              fixture_mpeg_create(EF_DESC, EF_DATA, EF_RING, 512u) == 0u,
           "mpeg-eof: the ring with its fill callback and the context are set up");
     if (mode == 2)
         CHECK(guest_mpeg_import(NID_MPEG_QUERY_STREAM_OFFSET, EF_DESC, EF_HDR, EF_OFF, 0u, 0u) == 0u,
@@ -7377,7 +7384,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
     eof_put_until_short();
     if (!ctx || ctx->h264 < 0) {
         media_skip("the end of a feed needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         free(source);
         free(image);
         return;
@@ -7398,7 +7405,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
             EF_CHECK(guest_mpeg_import(NID_MPEG_QUERY_STREAM_OFFSET, EF_DESC, EF_HDR, EF_OFF, 0u, 0u) == 0u,
                      "mpeg-eof (%s): QueryStreamOffset reads the header");
         EF_CHECK(!ctx->feedShort, "mpeg-eof (%s): the short put is forgotten");
-        mpeg_finish();
+        mpeg_reset();
         free(source);
         free(image);
         return;
@@ -7426,7 +7433,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
             }
         }
         EF_CHECK(checked, "mpeg-eof (%s): a put met the ring's end and the callback's second call failed");
-        mpeg_finish();
+        mpeg_reset();
         free(source);
         free(image);
         return;
@@ -7490,7 +7497,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
           "mpeg-eof (%s): the ring reads empty at the end");
     EF_CHECK(guest_mpeg_import(NID_MPEG_GET_AVC_AU, EF_DESC, avc, EF_AU, EF_ATTR, 0u) == SCE_MPEG_ERROR_NO_DATA,
           "mpeg-eof (%s): after the end GetAvcAu says there is no data");
-    mpeg_finish();
+    mpeg_reset();
     free(source);
     free(image);
 }
@@ -8063,7 +8070,7 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
     sr_register(EF_CALLBACK, sl_fill_body);
     MEM_W32(EF_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(EF_RING, 32u, EF_RING_DATA, 32u * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
-              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u &&
+              fixture_mpeg_create(EF_DESC, EF_DATA, EF_RING, 512u) == 0u &&
               (!run->sized || mpeg_query_stream_offset(EF_DESC, EF_HDR, EF_OFF) == 0u) &&
               mpeg_avc_init_ycbcr(EF_DESC, 1u, 480u, 272u, EF_YCBCR) == 0u,
           "slow reader: the ring, the context and the picture buffer are set up");
@@ -8418,7 +8425,7 @@ static void test_mpeg_slow_reader(void) {
                         !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
                                 : cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
                         sl_report(late ? "later than the wait" : "a late read", &run);
-                    mpeg_finish();
+                    mpeg_reset();
                 }
             }
             run.stall_ms = 400u;
@@ -8427,7 +8434,7 @@ static void test_mpeg_slow_reader(void) {
             Mpeg *ctx = sl_play(&run, &avc);
             checks++;
             if (!ctx || !sl_end(ctx, avc) || (table && !sl_all_right(SL_PICTURES))) sl_report("one after the other", &run);
-            mpeg_finish();
+            mpeg_reset();
             run.every = 0u;
             /* The file stops here: the pictures before are right, and the movie ends. */
             for (uint32_t packets = 1u; packets < s_sl_packets; packets++) {
@@ -8439,7 +8446,7 @@ static void test_mpeg_slow_reader(void) {
                 for (int i = 0; i < pictures && right; i++) right = s_sl_seen[i] == i;
                 checks++;
                 if (!over || !right) sl_report("the file stops", &run);
-                mpeg_finish();
+                mpeg_reset();
             }
             run.packets = s_sl_packets;
         }
@@ -8463,7 +8470,7 @@ static void test_mpeg_slow_reader(void) {
                     (!holding && s_sl_lost_at_stop) ||
                     (table && s_sl_at_stop + (int)s_sl_lost_at_stop != sl_whole_in(stop.cut)))
                     sl_report("a stop while it is late", &stop);
-                mpeg_finish();
+                mpeg_reset();
             }
         }
         /* A game that takes units and does not decode them, as a slow one can: the decoder still gives their pictures,
@@ -8481,7 +8488,7 @@ static void test_mpeg_slow_reader(void) {
             Mpeg *skipped = sl_play(&skips, &avc);
             checks++;
             if (!skipped || !sl_end(skipped, avc) || !sl_all_right(SL_PICTURES)) sl_report("units taken and not decoded", &skips);
-            mpeg_finish();
+            mpeg_reset();
         }
         /* The same movie three times over, as a loop puts it. */
         SlRun loop = {0};
@@ -8491,7 +8498,7 @@ static void test_mpeg_slow_reader(void) {
         Mpeg *ctx = sl_play(&loop, &avc);
         checks++;
         if (!ctx || !sl_end(ctx, avc) || !sl_all_right(3 * SL_PICTURES)) sl_report("a loop", &loop);
-        mpeg_finish();
+        mpeg_reset();
     }
     /* The table in a pack of its own, so a read can end after it and before the pictures. */
     sl_build(4, 0u);
@@ -8505,7 +8512,7 @@ static void test_mpeg_slow_reader(void) {
         Mpeg *ctx = sl_play(&run, &avc);
         checks++;
         if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a table alone", &run);
-        mpeg_finish();
+        mpeg_reset();
     }
     /* A pack that ends two bytes into a delimiter's start code: those bytes are no picture, whether the
      * rest comes in time, too late or never. */
@@ -8525,7 +8532,7 @@ static void test_mpeg_slow_reader(void) {
         Mpeg *ctx = sl_play(&run, &avc);
         checks++;
         if (!ctx || !sl_end(ctx, avc) || !(late == 1 ? sl_goes_on() : sl_all_right(n))) sl_report("inside a start code", &run);
-        mpeg_finish();
+        mpeg_reset();
     }
     /* A group with more pictures, so its table has more entries. */
     s_sl_group = SL_PICTURES;
@@ -8540,7 +8547,7 @@ static void test_mpeg_slow_reader(void) {
         Mpeg *ctx = sl_play(&run, &avc);
         checks++;
         if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a long group", &run);
-        mpeg_finish();
+        mpeg_reset();
     }
     s_sl_group = SL_GROUP;
     /* Every kind of SPS. With the main profile and order type 0 h264_mf.c names the depth from the second group on, so
@@ -8560,7 +8567,7 @@ static void test_mpeg_slow_reader(void) {
             Mpeg *ctx = sl_play(&run, &avc);
             checks++;
             if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report(s_sl_sps == SPS_MAIN ? "main profile" : s_sl_sps == SPS_MAIN_ORDER_2 ? "order type 2" : "no reordering named", &run);
-            mpeg_finish();
+            mpeg_reset();
         }
     }
     s_sl_sps = 0;
@@ -8583,7 +8590,7 @@ static void test_mpeg_slow_reader(void) {
                 Mpeg *ctx = sl_play(&run, &avc);
                 checks++;
                 if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES)) sl_report("sound after a group", &run);
-                mpeg_finish();
+                mpeg_reset();
             }
         }
     }
@@ -8603,7 +8610,7 @@ static void test_mpeg_slow_reader(void) {
             checks++;
             if (!ctx || !sl_end(ctx, avc) || !(run.cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
                 sl_report("a wrong table", &run);
-            mpeg_finish();
+            mpeg_reset();
         }
     }
     sp_backend_restore(before);
@@ -8672,7 +8679,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
     MEM_W32(SP_DESC, 0u);
     EF_CHECK(mpeg_ringbuffer_construct(SP_RING, ring_packets, SP_RING_DATA,
                                        ring_packets * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
-                 mpeg_create(SP_DESC, SP_DATA, 0x10000u, SP_RING, 512u, 0u, 0u) == 0u &&
+                 fixture_mpeg_create(SP_DESC, SP_DATA, SP_RING, 512u) == 0u &&
                  (mode == 3 || mpeg_query_stream_offset(SP_DESC, SP_HDR, SP_OFF) == 0u),
              "mpeg-short (%s): the ring, the context and the header are set up");
     uint32_t avc = mpeg_regist_stream(SP_DESC, MPEG_AVC_STREAM, 0u);
@@ -8689,7 +8696,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
              "mpeg-short (%s): the movie, or its first half, goes in");
     if (!ctx || ctx->h264 < 0) {
         media_skip("a feed closed short of the header's count needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         if (reopens) sp_backend_restore(backend_before);
         free(image);
         return;
@@ -8746,7 +8753,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                          s_mpeg_feed_reopen_refused_reported && s_sp_sps_units == 0,
                      "mpeg-short (%s): with no SPS and PPS to send the drained decoder again, the put "
                      "is refused by name and takes no packet");
-            mpeg_finish();
+            mpeg_reset();
             sp_backend_restore(backend_before);
             free(image);
             return;
@@ -8761,7 +8768,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
             s_sp_fail_reset = 0;
             EF_CHECK(mpeg_get_avc_au(SP_DESC, avc, SP_AU, SP_ATTR) != 0u,
                      "mpeg-short (%s): the video stops there with an error");
-            mpeg_finish();
+            mpeg_reset();
             sp_backend_restore(backend_before);
             free(image);
             return;
@@ -8784,7 +8791,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                          ctx->picStale == stale + 1u,
                      "mpeg-short (%s): sceMpegAvcDecodeFlush drops the carried picture, counted stale");
             s_sfd_ycbcr = 0;
-            mpeg_finish();
+            mpeg_reset();
             sp_backend_restore(backend_before);
             free(image);
             return;
@@ -8805,7 +8812,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
                      "mpeg-short (%s): after the flush the counts start over: one unit taken, no "
                      "picture given or dropped");
             s_sfd_ycbcr = 0;
-            mpeg_finish();
+            mpeg_reset();
             sp_backend_restore(backend_before);
             free(image);
             return;
@@ -8849,7 +8856,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
             EF_CHECK(s_sp_sps_units == (mode == 6 ? 1 : 2),
                      "mpeg-short (%s): one SPS reaches the decoder from the stream, and one more only "
                      "after a reopen");
-        mpeg_finish();
+        mpeg_reset();
         sp_backend_restore(backend_before);
         free(image);
         return;
@@ -8884,7 +8891,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
             EF_CHECK(!ctx->streamEnded && !ctx->videoEnd && ctx->h264Units == AV_PICTURES - 1,
                      "mpeg-short (%s): with the size unknown a put of nothing ends nothing");
         }
-        mpeg_finish();
+        mpeg_reset();
         free(image);
         return;
     }
@@ -8921,7 +8928,7 @@ static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
              "mpeg-short (%s): every audio frame comes out and the audio stream is closed too");
     EF_CHECK(s_mpeg_feed_closed_short_reported,
              "mpeg-short (%s): the end short of the header's count is named on stderr");
-    mpeg_finish();
+    mpeg_reset();
     free(image);
 }
 
@@ -8967,7 +8974,7 @@ static void test_mpeg_put_rereads_ring_after_callback(void) {
     MEM_W32(EF_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(EF_RING, ring_packets, EF_RING_DATA,
                                     ring_packets * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
-              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u,
+              fixture_mpeg_create(EF_DESC, EF_DATA, EF_RING, 512u) == 0u,
           "mpeg-put-reread: the ring with its fill callback and the context are set up");
     CHECK(guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, 8u, ring_packets, 0u, 0u) == 8u &&
               rr_ring_is(8u, 8u, 8u),
@@ -8980,7 +8987,7 @@ static void test_mpeg_put_rereads_ring_after_callback(void) {
     CHECK(guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, 4u, 9u, 0u, 0u) == 0u &&
               rr_ring_is(0u, 0u, 0u),
           "mpeg-put-reread: a flush while the callback ran stays a flush; the moved packets are not counted");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* sceMpegRingbufferPut when the fill callback cannot run: with no nested guest-call frame left
@@ -8999,7 +9006,7 @@ static void test_mpeg_put_refusals_are_named(void) {
     MEM_W32(EF_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(EF_RING, ring_packets, EF_RING_DATA,
                                     ring_packets * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
-              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u,
+              fixture_mpeg_create(EF_DESC, EF_DATA, EF_RING, 512u) == 0u,
           "mpeg-put-refused: the ring with its fill callback and the context are set up");
     Mpeg *ctx = mpeg_find(EF_DESC);
     int frames[SR_NESTED_FRAME_SLOTS + 1u];
@@ -9034,7 +9041,7 @@ static void test_mpeg_put_refusals_are_named(void) {
     rb_set(EF_RING, RB_packetSize, MPEG_PACKET_SIZE);
     CHECK(guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, 0u, ring_packets, 0u, 0u) == 0u,
           "mpeg-put-refused: a put of no packets on a good ring still adds 0");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* The sceMpeg ATRAC demux keeps only the registered stream's PS1 sub-stream (0x00 + its number).
@@ -9120,8 +9127,8 @@ static void test_mpeg_atrac_failure_named_per_context(void) {
     enum { RP_DESC_A = 0x08600000u, RP_DATA_A = 0x08610000u, RP_DESC_B = 0x08620000u, RP_DATA_B = 0x08630000u };
     MEM_W32(RP_DESC_A, 0u);
     MEM_W32(RP_DESC_B, 0u);
-    CHECK(mpeg_create(RP_DESC_A, RP_DATA_A, 0x10000u, 0u, 512u, 0u, 0u) == 0u &&
-              mpeg_create(RP_DESC_B, RP_DATA_B, 0x10000u, 0u, 512u, 0u, 0u) == 0u,
+    CHECK(fixture_mpeg_create(RP_DESC_A, RP_DATA_A, 0u, 512u) == 0u &&
+              fixture_mpeg_create(RP_DESC_B, RP_DATA_B, 0u, 512u) == 0u,
           "mpeg-atrac-report: two contexts");
     const unsigned before = sr_mpeg_test_atrac_reports();
     (void)mpeg_regist_stream(RP_DESC_A, MPEG_ATRAC_STREAM, 0x10u);   /* no PS1 sub-stream id */
@@ -9133,7 +9140,70 @@ static void test_mpeg_atrac_failure_named_per_context(void) {
     const unsigned named = sr_mpeg_test_atrac_reports();
     if (a) mpeg_audio_report(a, "a second failure of the same stream");
     CHECK(sr_mpeg_test_atrac_reports() == named, "mpeg-atrac-report: one stream's failure is named once");
-    mpeg_finish();
+    mpeg_reset();
+}
+
+/* PSP-HLE-MPEG-LIFECYCLE-001, PSP-3000 boot 470, case 260. Use a sound ring
+ * even before Init. The order against a bad argument was not measured. */
+static void mpeg_lifecycle_thread(CpuState *cpu) {
+    const uint32_t init = 0x682a619bu, finish = 0x874624d6u, create = 0xd8c5f121u, del = 0x606a4649u;
+    enum { DESC = 0x08600000u, DATA = 0x08610000u, RING = 0x08630000u, BUF = 0x08640000u };
+    CHECK(guest_mpeg_import(finish, 0, 0, 0, 0, 0) == 0x80618009u, "mpeg: Finish before Init");
+    for (int cycle = 0; cycle < 2; cycle++) {
+        CHECK(mpeg_ringbuffer_query_mem_size(32u) == 0x10d00u &&
+                  mpeg_ringbuffer_construct(RING, 32u, BUF, 0x10d00u, 0u, 0u) == 0u,
+              "mpeg: a ring can be made before Init");
+        MEM_W32(DESC, 0xccccccccu);
+        MEM_W32(DATA + 0x30u, 0xaaaaaaaau);
+        CHECK(guest_mpeg_import(create, DESC, DATA, 0x10000u, RING, 512u) == 0x80618009u,
+              "mpeg: Create before Init or after Finish");
+        CHECK(MEM_R32(DESC) == 0xccccccccu && MEM_R32(DATA + 0x30u) == 0xaaaaaaaau &&
+                  rb_get(RING, RB_mpeg) == 0u && !mpeg_find(DESC),
+              "mpeg: refused Create leaves the word, work area and ring alone");
+        CHECK(guest_mpeg_import(init, 0, 0, 0, 0, 0) == 0u, "mpeg: first Init");
+        CHECK(guest_mpeg_import(init, 0, 0, 0, 0, 0) == 0x80618005u, "mpeg: second Init");
+        CHECK(guest_mpeg_import(create, DESC, DATA, 0x10000u, RING, 512u) == 0u,
+              "mpeg: Create after Init");
+        CHECK(guest_mpeg_import(finish, 0, 0, 0, 0, 0) == 0x80618009u, "mpeg: Finish with a handle");
+        CHECK(guest_mpeg_import(init, 0, 0, 0, 0, 0) == 0x80618005u, "mpeg: refused Finish keeps the library initialised");
+        CHECK(guest_mpeg_import(del, DESC, 0, 0, 0, 0) == 0u, "mpeg: Delete after refused Finish");
+        CHECK(guest_mpeg_import(finish, 0, 0, 0, 0, 0) == 0u, "mpeg: Finish after Delete");
+        CHECK(guest_mpeg_import(finish, 0, 0, 0, 0, 0) == 0x80618009u, "mpeg: second Finish");
+    }
+    /* A second context alone in a later slot still blocks Finish. */
+    CHECK(mpeg_init() == 0u && mpeg_create(DESC, DATA, 0x10000u, RING, 512u, 0u, 0u) == 0u &&
+              mpeg_create(DESC + 4u, BUF + 0x10000u, 0x10000u, 0u, 512u, 0u, 0u) == 0u,
+          "mpeg: two live handles");
+    CHECK(mpeg_finish() == 0x80618009u && mpeg_delete(DESC) == 0u &&
+              mpeg_finish() == 0x80618009u && mpeg_delete(DESC + 4u) == 0u && mpeg_finish() == 0u,
+          "mpeg: Finish waits for the last handle");
+    /* Forced cleanup on LoadExec and unload is a runtime rule. */
+    CHECK(mpeg_init() == 0u && mpeg_create(DESC, DATA, 0x10000u, RING, 512u, 0u, 0u) == 0u,
+          "mpeg: a handle before reset");
+    mpeg_reset();
+    CHECK(!mpeg_find(DESC) && mpeg_init() == 0u &&
+              mpeg_create(DESC, DATA, 0x10000u, RING, 512u, 0u, 0u) == 0u &&
+              mpeg_delete(DESC) == 0u && mpeg_finish() == 0u,
+          "mpeg: reset drops the handle and the next program can create one");
+    cpu->r[2] = 0u;
+}
+
+/* Create requires a guest thread. Give its stack the full RAM outside the guarded fixture. */
+static void test_mpeg_lifecycle(void) {
+    static CpuState cpu;
+    const uint32_t entry = 0x08804200u;
+    uint8_t *arena = g_mem;
+    uint8_t *ram = calloc(1u, (size_t)GUEST_VRAM_PREFIX_BYTES + SR_GUEST_RAM_SIZE);
+    if (!ram) { CHECK(0, "mpeg: guest RAM"); return; }
+    g_mem = ram + GUEST_VRAM_PREFIX_BYTES;
+    mpeg_reset();
+    sr_hle_test_register_mpeg_create_handlers();
+    sched_init(&cpu);
+    CHECK(sr_exec_span_register(entry, entry + 4u), "mpeg: the lifecycle test is guest code");
+    sr_register(entry, mpeg_lifecycle_thread);
+    CHECK(sched_run(entry, 0u, 0u) == 0, "mpeg: the lifecycle thread exits");
+    g_mem = arena;
+    free(ram);
 }
 
 /* sceMpegCreate with every host context in use refuses before it writes anything: the guest's
@@ -9146,7 +9216,7 @@ static void test_mpeg_create_refusal_writes_nothing(void) {
         CR_SPARE_DATA = 0x08618000u,
     };
     const uint32_t sentinel = 0x5a5a5a5au;
-    mpeg_finish();
+    mpeg_reset();
     CHECK(mpeg_init() == 0u &&
               mpeg_ringbuffer_construct(CR_RING, CR_PACKETS, CR_RING_DATA,
                                         CR_PACKETS * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u,
@@ -9182,14 +9252,14 @@ static void test_mpeg_create_refusal_writes_nothing(void) {
     const Mpeg *now = mpeg_find(CR_SPARE_DESC);
     CHECK(same == 1u && used == 7u && now && now->guestAddr == CR_SPARE_DESC,
           "mpeg-create: the handle names one context, the new one");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* Unregistering an ATRAC stream closes the audio demux only when that stream owns it: a second
  * registration replaces the demux, and the first one's unregister leaves the second's alone. */
 static void test_mpeg_unregist_keeps_the_registered_atrac_demux(void) {
     enum { UA_DESC = 0x08600000u, UA_DATA = 0x08610000u };
-    mpeg_finish();
+    mpeg_reset();
     MEM_W32(UA_DESC, 0u);
     CHECK(mpeg_init() == 0u && mpeg_create(UA_DESC, UA_DATA, 0x10000u, 0u, 512u, 0u, 0u) == 0u,
           "mpeg-unregist: a context");
@@ -9203,7 +9273,7 @@ static void test_mpeg_unregist_keeps_the_registered_atrac_demux(void) {
           "mpeg-unregist: unregistering the first ATRAC stream keeps the second's demux");
     CHECK(mpeg_unregist_stream(UA_DESC, second) == 0u && ctx && !ctx->audioDemux,
           "mpeg-unregist: unregistering the stream that owns the demux closes it");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* sceMpegGetAvcAu refuses an AU pointer it cannot write and a stream id the context never issued,
@@ -9214,7 +9284,7 @@ static void test_mpeg_get_avc_au_refusals(void) {
         GA_DESC = 0x08600000u, GA_DATA = 0x08610000u, GA_RING = 0x08630000u, GA_AU = 0x08641000u,
         GA_RING_DATA = 0x086c0000u, GA_PACKETS = 16u,
     };
-    mpeg_finish();
+    mpeg_reset();
     MEM_W32(GA_DESC, 0u);
     CHECK(mpeg_init() == 0u &&
               mpeg_ringbuffer_construct(GA_RING, GA_PACKETS, GA_RING_DATA,
@@ -9244,7 +9314,7 @@ static void test_mpeg_get_avc_au_refusals(void) {
     CHECK(mpeg_unregist_stream(GA_DESC, avc) == 0u &&
               mpeg_get_avc_au(GA_DESC, avc, GA_AU, 0u) == SCE_MPEG_ERROR_NO_DATA,
           "mpeg-avc-au: an id this context unregistered is still answered, as ChangeGetAuMode answers it");
-    mpeg_finish();
+    mpeg_reset();
     hle_register_mpeg_shared_handlers();
     MEM_W32(GA_DESC, GA_DATA + 0x30u);   /* the deleted context's handle */
     CHECK(guest_mpeg_import(0x4571cc64u, GA_DESC, 0u, 0u, 0u, 0u) == 0xffffffffu,
@@ -9300,7 +9370,7 @@ static void test_mpeg_es_buffers_and_size_queries(void) {
         ES_HDR = 0x08622000u, ES_STALE = 0x08623000u, ES_ATRAC = 0x08624000u,
     };
     const uint32_t unmapped = 0x0c000000u;   /* past guest RAM, as test_player_get_psmf_info uses it */
-    mpeg_finish();
+    mpeg_reset();
     sr_hle_test_register_mpeg_es_handlers();
     MEM_W32(ES_DESC, 0u);
     MEM_W32(ES_STALE, 0x12345678u);   /* a handle word no context has */
@@ -9408,11 +9478,11 @@ static void test_mpeg_es_buffers_and_size_queries(void) {
     for (unsigned i = 0; i < sizeof(packnum) / sizeof(packnum[0]); i++)
         CHECK(guest_mpeg_import(ES_NID_RING_PACK_NUM, packnum[i][0], 0, 0, 0, 0) == packnum[i][1],
               "mpeg-es: RingbufferQueryPackNum is the size over 2152, unsigned (packnum.expected)");
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* Every context's H.264 instance goes back to the backend's pool when the context is deleted or
- * sceMpegFinish runs, in every build that creates one, so a title that plays more movies than the
+ * the library resets, in every build that creates one, so a title that plays more movies than the
  * pool holds still decodes the last one. */
 static void test_mpeg_h264_instances_return_to_the_pool(void) {
     enum {
@@ -9423,8 +9493,8 @@ static void test_mpeg_h264_instances_return_to_the_pool(void) {
         media_skip("the H.264 pool check needs a real H.264 backend\n");
         return;
     }
-    for (int via_finish = 0; via_finish < 2; via_finish++) {
-        mpeg_finish();
+    for (int via_reset = 0; via_reset < 2; via_reset++) {
+        mpeg_reset();
         int ok = 1;
         unsigned ran = 0;
         for (unsigned cycle = 0; cycle < HP_CYCLES && ok; cycle++) {
@@ -9441,14 +9511,14 @@ static void test_mpeg_h264_instances_return_to_the_pool(void) {
             const Mpeg *ctx = mpeg_find(HP_DESC);
             ok = ctx && ctx->h264Init && ctx->h264 >= 0;
             ran += (unsigned)ok;
-            if (via_finish) (void)mpeg_finish();
-            else ok &= mpeg_delete(HP_DESC) == 0u;
+            if (via_reset) mpeg_reset();
+            else ok &= mpeg_delete(HP_DESC) == 0u && mpeg_finish() == 0u;
         }
         CHECK(ok && ran == HP_CYCLES,
-              via_finish ? "mpeg-h264-pool: every create/finish cycle gets an H.264 instance"
+              via_reset ? "mpeg-h264-pool: every create/reset cycle gets an H.264 instance"
                          : "mpeg-h264-pool: every create/delete cycle gets an H.264 instance");
     }
-    mpeg_finish();
+    mpeg_reset();
 }
 
 /* sceMpegFlushAllStream: the game refills the ring from another position.  The H.264 demux,
@@ -9482,7 +9552,7 @@ static void test_mpeg_flush_restarts_the_video(void) {
     MEM_W32(FA_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(FA_RING, packets, FA_RING_DATA,
                                     packets * MPEG_RING_BYTES_PER_PKT, 0u, 0u) == 0u &&
-              mpeg_create(FA_DESC, FA_DATA, 0x10000u, FA_RING, 512u, 0u, 0u) == 0u &&
+              fixture_mpeg_create(FA_DESC, FA_DATA, FA_RING, 512u) == 0u &&
               mpeg_query_stream_offset(FA_DESC, FA_HDR, FA_OFF) == 0u,
           "mpeg-flush: the ring, the context and the header are set up");
     uint32_t avc = mpeg_regist_stream(FA_DESC, MPEG_AVC_STREAM, 0u);
@@ -9498,7 +9568,7 @@ static void test_mpeg_flush_restarts_the_video(void) {
           "mpeg-flush: after AvcDecodeFlush the skip-mode clock is the first timestamp");
     if (!ctx || ctx->h264 < 0) {
         media_skip("the FlushAllStream video restart needs a real H.264 backend\n");
-        mpeg_finish();
+        mpeg_reset();
         free(image);
         return;
     }
@@ -9529,7 +9599,7 @@ static void test_mpeg_flush_restarts_the_video(void) {
               mpeg_get_avc_au(FA_DESC, avc, FA_AU, FA_ATTR) == 0u && au_read_pts(FA_AU) == first[0] &&
               !ctx->videoEnd && !ctx->streamEnded && !ctx->h264DemuxFailed,
           "mpeg-flush: after the end a flush and a refeed play the movie again from its first unit");
-    mpeg_finish();
+    mpeg_reset();
     free(image);
 }
 
@@ -9608,7 +9678,7 @@ static void test_mpeg_atrac_au_decode(void) {
     MEM_W32(AT_DESC, 0u);
     CHECK(mpeg_ringbuffer_construct(AT_RING, packets, AT_RING_DATA, packets * MPEG_RING_BYTES_PER_PKT,
                                     0u, 0u) == 0u &&
-              mpeg_create(AT_DESC, AT_DATA, 0x10000u, AT_RING, 512u, 0u, 0u) == 0u &&
+              fixture_mpeg_create(AT_DESC, AT_DATA, AT_RING, 512u) == 0u &&
               mpeg_query_stream_offset(AT_DESC, AT_HDR, AT_OFF) == 0u,
           "mpeg-atrac: the ring, the context and the header are set up");
     /* The header's first (0x54) and last (0x5a) timestamps are six big-endian bytes each; the
@@ -9725,7 +9795,7 @@ static void test_mpeg_atrac_au_decode(void) {
     CHECK(atrac3p_bridge_create(2, (int)frame_bytes - 8, &ref) == 0 && ref &&
               mpeg_ringbuffer_construct(AT_RING, packets, AT_RING_DATA, packets * MPEG_RING_BYTES_PER_PKT,
                                         0u, 0u) == 0u &&
-              mpeg_create(AT_DESC, AT_DATA, 0x10000u, AT_RING, 512u, 0u, 0u) == 0u,
+              fixture_mpeg_create(AT_DESC, AT_DATA, AT_RING, 512u) == 0u,
           "mpeg-atrac: a context that never sees the PSMF header");
     sid = mpeg_regist_stream(AT_DESC, MPEG_ATRAC_STREAM, 0u);
     memset(SR_HOST(AT_OUT), 0xa5, MPEG_ATRAC_ES_OUTPUT_SIZE);
@@ -9781,7 +9851,7 @@ typedef struct {
     int pictures, blocks, refused;   /* refused: audio units handed out that then did not decode */
     uint64_t picture[AV_PICTURES + 1], block[AV_AUDIO_BLOCKS + 1];
     int64_t picture_pts[AV_PICTURES + 1], block_pts[AV_AUDIO_BLOCKS + 1];
-    int units, late;                 /* video units handed out; pictures given in a later unit's call */
+    int units, late;                 /* new video units handed out; pictures given in a later unit's call */
     int64_t unit_pts[AV_PICTURES + 1], guest_pts[AV_PICTURES + 1];
 } MtPlay;
 
@@ -9874,7 +9944,7 @@ static int mt_open(MtPlay *m, int movie) {
     m->live = mpeg_ringbuffer_construct(m->at + MT_RING, MT_RING_PACKETS, m->at + MT_RING_DATA,
                                         MT_RING_PACKETS * MPEG_RING_BYTES_PER_PKT, MT_CALLBACK,
                                         (uint32_t)movie) == 0u &&
-              mpeg_create(m->at + MT_DESC, m->at + MT_DATA, 0x10000u, m->at + MT_RING, MT_STRIDE, 0u, 0u) == 0u &&
+              fixture_mpeg_create(m->at + MT_DESC, m->at + MT_DATA, m->at + MT_RING, MT_STRIDE) == 0u &&
               guest_mpeg_import(NID_MPEG_QUERY_STREAM_OFFSET, m->at + MT_DESC, m->at + MT_HDR,
                                 m->at + MT_OFF, 0u, 0u) == 0u;
     if (!m->live) return 0;
@@ -9890,15 +9960,24 @@ static uint32_t mt_import(const MtPlay *m, uint32_t nid, uint32_t a1, uint32_t a
 static void mt_step(MtPlay *m) {
     const uint32_t au = m->at + MT_AU, aau = m->at + MT_AAU, attr = m->at + MT_ATTR;
     uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, m->at + MT_RING, 0u, 0u, 0u, 0u);
+    /* Movie 1's first packet has only split ATRAC data. Let the guest ask before video arrives. */
+    const int audio_first = m->movie == 1 && !s_mt_source[1].next;
+    if (audio_first && room) room = 1u;
     if (room && s_mt_source[m->movie].next < s_mt_source[m->movie].packets)   /* keeps units queued */
         (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, m->at + MT_RING, room, room, 0u, 0u);
     const Mpeg *ctx = mpeg_find(m->at + MT_DESC);
     MEM_W32(m->at + MT_INIT, 0u);
     if (mt_import(m, NID_MPEG_GET_AVC_AU, m->avc, au, attr, 0u) == 0u) {
-        const int unit = m->units < AV_PICTURES ? m->units : AV_PICTURES;
-        m->guest_pts[unit] = au_read_pts(au);
-        m->unit_pts[unit] = ctx->lastAuPts;
-        m->units++;
+        /* A decoder draining held pictures can ask for another call without a new unit. */
+        if (ctx->h264Again) {
+            CHECK(!MEM_R32(au + 20u) && au_read_pts(au) == -1 && au_read_pts(au + 8u) == -1,
+                  "movies: draining a held picture adds no bytes or timestamps");
+        } else {
+            const int unit = m->units < AV_PICTURES ? m->units : AV_PICTURES;
+            m->guest_pts[unit] = au_read_pts(au);
+            m->unit_pts[unit] = ctx->lastAuPts;
+            m->units++;
+        }
         (void)mt_import(m, NID_MPEG_AVC_DECODE, au, MT_STRIDE, m->at + MT_PTR, m->at + MT_INIT);
     } else if (ctx && ctx->videoEnd) {
         CHECK(mt_import(m, ES_NID_DECODE_STOP, MT_STRIDE, m->at + MT_PTR, m->at + MT_INIT, 0u) == 0u,
@@ -9925,6 +10004,9 @@ static void mt_step(MtPlay *m) {
             m->refused++;
         }
     }
+    if (audio_first)
+        CHECK(!m->units && !m->pictures && m->blocks == 1 && m->block_pts[0] == FIX_BASE,
+              "two-movies: the first audio block arrives before any video unit");
 }
 
 static int mt_complete(const MtPlay *m) {
@@ -9970,7 +10052,7 @@ static void test_mpeg_two_movies_at_once(int late, int layout) {
         media_skip("two movies at once need a real H.264 backend\n");
         return;
     }
-    mpeg_finish();
+    mpeg_reset();
     const char *before = sr_h264_selected_backend();
     if (late) CHECK(sr_h264_select_backend_object(&s_sp_late_backend), "two-movies: the late decoder is selected");
     if (!mt_open_sources(layout)) {
@@ -10015,7 +10097,9 @@ static void test_mpeg_two_movies_at_once(int late, int layout) {
                 const uint32_t other = MT_BLOCK(1 - i);
                 memset(SR_HOST(other + MT_FRAME), 0x5a, FIX_H_MBS * 16u * MT_STRIDE * 4u);
                 memset(SR_HOST(other + MT_PCM), 0x5a, MPEG_ATRAC_ES_OUTPUT_SIZE);
+                memset(SR_HOST(other + MT_AU), 0x5a, MT_INIT - MT_AU);
                 mt_step(&both[i]);
+                apart &= guest_bytes_are(other + MT_AU, MT_INIT - MT_AU, 0x5au);
                 apart &= guest_bytes_are(other + MT_FRAME, FIX_H_MBS * 16u * MT_STRIDE * 4u, 0x5au) &&
                          guest_bytes_are(other + MT_PCM, MPEG_ATRAC_ES_OUTPUT_SIZE, 0x5au);
             }
@@ -10023,23 +10107,33 @@ static void test_mpeg_two_movies_at_once(int late, int layout) {
                 CHECK(mpeg_delete(both[0].at + MT_DESC) == 0u &&
                           mt_import(&both[0], NID_MPEG_GET_AVC_AU, both[0].avc, both[0].at + MT_AU,
                                     both[0].at + MT_ATTR, 0u) == (uint32_t)-1 &&
+                          mt_import(&both[0], NID_MPEG_GET_ATRAC_AU, both[0].atrac, both[0].at + MT_AAU,
+                                    both[0].at + MT_ATTR, 0u) == (uint32_t)-1 &&
                           guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, both[0].at + MT_RING, 0u, 0u, 0u, 0u) ==
                               SCE_MPEG_ERROR_NOT_YET_INIT,
                       "two-movies: a movie deleted in mid-play answers no more");
                 both[0].live = 0;
             }
         }
-        CHECK(apart, "two-movies: a step of one movie writes nothing to the other's picture or block");
+        for (int i = 0; i < MT_MOVIES; i++) {
+            const MtPlay *m = &both[i];
+            CHECK(cancel && !i ? !m->live && m->units > 0 && m->units < AV_PICTURES : m->units == AV_PICTURES,
+                  "two-movies: only the cancelled movie stops short");
+            CHECK(m->units <= AV_PICTURES &&
+                      memcmp(m->guest_pts, alone[i].guest_pts, (size_t)m->units * sizeof(m->guest_pts[0])) == 0,
+                  "two-movies: each video unit keeps its own guest PTS, including unknown times");
+        }
+        CHECK(apart, "two-movies: a step of one movie leaves the other's units, picture and block alone");
         CHECK(mt_same(&alone[0], &both[0]) && mt_same(&alone[1], &both[1]),
               cancel ? "two-movies: with one deleted in mid-movie, each hands out what it does alone"
                      : "two-movies: played at once, each hands out what it does alone");
         if (!cancel) mt_check_end(&both[0], "two-movies: movie 0 beside movie 1");
         mt_check_end(&both[1], cancel ? "two-movies: movie 1 after movie 0's delete"
                                       : "two-movies: movie 1 beside movie 0");
-        mpeg_finish();
+        mpeg_reset();
     }
 done:
-    mpeg_finish();
+    mpeg_reset();
     mt_close_sources();
     if (late) sp_backend_restore(before);
 }
@@ -10075,7 +10169,7 @@ static void test_mpeg_picture_times(int lost) {
         media_skip("picture times need a real H.264 backend\n");
         return;
     }
-    mpeg_finish();
+    mpeg_reset();
     const char *before = sr_h264_selected_backend();
     s_sp_odd.idle = lost ? 0 : 2;
     s_sp_odd.lost = lost ? missing : -1;
@@ -10090,7 +10184,7 @@ static void test_mpeg_picture_times(int lost) {
         CHECK(m.pictures == want, "picture-times: every picture the decoder gives comes out");
         /* PSP-MPEG-YCBCR-001, boot 416: a missing time stays -1 in the guest AU. */
         if (lost) {
-            int timed = m.units >= AV_PICTURES;
+            int timed = m.units == AV_PICTURES;
             for (int i = 0; i < AV_PICTURES; i++)
                 timed &= m.guest_pts[i] == (i % AV_VIDEO_ANCHOR ? -1 : FIX_BASE + av_video_pts(i)) &&
                          m.unit_pts[i] == FIX_BASE + av_video_pts(i);
@@ -10105,7 +10199,7 @@ static void test_mpeg_picture_times(int lost) {
             fprintf(stderr, "picture-times: lost %d: picture %d has %lld\n", lost, wrong,
                     (long long)(m.picture_pts[wrong] - FIX_BASE));
     }
-    mpeg_finish();
+    mpeg_reset();
     mt_close_sources();
     sp_backend_restore(before);
 }
@@ -10147,10 +10241,10 @@ static void test_mpeg_flush_to_another_position(int k, int audio_first, int head
         media_skip("a flush to another position needs a real H.264 backend\n");
         return;
     }
-    mpeg_finish();
+    mpeg_reset();
     if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 0)) {
         CHECK(0, "flush-position: the movie opens");
-        mpeg_finish();
+        mpeg_reset();
         mt_close_sources();
         return;
     }
@@ -10213,9 +10307,9 @@ static void test_mpeg_flush_to_another_position(int k, int audio_first, int head
             CHECK(mt_query_header(&m) && !ctx->audioFollowsVideo && !ctx->videoStartPts,
                   "flush-position: another movie's header starts that movie's audio at its own start");
         }
-        ctx->ycbcrCarry = (uint8_t *)malloc(16u);   /* sceMpegFinish frees it: the leak check sees it */
+        ctx->ycbcrCarry = (uint8_t *)malloc(16u);   /* reset frees it: the leak check sees it */
     }
-    mpeg_finish();
+    mpeg_reset();
     mt_close_sources();
 }
 
@@ -10381,7 +10475,7 @@ static void test_guest_player_module_over_sce_mpeg(void) {
         media_skip("the guest player module needs a real H.264 backend\n");
         return;
     }
-    mpeg_finish();
+    mpeg_reset();
     if (!mt_open_sources(AV_LAYOUT_SPLIT) || !gp_write_module()) {
         CHECK(0, "guest-player: the movie and the module are written");
         mt_close_sources();
@@ -10443,20 +10537,36 @@ static void test_guest_player_module_over_sce_mpeg(void) {
                   guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
               "guest-player: with the module gone the host player serves the title again");
     }
-    if (other == 1) unload_prx_image(GP_OTHER_BASE);
+    if (other == 1) {
+        /* As in test_runtime_placed_hle_shadow, a started module owns Init only with a body. */
+        const uint32_t desc = MT_BLOCK(0), data = desc + MT_DATA;
+        mpeg_reset();
+        CHECK(sr_hle_register_late_import(0x682a619bu, GP_OTHER_BASE),
+              "mpeg: the other module exports Init");
+        CHECK(mpeg_create(desc, data, 0x10000u, 0u, MT_STRIDE, 0u, 0u) == 0x80618009u,
+              "mpeg: a bodyless export still needs host Init");
+        CHECK(sr_exec_span_register(GP_OTHER_BASE, GP_OTHER_BASE + 8u), "mpeg: Init is guest code");
+        sr_register(GP_OTHER_BASE, gp_create);
+        CHECK(mpeg_create(desc, data, 0x10000u, 0u, MT_STRIDE, 0u, 0u) == 0u &&
+                  mpeg_delete(desc) == 0u && !mpeg_is_init(),
+              "mpeg: guest Init needs no host Init");
+        unload_prx_image(GP_OTHER_BASE);
+        CHECK(mpeg_create(desc, data, 0x10000u, 0u, MT_STRIDE, 0u, 0u) == 0x80618009u,
+              "mpeg: the exception ends with the module");
+    }
     remove(s_gp_path);
     s_player_image = NULL;
     s_player_image_size = 0;
-    mpeg_finish();
+    mpeg_reset();
     mt_close_sources();
 }
 
 /* #279: an ATRAC unit that is refused before it reaches the decoder, or thrown away undecoded, is
- * counted; and sceMpegFinish reports the contexts it tears down, as sceMpegDelete does. */
+ * counted; and reset reports the contexts it tears down, as sceMpegDelete does. */
 unsigned sr_mpeg_test_picture_lines(void);
 static void test_mpeg_audio_units_add_up(void) {
     static MtPlay m;
-    mpeg_finish();
+    mpeg_reset();
     if (!mt_open_sources(AV_LAYOUT_SPLIT) || !mt_open(&m, 1)) {
         CHECK(0, "audio-units: the movie opens");
         mt_close_sources();
@@ -10490,8 +10600,8 @@ static void test_mpeg_audio_units_add_up(void) {
     }
     sr_hle_test_psmf_av_enable(1);
     const unsigned lines = sr_mpeg_test_picture_lines();
-    mpeg_finish();
-    CHECK(sr_mpeg_test_picture_lines() == lines + 1u, "audio-units: sceMpegFinish reports the context it tears down");
+    mpeg_reset();
+    CHECK(sr_mpeg_test_picture_lines() == lines + 1u, "audio-units: reset reports the context it tears down");
     sr_hle_test_psmf_av_enable(-1);
     mt_close_sources();
 }
@@ -10520,7 +10630,7 @@ static void test_mpeg_csc_presentation_boundary(int copy_planes) {
     sr_hle_test_psmf_av_set_window_us(1000000);
     sr_hle_test_psmf_av_set_clock_us(1500000);
     MEM_W32(PC_DESC, 0u);
-    CHECK(mpeg_create(PC_DESC, PC_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "sceMpeg presentation context is created");
+    CHECK(fixture_mpeg_create(PC_DESC, PC_DATA, 0, 64u) == 0, "sceMpeg presentation context is created");
     Mpeg *ctx = mpeg_find(PC_DESC);
     CHECK(ctx != NULL, "sceMpeg presentation context is found");
     if (!ctx) return;
@@ -10582,7 +10692,7 @@ static void test_mpeg_csc_presentation_boundary(int copy_planes) {
     CHECK(av_log_field(w, " voff_us=", &vo) && vo == 1000000,
           "sceMpeg: the picture's presentation offset is present time minus the time of the access "
           "unit it was decoded from, not of the unit given with the call that handed it over");
-    mpeg_finish();
+    mpeg_reset();
     sr_hle_test_psmf_av_reset();
 }
 
@@ -11583,13 +11693,15 @@ static void test_player_recorded_refusals(void) {
     CHECK(guest_mpeg_import(AV_NID_CREATE, LC_PLAYERS, AV_CREATE, 0, 0, 0) == 0x80618005u &&
               MEM_R32(LC_PLAYERS) == 0xffffffffu,
           "psmf-create: a second player beside it is refused too");
+    /* Inferred from case 260 and PSP-HLE-PSMF-PLAYER-001. */
+    CHECK(mpeg_finish() == 0x80618009u && mpeg_is_init(), "mpeg: a live player also keeps the library open");
     CHECK(silent_status() == 2u && guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u, "psmf-create: the first is deleted");
     CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0u &&
               guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u,
           "psmf-create: then a new one can be made, with no new sceMpegInit");
 
     /* Without sceMpegInit, after the size and the priority. */
-    (void)mpeg_finish();
+    CHECK(mpeg_finish() == 0u, "mpeg: the idle library finishes");
     MEM_W32(AV_PLAYER, 0xffffffffu);
     CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618009u && MEM_R32(AV_PLAYER) == 0u,
           "psmf-create: without sceMpegInit it answers 0x80618009");
@@ -11825,6 +11937,7 @@ int main(int argc, char **argv) {
     test_atrac_channel_count_refusal();
     test_atrac_riff_mutations(fuzz_iterations ? fuzz_iterations : 100u);
     CHECK(arena_guard_untouched(), "every address the tests use lies inside the file's guest memory");
+    test_mpeg_lifecycle();
 
 #if defined(SR_H264_FFMPEG)
     if (media_skips)

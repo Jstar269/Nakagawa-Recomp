@@ -577,12 +577,13 @@ affect admission for each draw.
 ### Guest ownership and failure rules
 
 - Check complete guest spans, pitch and arithmetic. Preserve VRAM aliases and independent
-  colour/depth identities. GE depth uses the canonical ZBP and effective stride, and the
-  guest address XOR is applied after adding the byte offset. A hardware rectangle needs
+  colour/depth identities. GE depth uses the canonical ZBP, effective stride and whether the
+  picture is 8888. Add the byte offset to ZBP. For 8888 only, rotate bits 5 through 9 left
+  once. Then XOR with `0x2040` in both layouts (`PSP-GE-DEPTHMAP-001`). A hardware rectangle needs
   proof for a stride smaller than the draw extent. Only writes that can affect depth may
   give the renderer a newer depth surface. See `zbuf_stride`, `ge_zbuf_guest_span_bounds`,
-  `ge_zbuf_guest_address`, `ge_zbuf_prepare_current`, `ge_zbuf_materialize_current`,
-  `ge_zbuf_note_write`, `zbuf_write_px` and `ztest_compare_px` in `src/rt/ge.c`.
+  `ge_zbuf_prepare_current`, `ge_zbuf_materialize_current`, `ge_zbuf_note_write`, `zbuf_write_px`
+  and `ztest_compare_px` in `src/rt/ge.c`, and `ge_zbuf_guest_address` in `src/rt/ge_shared.h`.
 - Core owns the latest usable guest or device copy, dirty spans, generation and readback
   obligations. A CPU partial store cannot replace unrelated newer GPU pixels. A delayed
   completion may commit only to the original image/generation and may not overwrite the
@@ -796,7 +797,7 @@ source project-authored and derived evidence in local ignored storage.
 | --- | --- |
 | Vulkan seam parity | On an unchanged base and the candidate use the same host, SDL build, device/ICD, settings and synthetic inputs. Run `gpu-coherence-selftest`, `gpu-capture-selftest`, `gpu-texscale-selftest`, `ge-first-bad-draw-selftest` and display smoke. Record per-leg outcomes and compare deterministic P6 RGB bytes or hashes with dimensions and row order. Include unchanged replay colour/depth, present source, and snapshot/VRAM view cases where touched. Compare each host to itself. |
 | Scope of capture goldens | Vulkan capture selftest compares CPU/GPU source images byte for byte, including pitch/format, at 480×272 and 960×544. It captures the original source, so the new presenter needs a final host-framebuffer test too. Display-smoke's logged generated image SHA identifies the guest image. The separate offscreen frame check compares exact synthetic RGB pixels and the VRAM sidecar. These three observations have different boundaries. |
-| Portable raster | Reset guest state between software and backend runs. Check list completion, sync and the draw path. At 1x, `coherence_run_psp_raster` in `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` checks `ge.c` against all 189 PSP-GE-RASTER-001 digests. Vulkan must draw all 189 with no software GE fallback. It requires 169 exact matches. The 20 names in `k_gr_vk_divergent` may differ from `ge.c` by at most two units per native colour field. On Mesa 25.0.7 lavapipe, `--case psp-raster` matched 170 exactly (including one of the 20) and 19 within that bound. Reuse the fixtures and qualify each new backend's own limits. |
+| Portable raster | Reset guest state between software and backend runs. Check list completion, sync and the draw path. At 1x, `coherence_run_psp_raster` in `src/rt/gpu_sdl3vk/ge_gpu_selftest.inc` checks `ge.c` against all 189 PSP-GE-RASTER-001 digests. Vulkan must draw all 189 with no software GE fallback. All must match exactly. At 2x through 4x the same case checks 172 windows after guest readback. Reuse the fixtures and qualify each new backend's own limits. |
 | Guest coherence and depth | Exercise hardware → software → hardware on the same surfaces. Check colour and D16 bytes, changed ZBP/stride, partial CPU store, aliased read, delayed readback and failed handoff. Keep Vulkan's resource faults and slot/barrier assertions. Prove a missing destination snapshot, stale commit, skipped depth handover and swapped packed depth bytes fail their intended cells. |
 | Final present and new GL routes | Check actual GL profile, renderer and pixel results in the test process. Mutants should independently fail row orientation, winding, host dithering/guest quantization, clip-depth mapping, top-left scale sampling, logic operation and precision admission. A desktop context run proves the desktop route. ES requires its own draw, read and present. Physical qualification of the fixed-function target requires its own run and measurements. |
 

@@ -642,6 +642,16 @@ class LleCodegenTests(unittest.TestCase):
         )
         self.assertIn("s->in_delay_slot = _prev_ids; s->next_pc = _prev_npc; }", text)
 
+    def test_a_cop0_read_into_sp_is_noted(self):
+        # mfc0 gives $sp a new value like any other write of it (#6201), in a slot and in a straight line.
+        for word, noted in ((mfc0(29, 14), True), (mfc0(8, 14), False), (mtc0(29, 14), False)):
+            slot = codegen.delay_slot_lines(0x1004, word, 0x1000, lle_cpu=True, resumable=False)
+            body = codegen.emit_function(FakeElf({0x1000: word, 0x1004: JR_RA, 0x1008: NOP}), 0x1000,
+                                         [(0x1000, 0x100C)], {0x1000}, lle_cpu=True)
+            for where, lines in (("slot", slot), ("line", body)):
+                with self.subTest(word=hex(word), where=where):
+                    self.assertEqual("sr_note_stack_set(s, _before); }" in "\n".join(lines), noted)
+
     def test_direct_jal_caller_propagates_lle_flow(self):
         jal_target = 0x1018
         jal_insn = 0x0C000000 | ((jal_target >> 2) & 0x03FFFFFF)

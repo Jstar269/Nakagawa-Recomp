@@ -159,9 +159,18 @@ For a game-free comparison on Linux, run
 Pick an available core. Each round times 40 runs of 160 small draws with matrix uploads,
 skinning, lighting and clipping. A triangle hook takes the result before rasterization.
 `ns` covers all 6,400 draws. Compare medians for each row spacing (`stride` in vertices)
-on the same core. The 256-wide case tests cache conflicts. The selftest checks that each
-indexed corner needs one transform per draw and that both layouts give the same colour
-and depth. The benchmark allows at most 200 list checks per 160 draws on average.
+on the same core. The 256 and 272 layouts test cache conflicts. Each row shows the colour
+and depth hash of an untimed software draw of the same list. The selftest compares the
+buffers and allows one transform per distinct indexed corner. The benchmark allows at
+most 200 list checks per 160 draws on average. For a title run, add `SR_GPU_STATS=1`
+to the profile above and compare the same frames, separating readback waits from CPU work.
+
+Use `--2d 10` in place of `--frontend 10` for 40 software draws per round. Cases 0 to 4
+draw a CLUT4 sprite, a swizzled CLUT8 triangle, a masked clear, a movie strip and a
+CLUT4 sprite at texel centres. Compare hashes before comparing times. The selftest
+also compares pixels and counters with the shortcuts off. The sampler checks the RAM
+span once per large draw. Direct writes need linear VRAM and step aside for watches,
+capture, statistics and the colour twin. No draw result is saved across frames.
 
 `ge_cpu_profile_validate()` checks a `ge_cpu_profile_get()` snapshot against the relations the GE's
 own counting code establishes: sub-phase time inside list time, phase calls against their
@@ -710,12 +719,12 @@ read. The list and the counts come from the user's own disc, so they stay privat
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
 `SR_CODE_CAPTURE=<folder>` makes such a stop also write one capture to the folder, and print one more
-line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`. The capture
-holds the target and the main RAM around it, up to 64 KiB on each side, that no executable span and
-no bound module owns. A bound translation of earlier captures owns only the words it translated. A
-call into the rest of its image, an entry no earlier target led to, is captured again. That capture
-lies inside the earlier window, and the two merge when their bytes agree, so the next build seeds
-both targets. The run still stops. Rebuild with the folder:
+line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`.
+The Monster Hunter games in #6296 name pieces in type-zero program headers with no file bytes.
+The build takes the largest word-aligned size at each start in main RAM as a slot. A stop there
+records the slot, including earlier captures. Elsewhere it records up to 64 KiB on each side.
+Neither crosses static code or a loaded program file. A miss inside such a file says why a
+capture cannot bind there. The run still stops. Rebuild with the folder:
 
 ```powershell
 python tools/code_capture.py info <folder>           # the images the captures make
@@ -723,14 +732,28 @@ python tools/code_capture.py info <folder>           # the images the captures m
 ```
 
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
-0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
-word that only looks like code is never translated. The translation's identity is the words it
+0xFFA8 overlay at its own address, starting at the addresses the runs called. The title build and
+Learn from play also check captures within a slot, or within a gap between loaded segments when
+traced code in the main program calls or jumps into the capture. A gap never widens a recording.
+Direct targets and table entries beside a known function need a complete short return, or a stack frame
+that is released on every recorded return path. The build checks the frame and the table's known
+function with the instruction emitter, including delay slots. It accepts a load into `$ra` only from
+an aligned word inside the frame where the straight-line prologue already saved `$ra`. These checks
+cannot establish that the game calls the function. A lone pointer or a neighbour whose instructions
+the emitter refuses gives no evidence. Overlapping recordings can join despite changed
+data if they agree on every shared code word and the result translates exactly the same bodies.
+
+The translation's identity is the words it
 translated, as for the overlays of #1938. At instruction-cache maintenance the runtime binds it only
 while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around the code does not
 matter. When one of those words differs, the translation is unbound, and a call there stops again and
-writes a capture of the new bytes. Captures of the same address with different bytes stay separate
+writes a capture of the new bytes. Captures of the same address with different code stay separate
 images, and they swap as memory changes. A captured target the build cannot translate is named
-(`captured target 0x... has no translation`), and a call to it still stops by name.
+(`captured target 0x... has no translation`), and a call to it still stops by name. A capture whose window ends before all of its image's code also
+keeps a translation of its own, because nothing shows that the rest was in memory with it. The
+runtime uses that one while only its own code is there. Captures with disjoint instruction spans
+can run together, even across gaps. A resident capture gives way only if the new one can bind and
+covers all its instruction spans and callable entries.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
 repository ignores `*.nkcap`, and a capture is never committed or published.
@@ -972,6 +995,18 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_NAN_TRAP_LIMIT=N` | Report limit for the `SR_NAN_TRAP` build option below (default 20; `0` silences it). Only has an effect in a package built with `make NAN_TRAP=1` |
 | `SR_NAN_TRAP_CONTEXT=1` | After each `NAN_TRAP` line, a `NAN_TRAP_CTX` line with `ra`, `v0`, `a0`..`a3`, `t0`, `s0`, `s1` and `f12`, then one line per readable 16-byte span behind `v0` and `a0`..`a3` (four floats), so an origin instruction's inputs in guest memory can be read without editing generated code. Same build requirement as the limit. |
 
+### Which movie stores skip the renderer? (#6293)
+
+With `SR_GPU_STATS=1`, the `GEGPU stores` line counts aligned VRAM words that skipped both write hooks
+(`direct_words`). A `clean` page has no cached texture. On a `quiet` page all cached textures are already
+invalid. Neither kind can take the shortcut while a colour or depth buffer covers the page, a draw is
+queued, or Ace is on. The first store after a texture upload checks the page again. `scan_skipped` counts
+write notices that reached the renderer but skipped its texture scan, including bulk writes.
+
+For the device comparison, repeat the opening movie of Hot Shots Tennis: Get a Grip on the Retroid
+Pocket Duo at Authentic 1x without input. Use three 15-second starts with logging off. Compare main
+thread time in the VRAM helpers per second with the original 340 ms. The target is at most 170 ms.
+
 ### Does a title enable mipmapping? (issue #1373)
 
 The GE prints one line, with no environment variable, at the first textured draw made with mip
@@ -1103,6 +1138,12 @@ primitive count, backend-independent `through`/`transform` command-vertex-sprite
 counters. Pair it with
 `SR_GE_ENQUEUE_TRACE_WINDOWS`, for example `8200-8300,34800-35200`, on long deterministic routes.
 The diagnostic does not skip guest work or change GE execution.
+
+For an empty `RET` (#6327), use `SR_GE_ENQUEUE_TRACE=1` with `SR_GELOG=walk` on a short private run.
+The walk logs each command address and word with the hardware and SIGNAL call depths before it runs.
+Match the queued address in the stop to the enqueue and follow the walk across stall updates.
+The run address can be a resume point. What a PSP does at an empty `RET` is unknown, so it still stops.
+Keep the log private.
 
 ### Input (→ SR_DBG_INPUT)
 
@@ -1939,20 +1980,44 @@ Supported formats are `5650`, `5551`, `4444`, `8888`, `CLUT4`, `CLUT8`, `CLUT16`
 
 `mingw32-make --no-print-directory display-smoke-run` checks raw-to-PNG pixels against the display smoke fixture's host-sink PPM and checks that enabling the capture leaves that PPM byte-identical. This headless check uses the existing `SR_FIRST_FRAME_DUMP` host-sink PPM; `SR_FBSNAP` and `SR_FBDUMP` captures are published from the same `SR_VIDEO=offscreen` sink as well. The in-player VRAM viewer is developer mode's pause page ([Developer mode](#developer-mode-profile-hud-vram-viewer-and-profile-page)); what it still lacks is tracked by [#314](https://github.com/Jstar269/nakagawa-recomp/issues/314).
 
+The viewer and sidecar export use the draw framebuffer's format for depth. A depth surface
+with `depth_8888: true` rotates address bits 5 through 9 left once before applying `address_xor`
+(`PSP-GE-DEPTHMAP-001`). Older captures and raw `DEPTH16` exports use the XOR alone.
+
 #### GE scene dump
 
 Set `SR_GESCENE=<frame>` and `SR_GESCENE_DIR=<existing-directory>` to write every PRIM of one GE
 frame to `gescene_f<frame>.bin`: each draw's identity, the GE state it draws with (matrices, lights,
-material, texture, targets) and its vertices in model space, before skinning. The format is
-versioned and documented in `src/rt/ge_scene.h`. The runtime prints
-`GESCENE: frame <n>: <k> records -> <path>` once a later frame begins. It prints
-`GESCENE NOT_CAPTURED (...)` if the run ends first, by any exit, `SR_EXIT_AT_VBLANK` and the other
-debug stops included; a file already started then holds only part of the frame. It prints
+material, texture, targets and fragment tests) and its vertices in model space, before skinning.
+The version 1 header and vertex offsets stay the same. After the vertices come the stencil test
+and operations, colour test, reference and mask, logic operation and triangle count. The packed
+alpha test, both write masks and fixed blend colours are in the original output block. See
+`src/rt/ge_scene.h` for offsets and how to detect the extension by record length.
+
+At the next frame the runtime prints `GESCENE: frame <n>: <k> records -> <path>` followed by the
+omitted Bezier and spline command counts and immediate vertex count (one per VAP). A frame with
+only those commands reports the counts with `GESCENE NOT_CAPTURED` and writes no file. It also prints
+`GESCENE NOT_CAPTURED (...)` if the run ends before the next frame, by any exit, `SR_EXIT_AT_VBLANK`
+and the other debug stops included; a file already started then holds only part of the frame. It prints
 `GESCENE CONFIG_FAIL (...)` for a frame number that is not plain digits or is above 4294967295, an
 `SR_GESCENE_DIR` too long for a path, or an unset or empty `SR_GESCENE_DIR`, and
 `GESCENE WRITE_FAIL (...)` if the file cannot be created (a folder that does not exist), written or
 closed. Off by default and host-side; with no dump, nothing the GE draws changes. The file holds
 decoded game geometry: like a VRAM dump, it is private evidence and never published.
+
+Code that registers a consumer with `ge_scene_set_consumer`, which ends the dump, can collect
+`ge_scene_draw` snapshots until presentation and pass them in order to `ge_scene_classify` with the
+displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears and
+constant-w projections on the display count as UI. Of the remaining draws, those that test depth and are
+no stencil overlay vote with their triangles for their camera: view, projection, viewport and screen
+offset. A depth test that always passes, with depth writes off, counts as no depth test. The camera with
+the most triangles wins, and the first wins ties. Draws with other cameras are helpers. The rest use the
+winning camera. Before the first draw that voted, a draw without a depth test is sky. After it, an
+overlay that tests the stencil for equality and can write neither stencil nor depth is a sticker. All
+others are the scene. Check `has_object` before using a sticker's reference. It reports a matching
+earlier scene write under the test mask, without checking pixel coverage or a clear in between.
+`GE_SCENE_NO_CAMERA` means that no draw voted, also when a game draws its whole scene without a depth
+test. More than 32 cameras with votes return `GE_SCENE_CAMERA_LIMIT` with no classes.
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 
@@ -2493,7 +2558,8 @@ capture.
 | `SR_WATCHDOG_EXIT=N` | Abort after N vblanks with no new frame; a firing is a NO-NEW-FLIP observation, not a hang verdict -- classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints |
 | `SR_GE_THREAD=1` | Developer switch (issue [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)), off by default: in a paced run, display lists run on a host thread of their own beside the guest ([The GE thread](ARCHITECTURE.md#the-ge-thread)). The turbo and deterministic clocks, a verify build, a GE capture, a draw observer, a store watch, the GE flight-recorder events, the enqueue and transition traces, a scene consumer, a motion tap and the movie texture measurement keep the synchronous path and say so. Startup prints `GE_THREAD: on, ...`; the run ends with one `GE_THREAD: lists= runs= run_ms= waits ...` line that names, for each reason, how often and for how long the guest's thread waited for the GE. `SR_PERF` counts nothing the GE thread does: its `run_ms` is that line's |
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and every coefficient was measured on a PSP-3000 with `CASE=ge-timing` (PR #1321): per list, command word and PRIM, per vertex by format, per span by width and fill state, texel fetch, CLUT loads and block transfers. Classes the measurement did not cover are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
-| `SR_WAIT_TIMING=1` | Opt in to fitted deadlines for `sceKernelDelayThread` and timed `sceKernelWaitSema` in any mode (#6101). Only `1` enables it. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Actual dispatch can be later. Other calls and internal waits keep their own deadlines. |
+| `SR_WAIT_TIMING=1` | Opt in to fitted deadlines in any mode (#6101). Only `1` enables it. This covers DelayThread and DelaySysClockThread with and without callbacks, and timed WaitSema, WaitEventFlag, ReceiveMbx and WaitThreadEnd without callbacks. AllocateTlspl also uses the semaphore fit. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Dispatch can be later. Alarms, virtual timers and internal waits keep their deadlines. |
+| `SR_DELAYLOG=1` | Count `GUEST_DELAY` lines with `requested_us` from 1 to 200 for short pauses. Each request logs once, even if a callback interrupts it. For paced idle waits before VBLANK, subtract `requested_ns` from `elapsed_ns` on each `HOST_WAIT` line to measure host lateness. Logging itself can affect timing. |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
 | `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
 | `SR_HEAP_BASE=HEX` | Override heap base address |
@@ -3427,9 +3493,9 @@ What a game may still miss, and why:
   256 draws. A difference `src/rt/gpu_sdl3vk/README.md` allows (fixed-function blends within 2 LSB)
   is counted under its rule name (`rule=blend-2lsb`), and a frame with only those reports
   `result=RULE_ONLY`. Each buffer is compared over everything a draw can write there (the scissor,
-  or a transfer's rectangle). When a buffer cannot be compared in full (more than 32 buffers, a
-  stride past 1024, a scissor past 512 columns or 272 rows (both renderers draw up to the target's
-  stride, 512 at most, and compare that), depth past ge.c's 272 rows),
+  or a transfer's rectangle). Columns past the colour or depth stride extend the comparison into
+  later rows of that buffer. When a buffer cannot be compared in full (more than 32 buffers, a
+  stride past 1024, a scissor past 512 columns or 272 rows, or a draw that runs past VRAM),
   the tool prints `result=INCOMPLETE` with a
   `GE_FBD_UNCOMPARED` line per buffer and exits 5, and a capture with no draw is `result=NO_DRAWS`
   (exit 6): neither is ever `NO_DIFFERENCE`. A capture of a title is private, and so are its report

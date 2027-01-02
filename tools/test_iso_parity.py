@@ -6433,7 +6433,11 @@ class PbpBoundaryCodeParityTests(unittest.TestCase):
         self.assertEqual(emitted, set(iso_inspect.PBP_BOUNDARY_CODES))
 
 
-def linux_install_with_sdl3(tmp: Path, *, library: bytes = b"\x7fELF" + b"library bytes") -> Path:
+#: The start of an x86-64 shared library.
+LINUX_LIBRARY = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0\x3e\0" + bytes(44)
+
+
+def linux_install_with_sdl3(tmp: Path, *, library: bytes = LINUX_LIBRARY + b"library bytes") -> Path:
     """bin/ of an unpacked Linux release under `tmp`: the SDL3 library (`library` is its
     bytes) and its headers, with source/ beside it (#4053)."""
     install_bin = tmp / "install" / "bin"
@@ -6678,7 +6682,7 @@ class PackageBuildFailureMessageTests(unittest.TestCase):
             environments.append(dict(kwargs["env"]))
             return subprocess.CompletedProcess(list(command), 2, stdout="", stderr="make: Error 2\n")
 
-        with self._a_linux_pc_with_only_the_installs_sdl3(b"\x7fELF" + b"library bytes") as install_bin:
+        with self._a_linux_pc_with_only_the_installs_sdl3(LINUX_LIBRARY + b"library bytes") as install_bin:
             rc, events, _log = self._build_with_a_planner(
                 "TEST00115", planner, with_log=False, linux_host=True)
             # One variable at a time: a failure prints that variable, never the environment.

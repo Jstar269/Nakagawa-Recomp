@@ -191,6 +191,9 @@ typedef struct {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     SDL_AtomicInt asked;  /* it asked whether to go on: it is in the old folder */
     bool asked_reported;
+    bool again;              /* the page had a list before this one */
+    bool waits_reported;
+    SDL_AtomicInt question;  /* the page has asked something since (player_ui_saves_list_hold) */
 #endif
     PlayerBringInLook offer;
     PlayerSavesWatch room_watch;
@@ -1653,6 +1656,18 @@ static void player_ui_fill_texpack_zip(PlayerUiNk *player, const PlayerApp *app,
     model->texpack_zip_sentence = sentence;
 }
 
+/* Until a game tries HDR, use the launcher's display. SDL does not report HDR on Android. */
+static bool player_ui_hdr_available(const PlayerApp *app, SDL_Window *window) {
+    int result = app->display_option[NK_DISPLAY_OPTION_HDR];
+    if (result) return result > 0;
+    if (player_ui_nk_host() == NK_HOST_ANDROID) {
+        const char *hdr = getenv("NK_ANDROID_HDR10");
+        return hdr && strcmp(hdr, "1") == 0;
+    }
+    return window && SDL_GetBooleanProperty(SDL_GetWindowProperties(window),
+                                            SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+}
+
 /* Settings > Enhanced (#2055): the library's page, or one title's
    (player_app_open_title_enhanced). The explicit layout table gives every part its visual group. */
 static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
@@ -1879,6 +1894,9 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         if (!model->enhanced_on) {
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_AUTHENTIC_DISABLES);
+        } else if (p == PLAYER_PART_HDR && !player_ui_hdr_available(app, player->window)) {
+            row->disabled = true;
+            row->disabled_reason = NK_UI_STR(ADAPTER_HDR_UNAVAILABLE);
         } else if (title >= 0 && row->tag != NULL &&
                    (chosen != PLAYER_PLAY_ACE || !player_app_title_has_ace(app, title))) {
             /* A saved Ace whose package has gone is no Ace: its Ace-only rows stay dimmed. */
@@ -4073,6 +4091,9 @@ typedef struct PlayerUiRemoveSizes {
     PlayerApp *app;   /* a copy for the worker */
     int index;
     PlayerRemovalPlan plan;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt shown;   /* the dialog is drawn without the sizes */
+#endif
 } PlayerUiRemoveSizes;
 
 static bool player_ui_remove_sizes_stopped(void *ctx) {
@@ -4083,8 +4104,12 @@ static int SDLCALL player_ui_remove_sizes_worker(void *userdata) {
     PlayerUiRemoveSizes *job = (PlayerUiRemoveSizes *)userdata;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     const char *hold = getenv("NK_UI_TEST_REMOVE_MEASURE_HOLD_MS");
-    const uint64_t held_until = SDL_GetTicks() + (hold ? strtoul(hold, NULL, 10) : 0u);
-    while (SDL_GetTicks() < held_until && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+    /* A time, or "shown": until the dialog is there, however long a busy computer takes to draw it. A
+       launcher that waits for the sizes before it draws gets them after 15 s, and the test says so. */
+    const bool shown = hold && strcmp(hold, "shown") == 0;
+    const uint64_t held_until = SDL_GetTicks() + (shown ? 15000u : hold ? strtoul(hold, NULL, 10) : 0u);
+    while (SDL_GetTicks() < held_until && !(shown && SDL_GetAtomicInt(&job->shown)) &&
+           !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
 #endif
     (void)player_app_measure_game_removal(job->app, job->index, &job->plan,
                                           player_ui_remove_sizes_stopped, job);
@@ -4646,12 +4671,35 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
 }
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-/* A slow drive, once for each of the three. */
-static void player_ui_saves_read_hold(PlayerUiSavesReadJob *job, const char *name) {
-    const char *hold = getenv(name);
-    if (hold == NULL) return;
-    const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-    while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel);   /* player_ui_test.c */
+
+/* NK_UI_TEST_SAVES_LIST_HOLD_MS, a slow drive: a time, "until-release", or for a list that is read again
+   alone "again-until-release" or "question". */
+static bool player_ui_saves_list_hold_is(const char *word) {
+    const char *hold = getenv("NK_UI_TEST_SAVES_LIST_HOLD_MS");
+    return hold != NULL && strcmp(hold, word) == 0;
+}
+
+/* "question" in place of a time: a list that is read again comes while a question is up, however slow the
+   frames are. Leaving the page ends the hold too, so a script that asks nothing doesn't hang. */
+static void player_ui_saves_list_hold(PlayerUiSavesReadJob *job) {
+    if (!player_ui_saves_list_hold_is("question")) {
+        if (job->again || !player_ui_saves_list_hold_is("again-until-release"))
+            player_ui_test_hold_worker("NK_UI_TEST_SAVES_LIST_HOLD_MS", &job->cancel);
+        return;
+    }
+    while (job->again && !SDL_GetAtomicInt(&job->question) && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+}
+
+bool player_ui_nk_test_saves_late(const PlayerUiNk *player, bool released) {
+    const PlayerUiSavesReadJob *job = player ? player->saves_read_job : NULL;
+    if (released) return job || (player && player->save_copy_job);
+    if (!job || !job->list || job->taken) return false;
+    if (player_ui_saves_list_hold_is("again-until-release")) return !job->again;
+    if (!player_ui_saves_list_hold_is("question")) return false;
+    const bool asks = player->saves_ask != PLAYER_UI_SAVES_ASK_NONE;
+    /* A list that is read waits for the answer. One that is not waits for the question, unless it is the first. */
+    return SDL_GetAtomicInt(&((PlayerUiSavesReadJob *)job)->listed) ? !asks : asks || !job->again;
 }
 #endif
 
@@ -4676,7 +4724,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)userdata;
     if (job->list) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LIST_HOLD_MS");
+        player_ui_saves_list_hold(job);
 #endif
         player_saves_page_run(&job->page);
         SDL_SetAtomicInt(&job->listed, 1);
@@ -4685,7 +4733,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     if (job->look && !SDL_GetAtomicInt(&job->cancel)) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         SDL_SetAtomicInt(&job->asked, 1);
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_LOOK_HOLD_MS");
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_LOOK_HOLD_MS", &job->cancel);
 #endif
         player_bring_in_look_run(&job->offer);
     } else if (job->look) {
@@ -4695,7 +4743,7 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     if (job->look) player_ui_wake();
     if (job->room && !SDL_GetAtomicInt(&job->cancel)) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_ROOM_HOLD_MS");
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_ROOM_HOLD_MS", &job->cancel);
 #endif
         job->has_usage = player_app_stick_usage(&job->usage, &job->room_watch);
     }
@@ -4721,6 +4769,15 @@ static void player_ui_saves_refocus(PlayerUiNk *player, NkUiId first) {
 /* Takes the list the worker has read. Not while a question is up: its row would be another backup. */
 static void player_ui_saves_list_take(PlayerUiNk *player, PlayerApp *app) {
     PlayerUiSavesReadJob *job = player->saves_read_job;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (job && player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) {
+        SDL_SetAtomicInt(&job->question, 1);
+        if (job->list && !job->taken && SDL_GetAtomicInt(&job->listed) && !job->waits_reported) {
+            job->waits_reported = true;
+            printf("[PLAYER_UI_TEST] saves_list waits for the answer\n");
+        }
+    }
+#endif
     if (!job || !job->list || job->taken || !SDL_GetAtomicInt(&job->listed)) return;
     const int index = player_ui_saves_page_game(player, app);
     const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->page.disc_id) == 0;
@@ -4772,6 +4829,9 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     job->list = list;
     job->look = look;
     job->room = room;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    job->again = player->saves_listed;
+#endif
     (void)snprintf(job->disc_id, sizeof(job->disc_id), "%s", app->games[index].disc_id);
     if (!list && !look && !room) {
         free(job);
@@ -5356,12 +5416,9 @@ static bool player_ui_saves_job_step(void *context, uint64_t done, uint64_t tota
     if (total != 0u) {
         SDL_SetAtomicInt(&job->percent, done >= total ? 100 : (int)(done * 100u / total));
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
-        if (hold != NULL && done != 0u && !SDL_SetAtomicInt(&job->held, 1)) {
-            /* A slow drive, once the first block is copied. */
-            const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-            while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
-        }
+        /* A slow drive, once the first block is copied. */
+        if (getenv("NK_UI_TEST_SAVES_HOLD_MS") && done != 0u && !SDL_SetAtomicInt(&job->held, 1))
+            player_ui_test_hold_worker("NK_UI_TEST_SAVES_HOLD_MS", &job->cancel);
 #endif
     }
     return SDL_GetAtomicInt(&job->cancel) == 0;
@@ -5407,6 +5464,11 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
 bool player_ui_nk_saves_job_runs(const PlayerUiNk *player) { return player && player->saves_job; }
+
+bool player_ui_nk_test_saves_held(const PlayerUiNk *player) {
+    return player && ((player->saves_job && player->saves_job->held_reported) ||
+                      (player->save_copy_job && SDL_GetAtomicInt(&player->save_copy_job->held)));
+}
 #endif
 
 bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
@@ -5576,12 +5638,9 @@ static bool player_ui_save_copy_step(void *context, uint64_t bytes) {
             SDL_SetAtomicInt(&job->percent, percent);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
-    if (hold != NULL && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1)) {
-        /* A slow drive, once the first block is read. */
-        const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
-        while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
-    }
+    /* A slow drive, once the first block is read. */
+    if (getenv("NK_UI_TEST_SAVES_HOLD_MS") && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1))
+        player_ui_test_hold_worker("NK_UI_TEST_SAVES_HOLD_MS", &job->cancel);
 #endif
     return SDL_GetAtomicInt(&job->cancel) == 0;
 }
@@ -9446,6 +9505,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.items = player->remove_items;
             model.item_count = player->remove_item_count;
             model.measuring = player->remove_sizes != NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            if (player->remove_sizes) SDL_SetAtomicInt(&player->remove_sizes->shown, 1);
+#endif
             model.sizes_unknown = !model.measuring && !player->remove_sized;
             model.has_saves = player->remove_plan.has_saves;
             model.saves_bytes = player->remove_plan.saves_bytes;

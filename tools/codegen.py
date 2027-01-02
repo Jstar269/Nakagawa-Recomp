@@ -1719,24 +1719,27 @@ _STAYED, _HOME = -3, -4
 
 
 def _moves_into_sp(w):
-    """True when ``w`` writes $sp from a register other than $sp itself: `addu` or `or` with $zero,
-    or `addiu sp, reg, imm`. These are the writes that move a loaded word to $sp."""
-    if w is None:
-        return False
-    op, fn = w >> 26, w & 0x3F
-    if op in (0x08, 0x09):
-        return rt(w) == 29 and rs(w) not in (0, 29)
-    return (op == 0 and fn in (0x21, 0x25) and rd(w) == 29 and 0 in (rs(w), rt(w))
-            and (rs(w) or rt(w)) not in (0, 29))
+    """True when ``w`` copies a register other than $sp into $sp, with or without an offset
+    (_copy_source). These are the writes that move a loaded word to $sp."""
+    return (w is not None and (rd(w) if w >> 26 == 0 else rt(w)) == 29
+            and _copy_source(w) not in (0, 29))
 
 
 def _copy_source(w):
-    """The register ``w`` copies, with or without an offset, into the one it writes: the source
-    of an `addiu` or `addi`, or of an `addu` or `or` with $zero. 0 when it copies none."""
+    """The register ``w`` copies into the one it writes, or 0 when it copies none: the source of
+    an `addiu` or `addi`, which may add an offset, of an `ori` or `xori` with 0, of a sum,
+    difference, `or` or `xor` with $zero, of an `and` or `or` of a register with itself, or of a
+    shift by 0. sr_copy_source in src/rt/recomp.h is the same list for the interpreter."""
     op, fn = w >> 26, w & 0x3F
-    if op in (0x08, 0x09):
+    if op in (0x08, 0x09) or op in (0x0D, 0x0E) and not w & 0xFFFF:
         return rs(w)
-    return rs(w) or rt(w) if op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)) else 0
+    if op != 0:
+        return 0
+    if fn in (0x20, 0x21, 0x25, 0x26) and 0 in (rs(w), rt(w)):
+        return rs(w) or rt(w)
+    if fn in (0x22, 0x23) and rt(w) == 0 or fn in (0x24, 0x25) and rs(w) == rt(w):
+        return rs(w)
+    return rt(w) if fn in (0x00, 0x02, 0x03) and not w & 0x03E007C0 else 0
 
 
 def _sp_move_sources(elf, insns):
@@ -1860,6 +1863,9 @@ def _frame_step(w, regs, slots, before=None):
     elif op == 0 and fn in (0x21, 0x25) and 0 in (rs(w), rt(w)):
         from_reg = rs(w) or rt(w)
         target, value = rd(w), regs.get(from_reg)
+    elif _copy_source(w):
+        # Any other copy hands a loaded word on, but the walk keeps no offset through it.
+        target, from_reg = rd(w) if op == 0 else rt(w), _copy_source(w)
     known = None
     source = 0 if rs(w) == 0 else regs.get(_KNOWN + rs(w))
     if op in (0x08, 0x09) and source is not None:
@@ -2362,13 +2368,88 @@ def guest_owns_entry_sp(elf, start, insns, labels, ranges, edges=None):
     return bool(guest_sp_exits(elf, start, insns, labels, ranges, edges))
 
 
-def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False):
+def _sp_words(elf, words, body):
+    """The `jr $ra` words, frames made, frames freed and writes of $sp among ``words`` of ``body``,
+    or None where one of them writes $sp in another way or cannot be read."""
+    returns, made, freed, written = set(), [], [], set()
+    for addr in words:
+        w = read32(elf, addr)
+        # A callee may return on another stack, even to a frameless caller.
+        if (w is None or w >> 26 == 3 and (not is_jal_pc_read(addr, w) or ADDRESS_SPACE.unrelocated_jump(addr))
+                or is_link(w) and s16(w) != 1
+                or w >> 26 == 0 and w & 0x3F == 0x09 and rd(w) != 0):
+            return None
+        if is_control(w):
+            if addr + 4 not in body:    # a body holds its delay slots
+                return None
+            if w == 0x03E00008:
+                returns.add(addr)
+        elif (w >> 16 & 31 == 29 or w >> 11 & 31 == 29) and 29 in _walk_writes(w):
+            if w >> 26 not in (0x08, 0x09) or rs(w) != 29:
+                return None
+            written.add(addr)
+            (made if s16(w) < 0 else freed).append((addr, abs(s16(w))))
+    return returns, made, freed, written
+
+
+def _returns_at_entry_sp(elf, start, insns, labels, repeats, edges):
+    """True when one look at each word shows that every `jr $ra` leaves with the entry $sp: nothing
+    writes $sp, or the code the entry runs straight through makes the only frame, and each free of it
+    runs straight out of the body. ``repeats`` is whether a branch leads back to the entry. A piece
+    that frees a frame another piece made (#6201) is not such a body. Words that entries share are
+    looked at once for all of them."""
+    if isinstance(insns, _RegionWords):
+        region = insns.region
+        if region.sp_words is None:
+            region.sp_words = (_sp_words(elf, region.words, region.words),)
+        parts = _sp_words(elf, insns.head, insns), region.sp_words[0]
+    else:
+        parts = (_sp_words(elf, insns, insns),)
+    if None in parts:
+        return False
+    if not any(part[3] for part in parts):
+        return True
+    made = [frame for part in parts for frame in part[1]]
+    if (len(made) != 1 or made[0][0] < start or repeats
+            or any(size != made[0][1] for part in parts for _, size in part[2])):
+        return False
+    for addr in range(start, made[0][0], 4):
+        if addr not in insns or addr + 4 in labels or is_control(read32(elf, addr)):
+            return False
+
+    def way_out(addr):
+        # The transfer that the word at `addr` runs straight to, when it leaves the body.
+        while not any(addr in part[0] for part in parts):
+            w = read32(elf, addr)
+            if is_control(w):
+                away = (edges.jumps_out(addr, jump_target(addr, w)) or jump_target(addr, w) not in insns
+                        if w >> 26 == 2 else w >> 26 == 0 and w & 0x3F == 0x08)
+                return addr if away else None
+            addr += 4
+            if addr not in insns or addr in labels or any(addr in part[3] for part in parts):
+                return None
+        return addr
+
+    ends = set()
+    for addr in (addr for part in parts for addr, _ in part[2]):
+        in_slot = addr - 4 in insns and is_control(read32(elf, addr - 4))
+        if in_slot and addr in labels:
+            return False    # a branch leads there too
+        end = way_out(addr - 4 if in_slot else addr)
+        if end is None or not in_slot and (end + 4 in labels or any(end + 4 in part[3] for part in parts)):
+            return False
+        ends.add(end)
+    return all(part[0] <= ends for part in parts)
+
+
+def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False, own_sp=False):
     """The single host-exit policy for callable and live-frame resume entries.
 
     ``sp_kept`` is a guest-owned exit of a body that checks its $sp loads and register writes
     of $sp (_sp_load_check):
     the drain that ran it learns whether one of them left the frame, and the release's bound
-    (sr_tail_note_exit).
+    (sr_tail_note_exit). ``own_sp`` is a return that may leave the guest another $sp than
+    the entry $sp (not _returns_at_entry_sp): a call whose stack switch a jump cut keeps it (#6201).
     """
     if sp_kept:
         return "sr_tail_note_exit(_sp_kept, _sp_named); return;"
@@ -2380,7 +2461,8 @@ def emit_host_return(resumable, comment=None, stack_census=False, sp_kept=False)
         return f"return; /* {comment} */" if comment else "return;"
     if comment:
         return f"s->r[29] = _sp_entry; /* {comment} */\n    return;"
-    return "s->r[29] = _sp_entry; return;"
+    note = "sr_note_stack_return(s); " if own_sp else ""
+    return f"{note}s->r[29] = _sp_entry; return;"
 
 
 def emit_tail_transfer(target_expr, fn_symbol, resumable, stack_census=False, comment=None,
@@ -2446,12 +2528,46 @@ def _sp_checked_line(addr, w, line, indent="    "):
     return f"{line}\n{indent}{mark}" if mark else line
 
 
+def _sp_line(addr, w, line, checks, indent="    "):
+    if addr in checks:
+        line = _sp_checked_line(addr, w, line, indent)
+    if _replaces_sp(w):
+        return (f"{indent}{{ uint32_t _before = s->r[29];\n{line}\n"
+                f"{indent}  sr_note_stack_set(s, _before); }}")
+    return line
+
+
 def _sets_sp(w):
     """True when ``w`` sets $sp from memory or from other registers, rather than moving it by an
     amount: `lw sp`, a move into it, or a sum or difference of two other registers. Such a write
     can bring a body back to a stack it left."""
     return w is not None and (w >> 26 == 0x23 and rt(w) == 29 or _moves_into_sp(w)
                               or _writes_sp_from_registers(w) and 29 not in (rs(w), rt(w)))
+
+
+def _replaces_sp(w):
+    """True when ``w`` gives $sp a new value: every instruction whose destination is $sp, except
+    the adjustments of a frame by name: `addiu`, `addi`, `addu`, `add` and `and` with $sp, `subu` and
+    `sub` from $sp, a shift of $sp by a constant, and an `ins` that clears up to 16 of its lowest bits.
+
+    The destination is the field that the instruction writes (entry_frame_balance.sp_effect), so a
+    load's address register plays no part. The frame walk follows only some of these (_sets_sp), and
+    the note of a stack switch (_sp_line) goes by all of them. sr_replaces_sp in src/rt/recomp.h is
+    the same rule for the interpreter."""
+    if w is None or not entry_frame_balance.sp_effect(w)[1]:
+        return False
+    op, fn = w >> 26, w & 0x3F
+    if op == 0x08:   # sp_effect knows `addiu sp, sp` itself
+        return rs(w) != 29
+    if op == 0x1F and fn == 0x04:
+        return rs(w) != 0 or w & 0x87C0 != 0   # the last bit is 16 or higher, or the first is not 0
+    if op != 0:
+        return True
+    if fn in (0x00, 0x02, 0x03):
+        return rt(w) != 29 or rs(w) != 0   # with rs 1, srl is a rotation
+    if fn in (0x20, 0x21, 0x24):
+        return 29 not in (rs(w), rt(w))
+    return fn not in (0x22, 0x23) or rs(w) != 29
 
 
 def _moved_word(w):
@@ -2686,6 +2802,7 @@ def stack_census_wrapper(symbol, body, addr):
         "    SR_TAIL_DRAIN(s);\n"
         f"    sr_stack_census_exit(0x{addr:08x}u, _sr_census_entry_sp, "
         "s->r[29], s->flow_kind);\n"
+        "    sr_note_stack_return(s);\n"
         "    if (s->flow_kind == 0u) s->r[29] = _sr_census_entry_sp;\n"
         "}"
     )
@@ -5015,6 +5132,7 @@ class _Region:
         self.calls_body = None
         self.delayed = None
         self.skips = None
+        self.sp_words = None
         self.slots_checked = False
         self.counted = []
 
@@ -5053,9 +5171,9 @@ class _RegionWords:
                 key.append(w)
         return tuple(key)
 
-    def emit_order(self, out, key):
+    def emit_order(self, out, key, own_sp):
         """Emit the head in address order. Reuse the lines on either side
-        only when the frame and the position among the labels agree."""
+        only when the frame, the position among the labels and ``own_sp`` agree."""
         region = self.region
         head = sorted(self.head)
         at = bisect.bisect_left(region.ordered, head[0])
@@ -5063,10 +5181,10 @@ class _RegionWords:
             yield from region.ordered[:at]
             yield from head
             yield from region.ordered[at:]
-        elif region.code is not None and region.code[:2] == (key, at):
-            out.extend(region.code[2])
-            yield from head
+        elif region.code is not None and region.code[:3] == (key, at, own_sp):
             out.extend(region.code[3])
+            yield from head
+            out.extend(region.code[4])
         else:
             begin = len(out)
             yield from region.ordered[:at]
@@ -5074,7 +5192,7 @@ class _RegionWords:
             yield from head
             begin = len(out)
             yield from region.ordered[at:]
-            region.code = key, at, before, out[begin:]
+            region.code = key, at, own_sp, before, out[begin:]
 
     def __contains__(self, pc):
         return pc in self.head or pc in self.region.words
@@ -5650,7 +5768,7 @@ def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
     if _is_cop0_move(dsw):
         _, cop_rt, cop_rd, sel = _cop0_fields(dsw)
         helper = "sr_cp0_mfc0" if ((dsw >> 21) & 0x1F) == 0x00 else "sr_cp0_mtc0"
-        return [
+        lines = [
             f"{indent}sr_begin(s, {G(ds)}, 0x{dsw:08x}u);",
             f"{indent}{{ uint32_t _prev_npc = s->next_pc; uint32_t _prev_ids = s->in_delay_slot;",
             f"{indent}  s->in_delay_slot = 1u; s->next_pc = {G(branch_pc)};",
@@ -5660,10 +5778,11 @@ def _delay_slot_word_lines(ds, dsw, branch_pc, lle_cpu=None,
             f"{indent}sr_end(s, 0u, 0);",
             f"{indent}{_flow_return()}",
         ]
+        return [_sp_line(ds, dsw, "\n".join(lines), (), indent)] if _replaces_sp(dsw) else lines
     line = normal_line(ds, dsw, delay_branch_pc=branch_pc if lle_cpu else None,
                        options=options)
     # A $sp load the frame walk does not own carries its run-time verdict (#1935).
-    return [_sp_checked_line(ds, dsw, line, indent) if ds in _BODY_SP_CHECKS else line]
+    return [_sp_line(ds, dsw, line, _BODY_SP_CHECKS, indent)]
 
 # ---------------------------------------------------------------------------
 # Offline static verification trace simulation (--static-verify).
@@ -5933,7 +6052,8 @@ class _BodyContext:
     address; ``guest_continuations`` are the entries it runs on into through such an exit.
     ``sp_kept`` is a body whose guest-owned exits tell the drain whether a $sp load it ran
     left its frame (a TAIL by its record, a return by sr_tail_note_exit), and ``sp_checks``
-    are those loads and its register writes of $sp (_sp_load_check).
+    are those loads and its register writes of $sp (_sp_load_check). ``own_sp`` is a body that may
+    return with another $sp than its entry $sp.
     """
     elf: object
     ranges: object
@@ -5952,6 +6072,7 @@ class _BodyContext:
     guest_continuations: frozenset
     sp_kept: bool = False
     sp_checks: frozenset = frozenset()
+    own_sp: bool = False
     delayed: dict = dataclass_field(default_factory=dict)
     cc_reads: dict = dataclass_field(default_factory=dict)
     after_vcmp: set = dataclass_field(default_factory=set)
@@ -6068,7 +6189,7 @@ def _emit_non_control_word(ctx, out, addr, w, sv_points):
         old = f"_old_{addr:08x}"
         line = line.replace("s->vfpuCtrl[3]", f"({old} < 0 ? s->vfpuCtrl[3] : (uint32_t){old})")
         line += f" {old} = -1;"
-    out.append(_sp_checked_line(addr, w, line) if addr in ctx.sp_checks else line)
+    out.append(_sp_line(addr, w, line, ctx.sp_checks))
     if _is_cop0_move(w):
         # MFC0/MTC0 can raise (privilege/reserved encoding): propagate
         # the resulting flow before any native continuation (spec 3.4).
@@ -6107,7 +6228,7 @@ def _emit_unrelocated_jal(ctx, out, addr, ds, dsw):
                                 resumable=resumable, indent="      ", options=ctx.options))
     call = emit_checked_dispatch_call('_t', resume)
     # Placement can make a link-space external target equal the runtime link.
-    out.append(f"      if (_t != {resume}) {{ {call} }} }}")
+    out.append(f"      if (_t != {resume}) {{ {call} }} else sr_note_pc_read(s, {resume}); }}")
     _emit_slot_exit(ctx, out, addr)
 
 
@@ -6122,6 +6243,7 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
     out.extend(delay_slot_lines(ds, dsw, addr, resumable=resumable,
                                 options=ctx.options))
     if is_jal_pc_read(addr, w):
+        out.append(f"    sr_note_pc_read(s, {G(target)});")
         _emit_slot_exit(ctx, out, addr)
         return
     if target in known or target in resume_owners:
@@ -6331,7 +6453,7 @@ def _emit_jr(ctx, out, addr, w, ds, dsw):
             out.extend(delay_slot_lines(ds, dsw, addr,
                                         resumable=resumable,
                                         indent="      ", options=ctx.options))
-        out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits)} }}")
+        out.append(f"      {emit_host_return(resumable or addr in guest_exits, stack_census=stack_census, sp_kept=ctx.sp_kept and addr in guest_exits, own_sp=ctx.own_sp)} }}")
     elif ds_is_syscall and dsw is not None and not lle_cpu:
         # The syscall runs before the tail is recorded, and may change the target register.
         out.append(f"    {{ uint32_t _t = {emit_latched_target(a)};")
@@ -6403,6 +6525,8 @@ def _emit_conditional_branch(ctx, out, addr, w, ds, dsw):
     target = branch_target(addr, w)
     y = f"SR_YIELD(s, {G(addr)}); " if target <= addr else ""
     link = f"s->r[31] = {G((addr + 8) & 0xFFFFFFFF)}; " if is_link(w) else ""
+    if link and target == (addr + 8) & 0xFFFFFFFF:
+        link += f"sr_note_pc_read(s, {G(target)}); "
     cond = cond_expr(w)
     inject_stmt = ""
     if addr in ctx.cc_reads:
@@ -6721,7 +6845,9 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     ctx = _BodyContext(elf, ranges, known, resume_owners, dispatch_boundaries, labels, continuations,
                        dup_slot_skips, hst_profile, lle_cpu, resumable, stack_census, start, guest_exits,
                        guest_continuations, sp_kept,
-                       notes.words(elf, insns) if sp_kept else frozenset(), options=options)
+                       notes.words(elf, insns) if sp_kept else frozenset(),
+                       own_sp=not (resumable or stack_census or _returns_at_entry_sp(
+                           elf, start, insns, labels, start in flow_labels, edges)), options=options)
     ctx.delayed.update(_condition_delays(elf, insns))
     for pc, (reader, source, gap) in sorted(ctx.delayed.items()):
         if ((read32(elf, pc) or 0) & 0xffe0ffff == 0x48e00083 and pc - 4 in insns
@@ -6738,7 +6864,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     try:
         consumed = set()
         promo = RegisterPromotion() if options.promote_registers else None
-        order = insns.emit_order(out, key) if isinstance(insns, _RegionWords) else sorted(insns)
+        order = insns.emit_order(out, key, ctx.own_sp) if isinstance(insns, _RegionWords) else sorted(insns)
         for addr in order:
             if addr in consumed:
                 continue
@@ -6753,6 +6879,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                 promoted = None
                 if (not is_control(w) and not _is_cop0_move(w) and addr not in sv_points
                         and addr not in continuations and addr not in ctx.sp_checks
+                        and not _replaces_sp(w)
                         and _enhancement_rewrite(addr) is None):
                     promoted = promo.try_line(addr, w, options=options)
                 if promoted is not None:
@@ -6871,7 +6998,7 @@ _STATE_RESUME_DECLARED = re.compile(r"[\s*]+([A-Za-z_]\w*)")
 #: expression, or a ``do { } while (0)`` block; src/rt/recomp.h). Any other name leaves the
 #: body without resume points.
 _STATE_RESUME_CALLS = frozenset(
-    ("sr_begin", "sr_end", "sr_tail_record", "sr_swl_pc", "sr_swr_pc", "MEM_W8_PC", "MEM_W16_PC",
+    ("sr_begin", "sr_end", "sr_note_pc_read", "sr_tail_record", "sr_swl_pc", "sr_swr_pc", "MEM_W8_PC", "MEM_W16_PC",
      "MEM_W32_PC", "SR_YIELD", "SR_TAIL_DRAIN", "SR_HOST_STACK_CHECK"))
 _STATE_RESUME_BODY_NAME = re.compile(r"(?:f|m[0-9]+|l[0-9a-f]{16})_[0-9a-f]{8}")
 #: After a statement's first word: a label's colon, so a new statement starts.
@@ -7167,6 +7294,7 @@ class RuntimeModuleTranslation:
     # Non-empty: the check covers these (start, end) link ranges, in order, instead of
     # leading bytes; a fixed-address ELF overlay, whose check is its translated words.
     overlay_check_spans: tuple = ()
+    is_capture: bool = False
     # A fixed-address ELF overlay: the addresses its code materializes with no evidence that
     # they are code, left outside the spans (analyze._seed_materialized_code).
     code_candidates: tuple = ()
@@ -7364,6 +7492,20 @@ def _non_code_summary(image, non_code, non_code_words, spans):
         f"(no relocation evidence; first reserved word: {evidence})\n")
 
 
+def capture_instruction(pc, word, branch=None, options=None):
+    """Check a recorded instruction with the emitter, including delay-slot restrictions."""
+    try:
+        if branch is not None:
+            _delay_slot_word_lines(pc, word, branch, options=options)
+        elif is_cond_branch(word):
+            cond_expr(word)
+        elif not is_control(word):
+            normal_line(pc, word, options=options)
+    except Unsupported:
+        return False
+    return True
+
+
 def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, shared=False,
                              entry_hints=None, data=None, name=None, entries=None,
                              options=None):
@@ -7374,7 +7516,7 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
     runtime names that boundary if, and only if, the game loads the module.
     Analyzer boundaries keep their existing fail-closed exit status (an int).
     ``data`` and ``name`` stand for the file's bytes and name when it has none (a code
-    capture); ``entries``, when not None, are the analysis's only seeds (analyze).
+    capture); ``entries``, when not None, are the addresses runs called (analyze).
     """
     options = _options_for_call(options)
     global ADDRESS_SPACE
@@ -7436,7 +7578,8 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
         # (discovery["non_code"]); their addresses stay dispatch boundaries below.
         analyzed, _ = analyze(elf, cfg_gate=cfg_gate,
                               entry_hints=entry_hints if overlay else None,
-                              mixed_code_data=fixed_overlay, report=discovery, entries=entries)
+                              mixed_code_data=fixed_overlay, report=discovery, entries=entries,
+                              capture_check=lambda pc, w, branch: capture_instruction(pc, w, branch, options))
     except ImportTableError as exc:
         sys.stderr.write(f"codegen: {format_boundary(exc, module_path)}\n")
         return 1
@@ -7557,7 +7700,7 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
 
     ``image`` is a ``code_capture.CaptureImage``: a window of guest memory and the addresses
     runs called in it. It translates as an ELF type 0xFFA8 overlay at the window's address,
-    seeded only from those addresses, so its identity (overlay_check_spans) is the words its
+    seeded from those addresses and proven entries in its slot. Its identity is the words its
     code holds and nothing else in the window.
 
     Its executable authority is exactly that identity: a bound translation lets the
@@ -7571,9 +7714,11 @@ def translate_code_capture(index, image, profile=None, cfg_gate=False, options=N
     options = _options_for_call(options)
     module = translate_runtime_module(index, None, profile=profile, cfg_gate=cfg_gate,
                                       data=code_capture.image_overlay_elf(image),
-                                      name=image.name, entries=image.targets, options=options)
+                                      name=image.name, entries=image.targets,
+                                      entry_hints=image.calls, options=options)
     if isinstance(module, int):
         return module
+    module.is_capture = True
     identity = [tuple(span) for span in module.overlay_check_spans]
     kept = [(fn, text) for fn, text in zip(module.functions, module.texts, strict=True)
             if in_ranges(fn[0], identity)]
@@ -7757,6 +7902,48 @@ COVERAGE_TOTAL_FIELDS = (
     "interpreter_words", "other_owned_words", "functions", "functions_translated",
     "functions_interpreter", "jump_table_candidates", "unresolved_indirect_edges",
 )
+
+
+def translate_captures(images, first_index=0, **kwargs):
+    """A title build and Learn from play use the same translations and grouping."""
+    pairs = []
+    for image in images:
+        module = translate_code_capture(first_index + len(pairs), image, **kwargs)
+        if isinstance(module, int):
+            return module
+        if not image.slot or not module.spans:
+            pairs.append((image, module))
+            continue
+        for i, (previous, old) in enumerate(pairs):
+            if previous.slot != image.slot or not old.spans:
+                continue
+            spans = merge_spans(old.spans + module.spans, drop_empty=True)
+            joined = code_capture.join_code(previous, image, spans)
+            if joined is None:
+                continue
+            # A table can change. Keep the entries each snapshot proved, and
+            # check that the join translates exactly their code.
+            functions = set(old.functions + module.functions)
+            joined.calls.update(a for a, length in functions if length)
+            combined = translate_code_capture(old.index, joined, **kwargs)
+            if isinstance(combined, int):
+                return combined
+            if combined.spans == spans and set(combined.functions) == functions:
+                pairs[i] = joined, combined
+                break
+        else:
+            pairs.append((image, module))
+    # Only the runtime knows which images are resident. It checks coverage before replacing one.
+    partial = []
+    for image, module in pairs:
+        for part in code_capture.partial_images(image, module.spans):
+            alone = translate_code_capture(first_index + len(pairs) + len(partial), part, **kwargs)
+            if isinstance(alone, int):
+                return alone
+            identity = alone.spans, alone.overlay_check_fnv1a64
+            if alone.spans and all(identity != (m.spans, m.overlay_check_fnv1a64) for _, m in partial):
+                partial.append((part, alone))
+    return pairs + partial
 
 
 def capture_outcomes(image, module):
@@ -8155,7 +8342,8 @@ def runtime_module_descriptor_lines(module):
         f"    {funcs}, {len(module.functions)}u, {spans}, {len(module.spans)}u,",
         f"    0x{module.overlay_check_len:08x}u, 0x{module.overlay_check_fnv1a64:016x}ull,",
         f"    {var_imports}, {len(module.var_imports)}u, "
-        f"{check_spans}, {len(module.overlay_check_spans)}u",
+        f"{check_spans}, {len(module.overlay_check_spans)}u"
+        + (", .is_capture = 1u" if module.is_capture else ""),
         "};",
         "",
     ] + records
@@ -9113,7 +9301,14 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out.extend(f"    {{ 0x{nid:08x}u, 0x{address:08x}u }},"
                         for nid, address in main_func_exports)
         main_out.append("};")
+    slots = code_capture.capture_slots(elf)
+    if slots:
+        main_out.append("static const SrModuleSpan sr_capture_slots[] = {")
+        main_out.extend(f"    {{ 0x{lo:08x}u, 0x{hi:08x}u }}," for lo, hi in slots)
+        main_out.append("};")
     main_out.append("\nvoid sr_register_all(void) {")
+    if slots:
+        main_out.append(f"    sr_code_capture_slots_register(sr_capture_slots, {len(slots)}u);")
     if module_record is not None:
         main_out.append("    sr_main_module_register(&sr_main_module_record);")
     if main_var_exports:
@@ -9781,7 +9976,8 @@ def _translate(argv):
     # Code the game installs at run time, from the captures runs wrote (#1933). Each image is
     # bound only while guest memory holds the words its translation was made from.
     try:
-        capture_images = code_capture.group_captures(code_capture.read_captures(cli.code_capture))
+        capture_images = code_capture.planned_images(
+            code_capture.read_captures(cli.code_capture), elf, seed_args["report"]["covered"])
     except code_capture.CaptureError as exc:
         sys.stderr.write(f"codegen: {exc}\n")
         return 2
@@ -9796,13 +9992,18 @@ def _translate(argv):
         if not translated.shared:
             func_texts.extend(translated.texts)
     captures = []
-    for offset, image in enumerate(capture_images):
-        translated = translate_code_capture(len(runtime_modules) + offset, image,
-                                            profile=profile, cfg_gate=cfg_gate, options=options)
-        if isinstance(translated, int):
-            return translated
-        captures.extend(capture_outcomes(image, translated).values())
-        captures.extend(["known"] * (len(image.sources) - len(image.targets)))
+    pairs = translate_captures(capture_images, len(runtime_modules), profile=profile,
+                               cfg_gate=cfg_gate, options=options)
+    if isinstance(pairs, int):
+        return pairs
+    for image, translated in pairs:
+        if image.slot and image.sources:
+            count = sum(length > 0 for _, length in translated.functions)
+            sys.stderr.write(f"codegen: translated {count} functions at 0x{image.load:08x} "
+                             f"({len(image.sources)} captures, {len(image.targets)} called addresses).\n")
+        if image.sources:
+            captures.extend(capture_outcomes(image, translated).values())
+            captures.extend(["known"] * (len(image.sources) - len(image.targets)))
         module_translations.append(translated)
         func_texts.extend(translated.texts)
 

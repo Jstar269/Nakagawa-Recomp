@@ -43,6 +43,7 @@
 #include "recomp.h"
 #include "debug.h"
 #include "ge_capture.h"
+#include "state_direct.h"
 #include "perf.h"
 #include "ge_shared.h"
 #include "motion_tap.h"
@@ -484,12 +485,9 @@ static void build_vram_ambiguous_depth_list(uint32_t zbp, uint32_t vertex) {
     W(0x0C, 0u);
 }
 
-/* zbp 0x0ce000 (bit 13 set). The PSP XORs bits 6 and 13 of the absolute address (measured 2026-10-21):
- * pixel (x, y) depth is at (zbp + linear) ^ 0x2040, not zbp + (linear ^ 0x2040). The mirror at
- * 0x04200000 then reads it back linearly. */
+/* The absolute address includes zbp bit 13. The 8888 view reads it linearly (PSP-GE-DEPTHMAP-001). */
 static void test_ge_vram_depth_bit13_absolute_xor(void) {
     const uint32_t zbp = 0x0CE000u;
-    const uint32_t zbase = 0x04000000u + zbp;
     build_vram_depth_list_at(zbp);
     expect(ge_run_list(LIST_VRAM_DEPTH, 0) == 0, "vram_depth_bit13",
            "bit-13 depth list did not reach END");
@@ -503,8 +501,8 @@ static void test_ge_vram_depth_bit13_absolute_xor(void) {
     };
     for (size_t i = 0; i < sizeof points / sizeof points[0]; i++) {
         uint32_t linear = (points[i].y * 512u + points[i].x) * 2u;
-        uint32_t stored = (zbase + linear) ^ 0x2040u;
-        uint32_t alias_linear = 0x04200000u + zbp + linear;
+        uint32_t alias_linear = 0x04600000u + zbp + linear;
+        uint32_t stored = sr_vram_cpu_address(alias_linear);
         char detail[128];
         snprintf(detail, sizeof detail, "absolute-XOR depth at x=%u y=%u", points[i].x, points[i].y);
         expect(MEM_R16(stored) == points[i].z, "vram_depth_bit13", detail);
@@ -1149,29 +1147,28 @@ static void test_ge_triangle_filters(void) {
            "triangle_large", "wide edge changed the texel");
 }
 
-/* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
- * in turn must each return their own bounds, the exact XOR image of the surface's even addresses
- * (widened by at most one byte per end), and an unsupported stride must be refused after a success
- * for the same base. */
-static void test_ge_zbuf_span_bounds_cache(void) {
+/* Check both layouts against the CPU views (PSP-GE-DEPTHMAP-001), including
+ * a partial block and an unsupported stride after success at the same base. */
+static void test_ge_zbuf_span_bounds_cache(int depth_8888) {
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x040CE000u, 512u }, { 0x04088000u, 480u }, { 0x04000000u, 512u },
         { 0x04044000u, 256u }, { 0x04110000u, 512u }, { 0x040CC000u, 64u },
+        { 0x04060200u, 33u }, { 0x04062010u, 1u },
     };
     enum { N = sizeof surfaces / sizeof surfaces[0] };
     uint32_t want_first[N], want_end[N];
     for (unsigned i = 0; i < N; i++) {
         uint32_t lo = UINT32_MAX, hi = 0u;
         for (uint32_t p = 0; p < surfaces[i].stride * 272u; p++) {
-            uint32_t a = (surfaces[i].base + 2u * p) ^ 0x2040u;
+            uint32_t a = sr_vram_cpu_address((surfaces[i].base + 2u * p) | (depth_8888 ? 0x600000u : 0x200000u));
             if (a < lo) lo = a;
             if (a > hi) hi = a;
         }
         uint32_t first = 0u, end = 0u;
-        expect(ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end),
+        expect(ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, depth_8888, &first, &end),
                "zbuf_span", "a supported depth surface had no span");
         expect(first <= lo && lo - first <= 1u && end >= hi + 2u && end - (hi + 2u) <= 1u,
-               "zbuf_span", "the span is not the XOR image of the surface");
+               "zbuf_span", "the span misses the bounds of the surface");
         want_first[i] = first;
         want_end[i] = end;
     }
@@ -1179,11 +1176,11 @@ static void test_ge_zbuf_span_bounds_cache(void) {
         for (unsigned k = 0; k < N; k++) {
             unsigned i = (k * 5u + round) % N;
             uint32_t first = 0u, end = 0u;
-            int ok = ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end);
+            int ok = ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, depth_8888, &first, &end);
             expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span",
                    "a repeated query returned another surface's span");
             uint32_t ignored_first, ignored_end;
-            expect(!ge_zbuf_guest_span_bounds(surfaces[i].base, 513u, &ignored_first, &ignored_end),
+            expect(!ge_zbuf_guest_span_bounds(surfaces[i].base, 513u, depth_8888, &ignored_first, &ignored_end),
                    "zbuf_span", "a stride above 512 was accepted after a query for the same base");
         }
     }
@@ -1204,8 +1201,8 @@ static void test_ge_vram_cpu_visibility(void) {
     const uint32_t zbase = 0x040CC000u;
     for (size_t i = 0; i < sizeof points / sizeof points[0]; i++) {
         uint32_t linear = (points[i].y * 512u + points[i].x) * 2u;
-        uint32_t stored = zbase + (linear ^ 0x2040u);
-        uint32_t alias_linear = 0x04200000u + (zbase - 0x04000000u) + linear;
+        uint32_t alias_linear = (zbase | 0x00600000u) + linear;
+        uint32_t stored = sr_vram_cpu_address(alias_linear);
         char detail[112];
         snprintf(detail, sizeof detail, "swizzled depth at x=%u y=%u",
                  points[i].x, points[i].y);
@@ -1215,11 +1212,24 @@ static void test_ge_vram_cpu_visibility(void) {
         expect(MEM_R16(alias_linear) == points[i].z, "vram_depth", detail);
     }
     uint32_t clear_linear = (200u * 512u + 300u) * 2u;
-    expect(MEM_R16(zbase + (clear_linear ^ 0x2040u)) == 0u &&
-           MEM_R16(0x04200000u + (zbase - 0x04000000u) + clear_linear) == 0u,
+    expect(MEM_R16(sr_vram_cpu_address(0x046CC000u + clear_linear)) == 0u &&
+           MEM_R16(0x046CC000u + clear_linear) == 0u,
            "vram_depth", "GE depth clear is visible in the base and linear mirror views");
     expect(MEM_R32(0x04100000u + (200u * 512u + 300u) * 4u) == 0xFF646464u,
            "vram_color", "CPU load after the software GE clear sees the linear colour row");
+
+    /* A load restores the software copy too. Its first word must still track stores
+     * through the linear depth view (PSP-VRAM-MIRROR-001). */
+    SrStateIo saved = {0};
+    ge_state_walk(&saved);
+    ge_zbuf_invalidate_guest_span(zbase + 0x2040u, 4u);
+    SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+    ge_state_walk(&loaded);
+    free(saved.out);
+    MEM_W32(zbase + 0x00200000u, 0xABCD1234u);
+    const uint16_t *z = ge_zbuf_ptr();
+    expect(!saved.failed && !loaded.failed && z && z[0] == 0x1234u && z[1] == 0xABCDu,
+           "vram_depth", "a word store after a load replaces both depth values");
 
     MEM_W16(zbase + 0x2040u, 0xFFFFu);
     uint32_t color_addr = 0x04100000u + (2u * 512u + 2u) * 4u;
@@ -1294,7 +1304,7 @@ static void test_ge_fb_direct_access(void) {
     expect((MEM_R32(0x04000000u + (100u * 512u + 200u) * 4u) & 0x00FFFFFFu) == 0x00405060u,
            "fb_direct", "the in-place store is what the CPU then reads");
     uint32_t linear = (100u * 512u + 200u) * 2u;
-    expect(MEM_R16(0x04110000u + (linear ^ 0x2040u)) == 0x5555u,
+    expect(MEM_R16(sr_vram_cpu_address(0x04710000u + linear)) == 0x5555u,
            "fb_direct", "the depth written beside the in-place colour reaches guest VRAM");
 
     /* build_vram_depth_list_at(0x0CC000): its depth surface runs past 0x04100000, the start
@@ -1524,6 +1534,7 @@ static void test_ge_zbuf_installed_span(void) {
     static const uint16_t seed_depth[272u * 512u];
     ge_replay_restore(&seed, seed_depth);
     MEM_W16(word_a, 0x1280u);
+    MEM_W16(word_a + 2u, 0u);
     MEM_W16(word_b, 0x3490u);
 
     uint16_t *depth = ge_zbuf_ptr();
@@ -1533,7 +1544,7 @@ static void test_ge_zbuf_installed_span(void) {
     ge_zbuf_note_external_write();
 
     uint32_t first = 0, end = 0;
-    if (!ge_zbuf_guest_span_bounds(a, 256u, &first, &end)) {
+    if (!ge_zbuf_guest_span_bounds(a, 256u, 0, &first, &end)) {
         expect(0, scenario, "fixture depth span was refused");
         return;
     }
@@ -1547,8 +1558,14 @@ static void test_ge_zbuf_installed_span(void) {
            "a range intersecting the first byte did not flush depth");
 
     GeState *live = ge_state_ptr();
-    live->zbp = b;
+    depth[1] = 0xABCDu;
+    ge_zbuf_note_external_write();
     live->zbw = 128u;
+    ge_state_note_external_write();
+    depth = ge_zbuf_ptr();
+    expect(depth && raw_depth_word(word_a + 2u) == 0xABCDu, scenario,
+           "changing only the stride did not flush the old depth owner");
+    live->zbp = b;
     ge_state_note_external_write();
     depth = ge_zbuf_ptr();
     expect(depth && depth[0] == 0x3490u, scenario, "depth owner did not reload after rebind");
@@ -1599,20 +1616,21 @@ static void test_ge_zbuf_installed_span(void) {
            "the adopted depth layout did not publish the linear depth data");
 }
 
-/* ge.c loads and writes back a depth surface in runs of up to 32 pixels (ge_zbuf_copy_row). Every pixel
- * must still be the word at its own address under the XOR, also where a row or the surface starts
+/* ge.c loads and writes back a depth surface in runs of up to 16 or 32 pixels. Every pixel
+ * must still be the word at its own address, also where a row or the surface starts
  * inside a 64-byte block and where the stride is no multiple of 32, and no other byte may change. */
-static void test_ge_zbuf_row_runs(void) {
+static void test_ge_zbuf_row_runs(int depth_8888) {
     const char *scenario = "zbuf_row_runs";
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x04060000u, 512u }, { 0x04060010u, 512u }, { 0x04060030u, 500u }, { 0x04060020u, 33u }, { 0x04062000u, 1u },
+        { 0x04060010u, 33u },
     };
     static const uint16_t seed_depth[272u * 512u];
     static uint8_t want[0x48000u];
     const uint32_t lo = 0x04060000u;
     for (unsigned i = 0; i < sizeof surfaces / sizeof surfaces[0]; i++) {
         const uint32_t base = surfaces[i].base, stride = surfaces[i].stride;
-        const GeState seed = { .zbp = base, .zbw = stride };
+        const GeState seed = { .zbp = base, .zbw = stride, .fbfmt = depth_8888 ? 3u : 0u };
         ge_replay_restore(&seed, seed_depth);
         uint32_t word = 0x9E3779B9u;
         for (uint32_t a = 0; a < sizeof want; a++) {
@@ -1625,7 +1643,8 @@ static void test_ge_zbuf_row_runs(void) {
         if (!depth) return;
         uint32_t wrong = 0;
         for (uint32_t p = 0; p < stride * 272u; p++) {
-            const uint32_t at = ((base + 2u * p) ^ 0x2040u) - lo;
+            const uint32_t view = seed.fbfmt == 3u ? 0x00600000u : 0x00200000u;
+            const uint32_t at = sr_vram_cpu_address((base + 2u * p) | view) - lo;
             uint16_t value;
             memcpy(&value, want + at, sizeof value);
             wrong += depth[p] != value;
@@ -1692,8 +1711,8 @@ static void test_ge_zbuf_near_vram_end(void) {
         const uint32_t right = MEM_R32(fb + (y * stride + 9u) * 4u) & 0x00FFFFFFu;
         if (y < 256u)
             rows += left == (near_color & 0x00FFFFFFu) && right == (far_color & 0x00FFFFFFu) &&
-                    MEM_R16((zb + (y * stride + 5u) * 2u) ^ 0x2040u) == 0x2000u &&
-                    MEM_R16((zb + (y * stride + 9u) * 2u) ^ 0x2040u) == 0x1000u;
+                    MEM_R16((zb | 0x00600000u) + (y * stride + 5u) * 2u) == 0x2000u &&
+                    MEM_R16((zb | 0x00600000u) + (y * stride + 9u) * 2u) == 0x1000u;
         else
             past += left == 0u && right == 0u;
     }
@@ -3587,8 +3606,7 @@ static void test_ge_sprite_huge(void) {
 }
 
 /* What a PSP interpolates over a triangle and along a line (#6099): the raw pictures of PSP-GE-EXACT-006, drawn from the
- * probe's own vertices. A picture's FNV-1a 64 digest, a pixel's red, green and blue a step, must be the PSP's. In persp1
- * twelve of the 8,192 texel numbers are known to be one off; a listed one that comes right fails the test. */
+ * probe's own vertices. Each step of the FNV-1a 64 digest takes one pixel's red, green and blue. */
 #define IP_TEX 0x08600000u
 static uint32_t *s_ip_v;
 static uint32_t s_ip_n;
@@ -3617,11 +3635,11 @@ static uint64_t ip_digest(uint32_t w, uint32_t y0, uint32_t y1) {
         for (uint32_t x = 0; x < w; x++) d = (d ^ (fb[y * 512u + x] & 0xFFFFFFu)) * 0x100000001B3ull;
     return d;
 }
-static void ip_check(const char *what, uint32_t w, uint32_t y0, uint32_t y1, uint64_t psp) {
+static void ip_check(const char *what, uint32_t w, uint32_t y0, uint32_t y1, uint64_t expected) {
     const uint64_t d = ip_digest(w, y0, y1);
     char text[128];
-    snprintf(text, sizeof text, "%s: digest %016" PRIx64 ", a PSP's is %016" PRIx64, what, d, psp);
-    expect(d == psp, "interpolation_psp", text);
+    snprintf(text, sizeof text, "%s: digest %016" PRIx64 ", expected %016" PRIx64, what, d, expected);
+    expect(d == expected, "interpolation_psp", text);
 }
 /* Transform mode over the 256 x 256 picture, clip w = view z (the probe's gq_transform). */
 static void ip_transform(void) {
@@ -3635,6 +3653,71 @@ static void ip_transform(void) {
 static void ip_run(void) {
     W(0x0F, 0u); W(0x0C, 0u);
     expect(ge_run_list(LIST_WIDE, 0) == 0, "interpolation_psp", "a list did not reach END");
+}
+/* PSP-GE-EXACT-009 (#5832, comment 8194839332). Hash the published results in mantissa order.
+ * Also exercise the discarded eight bits and both ends of the measured exponent range. */
+static void test_ge_reciprocal(void) {
+    uint64_t hash = 0xCBF29CE484222325ull;
+    unsigned low = 0, high = 0, fractional = 0;
+    for (unsigned m = 32768; m < 65536; m++) {
+        const float w = (float)m / 32768, rw = ge_corner_rw(w);
+        hash = (hash ^ (unsigned)(rw * 65536)) * 0x100000001B3ull;
+        fractional += rw * 65536 != truncf(rw * 65536);
+        low += ge_corner_rw((w + 255 * 0x1p-23f) / 256) != rw * 256;
+        high += ge_corner_rw(w * 256) != rw / 256;
+    }
+    expect(hash == 0xC5FF6D4A8E7F0D33ull, "reciprocal", "32768 PSP values");
+    expect(!fractional, "reciprocal", "whole mantissas");
+    expect(!low, "reciprocal", "cut w before lookup");
+    expect(!high, "reciprocal", "scale by exponent");
+    expect(ge_corner_rw(512) == 1.0f / 512, "reciprocal", "power of two");
+    expect(ge_mapped_depth(1, 5, 32768, 0) == 6553.625f, "reciprocal", "depth uses the table");
+    expect(ge_mapped_depth(32771, 3, 2, 0) == 21846.5f, "reciprocal", "cut before float rounding");
+    expect(ge_mapped_depth(32771.0f / 16384, 5, 240, 0) == 96.005859375f,
+           "reciprocal", "cut before scaling");
+    expect(ge_mapped_depth(36761.0f / 65536, 1, 61441.0f / 256, 0) == 134.62109375f,
+           "reciprocal", "cut the scale product before float rounding");
+
+    /* Synthetic boundaries from the same rule. Without the first cut x reaches 31.5.
+     * Rounding the second product to float before cutting puts y at 22.5. */
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
+    ip_begin();
+    ip_transform();
+    W(0x42, f24(240)); W(0x43, f24(61446.0f / 256));
+    W(0x4C, (2048u - 160u) << 4); W(0x4D, (2048u - 160u) << 4);
+    for (unsigned k = 0; k < 4; k++)
+        ip_vert(0, 0, 0xFFFFFFFFu, k & 1 ? 0 : -35089.0f * 5 / 65536, k & 2 ? 0 : -37543.0f * 5 / 65536, 5);
+    ip_prim(4u, 0);
+    ip_run();
+    expect(!fb[23 * 512 + 31], "reciprocal", "x product");
+    expect(!fb[22 * 512 + 32], "reciprocal", "y product");
+    expect((fb[23 * 512 + 32] & 0xFFFFFFu) == 0xFFFFFFu, "reciprocal", "inside both edges");
+
+    /* PSP-GE-EXACT-007 pc, probe_ge_sample.c gx_run. Only these squares light the first pixel. */
+    static const unsigned lit[] = { 5, 11, 15, 29, 43, 53, 59, 71, 95, 105, 109, 111, 113 };
+    ip_begin();
+    ip_transform();
+    for (unsigned i = 0; i < 64; i++) {
+        const float w = (float)(2 * i + 3);
+        for (unsigned k = 0; k < 4; k++) {
+            const float x = (float)(i % 8 * 8) + (k & 1 ? 5.75f : 2.5f);
+            const float y = (float)(i / 8 * 8) + (k & 2 ? 5.75f : 2.5f);
+            ip_vert(0, 0, 0xFFFFFFFFu, (x / 128 - 1) * w, (y / 128 - 1) * w, w);
+        }
+        ip_prim(4u, i * 4);
+    }
+    ip_run();
+    for (unsigned i = 0; i < 64; i++) {
+        const unsigned w = 2 * i + 3, at = (i / 8 * 8 + 2) * 512 + i % 8 * 8 + 2;
+        int stays = 0;
+        for (unsigned j = 0; j < sizeof lit / sizeof lit[0]; j++) stays |= w == lit[j];
+        char what[32];
+        snprintf(what, sizeof what, "pc w=%u", w);
+        const uint32_t edge = stays ? 0xFFFFFFu : 0u;
+        expect((fb[at] & 0xFFFFFFu) == edge && (fb[at + 1] & 0xFFFFFFu) == edge &&
+               (fb[at + 512] & 0xFFFFFFu) == edge && (fb[at + 513] & 0xFFFFFFu) == 0xFFFFFFu,
+               "reciprocal", what);
+    }
 }
 static void test_ge_interpolation_psp(void) {
     static const float width[6] = { 256.0f, 255.0f, 100.0f, 37.0f, 200.5f, 3.0f };
@@ -3680,28 +3763,39 @@ static void test_ge_interpolation_psp(void) {
     ip_run();
     ip_check("a ramp whose w goes from 1 to 4", 256u, 0u, 1u, ramp[0]);
 
-    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX), *fb = (uint32_t *)SR_HOST(0x04100000u);
+    /* persp0 and persp1 are PSP digests. The other eleven are model digests from #5832's
+     * measured rules and the PSP-GE-EXACT-007 inputs in gx_run. The raw pictures are private. */
+    static const struct { const char *name; float w[4], u0, u1, v0, v1; uint64_t digest; } cells[] = {
+        { "persp0", { 1, 4, 1, 4 }, 0, 1, 0, 1, 0xB36C2F585C8535A5ull },
+        { "persp1", { 1, 2.5f, 3, 1.25f }, 0, 1, 0, 1, 0x70F0F623E6BFDD08ull },
+        { "pw-16", { 1, 16, 11, 5 }, 0, 1, 0, 1, 0xE5918766E87B4A2Dull },
+        { "pw-64", { 1, 64, 37, 11 }, 0, 1, 0, 1, 0xDF7473D0A02A59A5ull },
+        { "pw-1000", { 1, 1000, 701, 83 }, 0, 1, 0, 1, 0x07B877DEA9CE5E96ull },
+        { "pw-floor", { 30, 30, 1, 1 }, 0, 1, 0, 1, 0xA22DC1CF8AAE77D1ull },
+        { "pw-near", { 0.015625f, 0.0390625f, 0.046875f, 0.01953125f }, 0, 1, 0, 1, 0x70F0F623E6BFDD08ull },
+        { "pu-neg", { 1, 2.5f, 3, 1.25f }, -1, 1, -0.75f, 0.5f, 0xE10998D7C0393642ull },
+        { "pu-8", { 1, 2.5f, 3, 1.25f }, 0, 8, 0, 3, 0x642C21113124BFF6ull },
+        { "pu-100", { 1, 2.5f, 3, 1.25f }, 100, 101, 0, 100, 0xDAD584EC9BC2BEF3ull },
+        { "pu-narrow", { 1, 2.5f, 3, 1.25f }, 5.25f, 5.75f, 0.5f, 0.75f, 0x8B9E25896DA83DD2ull },
+        { "pa-1", { 1, 1, 1, 1 }, 0, 0.7f, 0.1f, 0.9f, 0x54AA9A9243427E25ull },
+        { "pa-3", { 3, 3, 3, 3 }, 0, 0.7f, 0.1f, 0.9f, 0x19C20E8582C7D825ull },
+    };
+    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX);
     for (uint32_t i = 0; i < 256u * 256u; i++) tex[i] = 0xFF000000u | i;     /* red and green name the texel */
-    for (uint32_t i = 0; i < 2u; i++) {
-        static const float w[2][4] = { { 1.0f, 4.0f, 1.0f, 4.0f }, { 1.0f, 2.5f, 3.0f, 1.25f } };
-        /* x, y, and what ge.c's texel number is over a PSP's, in the picture's units. */
-        static const struct { uint8_t x, y; int16_t over; } known[12] = {
-            { 62, 1, 1 }, { 46, 3, 1 }, { 52, 4, -256 }, { 24, 12, 256 }, { 48, 16, -256 }, { 42, 34, -256 },
-            { 33, 35, -1 }, { 51, 36, -256 }, { 0, 39, -256 }, { 38, 42, -1 }, { 36, 47, -1 }, { 3, 52, -256 } };
+    for (uint32_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
         ip_begin();
         W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xA0, IP_TEX & 0x00FFFFFFu);
-        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xA8, ((IP_TEX >> 8) & 0x000F0000u) | 256u); W(0xB8, 8u | (8u << 8)); W(0xC6, 0u); W(0xC7, i < 2 ? 0x101u : 0u); W(0xC8, 0u);
         W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u); W(0x50, 0u);
         ip_transform();
         for (uint32_t k = 0; k < 4u; k++) {
-            const float z = w[i][k], x = k & 1u ? 64.0f : 0.0f, y = k & 2u ? 64.0f : 0.0f;
-            ip_vert(k & 1u ? 1.0f : 0.0f, k & 2u ? 1.0f : 0.0f, 0xFFFFFFFFu, (x / 128.0f - 1.0f) * z, (y / 128.0f - 1.0f) * z, z);
+            const float z = cells[i].w[k], x = k & 1u ? 64.0f : 0.0f, y = k & 2u ? 64.0f : 0.0f;
+            ip_vert(k & 1u ? cells[i].u1 : cells[i].u0, k & 2u ? cells[i].v1 : cells[i].v0,
+                    0xFFFFFFFFu, (x / 128 - 1) * z, (y / 128 - 1) * z, z);
         }
         ip_prim(4u, 0u);
         ip_run();
-        for (uint32_t k = 0; i && k < 12u; k++) fb[known[k].y * 512u + known[k].x] -= (uint32_t)known[k].over;
-        ip_check(i ? "a texture in perspective, w 1, 2.5, 3 and 1.25, but for the 12 known texels" : "a texture in perspective, w 1 and 4",
-                 64u, 0u, 64u, i ? 0x70F0F623E6BFDD08ull : 0xB36C2F585C8535A5ull);
+        ip_check(cells[i].name, 64u, 0u, 64u, cells[i].digest);
     }
 }
 
@@ -3789,7 +3883,7 @@ static void txc_run(void) {
 }
 static void test_ge_texcache_counts(void) {
     enum { BARE, FLUSH, SYNC, ADDR, OTHERS };
-    enum { STORE, DRAWN, COPIED };
+    enum { STORE, WORD, DRAWN, COPIED };
     static const struct { const char *name; uint8_t vram, how, x, kib, t8, one, cold; uint16_t w, h; uint8_t old; } cell[] = {
         { "ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-flush", 0, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
         { "ram-next-sync", 0, STORE, SYNC, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-addr", 0, STORE, ADDR, 0, 0, 0, 0, 32, 32, 1 },
@@ -3799,6 +3893,7 @@ static void test_ge_texcache_counts(void) {
         { "line-one", 0, STORE, BARE, 0, 0, 1, 0, 32, 32, 1 }, { "t8-next-bare", 0, STORE, BARE, 0, 1, 0, 0, 32, 32, 1 },
         { "t8-next-flush", 0, STORE, FLUSH, 0, 1, 0, 0, 32, 32, 0 },
         { "vram-next-bare", 1, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "vram-next-flush", 1, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "vram-word", 1, WORD, BARE, 0, 0, 0, 0, 32, 32, 1 },
         { "vram-next-o16", 1, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 },
         { "rtt-next-bare", 1, DRAWN, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "rtt-next-flush", 1, DRAWN, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
         { "over-cold-next-bare", 1, DRAWN, BARE, 0, 0, 0, 1, 32, 16, 0 },
@@ -3821,7 +3916,9 @@ static void test_ge_texcache_counts(void) {
         W(0xCB, 0u);
         if (!cell[i].cold) txc_sprite(cell[i].one ? 5u : 0u, cell[i].one ? 3u : 0u, cell[i].one ? 1u : cell[i].w, cell[i].one ? 1u : cell[i].h, 0u);
         txc_run();
-        if (cell[i].how == STORE) {
+        if (cell[i].how == WORD) {
+            MEM_W32(at, 0x62626262u);
+        } else if (cell[i].how == STORE) {
             memset(SR_HOST(at), 0x62, bytes);
             if (cell[i].vram) sr_gpu_vram_dirty(at, bytes);
         } else if (cell[i].how == DRAWN) {
@@ -3950,10 +4047,7 @@ static void test_ge_wide_rgb_clear(void) {
     free(frames[1]);
 }
 
-/* The GE clock charges a sprite for the columns ge.c rasterizes (#2193): on a 512 stride a
- * scissor to x 511 times the 32 columns past 480 too, on a 500 stride the 20 up to its last
- * column, and on a 480 stride 480 columns, as before. One through-mode sprite, x 0-512, rows
- * 0-15, no texture, wing off. */
+/* The GE clock charges all covered columns, even when two rows share pixels. */
 static double wide_raster_sprite_clk(uint32_t fbw, uint32_t x2) {
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
     memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
@@ -3991,23 +4085,18 @@ static void test_ge_wide_raster_timing(void) {
     const double mid = wide_raster_sprite_clk(500u, 511u);
     const double small = wide_raster_sprite_clk(256u, 479u);
     ge_timing_set_enabled(0);
-    if (!(screen > 0.0 && wide > screen && narrow == screen && mid > screen && mid < wide &&
-          small > 0.0 && small < screen)) {
+    if (!(screen > 0.0 && wide > screen && narrow == wide && mid == wide && small == screen)) {
         fprintf(stderr, "wide_raster_clk: GE clock %.3f (512 stride, x2 511), %.3f (512 stride, x2 479), "
                         "%.3f (480 stride, x2 511), %.3f (500 stride, x2 511), %.3f (256 stride, x2 479)\n",
                 wide, screen, narrow, mid, small);
         expect(0, "wide_raster_clk",
-               "a 512 scissor times 512 columns on a 512 stride, 500 on a 500 stride, 480 on a 480 stride, "
-               "and 256 on a 256 stride");
+               "only the scissor changes the number of columns charged");
     }
 }
 
 /* Raster writes against the buffers' strides (#2193). Column x of row y is guest address
  * (y * stride + x), so a write past the stride lands in the next row, or past the last row.
- * Three cells, software rasterizer, wing off:
- *   colour: a 256-stride 8888 target, scissor x2 479, a sprite x 0-512 on rows 100-109. Rows
- *     100-109 must hold it in columns 0-255, and nothing else may change: not row 110, not the
- *     row past the buffer (ge.c's raster_columns).
+ * Colour follows PSP-GE-RASTER-002 in docs/HARDWARE_ORACLE.md, including the stencil byte.
  *   depth: a 512-stride target with a 256-wide depth buffer, cleared to depth A over 512x272,
  *     then a depth-writing sprite (ALWAYS, depth B) on rows 0-9 at x 256-511. A depth write past
  *     zbw is word y * zbw + x (PSP-GE-RASTER-004, docs/HARDWARE_ORACLE.md, PSP-3000 2026-11-20):
@@ -4081,7 +4170,7 @@ static uint32_t rsb_fb(uint32_t linear) {
 
 /* Guest depth pixel `linear` (y * zbw + x), at the address ge.c's depth surface uses for it. */
 static void *rsb_depth(uint32_t linear) {
-    return SR_HOST((RSB_ZB + linear * 2u) ^ 0x2040u);
+    return SR_HOST((RSB_ZB + linear * 2u) | 0x00600000u);
 }
 
 /* A CPU write of guest depth: ge.c's cached surface over it is stale, as after a guest store. */
@@ -4125,28 +4214,42 @@ static void rsb_check_depth(const char *scenario, uint32_t zbw,
     }
 }
 
-static void test_ge_raster_stride_bounds(void) {
-    ge_wide_set_wing(0);
-
-    /* colour: a 256 stride, scissor x2 479 */
-    for (uint32_t i = 0; i < 256u * 273u; i++) {
-        const uint32_t bg = RSB_BG;
-        memcpy(SR_HOST(RSB_FB + i * 4u), &bg, 4);
-    }
-    rsb_begin(256u, 256u, 479u);
-    rsb_sprite(RSB_SPRITE, 0.0f, 100.0f, 512.0f, 110.0f, 0.0f);
+static void rsb_colour(uint32_t stride, uint32_t x2, uint32_t y, uint32_t rows, uint32_t count) {
+    memset(SR_HOST(RSB_FB), 0x5a, stride * 273u * 4u);
+    rsb_begin(stride, 512u, x2);
+    rsb_sprite(0xff00ff00u, 0, (float)y, 512, (float)(y + rows), 0);
     rsb_end("raster_stride_colour");
-    for (uint32_t i = 0; i < 256u * 273u; i++) {
-        const uint32_t y = i / 256u;
-        const uint32_t want = y >= 100u && y < 110u ? RSB_SPRITE : RSB_BG;
-        if ((rsb_fb(i) & 0x00ffffffu) != (want & 0x00ffffffu)) {
-            fprintf(stderr, "raster_stride_colour: pixel (%u,%u) of a 256-stride target is %08x, want %08x\n",
-                    (unsigned)(i % 256u), (unsigned)y, rsb_fb(i), want);
-            expect(0, "raster_stride_colour",
-                   y >= 272u ? "a colour write landed past the target's last row"
-                             : "a colour write past the stride landed in another row");
+    for (uint32_t i = 0; i < stride * 273u; i++) {
+        const uint32_t want = i - y * stride < count ? 0x5a00ff00u : RSB_BG;
+        if (rsb_fb(i) != want) {
+            fprintf(stderr, "raster_stride_colour: stride %u pixel (%u,%u) is %08x, want %08x\n",
+                    stride, i % stride, i / stride, rsb_fb(i), want);
+            expect(0, "raster_stride_colour", "wrong extent or stencil byte");
             break;
         }
+    }
+}
+
+static void test_ge_raster_stride_bounds(void) {
+    ge_wide_set_wing(0);
+    rsb_colour(500, 511, 0, 16, 8012);
+    rsb_colour(256, 479, 100, 10, 2784);
+
+    /* One pixel fits past the stride. The next would wrap into the 0x042 mirror. */
+    for (int mode = 0; mode < 3; mode++) {
+        const uint32_t bytes = mode == 2 ? 2u : 4u;
+        const uint32_t base = 0x04200000u - 257u * bytes;
+        MEM_W32(0x041ffffcu, RSB_BG);
+        MEM_W32(0x04200000u, RSB_BG);
+        rsb_begin(256u, 512u, 511u);
+        W(0x9C, base & 0x00ffffffu);
+        if (mode) W(0xD3, 0x301u);
+        if (bytes == 2) W(0xD2, 2u);   /* 4444 */
+        rsb_sprite(RSB_SPRITE, 256, 0, 258, 1, 0);
+        rsb_end("raster_stride_end");
+        const uint32_t want = mode == 2 ? 0xf38c5a5au : mode ? RSB_SPRITE : 0x5a3080c0u;
+        expect(MEM_R32(0x041ffffcu) == want, "raster_stride_end", "missing last pixel in VRAM");
+        expect(MEM_R32(0x04200000u) == RSB_BG, "raster_stride_end", "colour wrapped past VRAM");
     }
 
     /* depth: a 512-stride target, a 256-wide depth buffer */
@@ -5712,7 +5815,7 @@ static void test_patch_points_and_colours(void) {
     }
 }
 
-/* #6088, unchanged outside PSP-GE-EXACT-008. At pixels 1 and 10 of 12,
+/* PSP-3000 6.61, ge-texel-edges (#6244). At pixels 1 and 10 of 12,
  * 8 texels land on 1 and 7. Keep one axis on those ties when moving the other.
  * Set the unused linear filter so the sampled texel still has a number.
  * A drawing region that starts at column 4 moves a plain picture there and changes none of its
@@ -5734,6 +5837,50 @@ static void test_picture_unchanged(void) {
                          ge_picture_triangle(&g, &c, &a, &b);
     s_aal_transform = 0;
     expect(!accepted, "picture unchanged", "accepted rw = 0.5");
+    /* Bottom edge, positive winding. Move only the top corner. */
+    for (int x = -1; x <= 1; x++) {
+        const GeTriGrid grid = ge_tri_grid(x, 0, 12, 12, 0, 12, 144);
+        expect(grid.first == (x <= 0 ? 0 : 2), "triangle edges", "wrong long edge origin");
+    }
+    g.tex_enable = 1;
+    c.rw = 1;
+    float *coords[] = { &a.x, &a.y, &a.u, &a.v };
+    for (unsigned i = 0; i < 4; i++) {
+        *coords[i] = 0.125f;
+        expect(!ge_picture_triangle(&g, &a, &b, &c), "triangle edges", "accepted an eighth");
+        /* Only a corner's place is refused at a half: a texel coordinate may have one. */
+        *coords[i] = 0.5f;
+        expect(ge_picture_triangle(&g, &a, &b, &c) == (i >= 2), "triangle edges", "wrong answer at a half");
+        *coords[i] = 0;
+    }
+    /* Test the active filter and the level-zero boundary on each path. */
+    const GeVtx end = { .x = 12, .y = 12, .u = 8, .v = 8, .rw = 1 };
+    for (int q = 0; q < 4; q++) {
+        GeVtx from = a, to = end;
+        from.x += q * 0.25f;
+        to.x += q * 0.25f;
+        const GeSprite picture = ge_sprite_prepare(&from, &to, 0);
+        expect(ge_sprite_edges(&g, &picture) == (q != 2), "sprite edges",
+               "a half is not measured, a quarter is");
+        GeSpriteStep step[2];
+        expect(ge_sprite_steps(&g, &picture, 0, step) &&
+               (step[1].first + step[1].delta) / step[1].span * step[1].unit == (q == 2 ? 16 : 0),
+               "sprite edges", "a half on X must also leave Y on the centre rule");
+    }
+    static const struct { unsigned filter, mode; float bias; int want; } filters[] = {
+        { 1, 0, 0, 1 }, { 0x100, 0, 0, 0 }, { 4, 0, 0, 1 }, { 4, 1, 0, 1 },
+        { 4, 1, 0.4375f, 1 }, { 4, 1, 0.5f, 0 }, { 6, 1, 0.0625f, 0 }, { 4, 2, 0, 0 },
+        { 4, 0, 0.5f, 1 }, { 4, 0, 1.25f, 0 }, { 5, 1, 0.0625f, 0 }, { 0x104, 1, 0.0625f, 1 },
+    };
+    for (unsigned i = 0; i < sizeof filters / sizeof filters[0]; i++) {
+        g.tex_filter = filters[i].filter;
+        g.tex_max_level = 1;
+        g.tex_level_mode = filters[i].mode;
+        g.tex_lod_bias = filters[i].bias;
+        const GeSprite picture = ge_sprite_prepare(&a, &end, 0);
+        expect(ge_sprite_edges(&g, &picture) == filters[i].want, "sprite edges", "wrong filter or level");
+        expect(ge_picture_triangle(&g, &a, &b, &end) == filters[i].want, "triangle edges", "wrong filter or level");
+    }
     for (int k = PLAIN; k <= FLAT_V; k++) {
         const int t = k == MAG ? 16 : 8;
         const unsigned filter = k == MAG ? 0x100 : k == MINIFY ? 1 : k == MIP ? 4 : 0;
@@ -5767,8 +5914,12 @@ static void test_picture_unchanged(void) {
         for (int mirror = 0; mirror < 2; mirror++) for (int j = 0; j < 2; j++) {
             const int x = 9 + 24 * mirror + 9 * j, y = 9 + 9 * j;
             const unsigned n = 32 + (mirror ^ j ? 7 : 1) * (t / 8);
-            const unsigned u = k == FLAT_U ? 32 : n - ((k == X || k == SKEW_X) && !mirror);
-            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n : n - ((k == Y || k == SKEW_Y) && !mirror);
+            /* The lower triangle steps up from the bottom left, or left from the top right for skew-y. */
+            const unsigned across = n - !mirror, down = n - (mirror ^ !j);
+            const unsigned u = k == FLAT_U ? 32 : k == TURN ? down : k == U || k == SKEW_U ? n :
+                               k == SKEW_Y ? down : across;
+            const unsigned v = k == FLAT_V ? 32 : k == TURN ? 72 - n - mirror : k == V || k == SKEW_V ? n :
+                               k == Y || k == SKEW_Y ? across : down;
             const uint32_t got = MEM_R32(AAL_FB + (64 * y + x) * 4) & 0xFFFFFFu;
             if (got != (u | (v << 8))) {
                 fprintf(stderr, "picture unchanged %s (%d,%d): %06x want (%u,%u)\n", names[k], x, y, got, u, v);
@@ -6828,12 +6979,14 @@ static void test_ge_vram_view_decode(void) {
     memcpy(SR_HOST(base + 0x120u), &v8888, 4u);
     expect(ge_vram_decode_surface(base + 0x120u, 1u, 1u, 1u, 3u, out) == 1 &&
            out[0] == 0x80402010u, "vram_view", "8888 is the stored word");
-    /* The GE stores a depth pixel at its linear address XOR 0x2040 (ge_zbuf_guest_address). */
+    const uint32_t saved_fmt = ge_state_ptr()->fbfmt;
+    ge_state_ptr()->fbfmt = 0u;
     uint16_t depth = 0xABCDu;
     memcpy(SR_HOST((base + 0x130u) ^ 0x2040u), &depth, 2u);
     expect(ge_vram_decode_surface(base + 0x130u, 1u, 1u, 1u, 11u, out) == 1 &&
            out[0] == 0xFFABABABu, "vram_view",
            "DEPTH16 is its high byte as opaque grey, read where the GE stored it");
+    ge_state_ptr()->fbfmt = saved_fmt;
 
     memset(out, 0xA5, sizeof out);
     expect(!ge_vram_decode_surface(base, 0u, 1u, 4u, 0u, out) &&
@@ -7089,6 +7242,12 @@ static void test_ge_vram_capture(const char *dir) {
                "vram_capture", "no room, or no such capture, is refused");
     }
 
+    /* PSP-GE-DEPTHMAP-001: 8888 pixel 16 lies at offset 0x2000. */
+    state->fbfmt = 3u;
+    const GeVramWindow pixel = { 0x04110020u, 512u, 1u, 1u, GE_VRAM_VIEW_DEPTH16 };
+    memcpy(SR_HOST(0x04112000u), &depth_z, 2u);
+    expect(ge_vram_view_decode(0, &pixel, out, 8u, &w, &h) == GE_VRAM_VIEW_SHOWN &&
+           out[0] == 0xFFABABABu, "vram_capture", "live 8888 depth pixel 16");
     state->tex_swizzle = 1;
     expect(ge_vramdump_write(dir, second, 0x44000000u, 512u, 3u) == 1 &&
            ge_vram_capture_count() == 2u && ge_vram_capture_info(1u, &vblank, &src) &&
@@ -7097,6 +7256,21 @@ static void test_ge_vram_capture(const char *dir) {
            ge_vram_capture_decode(1u, 0, &display, out, 8u, &w, &h) == GE_VRAM_VIEW_SHOWN &&
            out[0] == 0xFFFFFFFFu,
            "vram_capture", "captures are kept in order; a swizzled texture is refused");
+
+    capture_file(json, sizeof json, dir, second, "json");
+    {
+        char text[16384];   /* The palette alone takes 4096 hex digits before surfaces. */
+        FILE *file = fopen(json, "rb");
+        size_t n = file ? fread(text, 1u, sizeof text - 1u, file) : 0u;
+        if (file) fclose(file);
+        text[n] = 0;
+        const char *surface = strstr(text, "\"name\":\"depth_buffer\"");
+        expect(surface && strstr(surface, "\"addr\":\"0x04110000\"") &&
+               strstr(surface, "\"depth_8888\":true"), "vram_capture", "the dump names the 8888 depth layout");
+    }
+    state->fbfmt = 1u;
+    expect(ge_vram_capture_decode(1u, 0, &pixel, out, 8u, &w, &h) == GE_VRAM_VIEW_SHOWN &&
+           out[0] == 0xFFABABABu, "vram_capture", "captured depth keeps its picture format");
 
     /* A capture file changed or removed since it was written is refused, not shown. */
     capture_file(bin, sizeof bin, dir, first, "bin");
@@ -8342,15 +8516,149 @@ static void bench_workload(const char *name, uint32_t list, uint32_t prims, uint
     free(samples);
 }
 
-static void bench_frontend(uint32_t rounds, int wide);
+/* #3407. Compare whole targets and counters against the original software paths.
+ * PSP-GE-RASTER-001 covers pitch, masks, blending and dither. PSP-GE-EXACT-006
+ * covers both truncations of the filter. The pictures here are synthetic. */
+unsigned ge_test_2d_paths(int disable);
 
-static int bench_main(uint32_t rounds, int frontend) {
+static void draw_2d(unsigned fmt, unsigned flags, unsigned cmd, unsigned data) {
+    const int tri = flags & 1u, clear = fmt == 0, movie = fmt == 3;
+    const float w = (flags & 1024u) ? 48 : movie && (flags & 2u) ? 32 : 64;
+    const int unit = movie || (flags & 512u);
+    const float l = unit ? 0 : -3.25f, t = unit ? 0 : -5.125f;
+    const float r = unit ? w + !!(flags & 2048u) : 74.5f, b = unit ? 64 + !!(flags & 4096u) : 81.25f;
+    const float v[] = { l,t,0,0,0, r,b,w,64,0, r,t,w,0,0 };
+    memcpy(SR_HOST(SCIS_VERTS), v, sizeof v);
+    s_pc = SCIS_LIST;
+    W(0x10, 0x080000u); W(0x13, 0); W(0x15, 0); W(0x16, 0xFFFFFu);
+    W(0x9C, SCIS_FB & 0xFFFFFFu); W(0x9D, 80); W(0xD2, 3);
+    W(0xD4, (3u << 10) | 1u); W(0xD5, (62u << 10) | 62u);
+    for (unsigned c = 0x17; c <= 0x28; c++) W(c, 0);
+    W(0x20, (flags >> 6) & 1u); W(0x21, (flags >> 7) & 1u); W(0xDF, 0x32);
+    for (unsigned i = 0; i < 4; i++) W(0xE2 + i, 0xF203u ^ (i * 0x1111u));
+    W(0xE7, 1); W(0xE8, clear ? 0x500A51u : 0); W(0xE9, clear ? 0x5Au : 0);
+    W(0x55, 0x217EFDu); W(0x58, 0xA2u); W(0xD3, clear ? 0x301u : 0);
+    W(0x1E, !clear); W(0xC0, 0); W(0xC2, (flags & 256u) << 8 | (!movie && (flags & 2u))); W(0xC3, fmt);
+    W(0xB0, CLUT_SRC & 0xFFFFFFu); W(0xB1, 0x080000u);
+    W(0xC5, 0xFF00u | ((flags >> 2) & 3u)); W(0xC4, 32);
+    W(0xA0, BLX_TEX & 0xFFFFFFu); W(0xA8, 0x080000u | (movie ? 64u : 80u)); W(0xB8, 0x606u);
+    W(0xC6, ((flags >> 4) & 1u) | ((flags & 32u) << 3));
+    W(0xC7, ((flags >> 2) & 1u) | ((flags & 8u) << 5)); W(0xC8, 1); W(0xC9, 0x103u);
+    W(0x12, 0x800183u);
+    W(0xD8, 1); W(0xDB, 1); W(0xDC, 1); W(0xDE, 1);
+    W(cmd, data);
+    prim(tri ? 3 : 6, tri ? 3 : 2, SCIS_VERTS);
+    W(0xD3, 0); W(0x0C, 0);
+}
+
+static void check_2d(unsigned fmt, unsigned flags, unsigned cmd, unsigned data, unsigned want) {
+    uint32_t ref[80 * 64], *fb = (uint32_t *)SR_HOST(SCIS_FB);
+    draw_2d(fmt, flags, cmd, data);
+    unsigned long samples = 0, lit = 0, pixels = 0, nonblack = 0;
+    for (int leg = 0; leg < 2; leg++) {
+        ge_test_2d_paths(!leg);
+        for (unsigned k = 0; k < 80 * 64; k++) fb[k] = blx_hash(k + flags);
+        unsigned long s = g_tex_samples, l = g_tex_nonzero, p = g_ge_pixels;
+        run_list(SCIS_LIST, "2d");
+        if (!leg) {
+            memcpy(ref, fb, sizeof ref);
+            samples = g_tex_samples - s; lit = g_tex_nonzero - l;
+            pixels = g_ge_pixels - p; nonblack = g_list_nonblack;
+        } else {
+            unsigned paths = ge_test_2d_paths(0);
+            char msg[128];
+            snprintf(msg, sizeof msg, "format %u flags %u command %02x/%x paths %u want %u",
+                     fmt, flags, cmd, data, paths, want);
+            expect(pixels && !memcmp(ref, fb, sizeof ref) && g_tex_samples - s == samples &&
+                   g_tex_nonzero - l == lit && g_ge_pixels - p == pixels && g_list_nonblack == nonblack,
+                   "2d parity", msg);
+            expect(paths == want, "2d selection", msg);
+        }
+    }
+}
+
+static void test_2d(uint32_t rounds) {
+    enum { N = 80 * 64 };
+    uint32_t *fb = (uint32_t *)SR_HOST(SCIS_FB);
+    int twin = ge_twin_mode();
+    ge_twin_set_mode(0);
+    for (unsigned i = 0; i < 4096; i++) MEM_W32(BLX_TEX + 4u * i, blx_hash(i));
+    for (unsigned i = 0; i < 256; i++) MEM_W32(CLUT_SRC + 4u * i, i ? blx_hash(i + 1) : 0);
+    if (rounds) {
+        static const unsigned fmt[] = { 4, 5, 0, 3, 4 }, flags[] = { 60, 191, 64, 48, 560 };
+        for (unsigned i = 0; i < 5; i++) {
+            draw_2d(fmt[i], flags[i], i == 4 ? 0xC5 : 0, i == 4 ? 0x1FF07 : 0);
+            run_list(SCIS_LIST, "warmup");
+            for (unsigned j = 0; j < rounds; j++) {
+                memset(fb, 0x57, N * sizeof *fb);
+                uint64_t start = bench_now_ns();
+                for (unsigned k = 0; k < BENCH_RUNS_PER_ROUND; k++) run_list(SCIS_LIST, "2d");
+                uint64_t ns = bench_now_ns() - start, hash = 0xCBF29CE484222325ull;
+                for (unsigned k = 0; k < N; k++) hash = (hash ^ fb[k]) * 0x100000001B3ull;
+                printf("GE_2D case=%u hash=%016" PRIx64 " ns=%" PRIu64 "\n", i, hash, ns);
+            }
+        }
+    } else {
+        /* Bits select triangle, swizzle, wrap U/V, min/mag, dither and blend. */
+        for (unsigned fmt = 4; fmt <= 5; fmt++)
+            for (unsigned flags = 0; flags < 256; flags++)
+                check_2d(fmt, flags, 0, 0, flags & 64u ? 1 : 3);
+
+        /* Change one command at a time. Path bits are palette, direct writes,
+         * tiled clear, movie strip and the single bilinear tap, in that order. */
+        static const struct { unsigned fmt, flags, cmd, data, paths; } cases[] = {
+            {3, 48, 0, 0, 10}, {3, 50, 0, 0, 10},   /* 64 and 32 columns */
+            {3, 1024, 0, 0, 2}, {3, 2048, 0, 0, 2}, {3, 4096, 0, 0, 2}, /* width, du, dv */
+            {3, 48, 0x22, 1, 2}, {3, 48, 0x27, 1, 2}, {3, 48, 0xC9, 0, 2},
+            {3, 48, 0x1E, 0, 2}, {3, 48, 0xC3, 2, 2},
+            {4, 0, 0xD2, 1, 1}, {4, 0, 0x23, 1, 1}, {4, 0, 0x24, 1, 1},
+            {4, 0, 0x28, 1, 1}, {4, 0, 0xE8, 1, 1}, {4, 0, 0xE9, 1, 1},
+            {4, 128, 0xDF, 0, 1}, {4, 0, 0x15, 4, 1},
+            {4, 0, 0x1E, 0, 2}, {4, 0, 0xD5, 0x3C0F, 2},
+            {4, 0, 0xC2, 0x10000, 3}, {4, 0, 0xC6, 4, 3},
+            {4, 256, 0xC6, 4, 2},             /* both mip conditions */
+            {4, 560, 0, 0, 3}, {4, 48, 0xC5, 0x1FF07, 19},
+            {4, 560, 0xC5, 0x1FF07, 19},       /* start and shift, all colours lit */
+            {0, 0, 0, 0, 4}, {0, 64, 0, 0, 4}, {0, 64, 0xD3, 0x101, 4},
+            {0, 64, 0xD2, 0, 4}, {0, 64, 0xD2, 1, 4}, {0, 64, 0xD2, 2, 4},
+        };
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
+            check_2d(cases[i].fmt, cases[i].flags, cases[i].cmd, cases[i].data, cases[i].paths);
+        /* Only the final byte of the linear CLUT8 source belongs to a RAM target. */
+        g_ge_ram_hi = BLX_TEX + 63 * 80 + 64;
+        g_ge_ram_lo = g_ge_ram_hi - 1;
+        check_2d(5, 0, 0, 0, 2);
+        g_ge_ram_lo = g_ge_ram_hi = 0;
+        s_clear_watch_addr = SCIS_FB;
+        s_clear_watch_writes = 0;
+        sr_set_last_writer_enabled(1);
+        check_2d(4, 0, 0xD5, (10u << 10) | 62, 0);
+        check_2d(0, 64, 0xD5, (10u << 10) | 62, 0);
+        sr_set_last_writer_enabled(0);
+        s_clear_watch_addr = 0;
+        expect(s_clear_watch_writes == 4 * 8 * 62, "2d watch", "a store bypassed the watch");
+        ge_twin_set_mode(1);
+        check_2d(4, 0, 0, 0, 1);
+        check_2d(0, 64, 0, 0, 0);
+    }
+    ge_twin_set_mode(twin);
+}
+
+static void bench_frontend(uint32_t rounds, unsigned stride);
+
+static int bench_main(uint32_t rounds, const char *mode) {
     uint8_t *arena = (uint8_t *)calloc(0x0c000000u, 1);
     if (!arena) return 2;
     g_mem = arena + 0x08000000u;
-    if (frontend) {
-        bench_frontend(rounds, 0);
-        bench_frontend(rounds, 1);
+    if (!strcmp(mode, "--2d")) {
+        test_2d(rounds);
+        free(arena);
+        return s_failures ? 1 : 0;
+    }
+    if (!strcmp(mode, "--frontend")) {
+        bench_frontend(rounds, 16);
+        bench_frontend(rounds, 256);
+        bench_frontend(rounds, 272);
         free(arena);
         return s_failures ? 1 : 0;
     }
@@ -9208,13 +9516,12 @@ static void lw_bones(unsigned k) {
 }
 
 /* The skinned case's list at LW_LIST, its sub-lists and indices. */
-static void lw_build_skinned(int wide) {
-    /* In the wide layout the same second row is 256 vertices from the first.
-     * Both grids have 64 KiB each. Even the larger copy ends at 496 * 88 bytes. */
-    if (wide) {
-        memcpy(SR_HOST(VC_PLAIN + 256u * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
+static void lw_build_skinned(unsigned stride) {
+    /* Both grids have 64 KiB each. The widest copy ends at 512 * 88 bytes. */
+    if (stride > 16u) {
+        memcpy(SR_HOST(VC_PLAIN + stride * VC_PLAIN_STRIDE), SR_HOST(VC_PLAIN + 16u * VC_PLAIN_STRIDE),
                240u * VC_PLAIN_STRIDE);
-        memcpy(SR_HOST(VC_SKIN + 256u * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
+        memcpy(SR_HOST(VC_SKIN + stride * 2u * VC_SKIN_ONE), SR_HOST(VC_SKIN + 16u * 2u * VC_SKIN_ONE),
                240u * 2u * VC_SKIN_ONE);
     }
     s_pc = LW_VSUB;
@@ -9241,9 +9548,8 @@ static void lw_build_skinned(int wide) {
             uint16_t q[12];
             uint32_t ia = LW_INDICES + k * 32u;
             unsigned n = vc_quads(r, 1u, c, 2u, q);
-            if (wide)
-                for (unsigned i = 0; i < n; i++)
-                    if (q[i] >= (r + 1u) * 16u) q[i] += 240u;
+            for (unsigned i = 0; i < n; i++)
+                if (q[i] >= (r + 1u) * 16u) q[i] += stride - 16u;
             memcpy(SR_HOST(ia), q, n * 2u);
             W(0x12, (k % 2u ? VT_VC_SKIN : VT_VC_PLAIN) | VT_INDEX16);
             W(0x02, ia & 0xFFFFFFu);
@@ -9263,7 +9569,7 @@ static void lw_run_skinned(int window, int hooked, uint32_t *fb, uint16_t *zb, G
     env_set("SR_GE_LIST_WINDOW_DISABLE", window ? NULL : "1");
     ge_list_window_reload_env();
     vc_clear();
-    lw_build_skinned(0);   /* after the clear: its depth switch writes back the last surface */
+    lw_build_skinned(16);   /* after the clear: its depth switch writes back the last surface */
     if (hooked) ge_set_gpu_hooks(&hooks);
     unsigned long w0 = g_ge_list_vram_words, c0 = g_ge_list_vram_checks;
     expect(ge_run_list(LW_LIST, 0) == 0, "list_window[skinned]", "list did not reach END");
@@ -9321,18 +9627,20 @@ static void test_ge_list_window_skinned(int strip_cache) {
     expect(s_lw_reads > 0u, "list_window[skinned-backend]", "the backend stand-in was never asked");
     /* #6164. Each of 107 indexed draws has six distinct corners. With the rolling pair
      * off, the vertex cache also sees each of the 53 strips of eight vertices. */
-    vc_clear();
-    lw_build_skinned(1);
-    unsigned long before = g_ge_vertex_cache_misses;
-    run_list(LW_LIST, "vertex[rows]");
-    unsigned long misses = g_ge_vertex_cache_misses - before;
-    unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
-    char what[96];
-    snprintf(what, sizeof what, "%lu transforms for %u distinct corners", misses, limit);
-    expect(misses == limit, "vertex[rows]", what);
-    vc_snap(fb + PIXELS, zb + PIXELS);
-    expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
-           "vertex[rows]", "moving the second row changed colour or depth");
+    for (unsigned stride = 256; stride <= 272; stride += 16) {
+        vc_clear();
+        lw_build_skinned(stride);
+        unsigned long before = g_ge_vertex_cache_misses;
+        run_list(LW_LIST, "vertex[rows]");
+        unsigned long misses = g_ge_vertex_cache_misses - before;
+        unsigned limit = 107u * 6u + (strip_cache ? 0u : 53u * 8u);
+        char what[96];
+        snprintf(what, sizeof what, "stride %u, %lu transforms for %u distinct corners", stride, misses, limit);
+        expect(misses == limit, "vertex[rows]", what);
+        vc_snap(fb + PIXELS, zb + PIXELS);
+        expect(!memcmp(fb, fb + PIXELS, PIXELS * sizeof *fb) && !memcmp(zb, zb + PIXELS, PIXELS * sizeof *zb),
+               "vertex[rows]", "moving the second row changed colour or depth");
+    }
     free(fb); free(zb); free(state);
 }
 
@@ -9606,12 +9914,19 @@ static void test_vertex_vram_reads(void) {
 }
 
 /* Time 6400 small draws per round. Stop at the triangle hook, before rasterization. */
-static void bench_frontend(uint32_t rounds, int wide) {
+static void bench_frontend(uint32_t rounds, unsigned stride) {
     GeGpuHooks hooks = { .tri = hook_tri };
     configure(NULL, NULL, NULL, NULL);
-    if (!wide) vc_fill();
+    if (stride == 16) vc_fill();
     vc_clear();
-    lw_build_skinned(wide);
+    lw_build_skinned(stride);
+    run_list(LW_LIST, "frontend");
+    uint32_t fb[128 * 128];
+    uint16_t zb[128 * 128];
+    vc_snap(fb, zb);
+    uint64_t hash = 0xCBF29CE484222325ull;
+    for (unsigned i = 0; i < 128 * 128; i++)
+        hash = (hash ^ fb[i] ^ ((uint64_t)zb[i] << 32)) * 0x100000001B3ull;
     ge_set_gpu_hooks(&hooks);
     s_hook_prims = 0;
     run_list(LW_LIST, "frontend");
@@ -9626,8 +9941,8 @@ static void bench_frontend(uint32_t rounds, int wide) {
         expect(s_hook_prims == triangles * BENCH_RUNS_PER_ROUND, "frontend", "triangle count changed");
         expect(g_ge_list_vram_checks - checks <= 200u * BENCH_RUNS_PER_ROUND,
                "frontend", "more than 200 list checks per 160 draws");
-        printf("GE_FRONTEND stride=%d draws=%u triangles=%u ns=%" PRIu64 "\n",
-               wide ? 256 : 16, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
+        printf("GE_FRONTEND stride=%u hash=%016" PRIx64 " draws=%u triangles=%u ns=%" PRIu64 "\n",
+               stride, hash, 160u * BENCH_RUNS_PER_ROUND, s_hook_prims, elapsed);
     }
     ge_set_gpu_hooks(NULL);
 }
@@ -9717,13 +10032,13 @@ static void test_w_with_an_x_term(void) {
 
 int main(int argc, char **argv) {
     int strip_cache = 1;
-    if (argc == 3 && (!strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
+    if (argc == 3 && (!strcmp(argv[1], "--2d") || !strcmp(argv[1], "--bench") || !strcmp(argv[1], "--frontend"))) {
         long rounds = strtol(argv[2], NULL, 10);
         if (rounds < 1 || rounds > 100000) {
-            fprintf(stderr, "usage: %s --bench|--frontend ROUNDS (1 to 100000)\n", argv[0]);
+            fprintf(stderr, "usage: %s --bench|--frontend|--2d ROUNDS (1 to 100000)\n", argv[0]);
             return 2;
         }
-        return bench_main((uint32_t)rounds, !strcmp(argv[1], "--frontend"));
+        return bench_main((uint32_t)rounds, argv[1]);
     }
     /* The scenes below run with the vertex cache as the arguments set it, never as the caller's
      * environment left it, so each Makefile run covers the leg it names (the third run passes
@@ -9749,7 +10064,8 @@ int main(int argc, char **argv) {
     g_mem = arena + 0x08000000u;
     test_ge_prim_continue_nothing(1);
     test_vram_mirror_cpu_stores();
-    test_ge_zbuf_span_bounds_cache();
+    test_ge_zbuf_span_bounds_cache(0);
+    test_ge_zbuf_span_bounds_cache(1);
     test_ge_projected_texture();
     test_ge_texture_declared_size();
     test_hd_uv();
@@ -9769,6 +10085,7 @@ int main(int argc, char **argv) {
     test_ge_sprite_huge();
     test_ge_wide_rgb_clear();
     test_ge_texcache_counts();
+    test_ge_reciprocal();
     test_ge_interpolation_psp();
     test_ge_interpolation_outside();
     test_ge_bilinear_psp();
@@ -9944,7 +10261,8 @@ int main(int argc, char **argv) {
     test_vertex_vram_reads();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
-    test_ge_zbuf_row_runs();
+    test_ge_zbuf_row_runs(0);
+    test_ge_zbuf_row_runs(1);
     test_ge_zbuf_near_vram_end();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
@@ -9955,6 +10273,7 @@ int main(int argc, char **argv) {
     test_ge_light_recording();
     test_ge_separate_highlight();
     test_ge_highlight_shapes();
+    test_2d(0);
     if (!dc_recordings()) s_failures++;
     if (!tr_recordings()) s_failures++;
     test_w_with_an_x_term();
