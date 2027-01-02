@@ -66727,21 +66727,19 @@ static void test_ge_break_continue(void) {
 
 /* Opt-in GE completion timing (SR_GE_TIMING=1, hle.c + ge.c).  With the model on, a list that
  * reached its END completes -- finish callback, DrawSync, ListSync -- only once the guest clock
- * passes the time ge.c's GE model charges for it.  The expected times below are computed from
- * the measured cells themselves: PSP-3000 (firmware 6.6x), CASE=ge-timing, PSP-GE-TIMING-001
- * (PR #1321), issue #1296's third comment, all in bus clocks at the emulated bus clock. */
+ * passes the time ge.c's GE model charges for it.  The expected times below are computed by the
+ * model's rules, in bus clocks at the emulated bus clock: PSP-3000, CASE=ge-timing (PSP-GE-TIMING-001,
+ * issue #1296) and CASE=ge-time-* (PSP-GE-TIME-001 to -005, issue #6092).  How close those rules are to
+ * the PSP is ge-time-model-selftest's question; here it is when a list of a known cost completes. */
 extern void sr_hle_test_ge_timing(int on);
 #define GE_TIM_CELL_T0_LIST   1665.0  /* T0: empty list, enqueue to finish */
 #define GE_TIM_CELL_WORD      2.03    /* T1: one command word */
-#define GE_TIM_CELL_PRIM      58.0    /* one PRIM beyond its word */
-#define GE_TIM_CELL_THRU_TRI  18.3    /* T6: through-mode 1-pixel triangle */
-#define GE_TIM_CELL_POS_F32   6.1     /* T7: transformed vertex, position f32 */
-#define GE_TIM_CELL_INDEX16   38.9    /* T7: indexed (u16) transformed vertex */
-#define GE_TIM_CELL_COLOR     2.0     /* T8: + colour 8888 */
-#define GE_TIM_CELL_UV        4.05    /* T8: + uv f32 */
-#define GE_TIM_CELL_NORMAL    6.1     /* T8: + normal f32 */
-#define GE_TIM_CELL_ROW32(w)  (1.0 + 0.274 * (w))  /* T5: 8888 sprite row up to 32 px */
-#define GE_TIM_CELL_PX64      0.52    /* T5: 8888 row from 64 px, per pixel */
+#define GE_TIM_CELL_PRIM      58.0    /* one PRIM beyond its word; its first primitive's pixels overlap it */
+#define GE_TIM_CELL_VTX(b)    (0.51 * (b))         /* PSP-GE-TIME-001: a vertex of b bytes, 12 or more */
+#define GE_TIM_CELL_VTX_MIN   4.97    /* PSP-GE-TIME-002 tri-p16: a vertex of up to 8 bytes */
+#define GE_TIM_CELL_INDEX16(b) (31.35 + 2.0 * 1.3 + 0.38 * (b))  /* PSP-GE-TIME-001 i16-*: an indexed (u16) vertex of b bytes */
+#define GE_TIM_CELL_ROW32(w)  (1.0 + 0.254 * (w))  /* PSP-GE-TIME-004: an 8888 row inside two blocks of 64 bytes */
+#define GE_TIM_CELL_ROW64(w)  (1.0 + 0.254 * (w) + 4.0 * 4.05 - 1.9)  /* the same: a row of exactly four blocks */
 enum {
     GE_TIM_DL = 0x08938000u,
     GE_TIM_DL2 = 0x08940000u,       /* room for long lists */
@@ -69169,12 +69167,12 @@ static void test_ge_completion_timing(void) {
         double per_vertex;
         const char *what;
     } vcell[] = {
-        { 3u << 7, 3u, GE_TIM_CELL_POS_F32, "999 transformed f32 vertices as a triangle list" },
-        { 3u << 7, 4u, GE_TIM_CELL_POS_F32, "999 transformed f32 vertices as a strip" },
+        { 3u << 7, 3u, GE_TIM_CELL_VTX(12.0), "999 transformed f32 vertices as a triangle list" },
+        { 3u << 7, 4u, GE_TIM_CELL_VTX(12.0), "999 transformed f32 vertices as a strip" },
         { (3u << 0) | (7u << 2) | (3u << 5) | (3u << 7), 3u,
-          GE_TIM_CELL_POS_F32 + GE_TIM_CELL_COLOR + GE_TIM_CELL_UV + GE_TIM_CELL_NORMAL,
+          GE_TIM_CELL_VTX(36.0),
           "999 vertices with colour 8888, uv f32 and normal f32" },
-        { (3u << 7) | (2u << 11), 3u, GE_TIM_CELL_INDEX16, "999 indexed (u16) f32 vertices" },
+        { (3u << 7) | (2u << 11), 3u, GE_TIM_CELL_INDEX16(12.0), "999 indexed (u16) f32 vertices" },
     };
     for (unsigned c = 0; c < sizeof vcell / sizeof vcell[0]; c++) {
         ge_tim_begin_list(GE_TIM_DL2);
@@ -69186,7 +69184,7 @@ static void test_ge_completion_timing(void) {
         ge_tim_expect_completion(GE_TIM_DL2, enq, ge_tim_expect_us(enq, run, 111u), vcell[c].what);
     }
 
-    /* T6: 300 through-mode one-pixel triangles cost 18.3 clk each. */
+    /* 300 through-mode one-pixel triangles cost their vertices: three of 6 bytes, 14.9 clk a triangle. */
     for (unsigned t = 0; t < 300u; t++) {
         uint32_t v = GE_TIM_VTX + t * 18u;          /* three s16 xyz vertices, stride 6 */
         uint16_t x = (uint16_t)(t % 400u), y = (uint16_t)(2u * (t / 400u));
@@ -69198,14 +69196,15 @@ static void test_ge_completion_timing(void) {
     ge_tim_cmd(0x12, (2u << 7) | (1u << 23));       /* s16 position, through mode */
     ge_tim_cmd(0x04, (3u << 16) | 900u);
     unsigned words = ge_tim_end_list();
-    double run = words * GE_TIM_CELL_WORD + GE_TIM_CELL_PRIM + 300.0 * GE_TIM_CELL_THRU_TRI;
+    double run = words * GE_TIM_CELL_WORD + GE_TIM_CELL_PRIM + 900.0 * GE_TIM_CELL_VTX_MIN;
     ge_tim_expect_completion(GE_TIM_DL2, 200000u, ge_tim_expect_us(200000u, run, 111u),
                              "300 through-mode one-pixel triangles");
 
-    /* T5: 8888 fill by span width.  256x256 tiled with eight 32x256 sprites is 256 rows of
-     * 1 + 0.274*32 clk per sprite (the measured 180 us at 111 MHz); with four 64x256 sprites
-     * it is 0.52 clk/px (about 305 us).  The two vertices of a sprite overlap its fill. */
-    static const struct { unsigned w; double fill_us; const char *what; } scell[] = {
+    /* T5: 8888 fill by span width.  256x256 tiled with eight 32x256 sprites is 256 rows of two
+     * blocks each per sprite (measured, the whole list: 180 us at 111 MHz); with four 64x256 sprites
+     * the rows have four blocks (about 305 us).  The PRIM's set-up and the two vertices of a sprite
+     * overlap its fill.  The model may be 3.5 % off, the spread of two boots. */
+    static const struct { unsigned w; double list_us; const char *what; } scell[] = {
         { 32u, 180.0, "256x256 tiled with 32x256 8888 sprites" },
         { 64u, 305.0, "256x256 tiled with 64x256 8888 sprites" },
     };
@@ -69220,11 +69219,10 @@ static void test_ge_completion_timing(void) {
         ge_tim_cmd(0x12, (2u << 7) | (1u << 23));   /* s16 position, through mode */
         ge_tim_cmd(0x04, (6u << 16) | (2u * n));
         words = ge_tim_end_list();
-        double row = scell[c].w <= 32u ? GE_TIM_CELL_ROW32(scell[c].w) : GE_TIM_CELL_PX64 * scell[c].w;
-        double fill = (double)n * 256.0 * row;
-        expect(fill / 111.0 > scell[c].fill_us - 3.0 && fill / 111.0 < scell[c].fill_us + 3.0,
-               "GE timing: the sprite cell's fill is the measured microseconds at 111 MHz");
-        run = words * GE_TIM_CELL_WORD + GE_TIM_CELL_PRIM + fill;
+        double row = scell[c].w <= 32u ? GE_TIM_CELL_ROW32(scell[c].w) : GE_TIM_CELL_ROW64(scell[c].w);
+        run = words * GE_TIM_CELL_WORD + (double)n * 256.0 * row;
+        expect(fabs((GE_TIM_CELL_T0_LIST + run) / 111.0 / scell[c].list_us - 1.0) < 0.035,
+               "GE timing: the sprite cell's list is the measured microseconds at 111 MHz");
         uint64_t enq = 300000u + 10000u * c;
         ge_tim_expect_completion(GE_TIM_DL2, enq, ge_tim_expect_us(enq, run, 111u), scell[c].what);
     }

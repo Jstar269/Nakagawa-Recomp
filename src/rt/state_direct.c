@@ -936,7 +936,7 @@ static const NkStateExporter k_exporters[] = {
     {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
-    {"GE  ", "GE registers and depth", 1u, walk_save, walk_load, &s_ge_walk},
+    {"GE  ", "GE registers and depth", 2u, walk_save, walk_load, &s_ge_walk},
     {"GELQ", "GE list queue", 1u, walk_save, walk_load, &s_ge_list_walk},
     {NKSTATE_FRAMES_TAG, "resume frames", NKSTATE_FRAMES_VERSION, frames_save, frames_load, NULL},
 };

@@ -169,9 +169,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   ([section 11.3.7](ENHANCEMENT_CONTRACT.md#1137-finer-bezier-and-spline-patches-tess)). Each curved patch is drawn
   with factor x factor times the triangles, on the game's thread, up to 262144 vertices a draw, so a scene with many
   patches takes longer to draw. With the developer-only GE timing switch (`SR_GE_TIMING=1`), the extra triangles also change
-  when the game's display lists complete and when `sceGeDrawSync` returns in game time: on 8888 targets without
-  depth test, later for small patches and possibly earlier for large ones; elsewhere by the finer surface's
-  coverage, in either direction. A run's log ends with a `PATCH_TESS: exit` line
+  when the game's display lists complete and when `sceGeDrawSync` returns in game time: later for small patches, and
+  later or earlier for large ones. A run's log ends with a `PATCH_TESS: exit` line
   that counts the draws the vertex cap lowered. The rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1014-finer-bezier-and-spline-patches).
 - **Supersampling.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
