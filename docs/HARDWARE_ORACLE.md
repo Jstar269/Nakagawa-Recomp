@@ -967,8 +967,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     the timer interrupt that the call sets, 210 us later, and a one-shot whose handler returned 0 is released, so
     `CancelAlarm` on it returns `SCHED_ERROR_UNKNOWN_ALMID` (0x8002019F).
     `test_alarm_delivery_order_matches_the_timer_order_probe` pins these orders. The VTimer handler
-    cells match too: `sceKernelSetVTimerHandler` returns 0 and the handler runs at its time, in one list with the
-    alarms, so before the alarm that is due after it.
+    cells do not match: `sceKernelSetVTimerHandler` is refused by name with 0x80020002, because the
+    handler family needs the timer interrupt model (issue #325), where the console returned 0 and ran the
+    handler. Nothing in the runtime changed for it.
   - *Audio SRC channel (`PSP-HLE-AUDIO-SRC-001`, issue #339).* With nothing reserved, `sceAudioSRCChRelease()` and `sceAudioSRCOutputBlocking` (one silent 1024-sample stereo block at the maximum volume) each returned 0x80260008. `sceAudioSRCChReserve(1024, 44100, 2)` returned 0, an identical second reserve returned 0x80268002, and `sceAudioSRCOutputBlocking` then returned 0x400, the sample count. `sceAudioSRCChRelease()` returned 0 and a second release returned 0x80260008. Reserve shapes, with nothing reserved:
 
     | Shape (samples, Hz, channels) | Return |
