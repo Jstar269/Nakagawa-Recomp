@@ -1651,6 +1651,23 @@ class BuildSystemParityTests(unittest.TestCase):
             self.assertNotEqual(nothing.returncode, 0)
             self.assertIn("name its decrypted program: GAME_ELF=<file> (docs/PORTING.md)", nothing.stderr)
 
+    def test_the_new_3ds_build_keeps_its_own_goal(self) -> None:
+        """mk/lite_3ds.mk includes the Makefile after it has named its goal, and is run without one."""
+        make = _find_gnu_make()
+        if not make:
+            self.skipTest("GNU Make is required")
+        with tempfile.TemporaryDirectory(prefix="nk-lite-goal-") as tmp:
+            probe = Path(tmp) / "probe.mk"
+            probe.write_text("$(info goal $(.DEFAULT_GOAL))\nprobe: ;\n", encoding="utf-8")
+            for makefile, goal in (("mk/lite_3ds.mk", "lite-3ds"), ("Makefile", "all")):
+                with self.subTest(makefile=makefile):
+                    done = subprocess.run(
+                        [make, "--no-print-directory", "-f", makefile, "-f", probe.as_posix(), "probe",
+                         "NK_INFO_ONLY=1", f"BUILD_ROOT={Path(tmp).as_posix()}",
+                         f"PYTHON={Path(sys.executable).as_posix()}"],
+                        cwd=ROOT, capture_output=True, text=True, timeout=120)
+                    self.assertIn(f"goal {goal}", done.stdout.splitlines(), done.stderr[-2000:])
+
     def test_audited_public_controls_stay_diff_visible(self) -> None:
         """The provenance controls are audited bytes, so PR diffs must show them.
 
