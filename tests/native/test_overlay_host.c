@@ -713,8 +713,9 @@ static void test_controls_asks_again_for_an_xbox_model(void) {
     pad = id ? SDL_OpenGamepad(id) : NULL;
     CHECK(pad != NULL, "Xbox model: a virtual pad");
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)id);
-    CHECK(settle() && key(SDLK_DOWN) && settle() && key(SDLK_DOWN) && settle() && key(SDLK_RETURN) &&
-              settle() && nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS,
+    CHECK(settle() && key(SDLK_DOWN) && settle() && key(SDLK_DOWN) && settle(), "Xbox model: the menu");
+    const Uint64 before = SDL_GetTicksNS();   /* before the first ask: a stall only makes the wait longer */
+    CHECK(key(SDLK_RETURN) && settle() && nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS,
           "Xbox model: Controls opens");
     /* On a stalled machine the opening frames can make these asks themselves, so wake only while the
        model is unknown. */
@@ -726,6 +727,7 @@ static void test_controls_asks_again_for_an_xbox_model(void) {
         CHECK(settle(), "Xbox model: draws");
     }
     CHECK(strcmp(g_model.controller_name, "Xbox Elite Series 2") == 0, "Xbox model: the page finds the model");
+    CHECK(SDL_GetTicksNS() - before >= 2000000000u, "Xbox model: a second between two asks");
     CHECK(!nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s), "Xbox model: nothing left to ask");
     nk_overlay_host_close(g_host);
     if (pad != NULL) SDL_CloseGamepad(pad);
