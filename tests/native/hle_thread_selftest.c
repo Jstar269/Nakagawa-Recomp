@@ -47941,7 +47941,7 @@ static void test_cancel_release_wake_results(void) {
  * thread on after a wake. Both give the CPU back to the thread that was running. */
 typedef struct {
     uint32_t nid;
-    uint32_t a[5];
+    uint32_t a[6];
     uint32_t ret;
     int      returned;
 } RvCall;
@@ -47951,7 +47951,8 @@ static void rv_call_body(void *arg) {
     RvCall *c = (RvCall *)arg;
     CpuState cpu;
     memset(&cpu, 0, sizeof cpu);
-    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3]; cpu.r[8] = c->a[4];
+    cpu.r[4] = c->a[0]; cpu.r[5] = c->a[1]; cpu.r[6] = c->a[2]; cpu.r[7] = c->a[3];
+    cpu.r[8] = c->a[4]; cpu.r[9] = c->a[5];
     c->ret = sr_syscall(&cpu, c->nid);
     c->returned = 1;
     s_rv_parks++;
@@ -48259,10 +48260,8 @@ static void test_terminate_delete_waiter_from_interrupt_leaves_nothing(void) {
 }
 
 /* ---- A timed WaitSema[CB] that gets its count writes the time it had left ----------
- * PPSSPP-derived, not PSP-measured (__KernelUnlockSemaForThread writes the unexpired time):
- * a 100 ms wait signalled 30 ms in reads about 70 ms back, as ReceiveMbx and LockLwMutex
- * already do. MUTANT: drop sema_write_timeout_left after the hand-over -- WaitSema leaves
- * the caller's 100000 and WaitSemaCB the 100000 it wrote before blocking. */
+ * Measured (PSP-WAIT-ORDER-001, whose limit is 50 ms): a 100 ms wait signalled 30 ms in reads
+ * about 70 ms back. MUTANT: drop hle_wait_word_until after the block -- the caller's 100000 stays. */
 #define RV_TIMEOUT_PTR FIXTURE_LOW_RAM(0x00244f00u)
 static void test_sema_timed_wait_writes_time_left(void) {
     for (int cb = 0; cb <= 1; cb++) {
@@ -83091,11 +83090,10 @@ static void test_msgpipe_recorded_transfer_cells(void) {
                        mpc_call(nids[i], pipe, 0u, 0u, 0u) == 0u && MEM_R32(MPC_RES(9)) == 0u,
                    "msgpipe cell: a send or receive of 0 bytes is OK with 0 bytes moved");
         /* msgpipe/send.expected reports time left on success. A delayed resume is
-         * unmeasured. Check that it preserves the time already written by the sender. */
+         * unmeasured. Check that the time left still counts to the transfer. */
         mpc_wait(w, 0, pipe, 0, 4u, 0u, 0x60);
         s_vtime_us += 2000u;
-        expect(mpc_call(NID_SCE_KERNEL_SEND_MSG_PIPE, pipe, MPC_BUF(9), 4u, 0u) == 0u &&
-                   MEM_R32(MPC_TMO(0)) == 8000u, "pipe transfer leaves 8000 us");
+        expect(mpc_call(NID_SCE_KERNEL_SEND_MSG_PIPE, pipe, MPC_BUF(9), 4u, 0u) == 0u, "a send serves the receiver");
         s_vtime_us += 12000u;
         expect(mpc_done(w, 0u, 4u) && MEM_R32(MPC_TMO(0)) == 8000u,
                "the receiver keeps the time left at transfer");
@@ -83156,7 +83154,8 @@ static void test_msgpipe_recorded_transfer_cells(void) {
 
 /* ---- The first waiting call is not passed, and its departure serves the next one ------
  * A small call does not pass a bigger one of its side that waits longer, or, under the side's
- * priority attribute, has the better priority (the recorded orders above). When the first one
+ * priority attribute, has the better priority (the recorded orders above, PSP-WAIT-ORDER-001; that
+ * a receive does not take bytes that are there is inferred from the senders). When the first one
  * leaves by timeout, release or termination, whoever fits next is served at once, before the
  * leaving thread runs. The departures are the project's model; the PSP records only that a
  * receiver that timed out keeps the bytes it had (above).
@@ -83175,11 +83174,6 @@ static void test_msgpipe_departure_serves_the_next_waiter(void) {
                "msgpipe departure: the pipe is prepared");
         mpc_wait(&w[0], 0, pipe, is_send, 8u, 0u, 20);
         mpc_wait(&w[1], 1, pipe, is_send, 2u, 0u, 40);
-        if (!is_send && priority) {   /* not recorded: only the bytes count, so it takes them */
-            expect(w[1].returned && w[1].ret == 0u, "msgpipe departure: a priority receive that fits");
-            mpc_end(pipe, w, 2);
-            continue;
-        }
         expect(w[0].tcb->state == TH_WAIT_OBJ && w[1].tcb->state == TH_WAIT_OBJ,
                "msgpipe departure: the small call queues behind the big one");
         if (is_send) {
@@ -83223,10 +83217,9 @@ static void test_msgpipe_departure_serves_the_next_waiter(void) {
  * (hle_msg_pipe_restored). Whoever moved the bytes has given the call its outcome, so nothing moves again. It ends in
  * a preemption point only if it woke a thread itself before it blocked, which only a call on a pipe without a buffer
  * does. In a program that thread has run by then, so no guest can show it.
- * Who moved the bytes wrote the time left too. A call on a pipe without a buffer writes it itself when it is
- * released, which is the last round.
+ * The time left is what it was when the block ended, in the last round by a release.
  * MUTANT: leave PIPE_PARK_WOKE out of the word -- in the third round the thread whose delay is over is not readied.
- * MUTANT: leave PIPE_PARK_DIRECT out -- in the last round the time left stays as it was. */
+ * MUTANT: take the time left from the clock after the load -- it is 3000 us short. */
 static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
     /* A send into a buffer; one without a buffer; one without that gave a receiver its bytes before it blocked;
      * one without that is released. */
@@ -83268,9 +83261,8 @@ static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
         expect(sr_hle_test_msgpipe_state(pipe, &st) && st.count == (round ? 0u : 2u) &&
                    MEM_R32(MPC_RES(1)) == (released ? 0u : size),
                "a moved pipe call moves nothing again after a load");
-        const uint32_t left = MEM_R32(MPC_TMO(1));
-        expect(released ? left > 0u && left <= 7000u : left == 0xdeadbeefu,
-               "a released pipe call keeps its deadline over a load, and a moved one writes the time left once");
+        expect(MEM_R32(MPC_TMO(1)) == 10000u,
+               "a moved or released pipe call keeps over a load what was left when its block ended");
         expect((late->state == TH_READY) == (round == 2),
                "a moved pipe call ends in a preemption point after a load only if it had woken a thread");
         expect(round != 2 || (mpc_done(&w[0], 0u, 2u) && mpc_is(MPC_OUT(0), 0x44u, 2u)),
@@ -83307,7 +83299,7 @@ static void test_direct_state_goes_on_with_a_queued_vpl_call(void) {
         expect(result == (timed ? 0x800201a8u : 0x800201b5u),
                timed ? "a queued VPL call keeps its deadline over a load" :
                        "a queued VPL call finds its own wait record after a load");
-        expect(!timed || MEM_R32(timeout) == 0u, "a queued VPL call that times out writes the time left");
+        expect(!timed || MEM_R32(timeout) == 1234u, "a queued VPL call that never blocked leaves the time as it was");
         expect(sched_wait_find(handle) == NULL && owner->park_wait == SR_PARK_NONE,
                "a queued VPL call closes its wait record after a load");
     }
@@ -83623,6 +83615,641 @@ static void test_msgpipe_waiter_order(void) {
     }
 }
 
+/* ---- Who a unit goes to, what the timeout word holds, and a waiter that runs its callback ----
+ * PSP-WAIT-ORDER-001 (docs/HARDWARE_ORACLE.md): every kind of object a thread can wait for went through the
+ * same four scenes on a PSP-3000, and the rows below are its answers. The scenes are played here through the
+ * production calls: main (priority 0x20) hands out units, and the waiters A, B, C and D ask for one each at
+ * 0x30, 0x2C, 0x34 and 0x2C, or a large request L (0x2C) and a small one S wait together. */
+enum { WOW_SEMA, WOW_MBX, WOW_MUTEX, WOW_LWMUTEX, WOW_FLAG, WOW_FPL, WOW_VPL, WOW_RECV, WOW_SEND, WOW_RECV0, WOW_SEND0,
+       WOW_KINDS };
+typedef struct {
+    const char *name;
+    uint32_t create, drop, wait, wait_cb, give, cancel, refer;
+    uint32_t size, level, waiters;   /* of Refer's record, and where it holds the two counts */
+} WowKind;
+#define WOW_PIPE(side, to, to_cb, other, at)                                                                       \
+    {side, NID_SCE_KERNEL_CREATE_MSG_PIPE, NID_SCE_KERNEL_DELETE_MSG_PIPE, to, to_cb, other,                       \
+     NID_SCE_KERNEL_CANCEL_MSG_PIPE, NID_SCE_KERNEL_REFER_MSG_PIPE_STATUS, 56u, 44u, at}
+#define WOW_RECEIVES(side) WOW_PIPE(side, NID_SCE_KERNEL_RECEIVE_MSG_PIPE, NID_SCE_KERNEL_RECEIVE_MSG_PIPE_CB,      \
+                                    NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, 52u)
+#define WOW_SENDS(side) WOW_PIPE(side, NID_SCE_KERNEL_SEND_MSG_PIPE, NID_SCE_KERNEL_SEND_MSG_PIPE_CB,               \
+                                 NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, 48u)
+static const WowKind k_wow[WOW_KINDS] = {
+    {"sema", NID_CNW_CREATE_SEMA, NID_WSV_DELETE_SEMA, NID_CNW_WAIT_SEMA, NID_CNW_WAIT_SEMA_CB, NID_WSV_SIGNAL_SEMA,
+     NID_WCR_CANCEL_SEMA, NID_RSS_REFER_SEMA, 56u, 44u, 52u},
+    {"mbx", NID_MBX_CREATE, NID_MBX_DELETE, NID_MBX_RECV, NID_MBX_RECV_CB, NID_MBX_SEND, NID_MBX_CANCEL, NID_MBX_REFER,
+     52u, 44u, 40u},
+    {"mutex", 0xb7d098c6u, 0xf8170fbeu, 0xb011b11fu, 0x5bf4dd27u, 0x6b30100fu, 0x87d9223cu, 0xa9c2cb9au, 56u, 44u, 52u},
+    {"lwmutex", NID_B1_CREATE_LWMUTEX, NID_B1_DELETE_LWMUTEX, NID_B1_LOCK_LWMUTEX, NID_RV_LOCK_LWMUTEX_CB,
+     NID_B1_UNLOCK_LWMUTEX, 0u, 0u, 0u, 0u, 12u},
+    {"flag", NID_B1_CREATE_EVF, NID_B1_DELETE_EVF, NID_CNW_WAIT_EVF, NID_CNW_WAIT_EVF_CB, NID_B1_SET_EVF,
+     NID_WCR_CANCEL_EVF, NID_B1_REFER_EVF, 52u, 44u, 48u},
+    {"fpl", NID_FPL_CREATE, NID_FPL_DELETE, NID_FPL_ALLOCATE, NID_FPL_ALLOCATE_CB, NID_FPL_FREE, 0xa8aa591fu,
+     NID_RFS_REFER_FPL, 56u, 48u, 52u},
+    {"vpl", NID_VPL_CREATE, NID_VPL_DELETE, NID_VPL_ALLOCATE, NID_VPL_ALLOCATE_CB, NID_VPL_FREE, 0x1d371b8au,
+     NID_VPL_REFER, 52u, 44u, 48u},
+    WOW_RECEIVES("recv"), WOW_SENDS("send"), WOW_RECEIVES("recv0"), WOW_SENDS("send0"),
+};
+#define WOW_AT(offset) FIXTURE_LOW_RAM(0x00272000u + (offset))
+#define WOW_NAME   WOW_AT(0x000u)
+#define WOW_INFO   WOW_AT(0x040u)
+#define WOW_COUNTS WOW_AT(0x080u)
+#define WOW_AREA   WOW_AT(0x0c0u)   /* an LwMutex's work area */
+#define WOW_BYTES  WOW_AT(0x100u)
+#define WOW_BLOCKS WOW_AT(0x180u)
+#define WOW_PACKET WOW_AT(0x200u)
+#define WOW_OF(i)  WOW_AT(0x400u + 0x100u * (uint32_t)(i))   /* waiter i's: its timeout word, its output, its bytes */
+#define WOW_LARGE 96u
+#define WOW_SMALL 32u
+#define WOW_BUFFER 0x80u
+#define WOW_LIMIT 50000u
+#define WOW_NOTHING 0xa5a5a5a5u
+#define WOW_TIMEOUT 0x800201a8u
+typedef struct { RvCall call; TCB *thread; } WowWaiter;
+static WowWaiter s_wow_w[4];
+static int s_wow_kind;
+static uint32_t s_wow_uid, s_wow_given;
+
+static uint32_t wow_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t t0, uint32_t t1) {
+    CpuState cpu = {0};
+    cpu.r[4] = a0; cpu.r[5] = a1; cpu.r[6] = a2; cpu.r[7] = a3; cpu.r[8] = t0; cpu.r[9] = t1;
+    return sr_syscall(&cpu, nid);
+}
+static uint32_t wow_object(void) { return s_wow_kind == WOW_LWMUTEX ? WOW_AREA : s_wow_uid; }
+/* The object's level (count, messages, locks, pattern, free blocks or bytes) and its number of waiting threads. */
+static void wow_look(uint32_t *level, uint32_t *waiters) {
+    const WowKind *k = &k_wow[s_wow_kind];
+    const uint32_t record = k->refer ? WOW_INFO : WOW_AREA;
+    if (k->refer) {
+        MEM_W32(WOW_INFO, k->size);
+        expect(b1_call(k->refer, s_wow_uid, WOW_INFO, 0u, 0u) == 0u, "wait order: the object's status is read");
+    }
+    *level = MEM_R32(record + k->level);
+    *waiters = MEM_R32(record + k->waiters);
+}
+/* A new object with nothing to give: main holds the mutex, the blocks and the memory, and has filled the pipe. */
+static void wow_open(int kind, uint32_t attr) {
+    uint32_t level, waiters;
+    s_wow_kind = kind;
+    s_wow_given = 0u;
+    MEM_W8(WOW_NAME, (uint8_t)'w');
+    MEM_W8(WOW_NAME + 1u, 0u);
+    const uint32_t create = k_wow[kind].create;
+    switch (kind) {
+    case WOW_SEMA: s_wow_uid = b1_call(create, WOW_NAME, attr, 0u, 100u); break;
+    case WOW_MUTEX: s_wow_uid = b1_call(create, WOW_NAME, attr, 1u, 0u); break;
+    case WOW_LWMUTEX:
+        s_wow_uid = b1_call(create, WOW_AREA, WOW_NAME, attr, 1u);
+        expect(s_wow_uid == 0u, "wait order: the LwMutex is made");
+        s_wow_uid = MEM_R32(WOW_AREA + 16u);
+        break;
+    case WOW_MBX:
+    case WOW_FLAG: s_wow_uid = b1_call(create, WOW_NAME, attr, 0u, 0u); break;
+    case WOW_FPL:
+        s_wow_uid = wow_call(create, WOW_NAME, 2u, attr, 0x100u, 4u, 0u);
+        for (uint32_t i = 0; i < 4u; i++) (void)b1_call(NID_FPL_TRY_ALLOCATE, s_wow_uid, WOW_BLOCKS + 4u * i, 0u, 0u);
+        break;
+    case WOW_VPL:
+        s_wow_uid = b1_call(create, WOW_NAME, 2u, attr, 0x500u);
+        for (uint32_t i = 0; i < 4u; i++)
+            (void)b1_call(NID_VPL_TRY_ALLOCATE, s_wow_uid, 0x100u, WOW_BLOCKS + 4u * i, 0u);
+        wow_look(&level, &waiters);
+        (void)b1_call(NID_VPL_TRY_ALLOCATE, s_wow_uid, level - 8u, WOW_BLOCKS + 16u, 0u);
+        break;
+    default:
+        s_wow_uid = b1_call(create, WOW_NAME, 2u, attr, kind == WOW_RECV || kind == WOW_SEND ? WOW_BUFFER : 0u);
+        if (kind == WOW_SEND) (void)wow_call(NID_SCE_KERNEL_TRY_SEND_MSG_PIPE, s_wow_uid, WOW_BYTES, WOW_BUFFER, 0u, 0u, 0u);
+        break;
+    }
+    expect(s_wow_uid != 0u && s_wow_uid < 0x80000000u, "wait order: the object is made");
+}
+static uint32_t wow_give(void) {
+    const uint32_t n = s_wow_given++, nid = k_wow[s_wow_kind].give;
+    switch (s_wow_kind) {
+    case WOW_MBX: return b1_call(nid, s_wow_uid, WOW_PACKET + 0x10u * n, 0u, 0u);
+    case WOW_FPL:
+    case WOW_VPL: return b1_call(nid, s_wow_uid, MEM_R32(WOW_BLOCKS + 4u * n), 0u, 0u);
+    case WOW_SEMA:
+    case WOW_MUTEX:
+    case WOW_LWMUTEX:
+    case WOW_FLAG: return b1_call(nid, wow_object(), 1u, 0u, 0u);
+    default: return wow_call(nid, s_wow_uid, WOW_BYTES, WOW_SMALL, 0u, 0u, 0u);
+    }
+}
+static uint32_t wow_cancel(void) {
+    const uint32_t nid = k_wow[s_wow_kind].cancel;
+    switch (s_wow_kind) {
+    case WOW_SEMA: return b1_call(nid, s_wow_uid, 0xffffffffu, WOW_COUNTS, 0u);
+    case WOW_MUTEX:
+    case WOW_FLAG: return b1_call(nid, s_wow_uid, 0u, WOW_COUNTS, 0u);
+    case WOW_MBX:
+    case WOW_FPL:
+    case WOW_VPL: return b1_call(nid, s_wow_uid, WOW_COUNTS, 0u, 0u);
+    case WOW_SEND:
+    case WOW_SEND0: return b1_call(nid, s_wow_uid, WOW_COUNTS, WOW_COUNTS + 4u, 0u);
+    default: return b1_call(nid, s_wow_uid, WOW_COUNTS + 4u, WOW_COUNTS, 0u);
+    }
+}
+static uint32_t wow_drop(void) { return b1_call(k_wow[s_wow_kind].drop, wow_object(), 0u, 0u, 0u); }
+
+/* Waiter i's call, and its start: the call runs until it returns or blocks. */
+static WowWaiter *wow_ask(int i, int large, uint32_t limit, int cb) {
+    WowWaiter *w = &s_wow_w[i];
+    const uint32_t word = WOW_OF(i), out = word + 4u, bytes = word + 0x20u, object = wow_object();
+    const uint32_t size = s_wow_kind == WOW_VPL ? (large ? 0x200u : 0x80u) : large ? WOW_LARGE : WOW_SMALL;
+    MEM_W32(word, limit);
+    MEM_W32(out, WOW_NOTHING);
+    w->call = (RvCall){.nid = cb ? k_wow[s_wow_kind].wait_cb : k_wow[s_wow_kind].wait};
+    uint32_t *a = w->call.a;
+    a[0] = object;
+    switch (s_wow_kind) {
+    case WOW_SEMA: a[1] = large ? 3u : 1u; a[2] = word; break;
+    case WOW_MUTEX:
+    case WOW_LWMUTEX: a[1] = 1u; a[2] = word; break;
+    case WOW_MBX:
+    case WOW_FPL: a[1] = out; a[2] = word; break;
+    case WOW_VPL: a[1] = size; a[2] = out; a[3] = word; break;
+    case WOW_FLAG: a[1] = 1u; a[2] = 0x21u; a[3] = out; a[4] = word; break;   /* any bit, and clear it */
+    default: a[1] = bytes; a[2] = size; a[4] = out; a[5] = word; break;
+    }
+    return w;
+}
+static WowWaiter *wow_start(int i, int priority, int large, uint32_t limit, int cb) {
+    WowWaiter *w = wow_ask(i, large, limit, cb);
+    w->thread = rv_spawn(&w->call, 0x1f0u + (uint32_t)i, priority);
+    return w;
+}
+static int wow_waits(const WowWaiter *w) { return w->thread->state == TH_WAIT_OBJ; }
+static void wow_time(uint32_t us) { s_vtime_us += us; sched_promote_expired_waits(); }
+/* The object goes, every waiter's call ends, and the threads are forgotten. */
+static void wow_close(int waiters, int dropped) {
+    if (!dropped) (void)wow_drop();
+    for (int i = 0; i < waiters; i++) {
+        WowWaiter *w = &s_wow_w[i];
+        for (int tries = 0; !w->call.returned && tries < 4; tries++) {
+            if (w->thread->state == TH_WAIT_OBJ) wow_time(WOW_LIMIT);
+            if (w->thread->state == TH_READY) rv_resume(w->thread);
+        }
+        expect(w->call.returned, "wait order: every call has ended");
+        sched_wait_abandon_owner(w->thread);
+        rv_end(w->thread);
+    }
+    s_ntcb = 1;
+}
+/* The kernel objects and their waiters go through a direct save state and back. */
+static void wow_through_a_state(void) {
+    void (*const walks[])(SrStateIo *) = {hle_sync_state_walk, hle_pool_state_walk};
+    for (int i = 0; i < 2; i++) {
+        SrStateIo saved = {0};
+        walks[i](&saved);
+        SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
+        walks[i](&loaded);
+        expect(!saved.failed && !loaded.failed && loaded.in_pos == saved.out_len, "wait order: a state holds the waiters");
+        free(saved.out);
+    }
+}
+
+/* Units go to the waiters one by one: by arrival, or under the object's attribute the strongest first and equals by
+ * arrival. A pipe takes 0x100 for its senders and 0x1000 for its receivers. When C becomes the strongest while it
+ * waits it goes first, but a pipe's receiver keeps the place it had. Each hexadecimal digit is one unit and has a bit for each
+ * thread that it freed, A's the lowest (a memory pool's second unit frees two). A mutex goes from one to the next.
+ * MUTANT: msg_pipe_first_waiter reads a receiver's priority now -- prio recv-1000 gives 4281. MUTANT: leave a
+ * receiver's place out of the save state -- the same rows. */
+static void test_wait_order_by_kind(void) {
+    static const struct { int kind; uint32_t attr, served; int changed; } rows[] = {
+        {WOW_SEMA, 0u, 0x1248u, 0}, {WOW_SEMA, 0x100u, 0x2814u, 0}, {WOW_MBX, 0u, 0x1248u, 0}, {WOW_MBX, 0x100u, 0x2814u, 0},
+        {WOW_MUTEX, 0u, 0x1248u, 0}, {WOW_MUTEX, 0x100u, 0x2814u, 0}, {WOW_LWMUTEX, 0u, 0x1248u, 0},
+        {WOW_LWMUTEX, 0x100u, 0x2814u, 0}, {WOW_FLAG, 0x200u, 0x1248u, 0}, {WOW_FPL, 0u, 0x1248u, 0},
+        {WOW_FPL, 0x100u, 0x2814u, 0}, {WOW_VPL, 0u, 0x1680u, 0}, {WOW_VPL, 0x100u, 0x2940u, 0},
+        {WOW_RECV, 0u, 0x1248u, 0}, {WOW_RECV, 0x100u, 0x1248u, 0}, {WOW_RECV, 0x1000u, 0x2814u, 0},
+        {WOW_SEND, 0u, 0x1248u, 0}, {WOW_SEND, 0x100u, 0x2814u, 0}, {WOW_SEND, 0x1000u, 0x1248u, 0},
+        {WOW_RECV0, 0u, 0x1248u, 0}, {WOW_RECV0, 0x100u, 0x1248u, 0}, {WOW_RECV0, 0x1000u, 0x2814u, 0},
+        {WOW_SEND0, 0u, 0x1248u, 0}, {WOW_SEND0, 0x100u, 0x2814u, 0}, {WOW_SEND0, 0x1000u, 0x1248u, 0},
+        {WOW_SEMA, 0x100u, 0x4281u, 1}, {WOW_MBX, 0x100u, 0x4281u, 1}, {WOW_MUTEX, 0x100u, 0x4281u, 1},
+        {WOW_LWMUTEX, 0x100u, 0x4281u, 1}, {WOW_FPL, 0x100u, 0x4281u, 1}, {WOW_VPL, 0x100u, 0x4a10u, 1},
+        {WOW_RECV, 0x1000u, 0x2814u, 1}, {WOW_SEND, 0x100u, 0x4281u, 1}, {WOW_RECV0, 0x1000u, 0x2814u, 1},
+        {WOW_SEND0, 0x100u, 0x4281u, 1},
+    };
+    static const int priorities[4] = {0x30, 0x2c, 0x34, 0x2c};
+    TCB *main_thread = wsv_begin();
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0]; r++) for (int state = 0; state < 2; state++) {
+        const int chain = rows[r].kind == WOW_MUTEX || rows[r].kind == WOW_LWMUTEX;
+        uint32_t served = 0u, gone = 0u, level, waiters;
+        wow_open(rows[r].kind, rows[r].attr);
+        for (int i = 0; i < 4; i++) (void)wow_start(i, priorities[i], 0, WOW_LIMIT, 0);
+        if (rows[r].changed)
+            expect(b1_call(NID_B23_CHANGE_PRIO, s_wow_w[2].thread->uid, 0x28u, 0u, 0u) == 0u, "wait order: C is stronger now");
+        wow_look(&level, &waiters);
+        expect(waiters == 4u, "wait order: four threads wait");
+        if (state) wow_through_a_state();
+        WowWaiter *holder = NULL;
+        for (int unit = 0; unit < 4; unit++) {
+            uint32_t now = 0u;
+            if (chain && holder) {   /* the one that got the mutex passes it on */
+                rv_resume(holder->thread);
+                s_cur = (int)(holder->thread - s_tcb);
+            }
+            (void)wow_give();
+            s_cur = (int)(main_thread - s_tcb);
+            for (int i = 0; i < 4; i++)
+                if (!(gone & 1u << i) && !wow_waits(&s_wow_w[i])) { now |= 1u << i; holder = &s_wow_w[i]; }
+            gone |= now;
+            served = served << 4 | now;
+        }
+        char msg[200];
+        snprintf(msg, sizeof msg, "%s %s-%x%s: units served 0x%04x, a PSP 0x%04x", rows[r].changed ? "prio" : "order",
+                 k_wow[rows[r].kind].name, rows[r].attr, state ? " after a save state" : "", served, rows[r].served);
+        expect(served == rows[r].served, msg);
+        wow_close(4, 0);
+    }
+    s_cur = -1;
+}
+
+/* A small request never passes a larger one that stands before it. L (0x2C) wants 3 counts, 96 bytes or 512 bytes of
+ * memory; S wants 1, 32 or 128 and is weaker (0x30) or stronger (0x28). `served` as above, one digit for each unit, L's
+ * bit 1 and S's 2; then the level and the waiters after the first unit. `polls`: with L waiting and one unit there, main
+ * asks for a small one without waiting, and what the level is then. `asks`: what S's call answers that begins then.
+ * The senders' rows show that a stronger one waits there too, and TryAllocateVpl never stands in line. With L waiting a
+ * receiver's units are in L's memory already, so those rows do not show a receive beside waiting bytes.
+ * MUTANT: sema_hand_over passes over a waiter that does not fit -- pass sema. MUTANT: sema_waiting_ahead ignores the
+ * priorities -- sema-100 weak. MUTANT: it lets nobody pass a priority semaphore's line -- sema-100 strong.
+ * MUTANT: TrySendMsgPipe looks at the room alone -- pass send. */
+static void test_small_request_waits_behind_large(void) {
+    static const struct {
+        int kind;
+        uint32_t attr;
+        int strong;
+        uint32_t served, level, waiters, polls, polled_level, asks;
+    } rows[] = {
+        {WOW_SEMA, 0u, 0, 0x0012u, 1u, 2u, 0x800201adu, 1u, WOW_TIMEOUT},
+        {WOW_SEMA, 0u, 1, 0x0012u, 1u, 2u, 0x800201adu, 1u, WOW_TIMEOUT},
+        {WOW_SEMA, 0x100u, 0, 0x0012u, 1u, 2u, 0u, 0u, WOW_TIMEOUT},
+        {WOW_SEMA, 0x100u, 1, 0x2001u, 0u, 1u, 0u, 0u, 0u},
+        {WOW_VPL, 0u, 0, 0x0012u, 0x108u, 2u, 0u, 0x80u, WOW_TIMEOUT},
+        {WOW_VPL, 0u, 1, 0x0012u, 0x108u, 2u, 0u, 0x80u, WOW_TIMEOUT},
+        {WOW_VPL, 0x100u, 0, 0x0012u, 0x108u, 2u, 0u, 0x80u, WOW_TIMEOUT},
+        {WOW_VPL, 0x100u, 1, 0x0201u, 0x80u, 1u, 0u, 0x80u, 0u},
+        {WOW_RECV, 0u, 0, 0x0012u, 0x80u, 2u, 0x800201b4u, 0x80u, WOW_TIMEOUT},
+        {WOW_RECV, 0u, 1, 0x0012u, 0x80u, 2u, 0x800201b4u, 0x80u, WOW_TIMEOUT},
+        {WOW_RECV, 0x1000u, 0, 0x0012u, 0x80u, 2u, 0x800201b4u, 0x80u, WOW_TIMEOUT},
+        {WOW_RECV, 0x1000u, 1, 0x2001u, 0x80u, 1u, 0x800201b4u, 0x80u, WOW_TIMEOUT},
+        {WOW_SEND, 0u, 0, 0x0012u, 0x20u, 2u, 0x800201b3u, 0x20u, WOW_TIMEOUT},
+        {WOW_SEND, 0u, 1, 0x0012u, 0x20u, 2u, 0x800201b3u, 0x20u, WOW_TIMEOUT},
+        {WOW_SEND, 0x100u, 0, 0x0012u, 0x20u, 2u, 0x800201b3u, 0x20u, WOW_TIMEOUT},
+        {WOW_SEND, 0x100u, 1, 0x2001u, 0u, 1u, 0x800201b3u, 0x20u, WOW_TIMEOUT},
+        {WOW_RECV0, 0u, 0, 0x0012u, 0u, 2u, 0x800201b4u, 0u, WOW_TIMEOUT},
+        {WOW_RECV0, 0u, 1, 0x0012u, 0u, 2u, 0x800201b4u, 0u, WOW_TIMEOUT},
+        {WOW_RECV0, 0x1000u, 0, 0x0012u, 0u, 2u, 0x800201b4u, 0u, WOW_TIMEOUT},
+        {WOW_RECV0, 0x1000u, 1, 0x2001u, 0u, 1u, 0x800201b4u, 0u, WOW_TIMEOUT},
+        {WOW_SEND0, 0u, 0, 0x0012u, 0u, 2u, 0x800201b3u, 0u, WOW_TIMEOUT},
+        {WOW_SEND0, 0u, 1, 0x0012u, 0u, 2u, 0x800201b3u, 0u, WOW_TIMEOUT},
+        {WOW_SEND0, 0x100u, 0, 0x0012u, 0u, 2u, 0x800201b3u, 0u, WOW_TIMEOUT},
+        {WOW_SEND0, 0x100u, 1, 0x2001u, 0u, 1u, 0x800201b3u, 0u, WOW_TIMEOUT},
+    };
+    (void)wsv_begin();
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0]; r++) {
+        char cell[64], msg[260];
+        const int kind = rows[r].kind, small_priority = rows[r].strong ? 0x28 : 0x30;
+        snprintf(cell, sizeof cell, "pass %s-%x-%s", k_wow[kind].name, rows[r].attr, rows[r].strong ? "strong" : "weak");
+
+        uint32_t served = 0u, gone = 0u, level = 0u, waiters = 0u, unused;
+        wow_open(kind, rows[r].attr);
+        (void)wow_start(0, 0x2c, 1, WOW_LIMIT, 0);
+        (void)wow_start(1, small_priority, 0, WOW_LIMIT, 0);
+        for (int unit = 0; unit < 4 && gone != 3u; unit++) {
+            uint32_t now = 0u;
+            (void)wow_give();
+            if (unit == 0) wow_look(&level, &waiters);
+            for (int i = 0; i < 2; i++) if (!(gone & 1u << i) && !wow_waits(&s_wow_w[i])) now |= 1u << i;
+            gone |= now;
+            served = served << 4 | now;
+        }
+        snprintf(msg, sizeof msg, "%s: units served 0x%04x, a PSP 0x%04x; after the first one level 0x%x and %u waiting, "
+                 "a PSP 0x%x and %u", cell, served, rows[r].served, level, waiters, rows[r].level, rows[r].waiters);
+        expect(served == rows[r].served && level == rows[r].level && waiters == rows[r].waiters, msg);
+        wow_close(2, 0);
+
+        uint32_t rc;
+        wow_open(kind, rows[r].attr);
+        (void)wow_start(0, 0x2c, 1, WOW_LIMIT, 0);
+        (void)wow_give();
+        MEM_W32(WOW_COUNTS, WOW_NOTHING);
+        switch (kind) {
+        case WOW_SEMA: rc = b1_call(NID_EVT_POLL_SEMA, s_wow_uid, 1u, 0u, 0u); break;
+        case WOW_VPL: rc = b1_call(NID_VPL_TRY_ALLOCATE, s_wow_uid, 0x80u, WOW_COUNTS, 0u); break;
+        default:
+            rc = wow_call(kind == WOW_RECV || kind == WOW_RECV0 ? NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE
+                                                                : NID_SCE_KERNEL_TRY_SEND_MSG_PIPE,
+                          s_wow_uid, WOW_BYTES, WOW_SMALL, 0u, WOW_COUNTS, 0u);
+            expect(MEM_R32(WOW_COUNTS) == WOW_NOTHING, "wait order: a refused Try call writes no count");
+            break;
+        }
+        wow_look(&level, &unused);
+        snprintf(msg, sizeof msg, "%s: main's Try call 0x%08x and then level 0x%x, a PSP 0x%08x and 0x%x; L waits on", cell,
+                 rc, level, rows[r].polls, rows[r].polled_level);
+        expect(rc == rows[r].polls && level == rows[r].polled_level && wow_waits(&s_wow_w[0]), msg);
+        wow_close(1, 0);
+
+        wow_open(kind, rows[r].attr);
+        (void)wow_start(0, 0x2c, 1, WOW_LIMIT, 0);
+        (void)wow_give();
+        const WowWaiter *small = wow_start(1, small_priority, 0, 2000u, 0);
+        if (!small->call.returned) {
+            wow_time(2000u);
+            rv_resume(small->thread);
+        }
+        snprintf(msg, sizeof msg, "%s: a small request that begins then answers 0x%08x, on a PSP 0x%08x; L waits on", cell,
+                 small->call.ret, rows[r].asks);
+        expect(small->call.returned && small->call.ret == rows[r].asks && wow_waits(&s_wow_w[0]), msg);
+        wow_close(2, 0);
+    }
+    s_cur = -1;
+}
+
+/* The timeout word after a wait of 50000 us that ends after 1300: what is left, however the wait ended, and 0 when the
+ * time ran out. An object that is there at once leaves the word as it was. The PSP's word is 1,200 to 1,800 below the
+ * limit, and the calls measured are the plain ones; the callback forms must agree. `out` is what the call stores: an
+ * address or the bytes moved only with an answer of 0, an event flag's pattern with every answer.
+ * MUTANT: hle_wait_left writes nothing, or writes 0 -- every kind that has no wait record. MUTANT: the event flag's
+ * release writes nothing -- words flag. */
+static void test_timeout_word_after_every_end(void) {
+    static const char *const endings[] = {"there", "given", "cancelled", "released", "deleted", "expired"};
+    static const uint32_t answers[] = {0u, 0u, 0x800201a9u, 0x800201aau, 0x800201b5u, WOW_TIMEOUT};
+    (void)wsv_begin();
+    for (int kind = 0; kind < WOW_KINDS; kind++) for (int ending = 0; ending < 6; ending++) for (int cb = 0; cb < 2; cb++) {
+        if (kind == WOW_LWMUTEX && ending == 2) continue;   /* there is no such call */
+        const int bufferless = kind == WOW_RECV0 || kind == WOW_SEND0;
+        const int addressed = kind == WOW_MBX || kind == WOW_FPL || kind == WOW_VPL;
+        int waiters = 1, dropped = 0;
+        wow_open(kind, kind == WOW_FLAG ? 0x200u : 0u);
+        if (ending == 0 && bufferless) {   /* the other side has to wait there first */
+            s_wow_kind = kind == WOW_RECV0 ? WOW_SEND0 : WOW_RECV0;
+            (void)wow_start(1, 0x2c, 0, WOW_LIMIT, 0);
+            s_wow_kind = kind;
+            waiters = 2;
+        } else if (ending == 0) {
+            (void)wow_give();
+        }
+        const WowWaiter *w = wow_start(0, 0x2c, 0, WOW_LIMIT, cb);
+        uint32_t act = 0u;
+        if (ending != 0) {
+            s_vtime_us += 1300u;
+            switch (ending) {
+            case 1: act = wow_give(); break;
+            case 2: act = wow_cancel(); expect(MEM_R32(WOW_COUNTS) == 1u, "timeout word: the cancel counts one waiter"); break;
+            case 3: act = b1_call(NID_WCR_RELEASE_WAIT, w->thread->uid, 0u, 0u, 0u); break;
+            case 4: act = wow_drop(); dropped = 1; break;
+            default: wow_time(WOW_LIMIT); break;
+            }
+            rv_resume(w->thread);
+        }
+        const uint32_t word = MEM_R32(WOW_OF(0)), out = MEM_R32(WOW_OF(0) + 4u);
+        const uint32_t left = ending == 0 ? WOW_LIMIT : ending == 5 ? 0u : WOW_LIMIT - 1300u;
+        int stored = 1;
+        if (addressed) stored = answers[ending] ? out == WOW_NOTHING : out != WOW_NOTHING && out != 0u;
+        else if (kind == WOW_FLAG) stored = out == (answers[ending] ? 0u : 1u);
+        else if (kind >= WOW_RECV) stored = out == (answers[ending] ? 0u : WOW_SMALL);
+        char msg[220];
+        snprintf(msg, sizeof msg, "words %s%s %s: answer 0x%08x (PSP 0x%08x), word %u (PSP about %u), stored 0x%x",
+                 k_wow[kind].name, cb ? " CB" : "", endings[ending], w->call.ret, answers[ending], word, left, out);
+        expect(act == 0u && w->call.returned && w->call.ret == answers[ending] && word == left && stored, msg);
+        wow_close(waiters, dropped);
+    }
+    s_cur = -1;
+}
+
+enum { WOW_A_NONE, WOW_A_LATE, WOW_A_GIVE, WOW_A_TWO, WOW_A_CANCEL, WOW_A_RELEASE, WOW_A_DELETE, WOW_ACTS };
+static struct {
+    int act, waits, in_callback, x_waits;
+    uint32_t gate, gate_rc, waiting, act_rc, level, waiters, advance;
+} s_wow_cb;
+static void wow_act(void) {
+    uint32_t level;
+    wow_look(&level, &s_wow_cb.waiting);
+    switch (s_wow_cb.act) {
+    case WOW_A_LATE: wow_time(4000u); break;
+    case WOW_A_GIVE:
+    case WOW_A_TWO: s_wow_cb.act_rc = wow_give(); break;
+    case WOW_A_CANCEL: s_wow_cb.act_rc = wow_cancel(); break;
+    case WOW_A_RELEASE: s_wow_cb.act_rc = b1_call(NID_WCR_RELEASE_WAIT, s_wow_w[0].thread->uid, 0u, 0u, 0u); break;
+    case WOW_A_DELETE: s_wow_cb.act_rc = wow_drop(); break;
+    default: break;
+    }
+    if (s_wow_cb.act != WOW_A_DELETE) wow_look(&s_wow_cb.level, &s_wow_cb.waiters);
+    if (s_wow_cb.act == WOW_A_TWO) s_wow_cb.x_waits = wow_waits(&s_wow_w[1]);
+}
+/* W's callback: it waits for another semaphore, or it computes and main, which is stronger, acts meanwhile. */
+static void wow_callback(CpuState *cpu) {
+    s_wow_cb.in_callback = 1;
+    if (s_wow_cb.advance) {
+        s_vtime_us += s_wow_cb.advance;
+    } else if (s_wow_cb.waits) {
+        s_wow_cb.gate_rc = wsv_wait(NID_CNW_WAIT_SEMA, s_wow_cb.gate, 1u, 0u);
+    } else {
+        const int self = s_cur;
+        s_tcb[self].state = TH_READY;
+        s_tcb[0].state = TH_RUNNING;
+        s_cur = 0;
+        wow_act();
+        s_cur = self;
+        s_tcb[0].state = TH_READY;
+        s_tcb[self].state = TH_RUNNING;
+    }
+    cpu->r[2] = 0u;
+}
+
+/* W waits in the callback form and runs its callback 300 us later. It isn't among the waiting threads then: nobody
+ * counts it, a unit goes to X behind it or stays where it is, a cancel does not reach it, and a release finds it ready
+ * (or ends the callback's own wait). After the callback it looks again: it takes what is there, finds the object
+ * deleted, or waits out its limit, which 4000 us of callback have used up in the row `late`. Its word then holds what
+ * the callback left when it began, not 0. Both halves, a callback that computes and one that waits, gave the same.
+ * The PSP's word is known to lie between 0 and the limit; that it's the time at the callback's start is the rule
+ * measured for sceKernelWaitThreadEndCB (PSP-HLE-THREAD-TIME-001).
+ * MUTANT: mutex_select_and_dequeue_waiter takes any record that has no result -- cb mutex two. MUTANT: the free mutex
+ * isn't taken after the callbacks -- cb mutex give, cancel. MUTANT: CancelMutex or CancelVpl ends every record -- cb
+ * mutex and vpl cancel. MUTANT: FreeFpl takes the first record, blocked or not -- cb fpl two. MUTANT: a wait whose
+ * time is up before it blocks writes 0 -- late. */
+static void test_wait_while_callbacks_run(void) {
+    static const char *const acts[WOW_ACTS] = {"none", "late", "give", "two", "cancel", "release", "delete"};
+    static const uint32_t kept[WOW_KINDS] = {0u, 0u, 1u, 1u, 0u, 0u, 0u, 0x80u, 0u, 0u, 0u};
+    static const uint32_t given[WOW_KINDS] = {1u, 1u, 0u, 0u, 1u, 1u, 0x108u, 0x60u, 0x20u, 0u, 0u};
+    static const uint32_t passed[WOW_KINDS] = {0u, 0u, 1u, 1u, 0u, 0u, 0x80u, 0x80u, 0u, 0u, 0u};
+    static const uint32_t cancelled[WOW_KINDS] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x80u, 0x80u, 0u, 0u};
+    (void)wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, wow_callback);
+    for (int kind = 0; kind < WOW_KINDS; kind++) for (int act = 0; act < WOW_ACTS; act++) for (int waits = 0; waits < 2; waits++) {
+        if (kind == WOW_LWMUTEX && act == WOW_A_CANCEL) continue;
+        const int bufferless = kind == WOW_RECV0 || kind == WOW_SEND0;
+        const int two = act == WOW_A_TWO;
+        /* What W's call answers, and whether the last thing that ended a block of it was the callback. */
+        const int gets = (act == WOW_A_GIVE && !bufferless) || (two && kind == WOW_MUTEX) ||
+                         (act == WOW_A_CANCEL && (kind == WOW_MUTEX || kind == WOW_SEND));
+        const uint32_t answer = gets ? 0u : act == WOW_A_DELETE ? 0x800201b5u : WOW_TIMEOUT;
+        const uint32_t limit = act == WOW_A_LATE ? 2000u : act == WOW_A_NONE || two ? 10000u : WOW_LIMIT;
+        const uint32_t left = gets || act == WOW_A_DELETE || act == WOW_A_LATE ? limit - 300u : 0u;
+        const uint32_t level = act == WOW_A_GIVE ? given[kind] : two ? passed[kind] : act == WOW_A_CANCEL ? cancelled[kind]
+                                                                                                         : kept[kind];
+        const uint32_t act_rc = act == WOW_A_GIVE && kind == WOW_RECV0   ? 0x800201b3u
+                                : act == WOW_A_GIVE && kind == WOW_SEND0 ? 0x800201b4u
+                                : act == WOW_A_RELEASE && !waits         ? 0x800201a6u
+                                                                         : 0u;
+        memset(&s_wow_cb, 0, sizeof s_wow_cb);
+        s_wow_cb.act = act;
+        s_wow_cb.waits = waits;
+        s_wow_cb.gate = wsv_create(0, 1);
+        wow_open(kind, kind == WOW_FLAG ? 0x200u : 0u);
+        const uint64_t ends = s_vtime_us + limit;
+        WowWaiter *w = wow_start(0, 0x2c, 0, limit, 1), *x = &s_wow_w[1];
+        if (two) (void)wow_start(1, 0x30, 0, WOW_LIMIT, 0);
+        s_vtime_us += 300u;
+        const uint32_t cb = rv_make_pending_callback(w->thread);
+        expect(w->thread->state == TH_READY, "callback wait: the callback ends W's block");
+        rv_resume(w->thread);   /* into the callback, or through it */
+        if (waits) {
+            wow_act();
+            if (act != WOW_A_RELEASE) (void)wsv_wait(NID_WSV_SIGNAL_SEMA, s_wow_cb.gate, 1u, 0u);
+            rv_resume(w->thread);
+        }
+        if (two) {
+            rv_resume(x->thread);
+            if (kind == WOW_MUTEX) {   /* X passes it on */
+                s_cur = (int)(x->thread - s_tcb);
+                (void)wow_give();
+                s_cur = 0;
+            }
+        }
+        if (!w->call.returned && ends > s_vtime_us && wow_waits(w)) wow_time((uint32_t)(ends - s_vtime_us));
+        if (!w->call.returned && w->thread->state == TH_READY) rv_resume(w->thread);
+        const uint32_t word = MEM_R32(WOW_OF(0));
+        char msg[300];
+        snprintf(msg, sizeof msg, "cb %s-%s, the callback %s: W answers 0x%08x (PSP 0x%08x), word %u (PSP %s), the act 0x%08x "
+                 "(0x%08x), waiters %u then %u (%d then 0), level 0x%x (0x%x), X %s", k_wow[kind].name, acts[act],
+                 waits ? "waits" : "computes", w->call.returned ? w->call.ret : WOW_NOTHING, answer, word,
+                 left ? "between 0 and the limit" : "0", s_wow_cb.act_rc, act_rc, s_wow_cb.waiting, s_wow_cb.waiters, two,
+                 s_wow_cb.level, act == WOW_A_DELETE ? 0u : level, two ? s_wow_cb.x_waits ? "waits on" : "has it" : "is not there");
+        expect(s_wow_cb.in_callback && w->call.returned && w->call.ret == answer && word == left && s_wow_cb.act_rc == act_rc &&
+                   s_wow_cb.waiting == (uint32_t)two && s_wow_cb.waiters == 0u && !s_wow_cb.x_waits &&
+                   (act == WOW_A_DELETE || s_wow_cb.level == level) &&
+                   s_wow_cb.gate_rc == (act == WOW_A_RELEASE && waits ? 0x800201aau : 0u), msg);
+        wow_close(two ? 2 : 1, act == WOW_A_DELETE);
+        expect(b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u) == 0u, "callback wait: the callback goes");
+        wsv_delete(s_wow_cb.gate);
+    }
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
+/* A limit of 1 us. On a PSP about half of those waits ended at once and left 1 in the word; the others ended with the
+ * next tick and left 0. Here the time is up at once when a callback that was pending at the call uses it, and the block
+ * that follows otherwise lasts the 1 us. That only a wait that has blocked writes the word is what the two values say.
+ * An event flag's limit starts after such a callback (not measured), so its wait always blocks.
+ * MUTANT: as for `late` above. */
+static void test_limit_of_one_microsecond(void) {
+    (void)wsv_begin();
+    sr_test_register_guest_fn(RV_CB_ENTRY, wow_callback);
+    for (int kind = 0; kind < WOW_KINDS; kind++) for (int at_once = 0; at_once < (kind == WOW_FLAG ? 1 : 2); at_once++) {
+        memset(&s_wow_cb, 0, sizeof s_wow_cb);
+        s_wow_cb.advance = 5u;
+        wow_open(kind, kind == WOW_FLAG ? 0x200u : 0u);
+        WowWaiter *w = wow_ask(0, 0, 1u, at_once);
+        w->thread = fixture_thread(0x1f0u, TH_READY, 0x2c);
+        w->thread->started = 1;
+        const uint32_t cb = at_once ? rv_make_pending_callback(w->thread) : 0u;
+        w->thread->coro = sr_coro_create(rv_call_body, &w->call, (size_t)1 << 20);
+        expect(w->thread->coro != NULL, "1 us: the thread has a stack");
+        if (w->thread->coro) rv_resume(w->thread);
+        if (!w->call.returned) {
+            wow_time(1u);
+            rv_resume(w->thread);
+        }
+        char msg[160];
+        snprintf(msg, sizeof msg, "1 us, %s, %s: answer 0x%08x, word %u (PSP %d)", k_wow[kind].name,
+                 at_once ? "over at once" : "after a block", w->call.ret, MEM_R32(WOW_OF(0)), at_once);
+        expect(w->call.returned && w->call.ret == WOW_TIMEOUT && MEM_R32(WOW_OF(0)) == (uint32_t)at_once, msg);
+        wow_close(1, 0);
+        if (at_once) expect(b1_call(NID_RV_DELETE_CALLBACK, cb, 0u, 0u, 0u) == 0u, "1 us: the callback goes");
+    }
+    sr_test_guest_fn_reset();
+    s_cur = -1;
+}
+
+/* When the large request leaves the line without its units, what it held back goes to the small one behind it: after
+ * its time, a ReleaseWaitThread, or the end of its thread. An interrupt handler that signals follows the same line.
+ * Not measured: no PSP record has a thread behind one that leaves here.
+ * MUTANT: sema_serve_head serves semaphores in arrival order only -- leaves sema-100. */
+static void test_small_request_served_when_large_leaves(void) {
+    static const struct { int kind; uint32_t attr; } rows[] = {
+        {WOW_SEMA, 0u}, {WOW_SEMA, 0x100u}, {WOW_VPL, 0u}, {WOW_VPL, 0x100u}, {WOW_SEND, 0u}, {WOW_SEND, 0x100u},
+    };
+    static const char *const ways[] = {"times out", "is released", "is terminated"};
+    (void)wsv_begin();
+    for (size_t r = 0; r < sizeof rows / sizeof rows[0]; r++) for (int way = 0; way < 3; way++) {
+        wow_open(rows[r].kind, rows[r].attr);
+        WowWaiter *large = wow_start(0, 0x2c, 1, 1000u, 0);
+        const WowWaiter *small = wow_start(1, 0x30, 0, WOW_LIMIT, 0);
+        (void)wow_give();
+        const int held = wow_waits(small);
+        if (way == 0) wow_time(1000u);
+        else (void)b1_call(way == 1 ? NID_WCR_RELEASE_WAIT : NID_SCE_KERNEL_TERMINATE_THREAD, large->thread->uid, 0u, 0u, 0u);
+        /* A semaphore serves S at once, before L's own thread runs again. */
+        const int at_once = rows[r].kind != WOW_SEMA || small->thread->state == TH_READY;
+        if (way < 2) rv_resume(large->thread);
+        const int served = small->thread->state == TH_READY;
+        if (served) rv_resume(small->thread);
+        char msg[160];
+        snprintf(msg, sizeof msg, "leaves %s-%x: S waits behind L, and has its unit when L %s", k_wow[rows[r].kind].name,
+                 rows[r].attr, ways[way]);
+        expect(held && at_once && served && small->call.returned && small->call.ret == 0u, msg);
+        if (way == 2) { large->call.returned = 1; rv_end(large->thread); }
+        wow_close(2, 0);
+    }
+    for (uint32_t attr = 0u; attr <= 0x100u; attr += 0x100u) {
+        wow_open(WOW_SEMA, attr);
+        (void)wow_start(0, 0x2c, 1, WOW_LIMIT, 0);
+        (void)wow_start(1, 0x30, 0, WOW_LIMIT, 0);
+        int held = 1;
+        for (int unit = 0; unit < 3; unit++) {
+            if (unit) held &= wow_waits(&s_wow_w[0]) && wow_waits(&s_wow_w[1]);
+            s_servicing_interrupts = 1;
+            (void)wow_give();
+            s_servicing_interrupts = 0;
+        }
+        expect(held && !wow_waits(&s_wow_w[0]) && wow_waits(&s_wow_w[1]),
+               "a handler's signals: nobody has the semaphore before the third, which is for L");
+        wow_close(2, 0);
+    }
+    s_cur = -1;
+}
+
+/* What the measurement leaves open and this runtime answers by the same rule. A poll that is weaker than a waiter of a
+ * semaphore in priority order is refused, as its WaitSema would wait; main's poll in the measured row is stronger. And
+ * a receive does not take the bytes that a waiting receiver, which wants more, has found too few: the send side is
+ * measured so. MUTANT: TryReceiveMsgPipe looks at the bytes alone. */
+static void test_wait_order_unmeasured_cells(void) {
+    (void)wsv_begin();
+    wow_open(WOW_SEMA, 0x100u);
+    (void)wow_start(0, 0x1c, 1, WOW_LIMIT, 0);   /* stronger than main */
+    s_tcb[0].state = TH_RUNNING;
+    s_servicing_interrupts = 1;                  /* main keeps the CPU */
+    (void)wow_give();
+    s_servicing_interrupts = 0;
+    expect(b1_call(NID_EVT_POLL_SEMA, s_wow_uid, 1u, 0u, 0u) == 0x800201adu,
+           "PollSema does not pass a stronger waiter of a priority semaphore (inferred)");
+    wow_close(1, 0);
+    for (uint32_t attr = 0u; attr <= 0x1000u; attr += 0x1000u) {
+        wow_open(WOW_RECV, attr);
+        (void)wow_give();                            /* 32 bytes, which L finds and leaves */
+        (void)wow_start(0, 0x2c, 1, WOW_LIMIT, 0);
+        expect(wow_call(NID_SCE_KERNEL_TRY_RECEIVE_MSG_PIPE, s_wow_uid, WOW_BYTES, WOW_SMALL, 0u, 0u, 0u) == 0x800201b4u,
+               "TryReceiveMsgPipe leaves a waiting receiver's bytes (inferred)");
+        (void)wow_start(1, 0x28, 0, WOW_LIMIT, 0);
+        expect(wow_waits(&s_wow_w[0]) && wow_waits(&s_wow_w[1]),
+               "ReceiveMsgPipe waits behind a receiver that wants more, also when it is stronger (inferred)");
+        wow_close(2, 0);
+    }
+    s_cur = -1;
+}
+
 /* pspautotests tests/threads/msgpipe/send.expected, "With interleaved send waits"
  * (PSP-recorded): on a 0x100-byte pipe, sender 1 deposits 0x80 bytes, sender 2
  * (0x100 bytes) blocks, and sender 3 (0x80 bytes) also blocks although 0x80
@@ -83706,14 +84333,10 @@ static void test_msgpipe_send_queues_behind_waiting_senders(void) {
     s_cur = -1;
 }
 
-/* sceKernelTrySendMsgPipe beside a waiting sender. The queue-behind rule above applies to
- * blocking sends only: a TrySend never parks, in either wait mode. pspautotests
- * tests/threads/msgpipe/trysend.expected records TrySend only beside waiting receivers, so
- * what a TrySend that fits does while a sender waits is UNMEASURED; this pins the current
- * project model (it takes the free space and returns at once; the waiting sender keeps
- * waiting). A WAIT_FULL TrySend with no room answers MPP_FULL (0x800201B3) without writing
- * the result, as measured on a PSP-3000 (PSP-B3-01, docs/HARDWARE_ORACLE.md); the WAIT_ASAP
- * leg with no free byte pins current behaviour. */
+/* sceKernelTrySendMsgPipe beside a waiting sender never parks, and does not pass it: one that fits
+ * answers MPP_FULL (0x800201B3) too, measured in the WAIT_FULL mode (PSP-WAIT-ORDER-001,
+ * docs/HARDWARE_ORACLE.md); in the WAIT_ASAP mode that is inferred. No refusal writes the result
+ * (PSP-B3-01). */
 static void test_msgpipe_try_send_beside_waiting_sender(void) {
     reset_fixture();
     sr_hle_init();
@@ -83746,28 +84369,20 @@ static void test_msgpipe_try_send_beside_waiting_sender(void) {
     s_cur = owner_index;
     MEM_W32(GUEST_RES + 8u, 0xa5a5a5a5u);
     msgpipe_setup(&cpu, pipe, GUEST_BUF + 6u, 2u, 0u, GUEST_RES + 8u);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u &&
-           MEM_R32(GUEST_RES + 8u) == 2u && s_cur == owner_index &&
-           owner->state == TH_RUNNING && big.tcb->state == TH_WAIT_OBJ,
-           "a WAIT_FULL TrySend that fits returns at once beside a waiting sender "
-           "(project model, UNMEASURED); the sender keeps waiting");
-
-    MEM_W32(GUEST_RES + 8u, 0xa5a5a5a5u);
-    msgpipe_setup(&cpu, pipe, GUEST_BUF, 1u, 0u, GUEST_RES + 8u);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0x800201b3u &&
-           MEM_R32(GUEST_RES + 8u) == 0xa5a5a5a5u && s_cur == owner_index &&
-           owner->state == TH_RUNNING,
-           "a WAIT_FULL TrySend with no room answers MPP_FULL and does not park");
-    msgpipe_setup(&cpu, pipe, GUEST_BUF, 1u, 1u, GUEST_RES + 8u);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0x800201b3u &&
-           s_cur == owner_index && owner->state == TH_RUNNING,
-           "a WAIT_ASAP TrySend with no room answers MPP_FULL and does not park");
+    for (uint32_t asap = 0; asap < 2u; asap++) {
+        msgpipe_setup(&cpu, pipe, GUEST_BUF + 6u, 2u, asap, GUEST_RES + 8u);
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0x800201b3u &&
+               MEM_R32(GUEST_RES + 8u) == 0xa5a5a5a5u && s_cur == owner_index &&
+               owner->state == TH_RUNNING && big.tcb->state == TH_WAIT_OBJ,
+               asap ? "a WAIT_ASAP TrySend that fits is refused beside a waiting sender"
+                    : "a WAIT_FULL TrySend that fits is refused beside a waiting sender");
+    }
 
     MEM_W32(GUEST_INFO, MSGPIPE_SELFTEST_INFO_SIZE);
     expect(selftest_msgpipe_refer(pipe, GUEST_INFO) == 0u &&
-           MEM_R32(GUEST_INFO + 44u) == 0u && MEM_R32(GUEST_INFO + 48u) == 1u &&
+           MEM_R32(GUEST_INFO + 44u) == 2u && MEM_R32(GUEST_INFO + 48u) == 1u &&
            MEM_R32(GUEST_INFO + 52u) == 0u,
-           "Refer reports a full pipe and only the one blocking sender waiting");
+           "Refer reports the two free bytes and only the one blocking sender waiting");
 
     s_cur = owner_index;
     cpu = (CpuState){0}; cpu.r[4] = pipe;
@@ -84825,10 +85440,9 @@ static void test_hle_liveness_sema_handoff(void) {
 }
 
 /* SignalSema hands its count to the waiters it releases, in the semaphore's service
- * order (PPSSPP-derived, not PSP-measured; see sema_hand_over). Two waiters on one
+ * order (PSP-WAIT-ORDER-001; see sema_hand_over). Two waiters on one
  * semaphore: the first to wait has the weaker priority. */
 static uint32_t s_svc_sema;
-static int s_svc_need[2];
 static uint32_t s_svc_ret[2];
 static int s_svc_returned[2];
 static int s_svc_phase;
@@ -84838,14 +85452,13 @@ static void svc_sema_waiter(void *arg) {
     int phase = s_svc_phase++;
     CpuState cpu = {0};
     cpu.r[4] = s_svc_sema;
-    cpu.r[5] = (uint32_t)s_svc_need[phase];
+    cpu.r[5] = 1u;
     s_svc_ret[phase] = sr_syscall(&cpu, NID_CNW_WAIT_SEMA);
     s_svc_returned[phase] = 1;
     selftest_park_on_scheduler();
 }
 
-static void svc_sema_case(uint32_t attr, int first_need, int second_need, int served,
-                          const char *what) {
+static void svc_sema_case(uint32_t attr, int served, const char *what) {
     char msg[200];
     reset_fixture();
     sr_hle_init();
@@ -84855,7 +85468,6 @@ static void svc_sema_case(uint32_t attr, int first_need, int second_need, int se
     CpuState cpu = {0};
     cpu.r[4] = WSV_NAMEBUF; cpu.r[5] = attr; cpu.r[6] = 0u; cpu.r[7] = 4u;
     s_svc_sema = sr_syscall(&cpu, NID_CNW_CREATE_SEMA);
-    s_svc_need[0] = first_need; s_svc_need[1] = second_need;
     s_svc_ret[0] = s_svc_ret[1] = 0xffffffffu;
     s_svc_returned[0] = s_svc_returned[1] = 0;
     s_svc_phase = 0;
@@ -84894,7 +85506,7 @@ static void svc_sema_case(uint32_t attr, int first_need, int second_need, int se
     liveness_finish_waiter(w[served]);
     s_cur = (int)(producer - s_tcb);
     memset(&cpu, 0, sizeof cpu);
-    cpu.r[4] = s_svc_sema; cpu.r[5] = (uint32_t)s_svc_need[other];
+    cpu.r[4] = s_svc_sema; cpu.r[5] = 1u;
     expect(sr_syscall(&cpu, NID_WSV_SIGNAL_SEMA) == 0u &&
            w[other]->state == TH_READY && wsv_count(s_svc_sema) == 0,
            "semaphore service order: a second signal serves the other waiter");
@@ -84910,9 +85522,8 @@ static void svc_sema_case(uint32_t attr, int first_need, int second_need, int se
 }
 
 static void test_sema_signal_hands_count_in_service_order(void) {
-    svc_sema_case(0x000u, 1, 1, 0, "FIFO semaphore");
-    svc_sema_case(0x100u, 1, 1, 1, "priority semaphore");
-    svc_sema_case(0x000u, 2, 1, 1, "FIFO semaphore, first need too large");
+    svc_sema_case(0x000u, 0, "FIFO semaphore");
+    svc_sema_case(0x100u, 1, "priority semaphore");
 }
 
 /* ---- A FIFO semaphore's queue: signal counts its waiters, arrivals wait their turn ---
@@ -92364,10 +92975,8 @@ static void test_mbx_send_wakes_a_blocked_receiver(void) {
 /* ---- A thread-priority mailbox (attr 0x100) serves its best-priority receiver ------
  * Three receivers block in the order A (priority 40), B (20), C (20). With attr 0x100 each
  * send goes to the waiter of best current priority, the earliest among equals: B, C, then A.
- * Without the attribute the same queue is served in arrival order: A first.
- * PPSSPP-derived, not PSP-measured: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
- * Core/HLE/sceKernelMbx.cpp, sceKernelSendMbx (SCE_KERNEL_MBA_THPRI picks
- * HLEKernel::FindBestPriorityWaiter).
+ * Without the attribute the same queue is served in arrival order: A first. Measured
+ * (PSP-WAIT-ORDER-001, docs/HARDWARE_ORACLE.md).
  * MUTANT: serve waiters[0] whatever the attribute -- A takes the first message.
  *
  * #3066: the packet a send gives a blocked receiver is that receiver's from the send on. The
@@ -92376,8 +92985,8 @@ static void test_mbx_send_wakes_a_blocked_receiver(void) {
  * receiver then returns 0 with exactly that packet. mbx_handoff_assigned_packet_cases adds a
  * priority changed while the receiver waits, the sends no blocked receiver can take (the queue
  * keeps those), and the timed and callback receives.
- * Project model for the cells no measurement covers: the public PSPAutotests priority transcript
- * shows which receiver a send serves, not what a poll between the send and the receiver sees.
+ * PSP-WAIT-ORDER-001 (cb-mbx-two) shows the count of 0 before the receiver runs; that a PollMbx
+ * then finds nothing follows from it.
  * MUTANT: queue the packet in h_SendMbx and only ready the receiver -- the sender's PollMbx
  *   takes the packet and the readied receiver waits again. */
 #define MBX_HANDOFF_OUT (MBX_BULK_BASE + 0x1a00u)
@@ -93013,18 +93622,20 @@ static void test_kernel_nested_mutex_case(uint32_t attr, int departure) {
     uint32_t callback = issue339_create_pending_callback();
     kernel_nested_resume(thread);
     SceKernelMutexInfoTest info;
-    expect(mtx_get_info(mutex, &info) && info.numWaitThreads == 2 &&
+    /* The outer wait is out of the queue while its callback runs (PSP-WAIT-ORDER-001, cb-mutex-*). That a callback
+     * waits for the same mutex is not measured: what follows is the same rule. */
+    expect(mtx_get_info(mutex, &info) && info.numWaitThreads == 1 &&
            !outer.returned && !s_kernel_inner_returned,
-           "#669 distinct outer and inner requests are queued");
+           "#669 the inner request waits, the outer one runs its callback");
     s_cur = (int)(owner - s_tcb);
     if (departure == 1 || departure == 2) {
         uint32_t error = departure == 1 ? 0x800201a9u : 0x800201b5u;
         expect((departure == 1 ? mtx_cancel(mutex, 0, 0) : mtx_delete(mutex)) == 0u,
-               "#669 cancel/delete completes both unfinished invocations");
+               "#669 cancel/delete with both invocations unfinished");
         kernel_nested_resume(thread);
         expect(s_kernel_inner_returned && s_kernel_inner_result == error &&
-               outer.returned && outer.ret == error && !s_wait_invocations,
-               "#669 parent and child retain their own cancel/delete results");
+               outer.returned && outer.ret == (departure == 1 ? 0u : error) && !s_wait_invocations,
+               "#669 a cancel reaches the child only, and its parent takes the free mutex; a delete ends both");
     } else if (departure == 4) {
         CpuState cpu = {0}; cpu.r[4] = thread->uid;
         expect(sr_syscall(&cpu, NID_WCR_RELEASE_WAIT) == 0u,
@@ -93053,11 +93664,10 @@ static void test_kernel_nested_mutex_case(uint32_t attr, int departure) {
     } else {
         expect(mtx_unlock(mutex, 1) == 0, "#669 original owner unlocks");
         kernel_nested_resume(thread);
-        uint32_t inner_result = attr & 0x0200u ? 0u : 0x800201c8u;
         int total = attr & 0x0200u ? 3 : 1;
-        expect(s_kernel_inner_returned && s_kernel_inner_result == inner_result &&
-               outer.returned && outer.ret == 0u,
-               "#669 inner applies recursive policy independently of the parent's grant");
+        expect(s_kernel_inner_returned && s_kernel_inner_result == 0u &&
+               outer.returned && outer.ret == (attr & 0x0200u ? 0u : 0x800201c8u),
+               "#669 the unlock serves the child, and its parent then locks again or is refused");
         expect(mtx_get_info(mutex, &info) && info.currentCount == total &&
                info.lockThread == (int32_t)thread->uid && info.numWaitThreads == 0,
                "#669 each successful invocation establishes its own requested count");
@@ -93066,7 +93676,7 @@ static void test_kernel_nested_mutex_case(uint32_t attr, int departure) {
             expect(mtx_unlock(mutex, 2) == 0 && mtx_get_info(mutex, &info) &&
                    info.currentCount == 1,
                    "#669 releasing the inner count preserves the outer acquisition");
-        expect(mtx_unlock(mutex, 1) == 0, "#669 outer acquisition releases separately");
+        expect(mtx_unlock(mutex, 1) == 0, "#669 the last acquisition releases separately");
     }
     CpuState cpu = {0}; cpu.r[4] = callback;
     (void)sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_CALLBACK);
@@ -93079,7 +93689,7 @@ static void test_kernel_nested_mutex_case(uint32_t attr, int departure) {
 static void test_mutex_departure_schedules_released_waiter(int cancel, int waiter_priority);
 static void test_kernel_nested_mutex(void) {
     test_kernel_nested_mutex_case(0x0200u, 0); /* recursive: 1 + 2 */
-    test_kernel_nested_mutex_case(0u, 0);      /* nonrecursive child rejects */
+    test_kernel_nested_mutex_case(0u, 0);      /* nonrecursive parent rejects */
     test_kernel_nested_mutex_case(0x0200u, 1); /* nested cancel */
     test_kernel_nested_mutex_case(0x0200u, 2); /* nested delete */
     test_kernel_nested_mutex_case(0x0200u, 3); /* owner abandonment */
@@ -93211,11 +93821,9 @@ static void test_mutex_departure_schedules_released_waiter(int cancel, int waite
 }
 
 /* A pool CB waiter that runs a callback while it waits, whose body frees the block the waiter
- * is queued for. FreeFpl / FreeVpl dequeue the first waiter and wake it; the waiter is running
- * its callback, not parked, so the wake finds no one. After the callback the waiter must take
- * the freed block (it was the one chosen for it) rather than park again with no queue entry and
- * a free block nobody will ever hand it. Code-derived: the pool's own FreeFpl/FreeVpl hand-off
- * contract and fpl_requeue_waiter_head's comment; PSP callback-wait policy is not measured here. */
+ * is queued for. The waiter is running its callback, not parked, so FreeFpl / FreeVpl give the
+ * block to nobody, and after the callback the waiter takes it. PSP-WAIT-ORDER-001 measured this
+ * with a block that another thread frees (cb-fpl-give, cb-vpl-give). */
 static uint32_t s_pool_cb_free_nid, s_pool_cb_free_pool, s_pool_cb_free_addr;
 static uint32_t s_pool_cb_free_result;
 static int s_pool_cb_free_ran;
@@ -94847,6 +95455,7 @@ static void test_psp_mutex(void) {
 
     /* Exercise the complete production teardown, including semantic waits. */
     sched_release_thread_resources(t_exit);
+    t_exit->state = TH_DORMANT;   /* as its callers leave it */
 
     expect(mtx_get_info(m_held1, &info) && info.lockThread == (int32_t)t_wait_held->uid && info.numWaitThreads == 0,
            "Lifetime 3: held1 transferred to waiter on thread exit");
@@ -95087,7 +95696,7 @@ static void check_coroutine_lifecycle(void) {
         extern int s_vm_parks;
         extern int s_ctrlc_parks;
         extern int s_rv_parks;
-        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks + 2 /* interpreted-loop threads */;
+        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 4 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks + 2 /* interpreted-loop threads */;
         expected_parks += 20;   /* test_wc_umd_wait_any_state: five blocked waits, four call forms */
         expected_parks += 3;    /* Two short join timeout words and one event flag retry. */
         char msg[1536];
@@ -95107,7 +95716,7 @@ static void check_coroutine_lifecycle(void) {
                  "+ 6 issue #1389 call bodies (4 cross-kind waits + 2 deleted waiters) "
                  "+ 3 event-flag set/cancel waiters "
                  "+ 3 flight thread-snapshot waiters "
-                 "+ 6 semaphore service-order waiters + 1 released LwMutex waiter "
+                 "+ 4 semaphore service-order waiters + 1 released LwMutex waiter "
                  "+ 6 unwritable-timeout call bodies + 1 event retry + 2 released sleepers + 2 released delayers "
                  "+ 2 WaitSemaCB delete bodies "
                  "+ 2 interpreted-loop threads "
@@ -116509,6 +117118,19 @@ static int hle_selftest_main(int argc, char **argv) {
         return s_failures ? 1 : 0;
     }
 
+    if (argc > 1 && strcmp(argv[1], "--wait-order") == 0) {
+        test_wait_order_by_kind();
+        test_small_request_waits_behind_large();
+        test_timeout_word_after_every_end();
+        test_wait_while_callbacks_run();
+        test_limit_of_one_microsecond();
+        test_small_request_served_when_large_leaves();
+        test_wait_order_unmeasured_cells();
+        fprintf(stderr, "wait-order: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
     if (argc > 1 && strcmp(argv[1], "--pool-waiters") == 0) {
         test_fpl_blocking_waits();
         test_vpl_nonblocking_roundtrip();
@@ -117310,6 +117932,13 @@ static int hle_selftest_main(int argc, char **argv) {
     test_direct_state_goes_on_with_an_atrac_decode();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
+    test_wait_order_by_kind();
+    test_small_request_waits_behind_large();
+    test_timeout_word_after_every_end();
+    test_wait_while_callbacks_run();
+    test_limit_of_one_microsecond();
+    test_small_request_served_when_large_leaves();
+    test_wait_order_unmeasured_cells();
     test_msgpipe_send_queues_behind_waiting_senders();
     test_msgpipe_try_send_beside_waiting_sender();
     test_msgpipe_repeated_transfer_skips_readied_waiter(0);

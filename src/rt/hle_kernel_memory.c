@@ -382,19 +382,6 @@ static int pool_pick_waiter(const uint32_t *thread_uids, int n, uint32_t attr) {
     return best;
 }
 
-/* A woken waiter that loses the freed block (or wakes for another reason, e.g. a
- * callback) must stay queued, at the head so FIFO order holds; FreeFpl dequeues
- * before it wakes, so without this the thread would block with no one left to
- * wake it. Idempotent: never adds a second entry. */
-static void fpl_requeue_waiter_head(FplPool *p, uint32_t thread_uid) {
-    for (int i = 0; i < p->nwaiters; i++)
-        if (p->waiters[i].thread_uid == thread_uid) return;
-    if (p->nwaiters >= FPL_MAX_WAITERS) return;
-    for (int j = p->nwaiters; j > 0; j--) p->waiters[j] = p->waiters[j - 1];
-    p->waiters[0].thread_uid = thread_uid;
-    p->nwaiters++;
-}
-
 void fpl_remove_waiter(FplPool *p, uint32_t thread_uid) {
     for (int i = 0; i < p->nwaiters; i++) {
         if (p->waiters[i].thread_uid == thread_uid) {
@@ -407,24 +394,22 @@ void fpl_remove_waiter(FplPool *p, uint32_t thread_uid) {
     }
 }
 
-static int fpl_waiter_queued(const FplPool *p, uint32_t thread_uid) {
-    for (int i = 0; i < p->nwaiters; i++)
-        if (p->waiters[i].thread_uid == thread_uid) return 1;
-    return 0;
-}
-
-/* Appends the thread at the tail; a thread already queued keeps its one entry. 0 when full. */
-static int fpl_enqueue_waiter(FplPool *p, uint32_t thread_uid) {
-    for (int i = 0; i < p->nwaiters; i++)
-        if (p->waiters[i].thread_uid == thread_uid) return 1;
-    if (p->nwaiters >= FPL_MAX_WAITERS) return 0;
-    p->waiters[p->nwaiters++].thread_uid = thread_uid;
+/* The thread joins the pool's queue; one already on it keeps its place. `out` is where its call stores the
+ * block: a call that a callback made on the same pool had the entry meanwhile, and may have ended it, so the
+ * outer call comes back with its own address, at the head. 0 when the queue is full. */
+static int fpl_queue_waiter(FplPool *p, uint32_t thread_uid, uint32_t out, int at_head) {
+    int i = 0;
+    while (i < p->nwaiters && p->waiters[i].thread_uid != thread_uid) i++;
+    if (i == p->nwaiters) {
+        if (p->nwaiters >= FPL_MAX_WAITERS) return 0;
+        for (p->nwaiters++; at_head && i > 0; i--) p->waiters[i] = p->waiters[i - 1];
+    }
+    p->waiters[i] = (FplWaiter){thread_uid, out};
     return 1;
 }
 
 /* A wait that ends with a latched result (WAIT_RELEASE, CANCEL, DELETE) leaves the queue: the
- * entry would otherwise keep nwaiters above zero, so every later allocate would queue behind a
- * thread that no longer waits, and a FreeFpl would hand its wake to that thread. */
+ * entry would otherwise stay until the table is full. */
 static uint32_t fpl_wait_ended(uint32_t uid, uint32_t thread_uid, uint32_t result) {
     FplPool *p = fpl_lookup(uid);
     if (p) fpl_remove_waiter(p, thread_uid);
@@ -593,21 +578,14 @@ static uint32_t fpl_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
                 sr_thread_dispatch_callbacks();
                 p = fpl_lookup(uid);
                 if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
-                sched_vtime_refresh();
-                /* A FreeFpl made while the callbacks ran picked this thread and dequeued it, but its
-                 * wake found the thread running, not parked: take the freed block now, or go back to
-                 * the head of the queue, rather than park with no entry for any FreeFpl to wake. */
-                if (!fpl_waiter_queued(p, cur_thid)) {
-                    if (fpl_try_allocate_internal(p, &addr) == 0) {
-                        if (out) MEM_W32(out, addr);
-                        if (toptr) {
-                            uint64_t now = sched_vtime_us();
-                            MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-                        }
-                        return 0;
-                    }
-                    fpl_requeue_waiter_head(p, cur_thid);
+                /* Nobody gave this thread a block while its callbacks ran (h_FreeFpl): it takes one
+                 * that is free now, or waits on in its place. */
+                if (fpl_try_allocate_internal(p, &addr) == 0) {
+                    fpl_remove_waiter(p, cur_thid);
+                    if (out) MEM_W32(out, addr);
+                    return 0;
                 }
+                (void)fpl_queue_waiter(p, cur_thid, out, 1);
                 continue;
             }
 
@@ -621,7 +599,6 @@ static uint32_t fpl_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
                 if (now >= end_time) {
                     p = fpl_lookup(uid);
                     if (p) fpl_remove_waiter(p, cur_thid);
-                    MEM_W32(toptr, 0u);
                     return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
                 }
                 remaining = (uint32_t)(end_time - now);
@@ -632,38 +609,15 @@ static uint32_t fpl_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
             else sched_block_on(uid);
         }
         if (is_cb) sched_set_current_cb_wait(0);
+        hle_wait_word_until(toptr, timed_out ? 0u : end_time);
 
+        /* Result 0 is h_FreeFpl's: the block is already at `out`. */
         uint32_t woken = 0;
-        if (sched_take_wake_result(&woken)) {
-            /* PSPAutotests tests/threads/fpl/{cancel,delete}.expected (rev 49ed32cd, recorded on a
-             * PSP): a 10000 us wait ended by either call holds 8 ms, so the time left is written. */
-            if (toptr && (woken == SCE_KERNEL_ERROR_WAIT_CANCEL || woken == SCE_KERNEL_ERROR_WAIT_DELETE)) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-            }
-            return fpl_wait_ended(uid, cur_thid, woken);
-        }
+        if (sched_take_wake_result(&woken)) return fpl_wait_ended(uid, cur_thid, woken);
 
         p = fpl_lookup(uid);
         if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
-
-        if (fpl_try_allocate_internal(p, &addr) == 0) {
-            if (out) MEM_W32(out, addr);
-            if (toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-            }
-            return 0;
-        }
-
-        if (timed_out) {
-            fpl_remove_waiter(p, cur_thid);
-            MEM_W32(toptr, 0u);
-            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-        }
-        fpl_requeue_waiter_head(p, cur_thid);
+        if (timed_out) return fpl_wait_ended(uid, cur_thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
     }
 }
 uint32_t hle_fpl_wait_restored(CpuState *s, int is_cb) { return fpl_wait(s, 0u, is_cb, 1); }
@@ -691,7 +645,7 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
         uint32_t usec = MEM_R32(toptr);
         if (usec == 0) {
             uint32_t addr = 0;
-            if (p->nwaiters == 0 && fpl_try_allocate_internal(p, &addr) == 0) {
+            if (fpl_try_allocate_internal(p, &addr) == 0) {
                 if (out) MEM_W32(out, addr);
                 return 0;
             }
@@ -701,8 +655,9 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
         end_time = sched_vtime_deadline_after((uint64_t)usec);
     }
 
+    /* A free block means that nobody waits for one: h_FreeFpl gives it to a waiter there is. */
     uint32_t addr = 0;
-    if (p->nwaiters == 0 && fpl_try_allocate_internal(p, &addr) == 0) {
+    if (fpl_try_allocate_internal(p, &addr) == 0) {
         if (out) MEM_W32(out, addr);
         return 0;
     }
@@ -713,7 +668,7 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
         return FPL_UNMEASURED_NO_SPACE;
     }
 
-    if (!fpl_enqueue_waiter(p, cur_thid)) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
+    if (!fpl_queue_waiter(p, cur_thid, out, 0)) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
 
     return fpl_wait(s, end_time, is_cb, 0);
 }
@@ -768,12 +723,33 @@ static uint32_t h_CancelFpl(CpuState *s) {
             fpl_remove_waiter(p, thread);
             cancelled++;
         } else {
-            i++;   /* in a callback, not parked on the pool: it keeps its place (not measured) */
+            i++;   /* in a callback, not parked on the pool: not cancelled (PSP-WAIT-ORDER-001) */
         }
     }
     if (nump) MEM_W32(nump, cancelled);
     if (cancelled) sched_preempt();
     return 0;
+}
+
+/* A freed block goes to the waiter that the pool's order picks, before that thread runs, as a semaphore's
+ * count does; one that runs its callbacks is passed over. Measured (PSP-WAIT-ORDER-001): right after the
+ * free, ReferFplStatus shows no free block and no waiter, and the block is free when only a thread in its
+ * callbacks had waited. Returns 1 when a thread was readied. */
+static int fpl_hand_over(FplPool *p) {
+    uint32_t uids[FPL_MAX_WAITERS], outs[FPL_MAX_WAITERS], addr;
+    int n = 0;
+    for (int i = 0; i < p->nwaiters; i++) {
+        SrThreadRunStatus status;
+        if (sched_thread_run_status(p->waiters[i].thread_uid, &status) != 0 || status.waitType != 7u ||
+            status.waitId != p->uid) continue;
+        uids[n] = p->waiters[i].thread_uid;
+        outs[n++] = p->waiters[i].out;
+    }
+    const int pick = pool_pick_waiter(uids, n, p->attr);
+    if (pick < 0 || fpl_try_allocate_internal(p, &addr) != 0) return 0;
+    fpl_remove_waiter(p, uids[pick]);
+    if (outs[pick]) MEM_W32(outs[pick], addr);
+    return sched_wake_one_object_waiter_with_result(uids[pick], 0u);
 }
 
 static uint32_t h_FreeFpl(CpuState *s) {
@@ -797,20 +773,7 @@ static uint32_t h_FreeFpl(CpuState *s) {
         p->free_blocks[(int)(((int64_t)p->free_head + p->nfree) % p->nblocks)] = addr;
         p->nfree++;
     }
-    /* Wake one waiter, chosen by the pool's queue order (pool_pick_waiter). */
-    if (p->nwaiters > 0) {
-        uint32_t uids[FPL_MAX_WAITERS];
-        for (int j = 0; j < p->nwaiters; j++) uids[j] = p->waiters[j].thread_uid;
-        const int pick = pool_pick_waiter(uids, p->nwaiters, p->attr);
-        uint32_t next_thread = p->waiters[pick].thread_uid;
-        for (int j = pick; j + 1 < p->nwaiters; j++) {
-            p->waiters[j] = p->waiters[j + 1];
-        }
-        p->nwaiters--;
-        sched_wake_one_object_waiter(uid, next_thread);
-        return sched_preempt_answer(0u);
-    }
-    return 0;
+    return fpl_hand_over(p) ? sched_preempt_answer(0u) : 0u;
 }
 
 /* sceKernelReferFplStatus(fplid, SceKernelFplInfo *info). The 56-byte struct follows the public
@@ -852,7 +815,7 @@ static uint32_t h_ReferFplStatus(CpuState *s) {
     info.blockSize = (int32_t)p->bsize;
     info.numBlocks = p->nblocks;
     info.freeBlocks = p->nfree + (int32_t)((p->end - p->cur) / p->stride);
-    info.numWaitThreads = p->nwaiters;
+    info.numWaitThreads = sched_count_waiters(uid);
     for (uint32_t i = 0; i < write_len; i++)
         MEM_W8(info_addr + i, ((const uint8_t *)&info)[i]);
     return 0;
@@ -994,10 +957,11 @@ static uint32_t vpl_try_allocate_internal(VplPool *p, uint32_t request,
     return VPL_NO_SPACE;
 }
 
-/* Current FIFO/priority policy among eligible invocations. An outer CB wait
- * cannot use a VPL wake while its callback is waiting on another object.
- * Its own allocation reenters this selection after the callback returns.
- * This exclusion is code-derived, separately from the measured non-CB order. */
+/* Current FIFO/priority policy among eligible invocations. A CB wait whose
+ * thread runs its callbacks gets nothing and holds nobody back; its own
+ * allocation reenters this selection after they return. Measured
+ * (PSP-WAIT-ORDER-001), as is that the first waiter that does not fit holds
+ * back the smaller requests behind it. */
 static int vpl_pick_eligible_waiter(const VplPool *p, SrWaitHandle executing) {
     uint32_t uids[VPL_MAX_WAITERS];
     int indices[VPL_MAX_WAITERS];
@@ -1084,6 +1048,7 @@ static uint32_t vpl_wait(CpuState *s, SrWaitHandle invocation, uint64_t end_time
             invocation = words[1];
         } else {
             timed_out = sched_finish_parked_wait_block(toptr != 0u, words, &invocation);
+            hle_wait_word(toptr, invocation);
         }
         end_time = words[0];
     }
@@ -1117,6 +1082,7 @@ static uint32_t vpl_wait(CpuState *s, SrWaitHandle invocation, uint64_t end_time
         sched_set_current_wait_kind(6); /* PSP waitType 6 = VPL. */
         sched_park_next_block(SR_PARK_VPL, end_time, 0u);
         timed_out = sched_wait_block(invocation, remaining, toptr != 0u);
+        hle_wait_word(toptr, invocation);
     }
 
     if (result == 0u) {
@@ -1124,22 +1090,13 @@ static uint32_t vpl_wait(CpuState *s, SrWaitHandle invocation, uint64_t end_time
         int index = p ? vpl_reservation_index(p, invocation) : -1;
         if (index < 0) {
             result = SCE_KERNEL_ERROR_WAIT_DELETE;
-        } else if ((out && !sr_guest_span_writable(out, 4u)) ||
-                   (toptr && !sr_guest_span_writable(toptr, 4u))) {
+        } else if (out && !sr_guest_span_writable(out, 4u)) {
             result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         } else {
             const uint32_t addr = p->allocs[index].addr;
             p->allocs[index].reservation = 0u;
             if (out) MEM_W32(out, addr);
-            if (toptr) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-            }
         }
-    } else if (result == SCE_KERNEL_ERROR_WAIT_TIMEOUT && toptr) {
-        if (sr_guest_span_writable(toptr, 4u)) MEM_W32(toptr, 0u);
-        else result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     }
     return sched_wait_finish(invocation) ? sched_preempt_answer(result) : result;
 }
@@ -1161,7 +1118,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
         uint32_t usec = MEM_R32(toptr);
         if (usec == 0) {
             uint32_t addr = 0;
-            if (p->nwaiters == 0 && vpl_try_allocate_internal(p, request, 0u, &addr) == 0) {
+            if (!sched_count_waiters(uid) && vpl_try_allocate_internal(p, request, 0u, &addr) == 0) {
                 if (out) MEM_W32(out, addr);
                 return 0;
             }
@@ -1172,7 +1129,7 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
     }
 
     uint32_t addr = 0;
-    if (p->nwaiters == 0 && vpl_try_allocate_internal(p, request, 0u, &addr) == 0) {
+    if (!sched_count_waiters(uid) && vpl_try_allocate_internal(p, request, 0u, &addr) == 0) {
         if (out) MEM_W32(out, addr);
         return 0;
     }
@@ -1236,18 +1193,19 @@ static uint32_t h_DeleteVpl(CpuState *s) {
 /* sceKernelCancelVpl(vplid, int *numWaitThreads). PSPAutotests tests/threads/vpl/cancel.expected (rev
  * 49ed32cd, recorded on a PSP): 0, the number of waiting threads stored when the pointer is not NULL,
  * every waiter returned WAIT_CANCEL, a stronger one before the cancel returns, and the allocations
- * left as they were; id 0, an invalid id and a deleted one are UNKNOWN_VPLID. An unmapped count
- * pointer is not measured and stops the run by name. */
+ * left as they were; id 0, an invalid id and a deleted one are UNKNOWN_VPLID. A waiter that runs its
+ * callbacks is neither counted nor cancelled (PSP-WAIT-ORDER-001). An unmapped count pointer is not
+ * measured and stops the run by name. */
 static uint32_t h_CancelVpl(CpuState *s) {
     const uint32_t uid = A0, nump = A1;
     VplPool *p = vpl_lookup(uid);
     if (!p) return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
     if (nump && !sr_guest_span_writable(nump, 4u))
         return hle_unmodelled_stop("sceKernelCancelVpl", "with an unwritable count 0x%08x is not measured", nump);
-    if (nump) MEM_W32(nump, (uint32_t)p->nwaiters);
-    if (!p->nwaiters) return 0;
-    p->nwaiters = 0;
-    sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_CANCEL);
+    const int waiters = sched_count_waiters(uid);
+    if (nump) MEM_W32(nump, (uint32_t)waiters);
+    if (!waiters) return 0;
+    sched_wake_with_result(uid, SCE_KERNEL_ERROR_WAIT_CANCEL);
     sched_preempt();
     return 0;
 }
@@ -1270,7 +1228,7 @@ static uint32_t h_ReferVplStatus(CpuState *s) {
     uint32_t free_size = 0;
     for (int i = 0; i < p->nfree; ++i) free_size += p->free[i].size;
     MEM_W32(info + 44, free_size);
-    MEM_W32(info + 48, (uint32_t)p->nwaiters);
+    MEM_W32(info + 48, (uint32_t)sched_count_waiters(A0));
     return 0;
 }
 #define TLSPL_BAD_ID 0x800200d3u

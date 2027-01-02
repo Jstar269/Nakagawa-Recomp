@@ -950,9 +950,10 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
      * A live thread that is not waiting answers NOT_WAIT (0x800201A6) and is left as it was:
      * - dormant (never started, or exited): PSPAutotests e614d1e058b931a2a728923e71456ddf37449516
      *   tests/threads/threads/release.expected ("Not waiting", "Not started"), recorded on a PSP;
-     * - ready (suspended or not), or in a delay the runtime takes inside another call:
+     * - ready: measured with a thread that runs a callback of its wait (PSP-WAIT-ORDER-001);
+     * - ready and suspended, or in a delay the runtime takes inside another call:
      *   PPSSPP-derived, not PSP-measured: the same PPSSPP revision answers NOT_WAIT for a thread
-     *   that is not waiting and for its own HLE-internal delays; logged once per run.
+     *   that is not waiting and for its own HLE-internal delays; the delay is logged once per run.
      * Any other live state (the thread an interrupt handler interrupted) stops the run by name
      * rather than answering UNKNOWN_THID for a thread that exists. */
     uint32_t uid = A0;
@@ -977,11 +978,11 @@ static uint32_t h_ReleaseWaitThread(CpuState *s) {
         const uint32_t base = info.status & ~0x08u;
         if (info.status == 0x10u) return SCE_KERNEL_ERROR_NOT_WAIT;
         if (base == 0x02u || (base == 0x04u && info.waitType == 2u)) {
-            if (!s_release_not_wait_noted) {
+            if (base == 0x04u && !s_release_not_wait_noted) {
                 s_release_not_wait_noted = 1;
                 fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelReleaseWaitThread "
-                                "(NID 0x2c34e053) of a ready thread, or of one in a runtime-internal "
-                                "delay, answers NOT_WAIT (0x800201a6)\n");
+                                "(NID 0x2c34e053) of a thread in a runtime-internal delay answers "
+                                "NOT_WAIT (0x800201a6)\n");
             }
             return SCE_KERNEL_ERROR_NOT_WAIT;
         }

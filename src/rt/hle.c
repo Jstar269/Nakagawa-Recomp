@@ -5074,7 +5074,7 @@ static int hle_describe_wait_object(uint32_t thread_uid, uint32_t obj, char *out
     const Mutex *m = mutex_find(obj);
     if (m) {
         snprintf(out, cap, "mutex 0x%x '%s' count=%d owner=0x%x waiters=%d", obj, m->name,
-                 m->current_count, m->lock_thread, m->num_wait_threads);
+                 m->current_count, m->lock_thread, m->wait_count);
         return 1;
     }
     const Mbx *x = mbx_find(obj);

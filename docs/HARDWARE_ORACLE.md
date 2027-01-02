@@ -647,7 +647,8 @@ whole request without copying any bytes or notifying the renderer.
     | Thread | `0x80020198` |
 
   - *Wait outcomes:*
-    - A timeout returns `0x800201A8` and writes the remaining timeout (0).
+    - A timeout returns `0x800201A8` and writes the remaining timeout (0). Every other end of a wait
+      writes what is left (`PSP-WAIT-ORDER-001` below).
     - A cancel returns `0x800201A9`, from CancelSema, CancelEventFlag or
       CancelReceiveMbx.
     - ReleaseWaitThread returns `0x800201AA`.
@@ -3321,6 +3322,57 @@ One console is one data point; see §11. Nothing here closes issue #70
     before each wait and this case doesn't, so its waits probably start with a colder cache.
   - *A limit has a price.* A semaphore round trip between two threads takes 10,821 cycles at 222 MHz and 10,787 at 333
     when both waits have a limit that isn't reached, and 6,929 and 6,781 without limits.
+
+- **PSP-3000 runs of `wait-order-and-words` (2027-01-01)**: one PSP-3000, game context, two launches on boots 692 and 694,
+  from `tests/fixtures/psp_oracle/probe_kernel_semantics.c` at `90b8d2e5d91e`. Both are complete and acceptance-eligible,
+  324 records all PASS, and every answer and every order is the same in both; only times differ. Each cell ran without an
+  SDK version and again after declaring 6.06, with the same answers. That commit is no ancestor of this tree, and the
+  tree has no such case yet. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2027-01-01) |
+  | --- | --- | --- | --- |
+  | `PSP-WAIT-ORDER-001` | `order-*`, `prio-*`, `pass-*`, `words-*`, `time-*`, `cb-*`, `refused` (boots 692 and 694) | the cells under *Not measured* below; another console | MEASURED: 324 records, all PASS, on both boots |
+
+  The objects are a semaphore, a mailbox, a mutex, an LwMutex, an event flag, a fixed pool, a variable pool, and a message
+  pipe with and without a buffer, which its senders and its receivers wait for. What it establishes (#341, #6101):
+
+  - *Who is served first.* The first to arrive; with attribute `0x100` the strongest, and among equals the first to
+    arrive. On a pipe `0x100` sorts only the senders and `0x1000` only the receivers. A waiter whose priority changes
+    moves to its new place, but a pipe's receiver keeps its old one. Each unit that main gives was taken before the
+    waiter it woke had run.
+  - *A small request never passes a larger one that stands before it.* A waiter asks for 3 counts, 96 bytes of a pipe or
+    0x200 bytes of a variable pool, and then another asks for a third of that or less. One unit, which would do for the
+    second, wakes nobody while the first stands before it.
+  - *A call that comes while others wait*, with enough there for it:
+
+    | Object | The call that doesn't wait | A weaker thread's call that waits | A stronger thread's |
+    | --- | --- | --- | --- |
+    | Semaphore, by arrival | `0x800201ad` | waits | waits |
+    | Semaphore, `0x100` | taken, by a thread stronger than the waiters | waits | taken |
+    | Variable pool, by arrival | taken | waits | waits |
+    | Variable pool, `0x100` | taken | waits | taken |
+    | Pipe, a send, by arrival or `0x100` | `0x800201b3` | waits | waits |
+
+    `sceKernelTryReceiveMsgPipe` beside a receiver that waits answers `0x800201b4`, and a receive waits, in both orders.
+    The pipe held no bytes then, because a send's bytes go to the receiver that waits.
+  - *The timeout word.* After a wait that was given its object, cancelled (`0x800201a9`), released (`0x800201aa`) or whose
+    object was deleted (`0x800201b5`), it holds what is left of the limit, and 0 after the time ran out. A wait that got
+    its object at once leaves it alone. A limit of 1 microsecond that ends at once leaves 1 there; about half of them
+    end that way, the others after a tick with 0.
+  - *What a wait that failed leaves.* A flag's pattern (0 here) in `outBits`, a pipe's count of 0, and nothing where an
+    address or a message would be stored.
+  - *A wait with callbacks whose callback runs* isn't in the queue: the object counts no waiter, another waiter gets
+    the unit, and a cancel answers 0 and doesn't reach it. When the callback returns, the thread takes what is there or
+    waits on until its limit, which counts from the start of the call. A limit that passed meanwhile gives
+    `0x800201a8`, with what was left when the callback began, and a deleted object `0x800201b5`. `sceKernelReleaseWaitThread`
+    answers `0x800201a6` while the callback computes. While the callback itself waits, it ends only the callback's wait.
+  - *After a delete* the wait and a second delete are refused: `0x80020199` semaphore, `0x8002019a` event flag,
+    `0x8002019b` mailbox, `0x8002019c` variable pool, `0x8002019d` fixed pool, `0x8002019e` pipe, `0x800201c3` mutex,
+    `0x800201ca` LwMutex.
+  - *Not measured:* a receive beside a receiver that waits while the pipe holds bytes; `sceKernelPollSema` from a thread
+    weaker than the waiters of a `0x100` semaphore, or from an interrupt handler; the Try calls of a pipe in mode 1 beside
+    a waiter; a small request behind a larger one that times out, is released or whose thread ends; a waiter's place after
+    its callback; a handler that gives the object.
 
 - **PSP-3000 run of `cpu-costs` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 424, case 285 in
   `tests/fixtures/psp_oracle/probe_hle_issues.c` at `f152eb5391f2`. Complete and acceptance-eligible: 232 records and the

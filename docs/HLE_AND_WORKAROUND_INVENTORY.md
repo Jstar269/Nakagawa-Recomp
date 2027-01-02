@@ -1266,14 +1266,20 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td28_partition_free_reuse
   - Evidence: tests/native/hle_thread_selftest.c:test_memory_blocks_past_256_live
 - **`h_AllocateFpl`** (`sceKernel`): `sceKernelAllocateFpl` (0xd979e9bf)
-  - Limitation: ordinary allocation, one finite timeout, one-waiter hand-off, delete wake, and measured block/status layout are covered; invalid output pointers, negative timeout handling, and multiple-waiter ordering are not measured
+  - Limitation: ordinary allocation, one finite timeout, one-waiter hand-off, delete wake, and measured block/status layout are covered; the order of several waiters and the time left are PSP-WAIT-ORDER-001's; invalid output pointers and negative timeout handling are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 FPL cells)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001 FPL create, exhaustion, status, free and delete cells)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-fpl-*, words-fpl)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
 - **`h_AllocateFplCB`** (`sceKernel`): `sceKernelAllocateFplCB` (0xe7282cb6)
-  - Limitation: the test pins the context refusal ahead of the pool lookup and an immediate allocation; the callback cells of the recording, timeouts and several waiters have no test through this NID
+  - Limitation: how long a timeout lasts has no test through this NID, and a waiter's place after its callback is not measured
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad and a valid pool
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-fpl, cb-fpl-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_AllocateTlspl`** (`sceKernel`): `_sceKernelAllocateTlspl` (0x65f54ffb)
   - Limitation: uses the GetTlsAddr pool and wait queue. Exact timeout timing and interrupt context are unverified
   - Evidence: tests/native/hle_thread_selftest.c:test_tlspl_lifecycle_and_thread_isolation
@@ -1284,11 +1290,18 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/threads/vpl/allocate.expected (0 bytes, -1 bytes and more than the pool 0x800201B7)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_vpl_blocking_waits
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-vpl-*, pass-vpl-*, words-vpl)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_small_request_waits_behind_large
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
 - **`h_AllocateVplCB`** (`sceKernel`): `sceKernelAllocateVplCB` (0xec0a693f)
-  - Limitation: as sceKernelAllocateVpl, with callbacks serviced while waiting (#341)
+  - Limitation: as sceKernelAllocateVpl, with callbacks serviced while waiting; a waiter's place after its callback is not measured (#341)
   - Evidence: PSPAutotests tests/threads/vpl/allocate.expected (0 bytes, -1 bytes and more than the pool 0x800201B7)
   - Evidence: tests/native/hle_thread_selftest.c:test_wb_tlspl_vpl_cells
   - Evidence: tests/native/hle_thread_selftest.c:test_vpl_blocking_waits
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-vpl, cb-vpl-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelAlarm`** (`sceKernel`): `sceKernelCancelAlarm` (0x7e65b999)
   - Limitation: an unknown, cancelled or already-finished alarm UID returns the hardware-measured unknown-alarm code; treating a one-shot that has already fired as unknown (its UID is released when the handler returns 0) is the project's model and is not separately measured
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_registration_and_error_codes
@@ -1302,22 +1315,34 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: the cited cell measures a blocked waiter's WAIT_CANCEL outcome after event cancellation; it does not establish the cancel call's return, pattern assignment, waiter-count output, unknown-ID behavior, pointer errors, or multiple-waiter ordering
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event-cancel-before-deadline-late-dispatch returns WAIT_CANCEL to the waiter)
 - **`h_CancelFpl`** (`sceKernel`): `sceKernelCancelFpl` (0xa8aa591f)
-  - Limitation: a waiter that is running its callbacks is not parked and keeps its place in the queue (not measured); an unmapped count pointer stops the run by name
+  - Limitation: a waiter that runs its callbacks is not cancelled, as measured; an unmapped count pointer stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
   - Evidence: PSPAutotests tests/threads/fpl/cancel.expected (49ed32cd, recorded on a PSP)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-fpl, cb-fpl-cancel)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelMsgPipe`** (`sceKernel`): `sceKernelCancelMsgPipe` (0x349b864d)
-  - Limitation: releases every active send and receive waiter with WAIT_CANCEL, writes both waiter counts and each timed waiter's remaining timeout and empties the buffer; a waiter paused inside a callback, the unknown-UID code and error precedence are not hardware measured (#1381)
+  - Limitation: releases every active send and receive waiter with WAIT_CANCEL, writes both waiter counts and each timed waiter's remaining timeout and empties the buffer; a waiter that runs its callbacks is neither counted nor cancelled, as measured; error precedence is not hardware measured (#1381)
   - Evidence: PSPAutotests tests/threads/msgpipe (cancel case: waiters released with WAIT_CANCEL, counts and remaining timeout written)
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_cancel_and_refer
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-recv*, words-send*, cb-recv*-cancel, cb-send*-cancel)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelMutex`** (`sceKernel`): `sceKernelCancelMutex` (0x87d9223c)
-  - Limitation: the recorded counts and the waiters' wake code are reproduced; the order of the count and the recursion refusals is not measured (#341)
+  - Limitation: the recorded counts and the waiters' wake code are reproduced, and a waiter that runs its callbacks is not cancelled, as measured; the order of the count and the recursion refusals is not measured (#341)
   - Evidence: PSPAutotests tests/threads/mutex/cancel.expected (a negative count releases the mutex to count 0 with no owner; a count above 1 on a non-recursive mutex answers 0x800201BD)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_mutex
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-mutex, cb-mutex-cancel)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelReceiveMbx`** (`sceKernel`): `sceKernelCancelReceiveMbx` (0x87d4dd36)
   - Limitation: what a bad pointer for the number of waiting threads gives is unmeasured (#339, #341)
   - Evidence: PSPAutotests tests/threads/mbx/cancel/cancel.expected at e614d1e0 (0 and a count of 0 while no thread waits, 0x800201a9 for a thread that does, 0x8002019b for id 0, an invalid and a deleted one)
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering
   - Evidence: tests/native/hle_thread_selftest.c:test_b23_second_round
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-mbx, cb-mbx-cancel)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelSema`** (`sceKernel`): `sceKernelCancelSema` (0x8ffdf9a2)
   - Limitation: the cited cells establish the -1 reset and a blocked waiter's WAIT_CANCEL outcome; other replacement counts, over-max refusal, optional waiter-count output, unknown IDs, pointer errors, and multiple-waiter ordering are not established by those citations
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B2-01: CancelSema(-1) restores the create-time initial count)
@@ -1328,9 +1353,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_registration_and_errors
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_catches_up_and_refuses_cancel_inside
 - **`h_CancelVpl`** (`sceKernel`): `sceKernelCancelVpl` (0x1d371b8a)
-  - Limitation: the time left of a cancelled timed wait is not recorded and not written; an unmapped count pointer stops the run by name
+  - Limitation: a waiter that runs its callbacks is not cancelled, as measured; an unmapped count pointer stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_cancel_autotest
   - Evidence: PSPAutotests tests/threads/vpl/cancel.expected (49ed32cd, recorded on a PSP)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-vpl, cb-vpl-cancel)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_CancelWakeupThread`** (`sceKernel`): `sceKernelCancelWakeupThread` (0xfccfad26)
   - Limitation: the recording covers thread 0 with one stored wakeup only; the unknown-thread code and clearing another thread's wakeups are source-tested, not measured
   - Evidence: PSPAutotests tests/threads/callbacks/afterwait.expected (e37443a6, recorded on a PSP): one stored wakeup: the call with thread 0 returns 1
@@ -1489,10 +1517,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-001: mbx-delete-wait)
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering
 - **`h_DeleteMsgPipe`** (`sceKernel`): `sceKernelDeleteMsgPipe` (0xf0b7da1c)
-  - Limitation: unknown-id and blocked-receiver release cells are selftested; the remaining-timeout word a timed waiter receives at deletion and blocked senders are not asserted, and interrupt-context precedence is not established
+  - Limitation: the release of blocked receivers and senders and their time left are PSP-WAIT-ORDER-001's; interrupt-context precedence is not established
   - Evidence: PSPAutotests tests/threads/msgpipe/delete.expected at 2ed7c9c5 (NULL, invalid and deleted ids 0x8002019E; blocked receivers and senders leave with 0x800201B5)
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_delete_unknown_ids
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_callback_and_delete
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-recv*, words-send*, cb-recv*-delete, cb-send*-delete)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_DeleteMutex`** (`sceKernel`): `sceKernelDeleteMutex` (0xf8170fbe)
   - Limitation: the recorded id refusals, the waiter's wake code and the switch to a higher-priority waiter are reproduced; PSP-MUTEX-001 calls it only as teardown and publishes no result; several waiters, interrupt context and a delete from a callback are not measured
   - Evidence: PSPAutotests tests/threads/mutex/delete.expected (e37443a6, recorded on a PSP): NULL, invalid and deleted ids 0x800201C3; a blocked waiter leaves with 0x800201B5, and a higher-priority one runs before the delete returns
@@ -1546,10 +1577,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_extend_thread_stack_autotest
   - Evidence: PSPAutotests tests/threads/threads/extend.expected (49ed32cd, recorded on a PSP)
 - **`h_FreeFpl`** (`sceKernel`): `sceKernelFreeFpl` (0xf6414a71)
-  - Limitation: valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), a kernel address together with an unknown pool, and waiter ordering are not established by the cited cells
+  - Limitation: valid block frees, resulting free counts and the recorded refusals are covered; that every address with bit 31 set answers as 0xDEADBEEF does is inferred; an address inside a block or in another pool (0x800201B6 here, as recorded for a VPL), and a kernel address together with an unknown pool are not established by the cited cells
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001: fpl-free-a, fpl-free-b, and status after free)
   - Evidence: PSPAutotests tests/threads/fpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block 0x800201B6, 0xDEADBEEF 0x800200D3, an unknown pool 0x8002019D
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-fpl-*, prio-fpl-100, cb-fpl-two)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_FreeMemoryBlock`** (`sceKernel`): `sceKernelFreeMemoryBlock` (0x50f61d8a)
   - Limitation: takes only the ids of sceKernelAllocMemoryBlock: that recording frees a block of sceKernelAllocPartitionMemory with it too, where this gives 0x800200cb
   - Evidence: PSPAutotests tests/sysmem/memblock.expected at e614d1e0 (0 for a block and 0x800200cb for the same id again)
@@ -1571,6 +1605,9 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: VPL pool accounting, allocation placement, and free sequence)
   - Evidence: PSPAutotests tests/threads/vpl/free.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): an address that is no held block of the pool 0x800201B6, 0xDEADBEEF 0x800200D3 even with an unknown pool, an unknown pool 0x8002019C
   - Evidence: tests/native/hle_thread_selftest.c:test_pool_free_of_a_bad_pointer
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-vpl-*, prio-vpl-100, pass-vpl-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_small_request_waits_behind_large
 - **`h_GetBlockHeadAddr`** (`sceKernel`): `sceKernelGetBlockHeadAddr` (0x9d9a5ba1)
   - Limitation: returns a live block's base and 0 for a freed, zero or unknown UID, as recorded; block placement itself follows the runtime allocator, whose Low, High, LowAligned and HighAligned placement in the user partition follows the PSP-3000 measurements PSP-KERNEL-PARTITION-001, -002 and -003 (fragmented free memory included); LowAligned's 256-byte minimum and where an alignment of 0x1000000 places a block are inferred, not measured (sceKernelAllocPartitionMemory stays unreviewed)
   - Evidence: PSPAutotests tests/sysmem/partition.expected at 2ed7c9c5 (Get deleted, NULL and invalid all 00000000)
@@ -1749,25 +1786,35 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: uOFW f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/modulemgr/loadModule.c and loadModuleChecks_inline.h (interrupt context, user spans and SDK option size, not PSP-measured)
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_module_buffer
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
-  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)
+  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, and an unwritable timeout pointer are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad count and a free mutex
   - Evidence: tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes
   - Evidence: tests/native/hle_thread_selftest.c:test_b23_second_round
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-lwmutex-*, words-lwmutex)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
 - **`h_LockLwMutexCB`** (`sceKernel`): `sceKernelLockLwMutexCB` (0x1fc64e09), `_sceKernelLockLwMutexCB` (0x31327f19)
-  - Limitation: the tests pin the callback before the block, the hand-off after an unlock and the recursion refusal after a callback took a level; the recorded uncontended lock leaves a pending callback pending, and that cell, a delete from the callback and the timeout durations have no test here; both NIDs share this handler and only sceKernelLockLwMutexCB is recorded
+  - Limitation: the tests pin the callback before the block, the hand-off after an unlock and the recursion refusal after a callback took a level; the recorded uncontended lock leaves a pending callback pending, and that cell and the timeout durations have no test here; both NIDs share this handler and only sceKernelLockLwMutexCB is recorded
   - Evidence: PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout
   - Evidence: PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): as sceKernelLockLwMutex
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-lwmutex, cb-lwmutex-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_LockMutex`** (`sceKernel`): `sceKernelLockMutex` (0xb011b11f)
-  - Limitation: measured cases cover finite timeout, priority inheritance, and the listed interrupt-context refusals; full attribute/recursion ranges, negative counts, multi-waiter priority ordering, and invalid timeout-pointer precedence are not measured
+  - Limitation: measured cases cover finite timeout, priority inheritance, and the listed interrupt-context refusals; full attribute/recursion ranges, negative counts, and invalid timeout-pointer precedence are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-timeout-quanta, mutex-priority-inheritance, and accepted interrupt-context cell)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-mutex-*, prio-mutex-100, words-mutex)
 - **`h_LockMutexCB`** (`sceKernel`): `sceKernelLockMutexCB` (0x5bf4dd27)
-  - Limitation: this status covers one cell only: LockMutexCB with count 1 and no timeout on an unlocked mutex, called from a VBLANK sub-interrupt handler, returns 0x80020064 (ILLEGAL_CONTEXT) without blocking the handler; PSP-MUTEX-001 recorded that in 20 of 20 trials on one PSP-3000 (system software 6.61) in one acceptance-eligible launch of the probe built from ec5dd563, and the selftest runs the same six-call trial through the production sub-interrupt delivery; in the separate mutex-timeout-quanta case, the probe calls LockMutexCB on a held mutex with a 250 us timeout, discards the return code, and records the timeout word and elapsed time in slots 13 and 14. The public summary does not qualify timeout behavior for that call. Thread-context acquisition, recursion, bad counts, contention, wake outcomes and callback delivery remain outside this review; the mutex state after the refusal is a runtime check, not a measured cell (#2807)
+  - Limitation: this status covers two things. The wait of a thread: the order, the timeout word and a callback that runs meanwhile are PSP-WAIT-ORDER-001's. The context refusal: LockMutexCB with count 1 and no timeout on an unlocked mutex, called from a VBLANK sub-interrupt handler, returns 0x80020064 (ILLEGAL_CONTEXT) without blocking the handler; PSP-MUTEX-001 recorded that in 20 of 20 trials on one PSP-3000 (system software 6.61) in one acceptance-eligible launch of the probe built from ec5dd563, and the selftest runs the same six-call trial through the production sub-interrupt delivery; in the separate mutex-timeout-quanta case, the probe calls LockMutexCB on a held mutex with a 250 us timeout, discards the return code, and records the timeout word and elapsed time in slots 13 and 14. The public summary does not qualify timeout behavior for that call. Recursion and bad counts remain outside this review; the mutex state after the refusal is a runtime check, not a measured cell (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-interrupt-context)
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_mutex_cb_refused_in_vblank_subintr
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-mutex, cb-mutex-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_MaxFreeMemSize`** (`sceKernel`): `sceKernelMaxFreeMemSize` (0xa291f107)
   - Limitation: the result is the largest of the span below the lowest live High block or thread stack, the biggest freed block and the biggest gap above that High block or stack, in whole 256-byte slots; the recorded changes are reproduced, and the absolute value at boot is not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MODULE-START-001: after the module_start thread's 0x40000-byte stack is freed, sceKernelMaxFreeMemSize does not change, because the stack of the thread module_start created sits directly below the freed range)
@@ -1795,9 +1842,11 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_lifecycle_and_ordering
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_send_already_queued_packet
 - **`h_PollSema`** (`sceKernel`): `sceKernelPollSema` (0x58b1f937)
-  - Limitation: the recorded codes and their order are reproduced; a poll from interrupt context is not measured (#341)
+  - Limitation: the recorded codes and their order are reproduced; that a thread weaker than the waiters of a 0x100 semaphore is refused is inferred; a poll from interrupt context is not measured (#341)
   - Evidence: PSPAutotests tests/threads/semaphores/poll.expected (a count of 0 or below answers 0x800201BD before the id is looked up, a NULL id included)
   - Evidence: tests/native/hle_thread_selftest.c:test_sema_hardware_codes
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: pass-sema-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_small_request_waits_behind_large
 - **`h_PowerTick`** (`sceKernel`): `sceKernelPowerTick` (0x090ccb3f), `scePowerTick` (0xefd3c963)
   - Limitation: serves sceKernelPowerTick and scePowerTick; type -1 is measured on the first, types 0, 1, 2 and 6 on the second; the idle timer a tick resets is not modelled (#341)
   - Evidence: PSPAutotests tests/power/power.expected (Tick(-1) 0)
@@ -1816,18 +1865,28 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: the PSP recorded deletion during a wait and the remaining timeout. Priority mailbox links and refusal with a queued packet need separate measurements (#339, #341)
   - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-mbx-*, words-mbx)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
 - **`h_ReceiveMbxCB`** (`sceKernel`): `sceKernelReceiveMbxCB` (0xf3986382)
-  - Limitation: callback order during a mailbox wait and refusal with a queued packet are unmeasured (#339, #341)
+  - Limitation: the order of several callbacks during a mailbox wait and refusal with a queued packet are unmeasured (#339, #341)
   - Evidence: PSPAutotests tests/intr/waits.expected (59f23c04): refusal for bad and empty mailboxes in an interrupt handler and with interrupts or dispatch disabled
   - Evidence: tests/native/hle_thread_selftest.c:test_restricted_pipe_mailbox_and_module_calls
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-mbx, cb-mbx-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_ReceiveMsgPipe`** (`sceKernel`): `sceKernelReceiveMsgPipe` (0x74829b76)
-  - Limitation: the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers follows PSPAutotests tests/threads/msgpipe/receive.expected, recorded on a PSP; empty/short receive result sizes, invalid pointers, and timeout precedence are not established
+  - Limitation: the cited cell covers a blocked receiver served by a sender; the order of several waiting receivers is PSP-WAIT-ORDER-001's and PSPAutotests tests/threads/msgpipe/receive.expected's; that a receive leaves bytes in the buffer to a receiver that waits is inferred; empty/short receive result sizes, invalid pointers, and timeout precedence are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: blocked receiver is served directly by a sender)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-recv*, prio-recv*, pass-recv*, words-recv*)
 - **`h_ReceiveMsgPipeCB`** (`sceKernel`): `sceKernelReceiveMsgPipeCB` (0xfbfa697d)
-  - Limitation: the test covers a negative size, immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal. The callback cells of the recording and the order of several receivers have no test through this NID
+  - Limitation: the test covers a negative size, immediate transfer, the zero-timeout 0x800201A8, the size and buffer refusals and the unchanged pipe after a refusal; a waiter's place after its callback is not measured
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe receive block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-recv*, cb-recv*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_ReferAlarmStatus`** (`sceKernel`): `sceKernelReferAlarmStatus` (0xdaa3f564)
   - Limitation: uses the scheduler clock. An invalid clock or status span stops by name. Status during a handler is unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclock_alarm
@@ -1917,10 +1976,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PPSSPP 22ceb12c0afa96a801a48feb4f9f69bcbb986d19 Core/HLE/sceGe.cpp sceGeUnsetCallback and sceKernelInterrupt.cpp sceKernelReleaseSubIntrHandler
   - Evidence: tests/native/hle_thread_selftest.c:test_ge_subintr
 - **`h_ReleaseWaitThread`** (`sceKernel`): `sceKernelReleaseWaitThread` (0x2c34e053)
-  - Limitation: the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a ready or runtime-internally delayed target answers NOT_WAIT, as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name
+  - Limitation: the cited cells cover releasing one blocked target and the waiter's WAIT_RELEASE result, and NOT_WAIT for a dormant target; multiple-waiter ordering is not established; a DelayThread wait is released with WAIT_RELEASE, and a thread that runs a callback of its wait answers NOT_WAIT, as measured; a runtime-internally delayed target answers it as PPSSPP does (PPSSPP-derived, not PSP-measured); the thread an interrupt handler interrupted stops by name
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B3-01: ReleaseWaitThread wakes a blocked target with WAIT_RELEASE)
   - Evidence: PSPAutotests tests/threads/threads/release.expected at e614d1e0 (a thread that exited and one never started answer 0x800201a6)
   - Evidence: tests/native/hle_thread_selftest.c:test_cancel_release_wake_results
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-*, cb-*-release)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_ResumeDispatchThread`** (`sceKernel`): `sceKernelResumeDispatchThread` (0x27e22ec2)
   - Limitation: Resume with the token 1 is measured; other token values are not (#341)
   - Evidence: PSPAutotests tests/threads/scheduling/dispatch.expected (Resume with the token answers 0; with interrupts suspended 0x80020066)
@@ -1947,14 +2009,20 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/threads/mbx/send/send.expected at e614d1e0 (0x800201c9 for a packet that is waiting already, 0x8002019b for id 0, an invalid and a deleted one)
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_send_already_queued_packet
   - Evidence: tests/native/hle_thread_selftest.c:test_mbx_send_wakes_a_blocked_receiver
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-mbx-*, prio-mbx-100)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
 - **`h_SendMsgPipe`** (`sceKernel`): `sceKernelSendMsgPipe` (0x876dbfad)
-  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders follows PSPAutotests tests/threads/msgpipe/send.expected and data.expected, recorded on a PSP, but which waiting sender goes on when a receive makes room that only a later one fits is inferred from the order recorded for arrivals; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established
+  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a receiver served by a sender; the order of several waiting senders is PSP-WAIT-ORDER-001's and PSPAutotests tests/threads/msgpipe/send.expected's and data.expected's; result-size pointers, timeout behavior, and all mode/error-precedence combinations are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: no-room, oversize, and blocked-receiver message-pipe cells)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-send*, prio-send*, pass-send*, words-send*)
 - **`h_SendMsgPipeCB`** (`sceKernel`): `sceKernelSendMsgPipeCB` (0x7c41f2c2)
-  - Limitation: the test covers a negative size, immediate transfer, a callback-aware block on a full pipe and its wake by a receiver. The callback cells of the recording and the order of several senders have no test through this NID
+  - Limitation: the test covers a negative size, immediate transfer, a callback-aware block on a full pipe and its wake by a receiver; a waiter's place after its callback is not measured
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad size answers 0x800200D3 before the context check, a valid pipe 0x800201A7 with interrupts or dispatch disabled
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-send*, cb-send*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_SetAlarm`** (`sceKernel`): `sceKernelSetAlarm` (0x6652b8ca)
   - Limitation: the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits)
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_one_shot_fires_once_at_its_time_with_its_argument
@@ -1997,9 +2065,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_set_time_while_scheduled
   - Evidence: PSPAutotests tests/threads/vtimers/settime.expected (2ed7c9c5, recorded on a PSP): Objects (wide), Values (wide), While scheduled
 - **`h_SignalSema`** (`sceKernel`): `sceKernelSignalSema` (0x3f53e640)
-  - Limitation: the cited cells cover selected count boundaries and waking a waiter; the order of several waiters follows PSPAutotests tests/threads/scheduling/readyqueue.expected, recorded on a PSP; invalid output pointers, negative-count ranges outside the tested values, and a signal that a later FIFO waiter could take and the first cannot, are not established
+  - Limitation: the cited cells cover selected count boundaries and waking a waiter; the order of several waiters, and that a small request never passes a larger one, are PSP-WAIT-ORDER-001's; invalid output pointers and negative-count ranges outside the tested values are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-B1-01: semaphore signal count boundaries)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: sema-signal-before-deadline-late-dispatch)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-sema-*, prio-sema-100, pass-sema-*, cb-sema-give, cb-sema-two)
 - **`h_SleepThread`** (`sceKernel`): `sceKernelSleepThread` (0x9ace131e)
   - Limitation: the cited cell covers a helper sleeping and resuming after a wakeup; no-current-thread, disabled-dispatch precedence, callbacks during sleep, and other wake races are not established
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: SleepThread and wakeup sequence)
@@ -2105,6 +2174,8 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_vpl_nonblocking_roundtrip
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-002: a 0x1000-byte VPL gives 15 allocations of 0x100, the 16th 0x80020190)
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_pool_bounds_measured
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: pass-vpl-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_small_request_waits_behind_large
 - **`h_TryLockLwMutex`** (`sceKernel`): `_sceKernelTryLockLwMutex` (0x71040d5c), `sceKernelTryLockLwMutex` (0xdc692ee3)
   - Limitation: normal acquisition, count-zero refusal, non-recursive self-contention, and another-owner contention are measured; negative counts, invalid-workarea error precedence, interrupt context, and several-waiter ordering are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells)
@@ -2116,11 +2187,13 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: the accepted interrupt-context cell confirms ILLEGAL_CONTEXT for TryLockMutex; ordinary acquisition, recursive count boundaries, and owner-contention results are not covered by that cell
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: accepted mutex-interrupt-context TryLockMutex result)
 - **`h_TryReceiveMsgPipe`** (`sceKernel`): `sceKernelTryReceiveMsgPipe` (0xdf52098f)
-  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
+  - Limitation: the cited message-pipe cells cover selected buffered and empty receives; result-size pointer handling, partial-mode edge cases, invalid pointers, and error precedence are not fully summarized by the public oracle row; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred, as is the refusal beside a waiting receiver while the buffer holds bytes
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe buffered and empty receive cells)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: pass-recv*)
 - **`h_TrySendMsgPipe`** (`sceKernel`): `sceKernelTrySendMsgPipe` (0x884c9f90)
-  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred
+  - Limitation: the cited cells cover no-room refusal, oversize refusal, and a partial-mode send; result-size pointer handling, invalid pointers, and all mode/error-precedence combinations are not established; that an all-or-nothing poll the waiting threads cannot serve whole moves no byte on a pipe without a buffer is inferred, as is the refusal of the partial mode beside a waiting sender
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B3-01: message-pipe no-room and oversize cells)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: pass-send*)
 - **`h_USec2SysClock`** (`sceKernel`): `sceKernelUSec2SysClock` (0x110dec9a)
   - Limitation: writes the microseconds as the low word of the clock and 0 as its high word, as recorded; the refusal of a bad output pointer is the runtime's own
   - Evidence: PSPAutotests tests/misc/timeconv.expected at e614d1e0 (0, 0x1337 and 0xffffffff become the low word, the high word is 0, and the call returns 0)
@@ -2139,11 +2212,15 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_player_library_unload_closes_its_players
 - **`h_UnlockLwMutex`** (`sceKernel`): `sceKernelUnlockLwMutex` (0x15b6446b), `_sceKernelUnlockLwMutex` (0xbeed3a47)
-  - Limitation: owner release, direct hand-off to one waiter, and non-owner/underflow behavior are measured; invalid workareas, negative or excessive unlock counts, and several-waiter ordering are not measured: waiters are served in arrival order, or by current priority under attr 0x100 (PPSSPP-derived, not PSP-measured)
+  - Limitation: owner release, direct hand-off to one waiter, and non-owner/underflow behavior are measured; invalid workareas and negative or excessive unlock counts are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-lwmutex-*, prio-lwmutex-100, cb-lwmutex-give)
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_order_by_kind
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_UnlockMutex`** (`sceKernel`): `sceKernelUnlockMutex` (0x6b30100f)
-  - Limitation: the cited cases cover owner release in the priority-inheritance control and interrupt-context refusal; invalid UIDs, bad counts, and multi-waiter priority ordering are not established
+  - Limitation: the cited cases cover owner release in the priority-inheritance control and interrupt-context refusal; invalid UIDs and bad counts are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-priority-inheritance owner release and accepted interrupt-context cell)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-mutex-*, prio-mutex-100, cb-mutex-give, cb-mutex-two)
 - **`h_UtilsMd5BlockInit`** (`sceKernel`): `sceKernelUtilsMd5BlockInit` (0x9e5c5086)
   - Limitation: the 0 and the 32 bytes written are recorded; an unwritable context stops the run by name
   - Evidence: tests/native/hle_thread_selftest.c:test_utils_hash_autotest
@@ -2194,28 +2271,36 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_volatile_unlock_mode
   - Evidence: tests/native/hle_thread_selftest.c:test_volatile_mem_unlock_states
 - **`h_WaitEventFlag`** (`sceKernel`): `sceKernelWaitEventFlag` (0x402fcf22)
-  - Limitation: the cited cells cover the named signal/cancel outcomes and selected wait modes; a timeout of 0 that expires leaves outBits alone (pspautotests tests/threads/events/wait, issue #5681); an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode, pointer, and multi-waiter precedence is not established
+  - Limitation: the cited cells cover the named signal/cancel outcomes and selected wait modes; a timeout of 0 that expires leaves outBits alone (pspautotests tests/threads/events/wait, issue #5681); an unknown UID, or a UID of another kernel-object kind, returns 0x8002019A; other mode and pointer precedence is not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: event flag poll/wait modes and outputs)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-flag-200, words-flag)
 - **`h_WaitEventFlagCB`** (`sceKernel`): `sceKernelWaitEventFlagCB` (0x328c546a)
-  - Limitation: an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations and several waiters are not pinned
+  - Limitation: an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations are not pinned
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): with interrupts or dispatch disabled an invalid mode answers 0x80020195, and a bad, an unmatched and an already set flag 0x800201A7; in an interrupt handler an invalid mode, a bad and an unmatched flag answer 0x80020064
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_cb_immediate
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-flag, cb-flag-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_WaitSema`** (`sceKernel`): `sceKernelWaitSema` (0x4e3a1105)
-  - Limitation: SR_WAIT_TIMING=1 extends signal eligibility to the fitted timeout (unmeasured); the arrival order on a FIFO semaphore follows PSPAutotests tests/threads/semaphores/fifo.expected, recorded on a PSP; invalid timeout pointers, negative counts, an arrival on a priority semaphore (attribute 0x100) that others wait on, and all error-precedence cases are not established; the time left written back after a satisfied timed wait is PPSSPP-derived, not PSP-measured
+  - Limitation: SR_WAIT_TIMING=1 extends signal eligibility to the fitted timeout (unmeasured); the order of arrivals is PSP-WAIT-ORDER-001's and PSPAutotests tests/threads/semaphores/fifo.expected's; invalid timeout pointers, negative counts and all error-precedence cases are not established
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-KINDS-001: cost-222-*, cost-333-*) 10 and 500 us
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: semaphore signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: order-sema-*, pass-sema-*, words-sema)
 - **`h_WaitSemaCB`** (`sceKernel`): `sceKernelWaitSemaCB` (0x6d212bac)
-  - Limitation: the tests pin the context refusals, one callback before a block, a delete from and after the callback, and a signalled wake; the time left after a satisfied timed wait is PPSSPP-derived, and timeout durations, several waiters and a callback that waits itself are not pinned
+  - Limitation: the tests pin the context refusals, one callback before a block, a delete from and after the callback, and a signalled wake; timeout durations are not pinned, and a waiter's place after its callback is not measured
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad semaphore, a bad count and a valid wait
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_sema_count_validation
   - Evidence: tests/native/hle_thread_selftest.c:test_sema_timed_wait_writes_time_left
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-sema, cb-sema-*)
+  - Evidence: tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end
+  - Evidence: tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run
 - **`h_WaitThreadEnd`** (`sceKernel`): `sceKernelWaitThreadEnd` (0x278c0df5)
   - Limitation: the exit cells join a worker that exits at once with a NULL timeout. Timed joins have an opt-in PSP-WAIT-KINDS-001 fit. Multiple joiners and the remaining-time write are source-selftested only
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-THREAD-EXIT-001: ED-R77, ED-R00, ED-RNEG, ED-RERR, ED-X77, ED-X00, ED-XNEG, ED-XERR, ED-D77, ED-D00, ED-DNEG, ED-DERR)

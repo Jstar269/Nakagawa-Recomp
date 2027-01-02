@@ -238,6 +238,7 @@ typedef struct {
 
 typedef struct {
     uint32_t thread_uid;
+    uint32_t out;          /* where its call stores the block */
 } FplWaiter;
 
 typedef struct {
@@ -1153,8 +1154,8 @@ typedef struct {
 typedef struct {
     SrWaitHandle invocation;
     int is_send;
-    uint32_t size, wait_mode, buffer, resultp, progress, toptr;
-    uint64_t deadline;
+    uint32_t size, wait_mode, buffer, resultp, progress;
+    int priority;   /* the thread's when its call began: a receiver's place in priority order */
 } MsgPipeWaiter;
 typedef struct {
     int used;
@@ -1220,7 +1221,6 @@ typedef struct Mutex {
     int          init_count;
     int          current_count;
     uint32_t     lock_thread;
-    int          num_wait_threads;
     uint32_t     cancel_seq;
     MutexWaiter *waiters;
     int          wait_count;
@@ -1790,6 +1790,9 @@ void sr_hle_lwmutex_release_thread(uint32_t thread_uid);
 /* A thread left its wait on `object` without what it waited for, or a thread is torn down: a
  * semaphore or message pipe serves the threads queued behind it (hle_kernel_sync.c). */
 void sr_hle_object_waiter_left(uint32_t object);
+/* The timeout word at the end of a block: what is left of the wait, or 0 (hle_kernel_sync.c). */
+void hle_wait_word(uint32_t toptr, SrWaitHandle wait);
+void hle_wait_word_until(uint32_t toptr, uint64_t deadline);
 void sr_hle_sema_release_thread(uint32_t thread_uid);
 void sr_hle_lwmutex_waits_reset(void);
 extern Mutex **s_mutexes;

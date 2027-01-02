@@ -866,8 +866,9 @@ class LiveManifestTests(unittest.TestCase):
             digest = hashlib.sha1(name.encode("ascii")).digest()
             self.assertEqual(int.from_bytes(digest[:4], "little"), nid)
 
-    def test_lock_mutex_cb_is_partial_on_its_one_measured_cell(self) -> None:
-        """#2807: sceKernelLockMutexCB is reviewed for the mutex-interrupt-context cell of PSP-MUTEX-001 only."""
+    def test_lock_mutex_cb_is_partial_on_its_measured_cells(self) -> None:
+        """#2807: sceKernelLockMutexCB is reviewed for the mutex-interrupt-context cell of PSP-MUTEX-001 and, as a
+        wait of a thread, for the mutex rows of PSP-WAIT-ORDER-001 (#341)."""
         nid, handler = 0x5BF4DD27, "h_LockMutexCB"
         cell, guest_handler = "test_lock_mutex_cb_refused_in_vblank_subintr", "mutex_intr_subintr_fn"
         registration = self.regs[nid]
@@ -881,9 +882,12 @@ class LiveManifestTests(unittest.TestCase):
             [
                 "docs/HARDWARE_ORACLE.md (PSP-MUTEX-001: mutex-interrupt-context)",
                 f"tests/native/hle_thread_selftest.c:{cell}",
+                "docs/HARDWARE_ORACLE.md (PSP-WAIT-ORDER-001: words-mutex, cb-mutex-*)",
+                "tests/native/hle_thread_selftest.c:test_timeout_word_after_every_end",
+                "tests/native/hle_thread_selftest.c:test_wait_while_callbacks_run",
             ],
         )
-        self._assert_cited_cells_are_manifest_cells(evidence)
+        self._assert_cited_cells_are_manifest_cells(evidence[:1])
         record = next(
             row
             for row in json.loads(hle_manifest.PSP_ORACLE_MANIFEST.read_text(encoding="utf-8"))["tests"]
@@ -891,11 +895,11 @@ class LiveManifestTests(unittest.TestCase):
         )
         self.assertIn("sceKernelLockMutexCB", record["apis"])
         self.assertEqual(record["hardware_evidence"], "MEASURED")
-        # The limitation names the one cell, its launch, and what stays unmeasured.
+        # The limitation names both measurements, the launch of the refusal, and what stays unmeasured.
         limitation = meta.HANDLER_LIMITATIONS[handler]
         for needle in (
-            "one cell only", "0x80020064", "VBLANK sub-interrupt handler", "20 of 20",
-            "one acceptance-eligible launch", "callback delivery", "mutex-timeout-quanta",
+            "PSP-WAIT-ORDER-001's", "0x80020064", "VBLANK sub-interrupt handler", "20 of 20",
+            "one acceptance-eligible launch", "Recursion and bad counts", "mutex-timeout-quanta",
             "discards the return code", "timeout word and elapsed time", "slots 13 and 14",
             "does not qualify timeout behavior", "runtime check",
         ):

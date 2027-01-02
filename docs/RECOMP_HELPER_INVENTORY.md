@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **701** (declared in `recomp.h`: 590)
-- reach class: emitter-reached 122, production-runtime-only 540, selftest-only 0, address-only 7, none 32
+- reach class: emitter-reached 122, production-runtime-only 539, selftest-only 0, address-only 7, none 33
 - provenance class of the home definition: declared-only 2, project_authored_attested 104, upstream_derived 595
 
 ## Helpers
@@ -321,7 +321,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sched_wait_cancel_object` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_wait_complete` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_wait_finish` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
-| `sched_wait_notify` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
+| `sched_wait_notify` | `rt/sched.c` | yes | none | `rt/sched.c`: upstream_derived |
 | `sched_wait_permitted` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_wait_state` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
 | `sched_wait_take_result` | `rt/sched.c` | yes | production-runtime-only | `rt/sched.c`: upstream_derived |
