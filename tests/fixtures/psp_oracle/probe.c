@@ -145,6 +145,9 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_LIST_IN_HANDLER 336
 /* #6327, #6266: a RET without a CALL, and sceGeGetStack inside nested calls; see run_ge_ret_empty. */
 #define PSP_ORACLE_CASE_GE_RET_EMPTY 337
+/* #3747: callback, break and blocking sync calls inside GE handlers, and how interrupt handlers start; see
+   run_ge_handler_calls. */
+#define PSP_ORACLE_CASE_GE_HANDLER_CALLS 340
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -396,6 +399,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_list_in_handler_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
 #define PROBE_HOST0_LOG "host0:/ge_ret_empty_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
+#define PROBE_HOST0_LOG "host0:/ge_handler_calls_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -3022,6 +3027,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_SIGNAL_HANDLERS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_LIST_IN_HANDLER || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -3068,7 +3074,7 @@ static GeIdleWait ge_wait_idle(int qid, uint32_t deadline_us) {
  * step starts from an empty GE.  sceGeBreak(1, ...) resets all queues
  * (PSPSDK pspge.h); *after receives a bounded wait that shows whether the
  * reset left the GE idle.  Returns the sceGeBreak result. */
-__attribute__((unused))   /* ge-list-in-handler resets nothing */
+__attribute__((unused))   /* ge-list-in-handler and ge-handler-calls have their own */
 static int ge_reset_queues(GeIdleWait *after) {
     PspGeBreakParam param;
     memset(&param, 0, sizeof(param));
@@ -8220,6 +8226,10 @@ static volatile int s_glh_restart_needed;
 /* A list did not end, so the GE may still use this module: as above. */
 static volatile int s_ger_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
+/* A handler did not come back from its call, or the GE stays busy: as above. */
+static volatile int s_hgc_restart_needed;
+#endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
 /* A SAS call did not return, so its thread still runs this module's code: as above. */
 static volatile int s_sg_restart_needed;
@@ -8237,6 +8247,9 @@ int module_stop(SceSize args, void *argp) {
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
     if (s_ger_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
+    if (s_hgc_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
     if (s_sg_restart_needed) return 1;
@@ -12726,6 +12739,792 @@ static void run_ge_ret_empty(int emulated) {
     emit_record_extended(emulated, GER_TEST_ID, GER_CASE "-done", status, s_ger_closed, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_RET_EMPTY */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
+/* ge-handler-calls (340, PSP-GE-SIGNAL-004, #3747): what sceGeSetCallback, sceGeUnsetCallback, sceGeBreak,
+ * sceGeListSync(id, 0) and sceGeDrawSync(0) answer and do inside the signal handler of 0x01 and of 0x02 and inside a
+ * finish handler, and with which registers and interrupt state a GE callback, an alarm, a VTimer and a VBLANK handler
+ * start. PSP-GE-SIGNAL-002 has the other list calls.
+ *
+ * A call cell queues one list, stalled at its first word, lets it go, and its handler makes one call. Main polls for
+ * at most 200 ms; if the list or the GE is not done then, it makes one sceGeBreak(1). A short list of its own then
+ * shows whether the GE still runs lists and callbacks. The lists hold NOP, one material colour as a mark, SIGNAL,
+ * FINISH and END, so nothing is drawn, and the teardown puts the colour back.
+ *
+ * An entry cell notes the registers before the handler's first C instruction. In the cells "spin" and "idle" $gp is
+ * the module's + 0x100 while the handler is registered, + 0x200 while it is armed (or its list queued) and + 0x300
+ * in the thread that then spins or sleeps, so the answer says whose $gp the handler got. "plain" and "nest" leave $gp
+ * alone; in "nest" the handler sets an alarm and holds for longer than it takes, to see whether it can come between.
+ * Nothing that runs with another $gp uses it, and the entry code gives the C part the module's.
+ *
+ * Every cell runs three times with a record each, and then 100 times: -rep says whether the answers stayed the same.
+ * The order is by risk: the two syncs, which may wait inside an interrupt, come last. If a handler does not come back
+ * from its call, or the GE stays busy after the break, no further cell starts and module_stop refuses. The program
+ * declares SDK 6.06, as a game of that time does. */
+#define HGC_CASE "ge-handler-calls"
+#define HGC_TEST_ID "PSP-GE-SIGNAL-004"
+#define HGC_PASSES 3u
+#define HGC_REPEATS 100u
+#define HGC_SDK 0x06060010
+#define HGC_UNSET 0xC0DE0340u            /* in every answer before its call; negative as an id */
+#define HGC_BAD_LIST 0x0BADF00D          /* no list and no callback has this id */
+#define HGC_LIST_WORDS 16u
+#define HGC_LONG_WORDS 65536u            /* NOPs before the SIGNAL or FINISH of an entry cell: time to fall asleep */
+#define HGC_MARK_CMD 0x55u               /* material ambient colour */
+#define HGC_WAIT_US 200000u
+#define HGC_REPEAT_WAIT_US 20000u        /* the same wait in the repeats */
+#define HGC_ALIVE_US 20000u
+#define HGC_SETTLE_US 1000u              /* a late callback still counts */
+#define HGC_SOON_US 2000u                /* alarm and VTimer */
+#define HGC_ENTRY_WAIT_US 60000u         /* more than three VBLANKs */
+#define HGC_NEST_US 300u
+#define HGC_NEST_HOLD_US 1500u
+#define HGC_SPIN_CAP 4000000u            /* only bounds a system timer that stops */
+#define HGC_LAST_START_US 220000000u
+#define HGC_VBLANK_SUBS 16
+#define HGC_ARG 0x00340A00u              /* the handlers' argument, plus 1 for the finish handler */
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+/* Whose handler: the SIGNAL's with 0x01 or 0x02, or the FINISH's; for the entry cells also the other three. */
+enum { HGC_SIG1, HGC_SIG2, HGC_FIN, HGC_ALARM, HGC_VTIMER, HGC_VBLANK, HGC_SOURCES };
+enum {
+    HGC_NONE,             /* the handler makes no call: the control */
+    HGC_BAD_BREAK,        /* sceGeBreak(2), which must fail */
+    HGC_UNSET_BAD,        /* sceGeUnsetCallback with an id that does not exist */
+    HGC_UNSET_SPARE,      /* ... with a registered id that no list uses */
+    HGC_SET,              /* sceGeSetCallback; the short list afterwards uses the new id */
+    HGC_BREAK0, HGC_BREAK1,
+    HGC_UNSET_OWN,        /* sceGeUnsetCallback with the running list's own id */
+    HGC_LIST_SYNC, HGC_DRAW_SYNC
+};
+enum { HGC_PLAIN, HGC_SPIN, HGC_IDLE, HGC_NEST, HGC_MODES };
+#define HGC_F_SECOND 1u   /* a second list waits behind the first */
+#define HGC_F_ENTRY 2u    /* an entry cell: `call` is its mode */
+
+typedef struct {
+    const char *name;
+    uint8_t source;
+    uint8_t call;
+    uint8_t flags;
+} HgcCell;
+
+#define HGC_EACH(name, call, flags) \
+    {"sig1-" name, HGC_SIG1, call, flags}, {"sig2-" name, HGC_SIG2, call, flags}, {"fin-" name, HGC_FIN, call, flags}
+#define HGC_ENTRY(name, mode) \
+    {"gp-sig1-" name, HGC_SIG1, mode, HGC_F_ENTRY}, {"gp-sig2-" name, HGC_SIG2, mode, HGC_F_ENTRY}, \
+    {"gp-fin-" name, HGC_FIN, mode, HGC_F_ENTRY}, {"gp-alarm-" name, HGC_ALARM, mode, HGC_F_ENTRY}, \
+    {"gp-vtimer-" name, HGC_VTIMER, mode, HGC_F_ENTRY}, {"gp-vblank-" name, HGC_VBLANK, mode, HGC_F_ENTRY}
+static const HgcCell s_hgc_cells[] = {
+    HGC_EACH("none", HGC_NONE, 0u),
+    HGC_EACH("none-two", HGC_NONE, HGC_F_SECOND),
+    HGC_EACH("bad-break", HGC_BAD_BREAK, 0u),
+    HGC_EACH("unset-bad", HGC_UNSET_BAD, 0u),
+    HGC_EACH("unset-spare", HGC_UNSET_SPARE, 0u),
+    HGC_EACH("set", HGC_SET, 0u),
+    HGC_ENTRY("plain", HGC_PLAIN),
+    HGC_ENTRY("spin", HGC_SPIN),
+    HGC_ENTRY("idle", HGC_IDLE),
+    HGC_ENTRY("nest", HGC_NEST),
+    HGC_EACH("break0", HGC_BREAK0, 0u),
+    HGC_EACH("break0-two", HGC_BREAK0, HGC_F_SECOND),
+    HGC_EACH("break1", HGC_BREAK1, 0u),
+    HGC_EACH("break1-two", HGC_BREAK1, HGC_F_SECOND),
+    HGC_EACH("unset-own", HGC_UNSET_OWN, 0u),
+    HGC_EACH("list-sync", HGC_LIST_SYNC, 0u),
+    HGC_EACH("draw-sync", HGC_DRAW_SYNC, 0u),
+};
+#define HGC_CELLS (sizeof(s_hgc_cells) / sizeof(s_hgc_cells[0]))
+
+/* -p0 to -p2 of a call cell, by word. HGC_UNSET: its call was not made. Words marked * may differ in another run:
+ * ids, and times in us. */
+enum {
+    HGC_W_LIST,           /* * the list's id */
+    HGC_W_SECOND,         /* * the second list's id */
+    HGC_W_OWN,            /* * the callback id of both lists */
+    HGC_W_SPARE,          /* * the callback id that no list uses */
+    HGC_W_RELEASE,        /* sceGeListUpdateStallAddr, which lets the list go */
+    HGC_W_CAME,           /* whether the handler ran */
+    HGC_W_ANSWER,         /* the call's answer; * when it is an id */
+    HGC_W_ANSWER_IS,      /* 0 no call, 1 an error, 2 zero, 3 the list's id, 4 the second list's, 5 something else */
+    HGC_W_BACK,           /* whether the handler came back from the call */
+    HGC_W_CALL_US,        /* * us the call took */
+    HGC_W_ENTRY_US,       /* * us from the release to the handler */
+    HGC_W_LIST_IN,        /* before the call: sceGeListSync(id, 1) of the list, */
+    HGC_W_SECOND_IN,      /*   of the second list, */
+    HGC_W_GE_IN,          /*   sceGeDrawSync(1), */
+    HGC_W_MARK_IN,        /*   the mark: 0xA1 before the SIGNAL, 0xA2 behind it, 0xB1 in the second list, */
+    HGC_W_ENABLED_IN,     /*   and sceKernelIsCpuIntrEnable */
+    HGC_W_LIST_OUT, HGC_W_SECOND_OUT, HGC_W_GE_OUT, HGC_W_MARK_OUT, HGC_W_ENABLED_OUT,      /* the same after it */
+    HGC_W_ARG,            /* the handler's second argument */
+    HGC_W_ADDR,           /* the handler's third argument, in bytes from the list's start */
+    HGC_W_PARAM,          /* how many of the 16 bytes of sceGeBreak's second argument changed */
+    HGC_W_SIGNALS,        /* signal handler calls until the end of the wait: bits 0-15 first list, 16-31 second */
+    HGC_W_FINISHES,       /* finish handler calls, the same */
+    HGC_W_ORDER,          /* the first eight of them, the first in bits 0-3: 1 signal, 2 finish, + 4 second list */
+    HGC_W_LIST_END, HGC_W_SECOND_END, HGC_W_GE_END, HGC_W_MARK_END,                         /* at the end of the wait */
+    HGC_W_LIMIT,          /* whether the wait reached its limit */
+    HGC_W_END_US,         /* * us from the release to the end of the wait */
+    HGC_W_BREAK,          /* main's sceGeBreak(1) */
+    HGC_W_LIST_BROKEN, HGC_W_SECOND_BROKEN, HGC_W_GE_BROKEN,                                /* the states after it */
+    HGC_W_LATE,           /* handler calls that only came after the wait */
+    HGC_W_ALIVE,          /* the short list afterwards: bits 0-15 signal handler calls, 16-31 finish handler calls */
+    HGC_W_ALIVE_MARK,     /* the mark it left: 0xC2 when it ran to its end */
+    HGC_W_ALIVE_GE,       /* sceGeDrawSync(1) after it */
+    HGC_W_UNSET_MADE,     /* main's sceGeUnsetCallback of the id the handler made, */
+    HGC_W_UNSET_OWN,      /*   of the lists' id, */
+    HGC_W_UNSET_SPARE,    /*   and of the spare one; an error here means the handler's call took it away */
+    HGC_W_WORDS
+};
+/* -p0 to -p2 of an entry cell, by word. * as above; the addresses move with the place of the program. */
+enum {
+    HGC_E_CAME,           /* whether the handler ran */
+    HGC_E_GP_OFFSET,      /* $gp less the module's $gp: 0x100 registration, 0x200 arming, 0x300 interrupted thread */
+    HGC_E_GP,             /* * $gp */
+    HGC_E_RA,             /* * $ra */
+    HGC_E_SP,             /* * $sp */
+    HGC_E_ON_STACK,       /* whether $sp lies in the main thread's stack */
+    HGC_E_A0, HGC_E_A1, HGC_E_A2, HGC_E_A3,     /* * $a0 to $a3: ids, addresses, and leftovers beyond the arguments */
+    HGC_E_ENABLED,        /* sceKernelIsCpuIntrEnable */
+    HGC_E_TOKEN,          /* what sceKernelCpuSuspendIntr returns there */
+    HGC_E_THREAD,         /* sceKernelGetThreadId there */
+    HGC_E_REGISTER,       /* * the registration: an id, or 0 for VTimer and VBLANK */
+    HGC_E_ARM,            /* * arming: the list's id, or 0 for VTimer and VBLANK; not made for an alarm */
+    HGC_E_RELEASE,        /* the list's release; not made for the other three */
+    HGC_E_US,             /* * us from arming (GE: the release) to the handler */
+    HGC_E_NEST,           /* * the alarm the handler set */
+    HGC_E_NEST_INSIDE,    /* whether that alarm came while the handler held */
+    HGC_E_NEST_AFTER,     /* and whether it had come 1 ms after */
+    HGC_E_CLEANUP,        /* the handler's removal; for an alarm that came, not made */
+    HGC_E_GE_END,         /* sceGeDrawSync(1) at the end */
+    HGC_E_BREAK,          /* main's sceGeBreak(1) */
+    HGC_E_WORDS
+};
+/* -rep: 0 repeats made, 1 those that equal the third pass in every word without a *, 2 and 3 which words differed in
+ * any (bit n of the 64 for word n), 4 the first repeat that differs (-1: none), 5-13 least, middle and most in us of
+ * the call, of the way to the handler, and of the whole wait (an entry cell has the second only, the others are 0).
+ * -odd: the words of that first repeat, 0 if there is none. Only 5-13 may differ in another run, if the answers are
+ * fixed. In a repeat main waits 20 ms, not 200 ms. */
+#define HGC_REP_WORDS 14u
+#define HGC_TIMES 3u
+
+static uint32_t s_hgc_list[3][HGC_LIST_WORDS] __attribute__((aligned(64)));
+static uint32_t s_hgc_long[HGC_LONG_WORDS + HGC_LIST_WORDS] __attribute__((aligned(64)));
+static const HgcCell *volatile s_hgc_now;
+static uint32_t *volatile s_hgc_run;          /* the handler writes its words here */
+static volatile int s_hgc_qid[2];
+static volatile int s_hgc_own = -1;
+static volatile int s_hgc_spare = -1;
+static volatile int s_hgc_made = -1;          /* the callback id made inside a handler or by an entry cell */
+static volatile int s_hgc_called;
+static volatile int s_hgc_returned;
+static volatile uint32_t s_hgc_t0;
+static volatile uint32_t s_hgc_calls[2];
+static volatile uint32_t s_hgc_order;
+static volatile uint32_t s_hgc_order_at;
+static volatile uint32_t s_hgc_alive;
+static uint32_t s_hgc_param[4];
+/* The entry cells. */
+static volatile uint32_t s_hgc_regs[7];       /* $gp, $ra, $sp, $a0 to $a3, by the entry code */
+static volatile uint32_t s_hgc_gp;
+static volatile int s_hgc_armed;
+static volatile int s_hgc_nested;
+static int s_hgc_sub = -1;
+static SceUID s_hgc_timer = -1;
+static uint32_t s_hgc_stack;
+static uint32_t s_hgc_stack_size;
+
+static uint32_t hgc_time(void) { return (uint32_t)sceKernelGetSystemTimeLow(); }
+
+static uint32_t hgc_mark(void) { return sceGeGetCmd((int)HGC_MARK_CMD) & 0x00ffffffu; }
+
+static uint32_t hgc_state(uint32_t which) {
+    const int qid = s_hgc_qid[which];
+    return (uint32_t)(qid >= 0 ? sceGeListSync(qid, 1) : qid);
+}
+
+static void hgc_finish_cb(int id, void *arg, void *addr);
+static void hgc_signal_cb(int id, void *arg, void *addr);
+
+static PspGeCallbackData hgc_callbacks(void) {
+    PspGeCallbackData cb;
+    cb.signal_func = (PspGeCallback)(uintptr_t)hgc_signal_cb;
+    cb.signal_arg = (void *)(uintptr_t)HGC_ARG;
+    cb.finish_func = (PspGeCallback)(uintptr_t)hgc_finish_cb;
+    cb.finish_arg = (void *)(uintptr_t)(HGC_ARG + 1u);
+    return cb;
+}
+
+static void hgc_states(uint32_t at) {
+    s_hgc_run[at] = hgc_state(0u);
+    s_hgc_run[at + 1u] = hgc_state(1u);
+    s_hgc_run[at + 2u] = (uint32_t)sceGeDrawSync(1);
+    s_hgc_run[at + 3u] = hgc_mark();
+    s_hgc_run[at + 4u] = (uint32_t)sceKernelIsCpuIntrEnable();
+}
+
+/* The one call of a cell, in the GE interrupt. */
+static void hgc_call(void) {
+    PspGeCallbackData cb = hgc_callbacks();
+    int rc = (int)HGC_UNSET;
+    hgc_states(HGC_W_LIST_IN);
+    const uint32_t t = hgc_time();
+    switch (s_hgc_now->call) {
+    case HGC_BAD_BREAK: rc = sceGeBreak(2, (PspGeBreakParam *)s_hgc_param); break;
+    case HGC_UNSET_BAD: rc = sceGeUnsetCallback(HGC_BAD_LIST); break;
+    case HGC_UNSET_SPARE: rc = sceGeUnsetCallback(s_hgc_spare); break;
+    case HGC_SET: rc = s_hgc_made = sceGeSetCallback(&cb); break;
+    case HGC_BREAK0: rc = sceGeBreak(0, (PspGeBreakParam *)s_hgc_param); break;
+    case HGC_BREAK1: rc = sceGeBreak(1, (PspGeBreakParam *)s_hgc_param); break;
+    case HGC_UNSET_OWN: rc = sceGeUnsetCallback(s_hgc_own); break;
+    case HGC_LIST_SYNC: rc = sceGeListSync(s_hgc_qid[0], 0); break;
+    case HGC_DRAW_SYNC: rc = sceGeDrawSync(0); break;
+    default: break;
+    }
+    const uint32_t after = hgc_time();
+    s_hgc_run[HGC_W_ANSWER] = (uint32_t)rc;
+    s_hgc_run[HGC_W_CALL_US] = after - t;
+    hgc_states(HGC_W_LIST_OUT);
+    s_hgc_returned = 1;
+}
+
+/* Bits 8 and 9 of a list's ids are its number: 0 first, 1 second, 2 the short one. */
+static void hgc_callback(uint32_t finish, int id, void *arg, void *addr) {
+    const uint32_t which = ((uint32_t)id >> 8) & 3u;
+    if (which == 2u) {
+        s_hgc_alive += finish ? 0x10000u : 1u;
+        return;
+    }
+    s_hgc_calls[finish] += which == 1u ? 0x10000u : 1u;
+    if (s_hgc_order_at < 32u) {
+        s_hgc_order |= ((finish ? 2u : 1u) | (which << 2)) << s_hgc_order_at;
+        s_hgc_order_at += 4u;
+    }
+    const uint32_t wanted = s_hgc_now->source == HGC_FIN ? 1u : 0u;
+    if (which != 0u || finish != wanted || s_hgc_called || s_hgc_run == NULL) return;
+    s_hgc_called = 1;
+    s_hgc_run[HGC_W_CAME] = 1u;
+    s_hgc_run[HGC_W_ENTRY_US] = hgc_time() - s_hgc_t0;
+    s_hgc_run[HGC_W_ARG] = (uint32_t)(uintptr_t)arg;
+    s_hgc_run[HGC_W_ADDR] = (uint32_t)(uintptr_t)addr - (uint32_t)(uintptr_t)s_hgc_list[0];
+    hgc_call();
+}
+
+static void hgc_signal_cb(int id, void *arg, void *addr) { hgc_callback(0u, id, arg, addr); }
+static void hgc_finish_cb(int id, void *arg, void *addr) { hgc_callback(1u, id, arg, addr); }
+
+/* A handler's entry: notes the registers, and calls the C part with the module's $gp on the handler's own stack. */
+#define HGC_ENTRY_CODE(name) \
+    __asm__(".set push\n\t.set noreorder\n\t.text\n\t.align 2\n\t.globl " #name "\n" #name ":\n\t" \
+            "la $12, s_hgc_regs\n\t" \
+            "sw $28, 0($12)\n\tsw $31, 4($12)\n\tsw $29, 8($12)\n\t" \
+            "sw $4, 12($12)\n\tsw $5, 16($12)\n\tsw $6, 20($12)\n\tsw $7, 24($12)\n\t" \
+            "addiu $29, $29, -32\n\tsw $31, 16($29)\n\tsw $28, 20($29)\n\t" \
+            "la $12, s_hgc_gp\n\tlw $28, 0($12)\n\t" \
+            "jal hgc_entered\n\tnop\n\t" \
+            "lw $31, 16($29)\n\tlw $28, 20($29)\n\tjr $31\n\taddiu $29, $29, 32\n\t.set pop\n");
+extern int hgc_entry(void);
+HGC_ENTRY_CODE(hgc_entry)
+
+extern uint32_t hgc_gp(void);
+__asm__(".set push\n\t.set noreorder\n\t.text\n\t.align 2\n\t.globl hgc_gp\nhgc_gp:\n\t"
+        "jr $31\n\tmove $2, $28\n\t.set pop\n");
+
+/* fn(arg) with another $gp. */
+extern int hgc_with_gp(uint32_t gp, int (*fn)(uint32_t), uint32_t arg);
+__asm__(".set push\n\t.set noreorder\n\t.text\n\t.align 2\n\t.globl hgc_with_gp\nhgc_with_gp:\n\t"
+        "addiu $29, $29, -32\n\tsw $31, 16($29)\n\tsw $28, 20($29)\n\t"
+        "move $28, $4\n\tjalr $5\n\tmove $4, $6\n\t"
+        "lw $31, 16($29)\n\tlw $28, 20($29)\n\tjr $31\n\taddiu $29, $29, 32\n\t.set pop\n");
+
+static SceUInt hgc_nested_alarm(void *arg) {
+    (void)arg;
+    s_hgc_nested = 1;
+    return 0;
+}
+
+static void hgc_hold(uint32_t us) {
+    const uint32_t start = hgc_time();
+    for (uint32_t k = 0; k < HGC_SPIN_CAP && hgc_time() - start < us; k++) {}
+}
+
+/* The C part of hgc_entry. 0: an alarm and a VTimer do not come again. The name in parentheses is the SDK's own call:
+ * the teardown's table of suspend tokens is not for handlers. */
+__attribute__((used, noinline)) int hgc_entered(void) {
+    if (!s_hgc_armed) return 0;
+    s_hgc_armed = 0;
+    uint32_t *const run = s_hgc_run;
+    run[HGC_E_US] = hgc_time() - s_hgc_t0;
+    run[HGC_E_ENABLED] = (uint32_t)sceKernelIsCpuIntrEnable();
+    const unsigned int token = (sceKernelCpuSuspendIntr)();
+    (sceKernelCpuResumeIntr)(token);
+    run[HGC_E_TOKEN] = token;
+    run[HGC_E_THREAD] = (uint32_t)sceKernelGetThreadId();
+    run[HGC_E_GP] = s_hgc_regs[0];
+    run[HGC_E_GP_OFFSET] = s_hgc_regs[0] - s_hgc_gp;
+    run[HGC_E_RA] = s_hgc_regs[1];
+    run[HGC_E_SP] = s_hgc_regs[2];
+    run[HGC_E_ON_STACK] = s_hgc_regs[2] - s_hgc_stack < s_hgc_stack_size ? 1u : 0u;
+    for (uint32_t k = 0; k < 4u; k++) run[HGC_E_A0 + k] = s_hgc_regs[3u + k];
+    if (s_hgc_now->call == HGC_NEST) {
+        run[HGC_E_NEST] = (uint32_t)sceKernelSetAlarm(HGC_NEST_US, hgc_nested_alarm, NULL);
+        hgc_hold(HGC_NEST_HOLD_US);
+        run[HGC_E_NEST_INSIDE] = (uint32_t)s_hgc_nested;
+    }
+    run[HGC_E_CAME] = 1u;
+    s_hgc_called = 1;
+    return 0;
+}
+
+static uint32_t hgc_mark_word(uint32_t mark) { return (HGC_MARK_CMD << 24) | mark; }
+
+static void hgc_build(const HgcCell *cell) {
+    memset(s_hgc_list, 0, sizeof(s_hgc_list));                 /* NOP */
+    uint32_t *w = s_hgc_list[0];
+    w[1] = hgc_mark_word(0xA1u);
+    if (cell->source != HGC_FIN) {
+        w[2] = 0x0E001001u | (cell->source == HGC_SIG1 ? 0x010000u : 0x020000u);
+        w[3] = 0x0C000000u;
+    }
+    w[4] = hgc_mark_word(0xA2u);
+    w[6] = 0x0F002001u;
+    w[7] = 0x0C000000u;
+    w = s_hgc_list[1];
+    w[1] = hgc_mark_word(0xB1u);
+    w[2] = 0x0F002101u;
+    w[3] = 0x0C000000u;
+    w = s_hgc_list[2];
+    w[1] = hgc_mark_word(0xC1u);
+    w[2] = 0x0E011201u;
+    w[3] = 0x0C000000u;
+    w[4] = hgc_mark_word(0xC2u);
+    w[5] = 0x0F002201u;
+    w[6] = 0x0C000000u;
+    /* The entry cells' list ends the same way, without the marks. */
+    w = &s_hgc_long[HGC_LONG_WORDS];
+    memset(w, 0, HGC_LIST_WORDS * sizeof(*w));
+    memcpy(&w[2], &s_hgc_list[0][2], 2u * sizeof(*w));
+    memcpy(&w[6], &s_hgc_list[0][6], 2u * sizeof(*w));
+    sceKernelDcacheWritebackAll();
+}
+
+static void hgc_clear(const HgcCell *cell, uint32_t *run, uint32_t words) {
+    s_hgc_armed = 0;
+    s_hgc_now = cell;
+    for (uint32_t k = 0; k < words; k++) run[k] = 0u;
+    s_hgc_run = run;
+    s_hgc_qid[0] = s_hgc_qid[1] = (int)HGC_UNSET;
+    s_hgc_own = s_hgc_spare = s_hgc_made = -1;
+    s_hgc_called = s_hgc_returned = s_hgc_nested = 0;
+    s_hgc_calls[0] = s_hgc_calls[1] = s_hgc_order = s_hgc_order_at = s_hgc_alive = 0u;
+    for (uint32_t k = 0; k < 7u; k++) s_hgc_regs[k] = 0u;
+    for (uint32_t k = 0; k < 4u; k++) s_hgc_param[k] = HGC_UNSET;
+}
+
+/* The id made in a handler or by an entry cell, once the GE is idle. */
+static int hgc_unset_made(void) {
+    const GeIdleWait w = ge_wait_idle(-1, HGC_WAIT_US);
+    if (!w.idle) s_hgc_restart_needed = 1;
+    const int rc = s_hgc_made >= 0 ? sceGeUnsetCallback(s_hgc_made) : (int)HGC_UNSET;
+    s_hgc_made = -1;
+    return rc;
+}
+
+/* A short list of its own: does the GE still run lists, and does a callback id still work? */
+static void hgc_check_alive(int callbacks, uint32_t *run) {
+    const int qid = sceGeListEnQueue((const void *)s_hgc_list[2], NULL, callbacks, NULL);
+    for (uint32_t k = 0; k < HGC_ALIVE_US / 100u && qid >= 0 && s_hgc_alive < 0x10000u; k++) sceKernelDelayThread(100u);
+    sceKernelDelayThread(HGC_SETTLE_US);
+    run[HGC_W_ALIVE] = s_hgc_alive;
+    run[HGC_W_ALIVE_MARK] = hgc_mark();
+    run[HGC_W_ALIVE_GE] = (uint32_t)sceGeDrawSync(1);
+}
+
+static int hgc_unfinished(uint32_t state) { return state >= 1u && state <= 4u; }
+
+/* One call cell. Writes nothing to the host. */
+static void hgc_call_once(const HgcCell *cell, uint32_t limit, uint32_t *run) {
+    hgc_clear(cell, run, HGC_W_WORDS);
+    run[HGC_W_ANSWER] = run[HGC_W_BREAK] = HGC_UNSET;
+    hgc_build(cell);
+    PspGeCallbackData cb = hgc_callbacks();
+    const int callbacks = sceGeSetCallback(&cb);
+    const int spare = sceGeSetCallback(&cb);
+    s_hgc_own = callbacks;
+    s_hgc_spare = spare;
+    s_hgc_qid[0] = sceGeListEnQueue((const void *)s_hgc_list[0], (void *)s_hgc_list[0], callbacks, NULL);
+    if ((cell->flags & HGC_F_SECOND) != 0u) {
+        s_hgc_qid[1] = sceGeListEnQueue((const void *)s_hgc_list[1], NULL, callbacks, NULL);
+    }
+    s_hgc_t0 = hgc_time();
+    const int release = sceGeListUpdateStallAddr(s_hgc_qid[0], (void *)&s_hgc_list[0][HGC_LIST_WORDS]);
+    uint32_t elapsed = 0u;
+    int quiet = 0;
+    for (uint32_t k = 0; k < HGC_SPIN_CAP && !quiet && elapsed < limit; k++) {
+        sceKernelDelayThread(100u);
+        quiet = s_hgc_returned && sceGeDrawSync(1) == 0 && !hgc_unfinished(hgc_state(0u));
+        elapsed = hgc_time() - s_hgc_t0;
+    }
+    sceKernelDelayThread(HGC_SETTLE_US);
+    if (s_hgc_called && !s_hgc_returned) s_hgc_restart_needed = 1;
+
+    run[HGC_W_LIST] = (uint32_t)s_hgc_qid[0];
+    run[HGC_W_SECOND] = (uint32_t)s_hgc_qid[1];
+    run[HGC_W_OWN] = (uint32_t)callbacks;
+    run[HGC_W_SPARE] = (uint32_t)spare;
+    run[HGC_W_RELEASE] = (uint32_t)release;
+    run[HGC_W_BACK] = (uint32_t)s_hgc_returned;
+    for (uint32_t k = 0; k < sizeof(s_hgc_param); k++) {
+        const uint8_t was = (uint8_t)(HGC_UNSET >> (8u * (k & 3u)));
+        if (((const uint8_t *)s_hgc_param)[k] != was) run[HGC_W_PARAM]++;
+    }
+    const uint32_t signals = s_hgc_calls[0];
+    const uint32_t finishes = s_hgc_calls[1];
+    run[HGC_W_SIGNALS] = signals;
+    run[HGC_W_FINISHES] = finishes;
+    run[HGC_W_ORDER] = s_hgc_order;
+    run[HGC_W_LIST_END] = hgc_state(0u);
+    run[HGC_W_SECOND_END] = hgc_state(1u);
+    run[HGC_W_GE_END] = (uint32_t)sceGeDrawSync(1);
+    run[HGC_W_MARK_END] = hgc_mark();
+    run[HGC_W_LIMIT] = quiet ? 0u : 1u;
+    run[HGC_W_END_US] = elapsed;
+    if (run[HGC_W_GE_END] != 0u || hgc_unfinished(run[HGC_W_LIST_END]) || hgc_unfinished(run[HGC_W_SECOND_END])) {
+        run[HGC_W_BREAK] = (uint32_t)sceGeBreak(1, NULL);
+    }
+    const GeIdleWait w = ge_wait_idle(-1, HGC_WAIT_US);
+    sceKernelDelayThread(HGC_SETTLE_US);
+    if (!w.idle) s_hgc_restart_needed = 1;
+    run[HGC_W_LIST_BROKEN] = hgc_state(0u);
+    run[HGC_W_SECOND_BROKEN] = hgc_state(1u);
+    run[HGC_W_GE_BROKEN] = (uint32_t)w.draw_state;
+    run[HGC_W_LATE] = s_hgc_calls[0] - signals + s_hgc_calls[1] - finishes;
+    if (!s_hgc_restart_needed) {
+        hgc_check_alive(cell->call == HGC_SET && s_hgc_made >= 0 ? s_hgc_made :
+                        cell->call == HGC_UNSET_OWN ? spare : callbacks, run);
+    }
+    run[HGC_W_UNSET_MADE] = (uint32_t)hgc_unset_made();
+    const int unset_own = sceGeUnsetCallback(callbacks);
+    const int unset_spare = sceGeUnsetCallback(spare);
+    run[HGC_W_UNSET_OWN] = (uint32_t)unset_own;
+    run[HGC_W_UNSET_SPARE] = (uint32_t)unset_spare;
+}
+
+/* The three steps of an entry cell, each called with its own $gp. */
+static int hgc_entry_register(uint32_t source) {
+    if (source == HGC_ALARM) {
+        return sceKernelSetAlarm(HGC_SOON_US, (SceKernelAlarmHandler)(uintptr_t)hgc_entry, (void *)(uintptr_t)HGC_ARG);
+    }
+    if (source == HGC_VTIMER) {
+        SceKernelSysClock due;
+        due.low = HGC_SOON_US;
+        due.hi = 0u;
+        return sceKernelSetVTimerHandler(s_hgc_timer, &due, (SceKernelVTimerHandler)(uintptr_t)hgc_entry,
+                                         (void *)(uintptr_t)HGC_ARG);
+    }
+    if (source == HGC_VBLANK) {
+        return sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, s_hgc_sub, (void *)(uintptr_t)hgc_entry,
+                                               (void *)(uintptr_t)HGC_ARG);
+    }
+    PspGeCallbackData cb = hgc_callbacks();
+    if (source == HGC_FIN) cb.finish_func = (PspGeCallback)(uintptr_t)hgc_entry;
+    else cb.signal_func = (PspGeCallback)(uintptr_t)hgc_entry;
+    s_hgc_made = sceGeSetCallback(&cb);
+    return s_hgc_made;
+}
+
+static int hgc_entry_arm(uint32_t source) {
+    if (source == HGC_VTIMER) return sceKernelStartVTimer(s_hgc_timer);
+    if (source == HGC_VBLANK) return sceKernelEnableSubIntr(PSP_VBLANK_INT, s_hgc_sub);
+    s_hgc_qid[0] = sceGeListEnQueue((const void *)s_hgc_long, (void *)s_hgc_long, s_hgc_made, NULL);
+    return s_hgc_qid[0];
+}
+
+static int hgc_entry_wait(uint32_t source) {
+    int release = (int)HGC_UNSET;
+    if (source <= HGC_FIN) {
+        s_hgc_t0 = hgc_time();
+        release = sceGeListUpdateStallAddr(s_hgc_qid[0], (void *)&s_hgc_long[HGC_LONG_WORDS + HGC_LIST_WORDS]);
+    }
+    const uint32_t start = hgc_time();
+    for (uint32_t k = 0; k < HGC_SPIN_CAP && !s_hgc_called && hgc_time() - start < HGC_ENTRY_WAIT_US; k++) {
+        if (s_hgc_now->call == HGC_IDLE) sceKernelDelayThread(5000u);
+    }
+    return release;
+}
+
+/* One entry cell. */
+static void hgc_entry_once(const HgcCell *cell, uint32_t *run) {
+    const uint32_t source = cell->source;
+    const uint32_t step = cell->call == HGC_SPIN || cell->call == HGC_IDLE ? 0x100u : 0u;
+    hgc_clear(cell, run, HGC_E_WORDS);
+    run[HGC_E_ARM] = run[HGC_E_RELEASE] = run[HGC_E_NEST] = run[HGC_E_CLEANUP] = run[HGC_E_BREAK] = HGC_UNSET;
+    if (source <= HGC_FIN) hgc_build(cell);
+    sceKernelDelayThread(HGC_SETTLE_US);
+    if (source == HGC_VTIMER) s_hgc_timer = sceKernelCreateVTimer("hgc_timer", NULL);
+    s_hgc_t0 = hgc_time();
+    s_hgc_armed = 1;
+    const int reg = hgc_with_gp(s_hgc_gp + step, hgc_entry_register, source);
+    if (source == HGC_VBLANK && reg >= 0) {
+        probe_track_subintr(PSP_VBLANK_INT, s_hgc_sub, sceKernelReleaseSubIntrHandler);
+    }
+    run[HGC_E_REGISTER] = (uint32_t)reg;
+    if (source != HGC_ALARM && reg >= 0) {
+        s_hgc_t0 = hgc_time();
+        run[HGC_E_ARM] = (uint32_t)hgc_with_gp(s_hgc_gp + 2u * step, hgc_entry_arm, source);
+    }
+    if (reg >= 0) run[HGC_E_RELEASE] = (uint32_t)hgc_with_gp(s_hgc_gp + 3u * step, hgc_entry_wait, source);
+    sceKernelDelayThread(HGC_SETTLE_US);
+    s_hgc_armed = 0;
+    run[HGC_E_NEST_AFTER] = (uint32_t)s_hgc_nested;
+    if (cell->call == HGC_NEST && !s_hgc_nested && (int)run[HGC_E_NEST] >= 0) {
+        (void)sceKernelCancelAlarm((SceUID)run[HGC_E_NEST]);
+    }
+    if (source == HGC_ALARM && reg >= 0 && !s_hgc_called) {
+        run[HGC_E_CLEANUP] = (uint32_t)sceKernelCancelAlarm(reg);
+    } else if (source == HGC_VTIMER) {
+        (void)sceKernelStopVTimer(s_hgc_timer);
+        run[HGC_E_CLEANUP] = (uint32_t)sceKernelCancelVTimerHandler(s_hgc_timer);
+        (void)sceKernelDeleteVTimer(s_hgc_timer);
+    } else if (source == HGC_VBLANK && reg >= 0) {
+        (void)sceKernelDisableSubIntr(PSP_VBLANK_INT, s_hgc_sub);
+        run[HGC_E_CLEANUP] = (uint32_t)sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, s_hgc_sub);
+    }
+    GeIdleWait w = ge_wait_idle(-1, HGC_WAIT_US);
+    if (!w.idle) {
+        run[HGC_E_BREAK] = (uint32_t)sceGeBreak(1, NULL);
+        w = ge_wait_idle(-1, HGC_WAIT_US);
+    }
+    run[HGC_E_GE_END] = (uint32_t)w.draw_state;
+    if (source <= HGC_FIN) run[HGC_E_CLEANUP] = (uint32_t)hgc_unset_made();
+    if (!w.idle) s_hgc_restart_needed = 1;
+}
+
+static uint32_t hgc_words(const HgcCell *cell) {
+    return (cell->flags & HGC_F_ENTRY) != 0u ? (uint32_t)HGC_E_WORDS : (uint32_t)HGC_W_WORDS;
+}
+
+/* Whether word k means the same in another run: the words without a *. */
+static int hgc_compared(const HgcCell *cell, uint32_t k) {
+    static const uint8_t call_differs[] = {HGC_W_LIST, HGC_W_SECOND, HGC_W_OWN, HGC_W_SPARE, HGC_W_CALL_US,
+                                           HGC_W_ENTRY_US, HGC_W_END_US};
+    static const uint8_t entry_differs[] = {HGC_E_GP, HGC_E_RA, HGC_E_SP, HGC_E_A0, HGC_E_A1, HGC_E_A2, HGC_E_A3,
+                                            HGC_E_REGISTER, HGC_E_ARM, HGC_E_US, HGC_E_NEST};
+    const int entry = (cell->flags & HGC_F_ENTRY) != 0u;
+    const uint8_t *const differs = entry ? entry_differs : call_differs;
+    for (uint32_t i = 0; i < (entry ? sizeof(entry_differs) : sizeof(call_differs)); i++) {
+        if (differs[i] == k) return 0;
+    }
+    return 1;
+}
+
+/* Whether word k says the same in both runs. An answer that is an id is compared by HGC_W_ANSWER_IS alone. */
+static int hgc_same(const HgcCell *cell, uint32_t k, const uint32_t *a, const uint32_t *b) {
+    if (a[k] == b[k] || !hgc_compared(cell, k)) return 1;
+    return (cell->flags & HGC_F_ENTRY) == 0u && k == HGC_W_ANSWER && (int)a[k] > 0 && (int)b[k] > 0;
+}
+
+static uint32_t hgc_answer_is(const HgcCell *cell, const uint32_t *run) {
+    const int answer = (int)run[HGC_W_ANSWER];
+    if (cell->call == HGC_NONE || run[HGC_W_BACK] == 0u) return 0u;
+    if (answer < 0) return 1u;
+    if (cell->call == HGC_BREAK0 && answer == s_hgc_qid[0]) return 3u;
+    if (cell->call == HGC_BREAK0 && answer == s_hgc_qid[1]) return 4u;
+    return answer == 0 ? 2u : 5u;
+}
+
+static void hgc_once(const HgcCell *cell, uint32_t limit, uint32_t *run) {
+    if ((cell->flags & HGC_F_ENTRY) != 0u) {
+        hgc_entry_once(cell, run);
+    } else {
+        hgc_call_once(cell, limit, run);
+        run[HGC_W_ANSWER_IS] = hgc_answer_is(cell, run);
+    }
+}
+
+static void hgc_emit(int emulated, const HgcCell *cell, const char *part, const char *status, uint32_t result,
+                     const uint32_t *out, size_t count) {
+    char case_id[56];
+    snprintf(case_id, sizeof(case_id), "hgc-%s-%s", cell->name, part);
+    emit_record_extended(emulated, HGC_TEST_ID, case_id, status, result, out, count);
+}
+
+/* Something of this module is still in use: no teardown, and module_stop refuses (s_hgc_restart_needed). */
+static void hgc_park_for_restart(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    probe_step(emulated, HGC_CASE, "restart-needed");
+    probe_emit_durable(emulated, line, sizeof(line) - 1u);
+    for (;;) sceKernelSleepThread();
+}
+
+/* The repeats: -rep and -odd. Returns how many did not run. */
+static uint32_t hgc_repeat(int emulated, const HgcCell *cell, const uint32_t *third, int ready, uint32_t start) {
+    static uint32_t us[HGC_TIMES][HGC_REPEATS];
+    static uint32_t run[HGC_W_WORDS];
+    uint32_t odd[HGC_W_WORDS] = {0u};
+    uint32_t out[HGC_REP_WORDS] = {0u};
+    const uint32_t words = hgc_words(cell);
+    const int entry = (cell->flags & HGC_F_ENTRY) != 0u;
+    out[4] = 0xffffffffu;
+    uint32_t n;
+    for (n = 0u; ready && n < HGC_REPEATS; n++) {
+        if (s_hgc_restart_needed || hgc_time() - start >= HGC_LAST_START_US) break;
+        hgc_once(cell, HGC_REPEAT_WAIT_US, run);
+        int same = 1;
+        for (uint32_t k = 0; k < words; k++) {
+            if (hgc_same(cell, k, run, third)) continue;
+            same = 0;
+            out[2u + k / 32u] |= 1u << (k % 32u);
+        }
+        if (same) {
+            out[1]++;
+        } else if (out[4] == 0xffffffffu) {
+            out[4] = n;
+            memcpy(odd, run, words * sizeof(*odd));
+        }
+        const uint32_t now[HGC_TIMES] = {entry ? 0u : run[HGC_W_CALL_US], run[entry ? HGC_E_US : HGC_W_ENTRY_US],
+                                         entry ? 0u : run[HGC_W_END_US]};
+        for (uint32_t i = 0; i < HGC_TIMES; i++) {
+            uint32_t at;                                            /* kept sorted */
+            for (at = n; at > 0u && us[i][at - 1u] > now[i]; at--) us[i][at] = us[i][at - 1u];
+            us[i][at] = now[i];
+        }
+    }
+    out[0] = n;
+    for (uint32_t i = 0; i < HGC_TIMES && n != 0u; i++) {
+        out[5u + 3u * i] = us[i][0];
+        out[6u + 3u * i] = us[i][n / 2u];
+        out[7u + 3u * i] = us[i][n - 1u];
+    }
+    const char *const status = n != 0u ? "PASS" : "SKIP";
+    hgc_emit(emulated, cell, "rep", status, out[1], out, HGC_REP_WORDS);
+    hgc_emit(emulated, cell, "odd", status, out[4], odd, words);
+    return HGC_REPEATS - n;
+}
+
+static uint32_t hgc_cell(int emulated, const HgcCell *cell, int ready, uint32_t start) {
+    static uint32_t run[HGC_W_WORDS];
+    uint32_t skipped = 0u;
+    char step[40];
+    char part[8];
+    for (uint32_t pass = 0; pass < HGC_PASSES; pass++) {
+        const int runs = ready && hgc_time() - start < HGC_LAST_START_US;
+        snprintf(part, sizeof(part), "p%u", (unsigned int)pass);
+        if (runs) {
+            snprintf(step, sizeof(step), "%s-%s", cell->name, part);
+            probe_step(emulated, HGC_CASE, step);
+            hgc_once(cell, HGC_WAIT_US, run);
+        } else {
+            hgc_clear(cell, run, HGC_W_WORDS);
+            skipped++;
+        }
+        hgc_emit(emulated, cell, part, runs ? "PASS" : "SKIP",
+                 run[(cell->flags & HGC_F_ENTRY) != 0u ? (uint32_t)HGC_E_GP_OFFSET : (uint32_t)HGC_W_ANSWER],
+                 run, hgc_words(cell));
+        if (s_hgc_restart_needed) hgc_park_for_restart(emulated);
+    }
+    snprintf(step, sizeof(step), "%s-rep", cell->name);
+    probe_step(emulated, HGC_CASE, step);
+    skipped += hgc_repeat(emulated, cell, run, ready, start);
+    if (s_hgc_restart_needed) hgc_park_for_restart(emulated);
+    return skipped;
+}
+
+static int hgc_free_vblank(void) {
+    for (int k = 0; k < HGC_VBLANK_SUBS; k++) {
+        if (sceKernelRegisterSubIntrHandler(PSP_VBLANK_INT, k, (void *)(uintptr_t)hgc_entry, NULL) < 0) continue;
+        probe_track_subintr(PSP_VBLANK_INT, k, sceKernelReleaseSubIntrHandler);
+        return sceKernelReleaseSubIntrHandler(PSP_VBLANK_INT, k) >= 0 ? k : -1;
+    }
+    return -1;
+}
+
+static void run_ge_handler_calls(int emulated) {
+    uint32_t out[20];
+    probe_step(emulated, HGC_CASE, "setup");
+    const uint32_t start = hgc_time();
+    const uint32_t gp = hgc_gp();
+    s_hgc_gp = gp;
+    /* -setup: the SDK version 0 before, 1 the call that declares it, 2 after; 3 main's priority, 4 the CPU clock in
+     * MHz, 5 sceKernelIsCpuIntrEnable and 6 sceKernelCpuSuspendIntr's answer in a thread; calls that must fail in a
+     * thread: 7 sceGeBreak(0) with an idle GE, 8 sceGeBreak(2), 9 sceGeUnsetCallback, 10 sceGeListSync and 11
+     * sceGeDrawSync with an id or a type that does not exist; 12 the GE's state, 13 the VBLANK number; and, different
+     * from run to run: 14 the module's $gp, 15 main's stack, 17 main's id. 16 that stack's size, 18 whether the stack
+     * was read, 19 the material colour before. */
+    out[0] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[1] = (uint32_t)sceKernelSetCompiledSdkVersion606(HGC_SDK);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[3] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    out[4] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    out[5] = (uint32_t)sceKernelIsCpuIntrEnable();
+    const unsigned int token = (sceKernelCpuSuspendIntr)();
+    (sceKernelCpuResumeIntr)(token);
+    out[6] = token;
+    const GeIdleWait first = ge_wait_idle(-1, HGC_WAIT_US);
+    out[7] = (uint32_t)sceGeBreak(0, NULL);
+    out[8] = (uint32_t)sceGeBreak(2, NULL);
+    out[9] = (uint32_t)sceGeUnsetCallback(HGC_BAD_LIST);
+    out[10] = (uint32_t)sceGeListSync(HGC_BAD_LIST, 1);
+    out[11] = (uint32_t)sceGeDrawSync(2);
+    out[12] = (uint32_t)first.draw_state;
+    s_hgc_sub = hgc_free_vblank();
+    out[13] = (uint32_t)s_hgc_sub;
+    SceKernelThreadInfo info;
+    memset(&info, 0, sizeof(info));
+    info.size = sizeof(info);
+    const int refer = sceKernelReferThreadStatus(0, &info);
+    s_hgc_stack = (uint32_t)(uintptr_t)info.stack;
+    s_hgc_stack_size = (uint32_t)info.stackSize;
+    out[14] = gp;
+    out[15] = s_hgc_stack;
+    out[16] = s_hgc_stack_size;
+    out[17] = (uint32_t)sceKernelGetThreadId();
+    out[18] = (uint32_t)refer;
+    const uint32_t colour = hgc_mark();
+    out[19] = colour;
+    const int ready = s_hgc_sub >= 0 && first.idle && refer >= 0;
+    emit_record_extended(emulated, HGC_TEST_ID, "hgc-setup", ready ? "PASS" : "SKIP", out[2], out, 20);
+
+    uint32_t skipped = 0u;
+    for (uint32_t i = 0; i < HGC_CELLS; i++) skipped += hgc_cell(emulated, &s_hgc_cells[i], ready, start);
+
+    /* The colour goes back with a list of its own. */
+    probe_step(emulated, HGC_CASE, "teardown");
+    memset(s_hgc_list, 0, sizeof(s_hgc_list));
+    s_hgc_list[2][1] = hgc_mark_word(colour);
+    s_hgc_list[2][2] = 0x0F000000u;
+    s_hgc_list[2][3] = 0x0C000000u;
+    sceKernelDcacheWritebackAll();
+    const int qid = sceGeListEnQueue((const void *)s_hgc_list[2], NULL, -1, NULL);
+    const GeIdleWait last = ge_wait_idle(qid, HGC_WAIT_US);
+    if (!last.idle) {
+        s_hgc_restart_needed = 1;
+        hgc_park_for_restart(emulated);
+    }
+    /* -teardown: 0 that list's state, 1 the GE's, 2 the colour, 3 passes and repeats that did not run, 4 us since the
+     * start (differs from run to run). */
+    out[0] = (uint32_t)last.list_state;
+    out[1] = (uint32_t)last.draw_state;
+    out[2] = hgc_mark();
+    out[3] = skipped;
+    out[4] = hgc_time() - start;
+    emit_record_extended(emulated, HGC_TEST_ID, "hgc-teardown", "PASS", skipped, out, 5);
+
+    uint32_t done = 2u + (HGC_PASSES + 2u) * (uint32_t)HGC_CELLS;      /* the records above */
+    emit_record_extended(emulated, HGC_TEST_ID, HGC_CASE "-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_GE_HANDLER_CALLS */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 /* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
@@ -23367,6 +24166,8 @@ int main(int argc, char *argv[]) {
     run_ge_list_in_handler(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY
     run_ge_ret_empty(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS
+    run_ge_handler_calls(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY

@@ -176,6 +176,9 @@ CASE_ID = 336
 # 337: #6327, a RET without a CALL, and sceGeGetStack in nested calls (probe.c, run_ge_ret_empty).
 else ifeq ($(CASE),ge-ret-empty)
 CASE_ID = 337
+# 340: #3747, callback, break and sync calls in GE handlers, and handler entries (probe.c, run_ge_handler_calls).
+else ifeq ($(CASE),ge-handler-calls)
+CASE_ID = 340
 else ifeq ($(CASE),refer-status-size)
 CASE_ID = 65
 else ifeq ($(CASE),registry-readonly)
@@ -836,7 +839,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed sas-atrac-two sas-generators,$(CASE)),)
+ifneq ($(filter ge-handler-calls ge-list-in-handler ge-ret-empty ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed sas-atrac-two sas-generators,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),sysclock-risk)

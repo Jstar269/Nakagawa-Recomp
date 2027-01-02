@@ -4202,6 +4202,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {337}
                          | {338}
                          | {339}
+                         | {340}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4243,6 +4244,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("ge-signal-handlers"), "296")
         self.assertEqual(routes.get("ge-list-in-handler"), "336")
         self.assertEqual(routes.get("ge-ret-empty"), "337")
+        self.assertEqual(routes.get("ge-handler-calls"), "340")
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sas-generators"), "338")
@@ -7242,6 +7244,19 @@ def _keeps_a_stuck_helper(text: str, definitions: list[tuple[str, str, int, int]
     return False
 
 
+def _watches_its_handler(text: str, definitions: list[tuple[str, str, int, int]], owner: str) -> bool:
+    """A blocking sync that is the measurement inside an interrupt handler: `owner` sets a flag as its last step, one
+    other function sets a restart flag when the handler was called and that flag is not set, and module_stop refuses
+    while the restart flag is set."""
+    bodies = {d[0]: text[d[2]:d[3] + 1] for d in definitions}
+    back = re.search(r"(s_\w+_returned) = 1;\s*\}$", bodies[owner])
+    if back is None:
+        return False
+    checks = [match.group(1) for name, body in bodies.items() if name != owner for match in re.finditer(
+        rf"if \(s_\w+_called && !{back.group(1)}\) (s_\w+_restart_needed) = 1;", body)]
+    return len(checks) == 1 and f"if ({checks[0]}) return 1;" in bodies.get("module_stop", "")
+
+
 def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
     """Blocking GE syncs of a comment-free oracle source that are not a bounded cell.
 
@@ -7250,7 +7265,8 @@ def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
     terminates it when the wait fails. The function holding the sync and the one holding the
     create call are found by brace matching, so a function of any linkage is its own scope.
 
-    The other form keeps a helper whose wait failed: see _keeps_a_stuck_helper.
+    The other form keeps a helper whose wait failed: see _keeps_a_stuck_helper. A sync inside an interrupt handler,
+    where no thread can be the helper: see _watches_its_handler.
     """
     definitions = _c_definitions(text)
 
@@ -7262,6 +7278,8 @@ def _unbounded_ge_sync_problems(name: str, text: str) -> list[str]:
         owner = enclosing(call.start())
         entry = owner and re.fullmatch(r"static int (\w+)\(SceSize \w+, void \*\w+\) \{", owner[1])
         if not entry:
+            if owner and _watches_its_handler(text, definitions, owner[0]):
+                continue
             where = owner[0] if owner else "no function"
             problems.append(f"{name}: {call.group(0)} in {where}, outside a helper thread")
             continue
@@ -7291,6 +7309,19 @@ def _c_depth(body: str, at: int) -> int:
     return text.count("{") - text.count("}")
 
 
+def _releases_kept_callback(functions: list[tuple[str, str]], cbid: str) -> bool:
+    """Whether one function removes the callback ID of a file-scope variable after a bounded wait, and is called."""
+    release = re.compile(rf"\b\w+ = {cbid} >= 0 \? sceGeUnsetCallback\({cbid}\) : [^;]*;\s*{cbid} = -1;")
+    owners = [(name, body, match) for name, body in functions if (match := release.search(body))]
+    if len(owners) != 1:
+        return False
+    name, body, match = owners[0]
+    before = body[:match.start()]
+    return (_c_depth(body, match.start()) == 1 and "ge_wait_idle(" in before and
+            not re.search(r"\b(?:return|goto)\b", before) and
+            any(re.search(rf"\b{name}\(", other) for caller, other in functions if caller != name))
+
+
 def _gu_teardown_problems(source: str) -> list[str]:
     """Paths of a PSP oracle source that can unload with a GE callback still registered.
 
@@ -7304,6 +7335,8 @@ def _gu_teardown_problems(source: str) -> list[str]:
       function's top level, with no return or goto between the two;
     - a function that calls sceGeSetCallback passes that ID to ge_gu_teardown, or to
       sceGeUnsetCallback after a bounded GE wait, the same way;
+    - an ID that a handler or a step makes and keeps in a file-scope `s_` variable is removed by one function of its
+      own, after a bounded GE wait and with no return before it, and that function is called;
     - ge_gu_teardown waits for idle with the bound, resets the queues when the GE is still
       busy, unregisters the case's callback, and only then calls sceGuTerm, with no return
       before it; sceGuTerm is called nowhere else.
@@ -7392,6 +7425,8 @@ def _gu_teardown_problems(source: str) -> list[str]:
             problems.append(f"{name} calls sceGuInit without keeping its result")
         for call in re.finditer(r"\b(\w+) = sceGeSetCallback\(", body):
             cbid = re.escape(call.group(1))
+            if call.group(1).startswith("s_") and _releases_kept_callback(functions, call.group(1)):
+                continue
             at = reaches(name, body, call.end(),
                          r"ge_gu_teardown\([^;]*,\s*%s\s*\)|sceGeUnsetCallback\(\s*%s\s*\)" % (cbid, cbid),
                          f"the unregistration of {call.group(1)}")
@@ -15362,6 +15397,350 @@ static GeIdleWait ge_wait_idle(int id, uint32_t limit) {
             stalled = re.sub(r'    \{"[tva]-b03".*\n', lambda m: m[0].replace("0u, 0, 0}", "GLH_F_STALLED, 0, 0}"),
                              self.section.replace(tail, "").replace("    w[GLH_TAIL + 1u] = 0x0C000000u;\n", ""))
             self.assertEqual(self._model(Path(tmp), stalled)[-1], "PARKED")
+
+
+class GeHandlerCallsProbeTests(unittest.TestCase):
+    """CASE=ge-handler-calls (340, PSP-GE-SIGNAL-004, #3747)."""
+
+    probe: str
+    section: str
+    code: str
+    bodies: dict[str, str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("/* ge-handler-calls (340")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_HANDLER_CALLS */", start)]
+        cls.code = _c_code(cls.section)
+        cls.bodies = _c_function_bodies(cls.code)
+
+    def test_the_stream_is_registered(self) -> None:
+        spec, _counts = CAMPAIGN_PROBE_CASES["ge-handler-calls"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-SIGNAL-004", "ge-handler-calls-done"))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-handler-calls"), "ge-handler-calls").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-handler-calls").name, "ge_handler_calls_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_handler_calls_log.txt"\n', self.probe)
+        makefile = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/Makefile").read_text(encoding="utf-8")
+        cases = _matched(re.search(r"ifneq \(\$\(filter ([^,]*),\$\(CASE\)\),\)\nCFLAGS \+= -Wa,-I", makefile)).group(1)
+        self.assertIn("ge-handler-calls", cases.split())
+        # A record of 1023 characters at most, or emit_record_extended cuts it.
+        self.assertLessEqual(130 + 17 * max(CAMPAIGN_PROBE_CASES["ge-handler-calls"][1].values()), 1023)
+
+    def test_the_risky_calls_come_last(self) -> None:
+        names = parse_golden.GE_HANDLER_CALLS_CELLS
+        self.assertEqual(len(names), 63)
+        self.assertEqual([name.split("-", 1)[1] for name in names[-21::3]],
+                         ["break0", "break0-two", "break1", "break1-two", "unset-own", "list-sync", "draw-sync"])
+
+    def test_every_wait_has_a_limit_and_a_stuck_handler_keeps_the_program(self) -> None:
+        self.assertNotIn("while (", self.code)
+        last_start = int(_matched(re.search(r"#define HGC_LAST_START_US (\d+)u", self.section)).group(1))
+        self.assertLessEqual(last_start // 1_000_000 + 60, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-handler-calls"])
+        for call in ("sceGeListSync(s_hgc_qid[0], 0)", "sceGeDrawSync(0)"):
+            self.assertEqual((self.code.count(call), self.bodies["hgc_call"].count(call)), (1, 1), call)
+        self.assertEqual(self.bodies["hgc_cell"].count("if (s_hgc_restart_needed) hgc_park_for_restart(emulated);"), 2)
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_hgc_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+
+    def test_the_source_checks_need_the_watch_and_the_release(self) -> None:
+        code = re.sub(r"/\*.*?\*/|//[^\n]*", "", self.probe, flags=re.DOTALL)
+        self.assertEqual(_unbounded_ge_sync_problems("probe.c", code), [])
+        for kept in ("    if (s_hgc_called && !s_hgc_returned) s_hgc_restart_needed = 1;\n",
+                     "    if (s_hgc_restart_needed) return 1;\n", "    s_hgc_returned = 1;\n"):
+            with self.subTest(kept=kept):
+                self.assertEqual(code.count(kept), 1)
+                self.assertNotEqual(_unbounded_ge_sync_problems("probe.c", code.replace(kept, "")), [])
+        self.assertEqual(_gu_teardown_problems(self.probe), [])
+        wait = "static int hgc_unset_made(void) {\n    const GeIdleWait w = ge_wait_idle(-1, HGC_WAIT_US);\n"
+        release = "sceGeUnsetCallback(s_hgc_made)"
+        for old, new in ((wait, "static int hgc_unset_made(void) {\n    const GeIdleWait w = {0};\n"), (release, "0")):
+            with self.subTest(old=old):
+                self.assertEqual(self.probe.count(old), 1)
+                self.assertNotEqual(_gu_teardown_problems(self.probe.replace(old, new)), [])
+
+    def test_the_lists_draw_nothing(self) -> None:
+        commands = set(re.findall(r"= 0x([0-9A-F]{2})[0-9A-F]{6}u", self.bodies["hgc_build"]))
+        self.assertEqual(commands, {"0E", "0C", "0F"})
+        self.assertIn("#define HGC_MARK_CMD 0x55u ", self.section)
+
+    # A model for the program's own control flow, not a statement about a PSP. A 0x01 list waits for its handler, no
+    # handler nests, a handler gets the $gp of its registration, and a break takes effect at once.
+    HOST = r"""
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define __asm__(...)
+#define PSP_VBLANK_INT 30
+typedef int SceUID;
+typedef unsigned int SceUInt;
+typedef void (*PspGeCallback)(int, void *);
+typedef void (*Callback)(int, void *, void *);
+typedef struct { PspGeCallback signal_func; void *signal_arg; PspGeCallback finish_func; void *finish_arg; } PspGeCallbackData;
+typedef struct { uint32_t buf[4]; } PspGeBreakParam;
+typedef struct { uint32_t low, hi; } SceKernelSysClock;
+typedef struct { uint32_t size; void *stack; int stackSize; } SceKernelThreadInfo;
+typedef SceUInt (*SceKernelAlarmHandler)(void *);
+typedef SceUInt (*SceKernelVTimerHandler)(SceUID, SceKernelSysClock *, SceKernelSysClock *, void *);
+typedef struct { int list_state, draw_state, idle; uint32_t elapsed_us; } GeIdleWait;
+static volatile int s_hgc_restart_needed;
+static uint32_t m_now, m_gp = 0x1000, m_handler_gp, m_mark = 0x123456;
+static int m_irq, m_sdk, m_breaks;
+static jmp_buf m_lost;
+static struct { PspGeCallbackData cb; int used; uint32_t gp; } m_cb[16];
+static struct { const uint32_t *pc, *stall; int state, cb; } m_list[80000];
+static int m_lists, m_at = 1, m_held;
+static struct { int signal, id, list; const uint32_t *pc; } m_due[8];
+static int m_dues;
+static struct { int on; uint32_t at, gp; void *fn, *arg; } m_alarm[2], m_timer;
+static struct { int on, used; uint32_t gp; void *fn, *arg; } m_vblank;
+static uint32_t m_frame;
+static uint32_t handler_gp(uint32_t registered) {
+#ifdef INTERRUPTED_GP
+    return m_gp;
+#else
+    return registered;
+#endif
+}
+static void post(int signal, int id) {
+    m_due[m_dues].signal = signal; m_due[m_dues].id = id; m_due[m_dues].list = m_at; m_due[m_dues++].pc = m_list[m_at].pc;
+}
+static void ge_run(void) {
+    for (; m_at <= m_lists && !m_held && m_list[m_at].state != 4; m_at++) {
+        for (;;) {
+            if (m_list[m_at].pc == m_list[m_at].stall) return;
+            const uint32_t w = *m_list[m_at].pc++, c = w >> 24;
+            if (c == 0x0E) {
+                m_list[m_at].pc++;
+                post(1, w & 0xffff);
+                if ((w >> 16 & 0xff) == 1) { m_held = 1; return; }
+            } else if (c == 0x0F) {
+                m_list[m_at].pc++;
+                m_list[m_at].state = 0;
+                post(0, w & 0xffff);
+                break;
+            } else if (c == 0x55) m_mark = w & 0xffffff;
+            else if (w) { puts("BAD-WORD"); exit(3); }
+        }
+    }
+}
+static void deliver(void) {
+    if (m_irq) return;
+    m_irq = 1;
+    if (setjmp(m_lost)) { m_irq = 0; return; }
+    if (m_vblank.on && m_now / 16683u != m_frame) {
+        m_handler_gp = handler_gp(m_vblank.gp);
+        ((int (*)(int, void *))m_vblank.fn)(0, m_vblank.arg);
+    }
+    m_frame = m_now / 16683u;
+    for (int k = 0; k < 2; k++) if (m_alarm[k].on && (int32_t)(m_now - m_alarm[k].at) >= 0) {
+        m_alarm[k].on = 0;
+        m_handler_gp = handler_gp(m_alarm[k].gp);
+        ((SceKernelAlarmHandler)m_alarm[k].fn)(m_alarm[k].arg);
+    }
+    if (m_timer.on == 2 && (int32_t)(m_now - m_timer.at) >= 0) {
+        m_timer.on = 0;
+        m_handler_gp = handler_gp(m_timer.gp);
+        ((SceKernelVTimerHandler)m_timer.fn)(5, NULL, NULL, m_timer.arg);
+    }
+    for (int k = 0; k < m_dues; k++) {
+        const int cb = m_list[m_due[k].list].cb;
+        if (cb >= 0 && m_cb[cb].used) {
+            const PspGeCallbackData *d = &m_cb[cb].cb;
+            m_handler_gp = handler_gp(m_cb[cb].gp);
+            ((Callback)(m_due[k].signal ? d->signal_func : d->finish_func))(
+                m_due[k].id, m_due[k].signal ? d->signal_arg : d->finish_arg, (void *)m_due[k].pc);
+        }
+        if (m_due[k].signal) { m_held = 0; ge_run(); }
+    }
+    m_dues = 0;
+    m_irq = 0;
+}
+static uint32_t sceKernelGetSystemTimeLow(void) { m_now++; deliver(); return m_now; }
+static void sceKernelDelayThread(unsigned us) { m_now += us; deliver(); }
+static int sceGeListEnQueue(const void *list, void *stall, int cb, void *args) {
+    m_lists++;
+    m_list[m_lists].pc = list; m_list[m_lists].stall = stall; m_list[m_lists].state = 2; m_list[m_lists].cb = cb;
+    ge_run();
+    return m_lists;
+}
+static int sceGeListUpdateStallAddr(int id, void *stall) { m_list[id].stall = stall; ge_run(); return 0; }
+static int sceGeListSync(int id, int how) {
+    if (id < 0 || id > m_lists) return (int)0x80000100;
+    if (how == 0 && m_irq) {
+#ifdef STUCK
+        longjmp(m_lost, 1);
+#endif
+        return (int)0x80020064;
+    }
+    return m_list[id].state;
+}
+static int sceGeDrawSync(int how) {
+    if (how == 0 && m_irq) return (int)0x80020064;
+    return how > 1 ? (int)0x80000107 : m_at <= m_lists ? 2 : 0;
+}
+static int sceGeBreak(int mode, PspGeBreakParam *param) {
+    if (mode > 1) return (int)0x80000107;
+    if (mode == 0) {
+        if (m_at > m_lists) return (int)0x80000020;
+        m_list[m_at].state = 4;
+#ifdef FLAKY
+        if (++m_breaks == 50) return 70000;
+#endif
+        return m_at;
+    }
+    for (; m_at <= m_lists; m_at++) m_list[m_at].state = (int)0x80000100;
+    m_held = 0;
+    return 0;
+}
+static unsigned sceGeGetCmd(int cmd) { return (unsigned)cmd << 24 | m_mark; }
+static int sceGeSetCallback(PspGeCallbackData *d) {
+    for (int k = 0; k < 16; k++) if (!m_cb[k].used) { m_cb[k].used = 1; m_cb[k].cb = *d; m_cb[k].gp = m_gp; return k; }
+    puts("NO-CALLBACK-LEFT"); exit(3);
+}
+static int sceGeUnsetCallback(int id) {
+    if (id < 0 || id > 15 || !m_cb[id].used) return (int)0x80000100;
+    m_cb[id].used = 0;
+    return 0;
+}
+static int sceKernelRegisterSubIntrHandler(int i, int sub, void *fn, void *arg) {
+    if (sub == 0 || m_vblank.used) return (int)0x80020067;
+    m_vblank.used = 1; m_vblank.fn = fn; m_vblank.arg = arg; m_vblank.gp = m_gp;
+    return 0;
+}
+static int sceKernelReleaseSubIntrHandler(int i, int sub) { m_vblank.used = m_vblank.on = 0; return 0; }
+static int sceKernelEnableSubIntr(int i, int sub) { m_vblank.on = 1; return 0; }
+static int sceKernelDisableSubIntr(int i, int sub) { m_vblank.on = 0; return 0; }
+static int sceKernelSetAlarm(SceUInt us, SceKernelAlarmHandler fn, void *arg) {
+    const int k = m_alarm[0].on;
+    m_alarm[k].on = 1; m_alarm[k].at = m_now + us; m_alarm[k].fn = fn; m_alarm[k].arg = arg; m_alarm[k].gp = m_gp;
+    return 70 + k;
+}
+static int sceKernelCancelAlarm(int id) { m_alarm[id - 70].on = 0; return 0; }
+static int sceKernelCreateVTimer(const char *name, void *opt) { return 5; }
+static int sceKernelDeleteVTimer(int id) { return 0; }
+static int sceKernelSetVTimerHandler(int id, SceKernelSysClock *t, SceKernelVTimerHandler fn, void *arg) {
+    m_timer.on = 1; m_timer.at = t->low; m_timer.fn = fn; m_timer.arg = arg; m_timer.gp = m_gp;
+    return 0;
+}
+static int sceKernelStartVTimer(int id) { m_timer.on = 2; m_timer.at += m_now; return 0; }
+static int sceKernelStopVTimer(int id) { return 1; }
+static int sceKernelCancelVTimerHandler(int id) { m_timer.on = 0; return 0; }
+static unsigned sceKernelCpuSuspendIntr(void) { return !m_irq; }
+static void sceKernelCpuResumeIntr(unsigned was) {}
+static int sceKernelIsCpuIntrEnable(void) { return !m_irq; }
+static int sceKernelGetThreadId(void) { return m_irq ? (int)0x80020064 : 99; }
+static int sceKernelReferThreadStatus(int id, SceKernelThreadInfo *info) {
+    info->stack = (void *)0x9000000; info->stackSize = 0x4000;
+    return 0;
+}
+static void sceKernelSleepThread(void) { puts("PARKED"); exit(0); }
+static void sceKernelDcacheWritebackAll(void) {}
+static int sceKernelGetCompiledSdkVersion(void) { return m_sdk; }
+int sceKernelSetCompiledSdkVersion606(int version) { m_sdk = version; return 0; }
+static int sceKernelGetThreadCurrentPriority(void) { return 32; }
+static int scePowerGetCpuClockFrequencyInt(void) { return 222; }
+static void probe_track_subintr(int i, int sub, int (*f)(int, int)) {}
+static void probe_step(int emulated, const char *name, const char *step) {}
+static void probe_emit_durable(int emulated, const char *line, size_t size) { printf("%s", line); }
+static void emit_record_extended(int emulated, const char *test, const char *cell, const char *status, uint32_t result,
+                                 const uint32_t *out, size_t count) {
+    printf("NAKAGAWA_PSP_TEST %s %s %u", cell, status, (unsigned)count);
+    for (size_t k = 0; k < count; k++) printf(" %x", (unsigned)out[k]);
+    puts("");
+}
+static GeIdleWait ge_wait_idle(int id, uint32_t limit) {
+    GeIdleWait w = {id < 0 ? id : sceGeListSync(id, 1), sceGeDrawSync(1), 0, 0};
+    w.idle = w.draw_state == 0;
+    return w;
+}
+"""
+    TAIL = r"""
+uint32_t hgc_gp(void) { return m_gp; }
+int hgc_with_gp(uint32_t gp, int (*fn)(uint32_t), uint32_t arg) {
+    const uint32_t was = m_gp;
+    m_gp = gp;
+    const int rc = fn(arg);
+    m_gp = was;
+    return rc;
+}
+int hgc_entry(void) { s_hgc_regs[0] = m_handler_gp; s_hgc_regs[2] = 0x8800000; return hgc_entered(); }
+int main(void) { run_ge_handler_calls(0); return 0; }
+"""
+
+    def _model(self, folder: Path, *defines: str) -> list[str]:
+        program = folder / "hgc.exe"
+        subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", *defines, "-x", "c", "-", "-o", str(program)],
+                       input=(self.HOST + self.section + self.TAIL).encode(), check=True)
+        return subprocess.run([program], capture_output=True, text=True, timeout=120).stdout.splitlines()
+
+    def _index(self, name: str) -> int:
+        """The word an HGC_W_ or HGC_E_ name stands for."""
+        block = next(block for block in re.findall(r"enum \{([^}]*)\}", self.code) if f"HGC_{name[0]}_WORDS" in block)
+        return [word.strip() for word in block.split(",")].index(f"HGC_{name}")
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_on_a_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = [line.split()[1:] for line in self._model(Path(tmp))]
+            spec, counts = CAMPAIGN_PROBE_CASES["ge-handler-calls"]
+            self.assertEqual([row[0] for row in rows], [*spec.semantic_cases, spec.terminal_case])
+            self.assertEqual([row[0] for row in rows if row[1] != "PASS"], [])
+            self.assertEqual([int(row[2]) for row in rows[:-1]], [counts[row[0]] for row in rows[:-1]])
+            self.assertEqual(int(rows[-1][3], 16), len(rows) - 1)
+            words = {row[0]: [int(word, 16) for word in row[3:]] for row in rows}
+            w = {name: self._index(name) for name in re.findall(r"\bHGC_([WE]_\w+)", self.code)
+                 if not name.endswith("_WORDS")}
+            for cell in parse_golden.GE_HANDLER_CALLS_CELLS:
+                rep = words[f"hgc-{cell}-rep"]
+                self.assertEqual(rep[:5], [100, 100, 0, 0, 0xffffffff], cell)
+                self.assertEqual(set(words[f"hgc-{cell}-odd"]), {0}, cell)
+                run = words[f"hgc-{cell}-p1"]
+                if cell.startswith("gp-"):
+                    offset = 0x100 if cell.endswith(("spin", "idle")) else 0
+                    self.assertEqual((run[w["E_CAME"]], run[w["E_GP_OFFSET"]], run[w["E_ENABLED"]]), (1, offset, 0), cell)
+                    self.assertEqual((run[w["E_NEST_INSIDE"]], run[w["E_NEST_AFTER"]]), (0, int(cell.endswith("nest"))), cell)
+                    continue
+                self.assertEqual((run[w["W_CAME"]], run[w["W_BACK"]], run[w["W_ALIVE"]], run[w["W_ALIVE_MARK"]]),
+                                 (1, 1, 0x10001, 0xC2), cell)
+                self.assertEqual(run[w["W_ARG"]], 0x340a01 if cell.startswith("fin") else 0x340a00, cell)
+            answers = {cell: words[f"hgc-{cell}-p0"][w["W_ANSWER"]] for cell in ("sig1-none", "sig1-bad-break",
+                       "sig2-unset-bad", "fin-unset-own", "sig1-break1", "fin-list-sync", "sig2-draw-sync")}
+            self.assertEqual(list(answers.values()), [0xC0DE0340, 0x80000107, 0x80000100, 0, 0, 0x80020064, 0x80020064])
+            self.assertEqual([words[f"hgc-sig1-{call}-p0"][w["W_ANSWER_IS"]] for call in
+                              ("none", "bad-break", "break1", "break0")], [0, 1, 2, 3])
+            # A paused list needs main's break; one that a handler's break removed does not, and never finishes.
+            paused, removed = (words[f"hgc-sig1-{call}-two-p0"] for call in ("break0", "break1"))
+            self.assertEqual([(run[w["W_LIMIT"]], run[w["W_BREAK"]], run[w["W_FINISHES"]]) for run in (paused, removed)],
+                             [(1, 0, 0), (0, 0xC0DE0340, 0)])
+            self.assertEqual(words["hgc-sig1-none-two-p0"][w["W_ORDER"]], 0x621)
+            # Main's own unset shows which id the handler took away.
+            for call, gone in (("none", ()), ("unset-own", ("W_UNSET_OWN",)), ("unset-spare", ("W_UNSET_SPARE",))):
+                run = words[f"hgc-sig2-{call}-p2"]
+                self.assertEqual([name for name in ("W_UNSET_OWN", "W_UNSET_SPARE") if run[w[name]]], list(gone))
+            self.assertEqual(words["hgc-teardown"][:4], [0, 0, 0x123456, 0])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_other_consoles_give_other_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # A handler that gets the interrupted thread's $gp.
+            rows = {line.split()[1]: line.split()[4:] for line in self._model(Path(tmp), "-DINTERRUPTED_GP")}
+            at = self._index("E_GP_OFFSET")
+            for source in ("sig1", "sig2", "fin", "alarm", "vtimer", "vblank"):
+                self.assertEqual(rows[f"hgc-gp-{source}-spin-p0"][at], "300", source)
+            # One answer among the repeats differs.
+            rows = {line.split()[1]: line.split()[4:] for line in self._model(Path(tmp), "-DFLAKY")}
+            self.assertEqual(rows["hgc-sig1-break0-rep"][:5], ["64", "63", "80", "0", "2e"])
+            self.assertEqual(rows["hgc-sig1-break0-odd"][self._index("W_ANSWER")], "11170")
+            # A sync that never returns in the handler.
+            lines = self._model(Path(tmp), "-DSTUCK")
+            self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
+            self.assertEqual(lines[-3].split()[1:3], ["hgc-sig1-list-sync-p0", "PASS"])
+            self.assertEqual(lines[-3].split()[4:][self._index("W_BACK")], "0")
+
 
 
 class GeRetEmptyProbeTests(unittest.TestCase):
@@ -28506,6 +28885,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-signal-handlers", "PSP-GE-SIGNAL-002", "MEASURED"),
             ("ge-list-in-handler", "PSP-GE-SIGNAL-003", "NOT_RUN"),
             ("ge-ret-empty", "PSP-GE-RET-001", "NOT_RUN"),
+            ("ge-handler-calls", "PSP-GE-SIGNAL-004", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),

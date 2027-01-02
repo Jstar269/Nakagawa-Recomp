@@ -375,6 +375,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "ge-signal-handlers": 120,          # 38 cells of up to half a second
     "ge-list-in-handler": 300,          # starts no cell after 220 s
     "ge-ret-empty": 300,                # starts no cell after 200 s
+    "ge-handler-calls": 300,            # starts no cell after 220 s
     "sas-effect": 240,                  # starts no cell after 170 s
     "sas-generators": 240,              # starts no cell after 170 s, and its main thread gives up after 210 s
     "sas-atrac-two": 240,               # the same

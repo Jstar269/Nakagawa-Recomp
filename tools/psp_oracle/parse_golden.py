@@ -1612,6 +1612,25 @@ _register_campaign_probe(
         *((f"glh-{cell}-rep", 43) for cell in cells)))
     + (("glh-teardown", 5),),
 )
+# ge-handler-calls (340, probe.c): #3747. Three records for each cell, one for its 100 repeats and one with the first
+# repeat that differs. A call cell has 44 words, an entry cell (gp-) 23.
+GE_HANDLER_CALL_WORDS, GE_HANDLER_ENTRY_WORDS = 44, 23
+GE_HANDLER_CALLS_CELLS = (
+    *(f"{where}-{call}" for call in ("none", "none-two", "bad-break", "unset-bad", "unset-spare", "set")
+      for where in ("sig1", "sig2", "fin")),
+    *(f"gp-{source}-{mode}" for mode in ("plain", "spin", "idle", "nest")
+      for source in ("sig1", "sig2", "fin", "alarm", "vtimer", "vblank")),
+    *(f"{where}-{call}" for call in ("break0", "break0-two", "break1", "break1-two", "unset-own", "list-sync", "draw-sync")
+      for where in ("sig1", "sig2", "fin")),
+)
+_register_campaign_probe(
+    "ge-handler-calls", "PSP-GE-SIGNAL-004",
+    (("hgc-setup", 20),)
+    + tuple((f"hgc-{cell}-{part}", count or (GE_HANDLER_ENTRY_WORDS if cell.startswith("gp-") else GE_HANDLER_CALL_WORDS))
+            for cell in GE_HANDLER_CALLS_CELLS
+            for part, count in (("p0", 0), ("p1", 0), ("p2", 0), ("rep", 14), ("odd", 0)))
+    + (("hgc-teardown", 5),),
+)
 # ge-ret-empty (337, probe.c): #6327, #6266, a RET without a CALL. Five records for each cell of a pass.
 GE_RET_EMPTY_CELLS = (
     "call", "call2", "nest3", "nest3-in", "call-offset", "pair2", "pair", "pair-offset", "ctx-pair",

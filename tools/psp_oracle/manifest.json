@@ -570,6 +570,27 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
     },
     {
+      "id": "PSP-GE-SIGNAL-004",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 340 has no PSP capture.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceGeSetCallback", "sceGeUnsetCallback", "sceGeBreak", "sceGeListSync", "sceGeDrawSync", "sceGeListEnQueue",
+        "sceGeListUpdateStallAddr", "sceGeGetCmd", "sceKernelSetAlarm", "sceKernelSetVTimerHandler",
+        "sceKernelStartVTimer", "sceKernelRegisterSubIntrHandler", "sceKernelEnableSubIntr", "sceKernelIsCpuIntrEnable",
+        "sceKernelCpuSuspendIntr", "sceKernelGetThreadId", "sceKernelSetCompiledSdkVersion606"
+      ],
+      "diagnostic_case_ids": ["ge-handler-calls"],
+      "case_ids": ["hgc-setup", "hgc-*-p0", "hgc-*-p1", "hgc-*-p2", "hgc-*-rep", "hgc-*-odd", "hgc-teardown", "ge-handler-calls-done"],
+      "invariant": "One call inside the handler of each list, with the states before and after it, and a short list afterwards that shows whether the GE still works. Cells without a call are the control, and two calls must fail. The registers and the interrupt state at the first instruction of GE, alarm, VTimer and VBLANK handlers, with a $gp of its own for registration, arming and the interrupted thread. 100 repeats of each cell. No value is asserted as a PSP result.",
+      "issues": [3747],
+      "risk": "high, MAY HANG; sceGeListSync(id, 0) and sceGeDrawSync(0) inside a GE handler may never return, which needs a power cycle; they come last, after sceGeBreak(0) and (1) there; main polls for at most 200 ms, makes one sceGeBreak(1), and if the GE stays busy or a handler does not return it starts nothing more and refuses the unload; run it attended; lists of NOP, one material colour, SIGNAL, FINISH and END in probe RAM, nothing is drawn",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-GE-RET-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
