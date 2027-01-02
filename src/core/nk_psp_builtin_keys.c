@@ -21,6 +21,11 @@
  * Added 2026-12-25 (#5341) from the same revision, Core/Util/PSARUnpack.cpp (Copyright (c) 2026-
  * PPSSPP Project, GPL-2.0-or-later): the DES keys and initial vectors of kTableKeys, for the
  * Experimental updater fonts only.
+ * Added 2027-01-01 (#2577) from the same revision, for reading the user's own encrypted saves:
+ *   - ext/libkirk/kirk_engine.c: keyvault rows 0x03, 0x04, 0x0C, 0x0E, 0x10, 0x12, 0x53, 0x57, 0x64;
+ *   - Core/HLE/sceChnnlsv.cpp (Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later): hash198C,
+ *     key199C, key19AC, hash19BC, key19CC and key19DC.
+ * They are the same on every PSP. The modes bound to one console (2, 4 and 6) are not read.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
@@ -43,8 +48,8 @@
  *     from any other source are refused before any key lookup;
  *   - the type-3 DRM BB patch tag, the SPRX decrypt-mode pad and the KIRK
  *     command-2 results, which need the installing console's context;
- *   - from the game tables, every KIRK value no game recipe or the
- *     amctrl subset uses (curve 2, the remaining keyvault rows), and amctrl's fixed-key
+ *   - from the game tables, every KIRK value no game recipe, the save
+ *     reader or the amctrl subset uses (curve 2, the remaining keyvault rows), and amctrl's fixed-key
  *     tables for sceNpDrmGetFixedKey (key_357C, key_363C) and PGD flag 1
  *     (dnas_key1AA0), which the disc reader never selects.
  */
@@ -267,6 +272,26 @@ static const u8 Py1[] = {
     0x04, 0x9D, 0xF1, 0xA0, 0x75, 0xC0, 0xE0, 0x4F, 0xB3, 0x44, 0x85, 0x8B, 0x61, 0xB7, 0x9B, 0x69,
     0xA6, 0x3D, 0x2C, 0x39,
 };
+/* Rows 0x03 to 0x12, and 0x53, 0x57 and 0x64 below: encrypted saves (#2577, PPSSPP v2.0's
+ * kirk_engine.c). Modes 1, 3 and 5 each use a row for the hash, the header and the data. */
+static const u8 keyvault_03[] = {
+    0x98, 0x02, 0xC4, 0xE6, 0xEC, 0x9E, 0x9E, 0x2F, 0xFC, 0x63, 0x4C, 0xE4, 0x2F, 0xBB, 0x46, 0x68,
+};
+static const u8 keyvault_04[] = {
+    0x99, 0x24, 0x4C, 0xD2, 0x58, 0xF5, 0x1B, 0xCB, 0xB0, 0x61, 0x9C, 0xA7, 0x38, 0x30, 0x07, 0x5F,
+};
+static const u8 keyvault_0C[] = {
+    0x84, 0x85, 0xC8, 0x48, 0x75, 0x08, 0x43, 0xBC, 0x9B, 0x9A, 0xEC, 0xA7, 0x9C, 0x7F, 0x60, 0x18,
+};
+static const u8 keyvault_0E[] = {
+    0xC8, 0x71, 0xFD, 0xB3, 0xBC, 0xC5, 0xD2, 0xF2, 0xE2, 0xD7, 0x72, 0x9D, 0xDF, 0x82, 0x68, 0x82,
+};
+static const u8 keyvault_10[] = {
+    0x32, 0x29, 0x5B, 0xD5, 0xEA, 0xF7, 0xA3, 0x42, 0x16, 0xC8, 0x8E, 0x48, 0xFF, 0x50, 0xD3, 0x71,
+};
+static const u8 keyvault_12[] = {
+    0x5D, 0xC7, 0x11, 0x39, 0xD0, 0x19, 0x38, 0xBC, 0x02, 0x7F, 0xDD, 0xDC, 0xB0, 0x83, 0x7D, 0x9D,
+};
 static const u8 keyvault_38[] = {
     0x12, 0x46, 0x8D, 0x7E, 0x1C, 0x42, 0x20, 0x9B, 0xBA, 0x54, 0x26, 0x83, 0x5E, 0xB0, 0x33, 0x03,
 };
@@ -310,6 +335,13 @@ static const u8 keyvault_4F[] = {
 static const u8 keyvault_51[] = {
     0x08, 0xEA, 0x5A, 0x83, 0x49, 0xB5, 0x9D, 0xB5, 0x3E, 0x07, 0x79, 0xB1, 0x9A, 0x59, 0xA3, 0x54,
 };
+/* #2577: the data of an encrypted save, modes 1 and 3. */
+static const u8 keyvault_53[] = {
+    0xAF, 0xFE, 0x8E, 0xB1, 0x3D, 0xD1, 0x7E, 0xD8, 0x0A, 0x61, 0x24, 0x1C, 0x95, 0x92, 0x56, 0xB6,
+};
+static const u8 keyvault_57[] = {
+    0x1C, 0x9B, 0xC4, 0x90, 0xE3, 0x06, 0x64, 0x81, 0xFA, 0x59, 0xFD, 0xB6, 0x00, 0xBB, 0x28, 0x70,
+};
 static const u8 keyvault_59[] = {
     0x00, 0xEF, 0xFD, 0x18, 0x08, 0xA4, 0x05, 0x89, 0x3C, 0x38, 0xFB, 0x25, 0x72, 0x70, 0x61, 0x06,
 };
@@ -334,6 +366,10 @@ static const u8 keyvault_61[] = {
 static const u8 keyvault_63[] = {
     0x9C, 0x9B, 0x13, 0x72, 0xF8, 0xC6, 0x40, 0xCF, 0x1C, 0x62, 0xF5, 0xD5, 0x92, 0xDD, 0xB5, 0x82,
 };
+/* #2577: the data of an encrypted save, mode 5. */
+static const u8 keyvault_64[] = {
+    0x03, 0xB3, 0x02, 0xE8, 0x5F, 0xF3, 0x81, 0xB1, 0x3B, 0x8D, 0xAA, 0x2A, 0x90, 0xFF, 0x5E, 0x61,
+};
 static const u8 keyvault_67[] = {
     0xEE, 0x29, 0x70, 0x93, 0xF9, 0x4E, 0x44, 0x59, 0x44, 0x17, 0x1F, 0x8E, 0x86, 0xE1, 0x70, 0xFC,
 };
@@ -354,6 +390,27 @@ static const u8 loc_1CE4[] = {
 };
 static const u8 loc_1CF4[] = {
     0x67, 0x8D, 0x7F, 0xA3, 0x2A, 0x9C, 0xA0, 0xD1, 0x50, 0x8A, 0xD8, 0x38, 0x5E, 0x4B, 0x01, 0x7E,
+};
+
+/* Encrypted saves' masks (sceChnnlsv.cpp of PPSSPP v2.0, #2577): mode 3 uses the first three,
+ * mode 5 the others; of each three, one for the hash, then two for a file's header. */
+static const u8 hash198C[] = {
+    0xFA, 0xAA, 0x50, 0xEC, 0x2F, 0xDE, 0x54, 0x93, 0xAD, 0x14, 0xB2, 0xCE, 0xA5, 0x30, 0x05, 0xDF,
+};
+static const u8 key199C[] = {
+    0x36, 0xA5, 0x3E, 0xAC, 0xC5, 0x26, 0x9E, 0xA3, 0x83, 0xD9, 0xEC, 0x25, 0x6C, 0x48, 0x48, 0x72,
+};
+static const u8 key19AC[] = {
+    0xD8, 0xC0, 0xB0, 0xF3, 0x3E, 0x6B, 0x76, 0x85, 0xFD, 0xFB, 0x4D, 0x7D, 0x45, 0x1E, 0x92, 0x03,
+};
+static const u8 hash19BC[] = {
+    0xCB, 0x15, 0xF4, 0x07, 0xF9, 0x6A, 0x52, 0x3C, 0x04, 0xB9, 0xB2, 0xEE, 0x5C, 0x53, 0xFA, 0x86,
+};
+static const u8 key19CC[] = {
+    0x70, 0x44, 0xA3, 0xAE, 0xEF, 0x5D, 0xA5, 0xF2, 0x85, 0x7F, 0xF2, 0xD6, 0x94, 0xF5, 0x36, 0x3B,
+};
+static const u8 key19DC[] = {
+    0xEC, 0x6D, 0x29, 0x59, 0x26, 0x35, 0xA5, 0x7F, 0x97, 0x2A, 0x0D, 0xBC, 0xA3, 0x26, 0x33, 0x00,
 };
 
 const NkPspBuiltinTag nk_psp_builtin_tags[] = {
@@ -450,6 +507,12 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.ecdsa.gy1", Gy1, sizeof(Gy1)},
     {"kirk.ecdsa.px1", Px1, sizeof(Px1)},
     {"kirk.ecdsa.py1", Py1, sizeof(Py1)},
+    {"kirk.keyvault.3", keyvault_03, sizeof(keyvault_03)},
+    {"kirk.keyvault.4", keyvault_04, sizeof(keyvault_04)},
+    {"kirk.keyvault.12", keyvault_0C, sizeof(keyvault_0C)},
+    {"kirk.keyvault.14", keyvault_0E, sizeof(keyvault_0E)},
+    {"kirk.keyvault.16", keyvault_10, sizeof(keyvault_10)},
+    {"kirk.keyvault.18", keyvault_12, sizeof(keyvault_12)},
     {"kirk.keyvault.56", keyvault_38, sizeof(keyvault_38)},
     {"kirk.keyvault.57", keyvault_39, sizeof(keyvault_39)},
     {"kirk.keyvault.58", keyvault_3A, sizeof(keyvault_3A)},
@@ -464,6 +527,8 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.keyvault.76", keyvault_4C, sizeof(keyvault_4C)},
     {"kirk.keyvault.79", keyvault_4F, sizeof(keyvault_4F)},
     {"kirk.keyvault.81", keyvault_51, sizeof(keyvault_51)},
+    {"kirk.keyvault.83", keyvault_53, sizeof(keyvault_53)},
+    {"kirk.keyvault.87", keyvault_57, sizeof(keyvault_57)},
     {"kirk.keyvault.89", keyvault_59, sizeof(keyvault_59)},
     {"kirk.keyvault.90", keyvault_5A, sizeof(keyvault_5A)},
     {"kirk.keyvault.91", keyvault_5B, sizeof(keyvault_5B)},
@@ -472,12 +537,19 @@ const NkPspBuiltinValue nk_psp_builtin_values[] = {
     {"kirk.keyvault.96", keyvault_60, sizeof(keyvault_60)},
     {"kirk.keyvault.97", keyvault_61, sizeof(keyvault_61)},
     {"kirk.keyvault.99", keyvault_63, sizeof(keyvault_63)},
+    {"kirk.keyvault.100", keyvault_64, sizeof(keyvault_64)},
     {"kirk.keyvault.103", keyvault_67, sizeof(keyvault_67)},
     {"kirk.keyvault.106", keyvault_6A, sizeof(keyvault_6A)},
     {NK_PSP_PGD_DNAS_KEY, dnas_key1A90, sizeof(dnas_key1A90)},
     {"amctrl.loc_1CD4", loc_1CD4, sizeof(loc_1CD4)},
     {"amctrl.loc_1CE4", loc_1CE4, sizeof(loc_1CE4)},
     {"amctrl.loc_1CF4", loc_1CF4, sizeof(loc_1CF4)},
+    {"savedata.mask_2", hash198C, sizeof(hash198C)},
+    {"savedata.mask_3", key199C, sizeof(key199C)},
+    {"savedata.mask_4", key19AC, sizeof(key19AC)},
+    {"savedata.mask_5", hash19BC, sizeof(hash19BC)},
+    {"savedata.mask_6", key19CC, sizeof(key19CC)},
+    {"savedata.mask_7", key19DC, sizeof(key19DC)},
 };
 const size_t nk_psp_builtin_value_count =
     sizeof(nk_psp_builtin_values) / sizeof(nk_psp_builtin_values[0]);

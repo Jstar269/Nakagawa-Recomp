@@ -1506,6 +1506,7 @@ set(NK_RUNTIME_SOURCES
     src/core/nk_psp_ec.c
     src/core/nk_psp_kirk.c
     src/core/nk_psp_amctrl.c
+    src/core/nk_psp_savecrypt.c
     src/rt/mpeg.c
     src/rt/psmf_producer.c
     src/rt/pgf_public.c

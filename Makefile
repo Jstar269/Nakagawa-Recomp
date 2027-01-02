@@ -941,7 +941,8 @@ PGD_BACKEND_SRC := src/rt/pgd.c
 PGD_CRYPTO_SRCS := src/core/nk_psp_crypto.c src/core/nk_psp_keystore.c \
                    src/core/nk_psp_builtin_keys.c src/core/nk_psp_aes.c \
                    src/core/nk_psp_sha1.c src/core/nk_psp_ec.c \
-                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c
+                   src/core/nk_psp_kirk.c src/core/nk_psp_amctrl.c \
+                   src/core/nk_psp_savecrypt.c
 ISO_BACKEND_SRC := src/rt/iso_public.c src/rt/iso_dir_walk.c src/rt/iso_mods.c
 AUDIO_BACKEND_SRC := src/rt/audio_sdl3.c
 ASSET_COPY_ARGS := -ExcludeOptionalFonts

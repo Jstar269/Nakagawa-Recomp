@@ -15,6 +15,14 @@
  * Modified for this project: C, on this project's KIRK passes; every key comes from the KeyStore by
  * name and none is in these files; it only reads, and has no direction that encrypts or signs; each
  * length is checked first; it wipes its own copies of what it derives from keys.
+ *
+ * A file that ends inside a block follows PPSSPP (v2.0, 30ac244e064748164c2ea4a135a597761aa1ab63,
+ * Core/Dialog/SavedataParam.cpp, EncryptData and DecryptData, GPL-2.0-or-later, Copyright (c) 2012-
+ * PPSSPP Project): PPSSPP writes the header and as many bytes as the data has, and hashes the rest of
+ * the last block as zeros.
+ *
+ * UNMEASURED on a PSP: which mode it picks for a save, and whether these three modes give back a save
+ * that a PSP wrote. Both need a PSP and a save made on it; nothing here stands for that.
  */
 #ifndef NK_PSP_SAVECRYPT_H
 #define NK_PSP_SAVECRYPT_H
@@ -42,9 +50,10 @@ extern "C" {
 int nk_savecrypt_mode(uint8_t flag);
 
 /* Decrypt a whole data file, its header included, into out. *written is the file's size less the
- * header; the file ends in zeros up to a whole block, and how long the data was is not in it.
+ * header. Yakumo fills a file up to whole blocks with zeros and takes a PSP to do the same: then how long
+ * the data was is not in it. PPSSPP's file ends where the data does.
  * game_key is the game's 16 bytes; mode 1 uses none and ignores it, modes 3 and 5 refuse NULL.
- * The size must be the header and whole blocks after it, at most NK_SAVECRYPT_FILE_MAX.
+ * The size must be the header or more, at most NK_SAVECRYPT_FILE_MAX.
  * out may be file + NK_SAVECRYPT_HEADER, to decrypt in place, and must not overlap file otherwise.
  * Returns NK_PSP_OK or an NK_PSP_ERR_* code with ctx's message; then *written is 0 and out holds
  * nothing that was decrypted. A wrong key is not noticed here: check nk_savecrypt_check_file first. */
