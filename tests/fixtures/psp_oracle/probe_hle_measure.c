@@ -20489,7 +20489,7 @@ static uint32_t sv_digit(uint32_t status) { return status <= 4u ? status : 0xEu;
 
 static void sv_wait(uint32_t vblanks)
 {
-    while (vblanks--) {
+    for (uint32_t i = 0; i < vblanks; i++) {
         sv_go();
         (void)sceDisplayWaitVblankStart();
     }
@@ -20998,7 +20998,7 @@ static int sv_edges(void)
             }
             w[1] |= (uint32_t)(sv_taken(edges[i].write) == !end) << end;
         }
-        while (w[1] == 3u && high - low > 1u) {
+        for (uint32_t half = 0; half < 40u && w[1] == 3u && high - low > 1u; half++) {
             const uint64_t middle = low + (high - low) / 2u;
             sv_ask_size(middle, edges[i].form);
             if (!sv_dialog(NULL, &r)) {
