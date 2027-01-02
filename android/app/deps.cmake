@@ -24,7 +24,7 @@ set(NK_SDL3_COMMIT 4efb4a0d95e8187a77f2574d197e6843e483c5bf)        # release-3.
 # the revision text SDL's build writes into it is given here instead of read from Git, because SDL
 # reads Git only for a source folder in certain places. These are v0.1.0's text and the SHA-256 of
 # its arm64 library: a release build, stripped, with the Windows NDK build.gradle.kts names.
-# build.gradle.kts and the release check compare it. A new SDL3 or NDK changes the hash, and then
+# build.gradle.kts and the release check compare it. A new SDL3, NDK or minSdk changes the hash, and then
 # every game on Android has to be built again: change it on purpose, and say so in the release notes.
 set(NK_SDL3_REVISION SDL-3.4.22-4efb4a0)
 set(NK_SDL3_ANDROID_ARM64_SHA256 0c40192c6cbd0297786c969d2ff3bb61b972a980da60b20a88cee136df96ca97)

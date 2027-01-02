@@ -413,9 +413,10 @@ afterEvaluate {
                 throw GradleException("libSDL3.so (arm64-v8a) is not the library android/app/deps.cmake names, so " +
                     "this app would refuse every game package made for the released app.\n" +
                     "  built:    $built\n  expected: $sdl3LibraryHash\n" +
-                    "Find what changed: the SDL3 commit, its build options or the NDK. If it is meant to change, " +
-                    "set NK_SDL3_ANDROID_ARM64_SHA256 to the built hash and say in the release notes that games " +
-                    "have to be built again.")
+                    "Find what changed: the SDL3 commit, NK_SDL3_REVISION, SDL3's build options, the NDK or minSdk. " +
+                    "If it is meant to change, a new SDL3 commit needs its own NK_SDL3_REVISION first. Then set " +
+                    "NK_SDL3_ANDROID_ARM64_SHA256 to the built hash and say in the release notes that games have " +
+                    "to be built again.")
             } else {
                 // The NDK for Linux gives the same code with another build ID and compiler comment.
                 logger.warn("libSDL3.so (arm64-v8a) is $built, not the released app's $sdl3LibraryHash, which only " +

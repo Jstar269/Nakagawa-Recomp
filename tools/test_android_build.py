@@ -1570,9 +1570,9 @@ class AndroidAppContractTests(unittest.TestCase):
             ("4efb4a0d95e8187a77f2574d197e6843e483c5bf", "SDL-3.4.22-4efb4a0", "30.0.16248370", "30",
              "0c40192c6cbd0297786c969d2ff3bb61b972a980da60b20a88cee136df96ca97"),
             "Another SDL3, NDK or minSdk makes another libSDL3.so, and then players have to build every "
-            "Android game again. If that is meant: first set NK_SDL3_REVISION to the new commit's text, then "
-            "run assembleRelease on Windows, set NK_SDL3_ANDROID_ARM64_SHA256 to the hash it prints, say so in "
-            "the release notes, and change these values last.")
+            "Android game again. If that is meant: for a new SDL3, first set NK_SDL3_REVISION to its commit's "
+            "text. Then run assembleRelease on Windows, set NK_SDL3_ANDROID_ARM64_SHA256 to the hash it prints, "
+            "say so in the release notes, and change these values last.")
 
     def test_the_release_build_stops_for_another_sdl3_library(self) -> None:
         """#6457: on Windows, where releases are built, assembleRelease compares the library it packages

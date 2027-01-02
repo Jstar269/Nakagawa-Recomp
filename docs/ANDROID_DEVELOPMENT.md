@@ -569,9 +569,9 @@ for Linux gives the same code with another build ID and compiler comment, so a r
 instead, and its app refuses packages made for the released one; the [release check](#the-release-apk)
 refuses that APK on every system. A debug build's library always differs.
 
-To update SDL3, the NDK or `minSdk`, set `NK_SDL3_REVISION` to the new commit's text first, then run
-`assembleRelease` on Windows, set the hash it prints, and say in the release notes that Android games have
-to be built again. Hosted CI has no Windows build of the app, so a test in `tools.test_android_build` also
+For a new SDL3, set `NK_SDL3_REVISION` to the new commit's text first. Then, as for a new NDK or `minSdk`,
+run `assembleRelease` on Windows, set the hash it prints, and say in the release notes that Android games
+have to be built again. Hosted CI has no Windows build of the app, so a test in `tools.test_android_build` also
 holds these values and fails when one of them changes: change them there last. A changed SDL3 build option
 stops only the release build and the release check.
 
