@@ -1552,7 +1552,8 @@ class AndroidAppContractTests(unittest.TestCase):
         release = re.search(rf"(?m)^set\(NK_SDL3_COMMIT {commit}\) +# release-([0-9.]+)$",
                             (ANDROID / "app" / "deps.cmake").read_text(encoding="utf-8"))
         assert release is not None, "deps.cmake does not say which SDL3 release NK_SDL3_COMMIT is"
-        self.assertEqual(_android_sdl3_pin("NK_SDL3_REVISION", r"\S+"), f"SDL-{release.group(1)}-{commit[:7]}")
+        self.assertEqual(_android_sdl3_pin("NK_SDL3_REVISION", r"\S+"), f"SDL-{release.group(1)}-{commit[:7]}",
+                         "the release in the comment beside NK_SDL3_COMMIT, and the commit's first seven digits")
         given = 'set(SDL_REVISION "${NK_SDL3_REVISION}" CACHE STRING "" FORCE)'
         self.assertEqual(cmake.count(given), 1)
         self.assertLess(cmake.index(given), cmake.index('add_subdirectory("${NK_SDL3_DIR}"'))
