@@ -2714,7 +2714,7 @@ def run_vramdump(build_dir: Path) -> int:
             cache_folder = cache_root / "cache" / "gegpu"
             cache_files = sorted(cache_folder.iterdir()) if cache_folder.is_dir() else []
             kinds = sorted(path.suffix for path in cache_files)
-            if (kinds not in ([".vkpc"], [".vkpc", ".vkps"])
+            if (kinds != [".vkpc", ".vkps"]
                     or not all(path.is_file() and path.stat().st_size for path in cache_files)):
                 raise RuntimeError("display-smoke SR_EXIT_AT_VBLANK did not leave one cache file of each kind: "
                                    + (", ".join(path.name for path in cache_files) or "none"))
@@ -2722,6 +2722,8 @@ def run_vramdump(build_dir: Path) -> int:
             warm_output = cache_exit_run("pipeline-cache-warm-exit")
             if not re.search(r"gegpu: pipeline cache: loaded \d+ bytes \(", warm_output):
                 raise RuntimeError("display-smoke second orderly exit did not load the saved cache: " + warm_output)
+            if not re.search(r"gegpu: special pipelines: loaded \d+ bytes \(", warm_output):
+                raise RuntimeError("display-smoke second orderly exit did not load the saved small shaders: " + warm_output)
 
     print(vramdump_pass_line(captured_output, pipeline_cache_exit))
 

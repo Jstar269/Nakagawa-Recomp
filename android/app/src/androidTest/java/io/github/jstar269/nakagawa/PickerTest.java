@@ -28,6 +28,7 @@ import java.util.Arrays;
 /** One fresh launch per case. The export comes from AndroidPackageExportRouteTests (#4972). */
 public final class PickerTest extends Instrumentation {
     private String scenario;
+    private String repeated = ""; // the buttons whose key a window in front took away
     private UiAutomation ui;
 
     @Override public void onCreate(Bundle args) {
@@ -41,8 +42,10 @@ public final class PickerTest extends Instrumentation {
             ui = getUiAutomation();
             exercise();
             result.putString("passed", scenario);
+            result.putString("repeated", repeated.trim());
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError e) {
+            result.putString("repeated", repeated.trim());
             result.putString("failure", Log.getStackTraceString(e));
             finish(Activity.RESULT_CANCELED, result);
         }
@@ -69,26 +72,49 @@ public final class PickerTest extends Instrumentation {
 
     private interface State { boolean reached() throws Exception; }
 
-    /** Whether a window of Android or of another app is in front of the launcher. */
+    /** Whether a window of Android or of another app, other than the file picker, is in front of the launcher. */
     private boolean covered() {
         AccessibilityNodeInfo root = ui.getRootInActiveWindow();
-        return root != null && !getTargetContext().getPackageName().contentEquals(root.getPackageName());
+        if (root == null) return false;
+        String name = root.getPackageName().toString();
+        return !name.equals(getTargetContext().getPackageName()) && !name.endsWith(".documentsui");
     }
 
-    /* SDL draws one surface. Wait for the real button IDs in player_ui_nk.h before a key. Android can
-       show a hint of its own just then, and the key is lost: close what is in front, and press again
-       while the focus is still on that button. */
+    /** Close what Android put in front of the launcher, such as a hint of its own. True if there was something. */
+    private boolean uncover() throws Exception {
+        boolean found = false;
+        long end = SystemClock.elapsedRealtime() + 60000;
+        while (covered()) {
+            check(SystemClock.elapsedRealtime() < end, "Something stays in front of the launcher");
+            found = true;
+            ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+            long again = SystemClock.elapsedRealtime() + 5000;
+            while (covered() && SystemClock.elapsedRealtime() < again) ui.waitForIdle(100, 5000);
+        }
+        return found;
+    }
+
+    /* SDL draws one surface. The launcher names the button (player_ui_nk.h) that takes Enter once it is on the
+       screen, and then one press is enough. Only a window in front can take the key away: the test closes it,
+       presses again if the focus is still on that button, and says so in its result. */
     private void press(String id, int key, String what, State done) throws Exception {
         String focus = "[PLAYER] ANDROID_FOCUS ", here = focus + id + "\n";
         await(here);
+        uncover();
+        sendKeyDownUpSync(key);
         long end = SystemClock.elapsedRealtime() + 60000;
         while (!done.reached()) {
             check(SystemClock.elapsedRealtime() < end, "Missing " + what);
+            ui.waitForIdle(100, 5000);
+            if (!uncover()) continue;
+            // The launcher may have had the key before it was covered: see first whether it acts on it.
+            long acts = SystemClock.elapsedRealtime() + 5000;
+            while (!done.reached() && SystemClock.elapsedRealtime() < acts) ui.waitForIdle(100, 5000);
             String log = log();
-            if (covered()) ui.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
-            else if (log.startsWith(here, log.lastIndexOf(focus))) sendKeyDownUpSync(key);
-            long again = SystemClock.elapsedRealtime() + 15000;
-            while (!done.reached() && SystemClock.elapsedRealtime() < again) ui.waitForIdle(100, 5000);
+            if (!done.reached() && log.startsWith(here, log.lastIndexOf(focus))) {
+                repeated += " " + id;
+                sendKeyDownUpSync(key);
+            }
         }
     }
 
@@ -156,7 +182,7 @@ public final class PickerTest extends Instrumentation {
         File inbox = app.getExternalFilesDir("package-import");
         check(inbox != null, "No inbox");
         byte[] library = Files.readAllBytes(new File(root, "library.json").toPath());
-        // The only game. The start screen is up for a second first and takes no key.
+        // The only game.
         press("10000", KeyEvent.KEYCODE_ENTER, "[PLAYER] ANDROID_GAME_PAGE disc_id=ULUS99998 build=none");
         press("2003", KeyEvent.KEYCODE_DPAD_LEFT, "[PLAYER] ANDROID_FOCUS 2025\n"); // Saves
         press("2025", KeyEvent.KEYCODE_ENTER, "Android's file picker", this::picking); // Choose exported file

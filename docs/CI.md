@@ -1460,8 +1460,9 @@ Only the test APK provides the export. Android's `UiAutomation` selects it in Do
 an unreadable file and a grant revoked before Add must leave the library unchanged. After Add the
 launcher must import the unpacked build on a fresh start, draw a game frame and see exit code 0.
 The same artifact holds the picker logs and screens under `picker/`. The hosted step
-has no green run yet: on its first three nights one lost key or click ended the test, each time at another place.
-The test now repeats both. On 2027-01-01 it passed three runs in a row on a Windows PC's emulator (Android 17).
+has no green run yet. On its first three nights it ended twice at the click on the file and once at the first key. The list
+was drawn again just then, and the key came before the launcher's page was on the screen. The test now looks for the file
+again, and a debug build names a button only once it takes Enter.
 
 [The December 28 run](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/52322792329) reached
 Add but never started the game. The payload now includes the data folder the test title requires.

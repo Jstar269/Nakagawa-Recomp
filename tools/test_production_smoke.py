@@ -6120,7 +6120,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertEqual(report["presentation"]["frame_submissions"], 2)
         record = report["time_limit"]
         self.assertEqual(record["state"], "NO_NEW_FRAMES")
-        # The state is decided on the exact time and the record rounds it: 1.53 s of 1.5 s reads 1.5.
+        # The state is decided on the exact time and the record rounds it: 3.04 s of 3.0 s reads 3.0.
         self.assertGreaterEqual(record["seconds_since_last_frame"], record["frame_window_seconds"])
         self.assertEqual(record["refusal_since_last_frame"], "sceUtilityLoadNetModule")
         self.assertEqual(record["watchdog"], {
@@ -6159,7 +6159,7 @@ class TestSanitizedBringup(unittest.TestCase):
         self.assertNotEqual(status, 0)
         self.assertEqual(report["failure_class"], "LAUNCH_TIMEOUT_NO_NEW_FRAMES")
         record = report["time_limit"]
-        # The state is decided on the exact time and the record rounds it: 1.53 s of 1.5 s reads 1.5.
+        # The state is decided on the exact time and the record rounds it: 3.04 s of 3.0 s reads 3.0.
         self.assertGreaterEqual(record["seconds_since_last_frame"], record["frame_window_seconds"])
         self.assertIsNone(record["watchdog"])
         self.assertEqual(record["threads"], [])
