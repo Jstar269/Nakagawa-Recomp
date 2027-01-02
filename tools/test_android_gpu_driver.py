@@ -731,6 +731,13 @@ class AppContractTests(unittest.TestCase):
         self.assertRegex((ROOT / "android/app/build.gradle.kts").read_text(encoding="utf-8"),
                          r"(?m)^\s*useLegacyPackaging = true$")
 
+    def test_no_page_is_both_writable_and_code(self) -> None:
+        """A game that plays with an added driver keeps what Android gives every app: no such page."""
+        for source in (*sorted((ROOT / "third_party/adrenotools").rglob("*.c*")), *sorted(CPP.glob("nk_gpu_*"))):
+            self.assertNotIn("PROT_WRITE | PROT_READ | PROT_EXEC", source.read_text(encoding="utf-8"), source.name)
+        linker = (ROOT / "third_party/adrenotools/linkernsbypass/android_linker_ns.cpp").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^\s*mprotect\(.*, (PROT_.*)\);", linker, re.M), ["PROT_READ | PROT_EXEC"] * 2)
+
     def test_the_page_runs_apart_from_games_and_takes_nothing_from_its_start(self) -> None:
         root = ET.parse(MAIN / "AndroidManifest.xml").getroot()
         page = next(node for node in root.iter("activity") if node.get(ANDROID_NS + "name") == ".GpuDriverActivity")

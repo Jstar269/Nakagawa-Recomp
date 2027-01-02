@@ -75,6 +75,8 @@ public final class GpuDriverActivity extends Activity {
         mDrivers = GpuDriverStart.drivers(this);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
+        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+        page.setPadding(pad, pad, pad, pad);
         text(page, 24).setText(R.string.gpu_driver_title);
         text(page, 16).setText(R.string.gpu_driver_about);
         text(page, 16).setText(R.string.gpu_driver_warning);
@@ -91,10 +93,10 @@ public final class GpuDriverActivity extends Activity {
         mRemove.setOnClickListener(v -> change(() -> mDrivers.remove(), R.string.gpu_driver_removed));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(page);
-        int pad = Math.round(24 * getResources().getDisplayMetrics().density);
+        // Android 15 and newer draw the page behind the system bars; older ones keep it clear themselves.
         scroll.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(bars.left + pad, bars.top + pad, bars.right + pad, bars.bottom + pad);
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
             return WindowInsets.CONSUMED;
         });
         setContentView(scroll);
