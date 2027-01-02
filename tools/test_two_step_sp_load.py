@@ -24,6 +24,7 @@ register at the end (#5961), or the name both stop by.
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import unittest
@@ -33,9 +34,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 try:
-    from tools import scratch_dir
+    from tools import codegen, scratch_dir
     from tools import test_dispatch_call_boundary as boundary
 except ModuleNotFoundError:
+    import codegen  # type: ignore[no-redef]
     import scratch_dir  # type: ignore[no-redef]
     import test_dispatch_call_boundary as boundary  # type: ignore[no-redef]
 
@@ -1054,10 +1056,123 @@ def _held_code_shapes() -> dict[str, Shape]:
     return shapes
 
 
+def _split_switches() -> dict[str, Shape]:
+    """Issue #6201. Compare with the unsplit guest and the o32 callee-saved $sp rule."""
+    shapes = {}
+    for offset in (_BELOW, _ABOVE):
+        for memory in (False, True):
+            for cuts in range(8):
+                code: list[Item] = [*_FRAME, boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x14, _S1),
+                        *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1)]
+                entries = []
+                back = boundary._lw(_SP, 0x14, _S1) if memory else boundary._addu(_SP, _S0, 0)
+                parts: list[list[Item]] = [[boundary._addu(_SP, _A1, 0), _jal("G"), _NOP], [back], _epilogue(0x20, 0x3A)]
+                for bit, part in enumerate(parts):
+                    if cuts & (1 << bit):
+                        label = f"L{bit}"
+                        entries.append(label)
+                        code.extend([_j(label), _NOP, label])
+                    code.extend(part)
+                name = f"split {cuts:03b}, offset {offset}, memory {memory}"
+                shapes[name] = Shape(code, tuple(entries) or ("F",), ((0x5A, 0),))
+    for name, jump in (("jr", _to("P")), ("jalr zero", [_to("P")[0], (_T9 << 21) | 9, _NOP]),
+                       ("branch", [_branch(4, 0, 0, "P"), _NOP]), ("fallthrough", [])):
+        shapes[name] = Shape([*_FRAME, boundary._addu(_S0, _SP, 0), *_leave(_ABOVE),
+                              _jal("G"), _NOP, *jump, "P", boundary._addu(_SP, _S0, 0),
+                              *_epilogue(0x20, 0x3A)], ("P",), ((0x5A, 0),))
+    for offset in (_BELOW, _ABOVE):
+        shapes[f"back to entry {offset}"] = Shape(
+            [*_FRAME, *_leave(offset), _j("P"), _NOP, "P", boundary._addiu(_SP, _S1, 32),
+             boundary._lw(_RA, 28, _S1), boundary._jr(_RA), boundary._ori(_V0, 0, 7)],
+            ("P",), ((7, 0),))
+        for back in (False, True):
+            # P leaves for good, either straight from the other stack or after coming back.
+            restore = [boundary._addu(_SP, _S1, 0)] if back else []
+            shapes[f"leave again {offset} {back}"] = Shape(
+                [*_FRAME, *_leave(-offset), _j("P"), _NOP, "P", *restore,
+                 *_leave(offset if back else 2 * offset), boundary._lw(_RA, 0x1C, _S1),
+                 boundary._jr(_RA), boundary._ori(_V0, 0, 7)], ("P",), ((7, offset - 0x20),))
+    return {**shapes, **_repeated_switches()}
+
+
+def _repeated_switches() -> dict[str, Shape]:
+    """F switches stacks twice, and a jump cuts one switch or both. Each has a frame of its own."""
+    shapes = {}
+    for first in (_BELOW, _ABOVE):
+        for second in (_BELOW, _ABOVE):
+            for memory, grown, cuts in itertools.product((False, True), (0, 0x20), (1, 2, 3)):
+                code: list[Item] = list(_FRAME)
+                entries = []
+                for number, offset in enumerate((first, second)):
+                    keep = boundary._sw(_SP, 0x14, _S1) if memory else boundary._addu(_S0, _SP, 0)
+                    back = boundary._lw(_SP, 0x14, _S1) if memory else boundary._addu(_SP, _S0, 0)
+                    code += [keep, *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1),
+                             boundary._addu(_SP, _A1, 0), _jal("G"), _NOP]
+                    if cuts & (1 << number):
+                        entries.append(f"L{number}")
+                        code += [_j(entries[-1]), _NOP, entries[-1]]
+                    code.append(back)
+                    if number == 0 and grown:
+                        code.append(boundary._addiu(_SP, _SP, -grown))
+                name = f"twice, {first} then {second}, memory {memory}, grown {grown}, cuts {cuts:02b}"
+                shapes[name] = Shape([*code, *_epilogue(0x20 + grown, 0x3A)], tuple(entries), ((0x5A, 0),))
+            # The second time F leaves for good, to a stack where no piece of it began.
+            shapes[f"back from {first}, then away to {second}"] = Shape(
+                [*_FRAME, *_leave(first), _j("P"), _NOP, "P", boundary._addu(_SP, _S1, 0),
+                 boundary._addiu(_SP, _SP, -0x20), *_leave(3 * second), _j("Q"), _NOP,
+                 "Q", boundary._lw(_RA, 0x1C, _S1), boundary._jr(_RA), boundary._ori(_V0, 0, 7)],
+                ("P", "Q"), ((7, 3 * second - 0x40),))
+    return shapes
+
+
+def _return_shapes() -> dict[str, Shape]:
+    """#6201. The o32 caller observes the result of the guest instructions, including
+    an allocation skipped on entry and a call that returns on another stack."""
+    head: list[Item] = [*_FRAME, *_leave(_BELOW), _j("P"), _NOP, "P",
+                        boundary._addu(_SP, _S1, 0), boundary._lw(_RA, 28, _SP),
+                        boundary._ori(_V0, 0, 7), _j("R"), _NOP]
+    free = boundary._addiu(_SP, _SP, 32)
+    shapes = {
+        "allocation before R": Shape(
+            [*head, "down", boundary._addiu(_SP, _SP, -32), boundary._jr(_RA), free,
+             "R", _branch(4, _A0, 0, "down"), _NOP, boundary._jr(_RA), free],
+            ("P", "R"), ((7, -32), (7, 0))),
+        "Q supplies R's stack": Shape(
+            [*head, "R", boundary._addu(_S0, _RA, 0), _jal("Q"), _NOP,
+             boundary._addu(_RA, _S0, 0), boundary._jr(_RA), _NOP,
+             "Q", boundary._addiu(_T0, _SP, 32), boundary._sw(_T0, 0, _SP),
+             boundary._lw(_SP, 0, _SP), boundary._jr(_RA), _NOP],
+            ("P", "R", "Q"), ((7, 0),)),
+    }
+    # 80 ways to leave and come back, then 40 with a deeper frame and two switches.
+    single = ((offset,) for offset in (_BELOW, -256, 256, _ABOVE))
+    twice = itertools.product((_BELOW, _ABOVE), repeat=2)
+    for offsets, back, cut in itertools.chain(itertools.product(single, range(4), range(5)),
+                                              itertools.product(twice, range(2), range(5))):
+        grown = 32 if len(offsets) == 2 else 0
+        code: list[Item] = [*_FRAME, boundary._addu(_S0, _SP, 0)]
+        entries = []
+        if grown:
+            code += [boundary._addiu(_SP, _S0, -grown), boundary._addu(_S0, _SP, 0)]
+        for index, offset in enumerate(offsets):
+            code += [boundary._sw(_SP, 0x14, _S1), *_leave(offset)[:-1], boundary._lw(_A1, 0x10, _S1)]
+            restore = ([boundary._addiu(_SP, _S0, -16), boundary._addiu(_SP, _SP, 16)],
+                       [boundary._addu(_SP, _S0, 0)], [boundary._lw(_SP, 0x14, _S1)],
+                       [boundary._addiu(_SP, _S1, 0)])[back]
+            steps: list[Item] = [boundary._addu(_SP, _A1, 0), _jal("G"), _NOP, *restore]
+            label = f"L{index}"
+            entries.append(label)
+            at, slot = ((0, True), (1, False), (3, False), (3, True), (len(steps), False))[cut]
+            code += [*steps[:at], _j(label), steps[at] if slot else _NOP, label, *steps[at + slot:]]
+        shapes[f"return {offsets}, back {back}, cut {cut}"] = Shape(
+            [*code, *_epilogue(32 + grown, 0x3A)], tuple(entries), ((0x5A, 0),))
+    return shapes
+
+
 def _stack_shapes() -> dict[str, Shape]:
     shapes = {f"back from {'below' if offset < 0 else 'above'}, {name}": shape
               for offset in (_BELOW, _ABOVE) for name, shape in _there_and_back_shapes(offset).items()}
-    return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes()}
+    return {**shapes, **_piece_shapes(), **_frame_shapes(), **_held_code_shapes(), **_split_switches()}
 
 
 def _image_of(shapes: dict[str, Shape]
@@ -1108,6 +1223,62 @@ def _image_of(shapes: dict[str, Shape]
             tuple(labels[label] for label in firsts), tuple(labels[label] for label in others))
 
 
+class _Words:
+    """An image of ``words`` from 0x1000."""
+
+    def __init__(self, words: list[int]) -> None:
+        self.words = words
+
+    def read_at_vaddr(self, address: int, size: int) -> bytes | None:
+        index = (address - 0x1000) // 4
+        return self.words[index].to_bytes(size, "little") if 0 <= index < len(self.words) else None
+
+
+class ReturnNoteTests(unittest.TestCase):
+    """Which returns keep the guest's $sp for a call whose stack switch a jump cut (#6201): all but
+    those of a body that one look shows to end on the $sp it got."""
+
+    def test_only_a_plain_function_needs_no_note(self) -> None:
+        down, up, more = (boundary._addiu(_SP, _SP, n) for n in (-0x20, 0x20, 0x30))
+        back, call = boundary._jr(_RA), boundary._jal(0x1100)
+
+        def when_zero(at: int, target: int) -> int:   # beq a0, $zero, target
+            return boundary._beq(_A0, 0, at, target)
+
+        plain: dict[str, list[int]] = {
+            "a leaf": [back, _NOP],
+            "a frame freed in the slot": [down, back, up],
+            "a frame freed before the return": [down, up, back, _NOP],
+            "two ways out": [down, when_zero(0x1004, 0x1018), _NOP, back, up, _NOP, back, up],
+            "a frame made after two words": [_NOP, _NOP, down, back, up],
+            "a word that names $sp": [boundary._addu(_S0, _SP, 0), boundary._sw(_SP, 0x10, _A0), back, _NOP],
+        }
+        noted = {
+            "a call without a frame": [call, _NOP, back, _NOP],
+            "a call with a frame": [down, call, _NOP, back, up],
+            "a free after a call": [down, call, _NOP, up, back, _NOP],
+            "a call after two words": [_NOP, _NOP, down, call, _NOP, back, up],
+            "another piece's frame": [boundary._lw(_RA, 0x1C, _SP), back, up],
+            "another size": [down, call, _NOP, back, more],
+            "no free": [down, call, _NOP, back, _NOP],
+            "a return before the frame": [when_zero(0x1000, 0x1014), _NOP, down, back, up, back, _NOP],
+            "a frame made on one way": [when_zero(0x1000, 0x100C), _NOP, down, call, _NOP, back, up],
+            "a loop to the entry": [down, when_zero(0x1004, 0x1000), _NOP, back, up],
+            "a way in after the free": [down, when_zero(0x1004, 0x1010), _NOP, up, back, _NOP],
+            "code after the free": [down, up, when_zero(0x1008, 0x1014), _NOP, _NOP, back, _NOP],
+            "a free on the way to a loop": [down, call, _NOP, when_zero(0x100C, 0x1004), up, back, up],
+            "two frames": [down, down, call, _NOP, back, up],
+            "a move": [down, boundary._addu(_FP, _SP, 0), call, _NOP, boundary._addu(_SP, _FP, 0), back, up],
+        }
+        for expected, bodies in ((0, plain), (1, noted)):
+            for name, words in bodies.items():
+                with self.subTest(name):
+                    text = "\n".join(codegen.emit_function(
+                        _Words(words), 0x1000, [(0x1000, 0x1000 + 4 * len(words))], {0x1000, 0x1100}))
+                    self.assertIn("SR_AOT_RETURN_CAPTURE", text)
+                    self.assertEqual("sr_note_stack_return(s);" in text, bool(expected), text)
+
+
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is required for the generated depth probe")
 class StackShapeTests(unittest.TestCase):
     """Each shape of _stack_shapes, translated and in the interpreter.
@@ -1149,6 +1320,8 @@ class StackShapeTests(unittest.TestCase):
                     self.assertEqual(rc, 0, f"{name}, a0 = {a0}\n{output}")
                     results[name, a0] = {field: fields[field] for field in
                                          ("interp", "hi", "lo", *(f"r{r}" for r in range(32)))}
+                    if "drain" in fields:
+                        results[name, a0].update(drain=fields["drain"], split=fields["split"])
         return results
 
     def test_every_mix_of_translated_and_interpreted_code_ends_alike(self) -> None:
@@ -1162,13 +1335,14 @@ class StackShapeTests(unittest.TestCase):
                     self.assertEqual((found["r2"], found["r3"]), (v0, _PROBE_SP + moved))
         tiers = (("nothing", (), ()), ("each F", self.functions, ()), ("the first piece", self.firsts, ()),
                  ("every piece", self.others, ()), ("all but the first piece", self.but_the_first, ()),
+                 ("nothing, resume", (), ("--state-resume",)),
                  ("nothing, census", (), ("--stack-census",)))
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             runs = list(pool.map(lambda tier: self._runs(*tier[1:]), tiers))
         for (tier, omitted, extra), run in zip(tiers, runs, strict=True):
             for (name, a0), found in run.items():
                 shape = self.shapes[name]
-                if extra and not shape.census:
+                if "--stack-census" in extra and not shape.census:
                     continue
                 with self.subTest(name, a0=a0, interpreted=tier):
                     interpreted = found.pop("interp")
@@ -1176,15 +1350,157 @@ class StackShapeTests(unittest.TestCase):
                         self.assertEqual(interpreted, 0)
                     self.assertEqual(found, expected[name, a0])
 
+    def test_equivalent_stack_switches(self) -> None:
+        # MIPS32 Volume II, ADD(U), SUBU, AND, OR, ORI, XOR, XORI, ADDIU and the shifts: each word here
+        # copies a1. #6201 and ARCHITECTURE.md ask for the guest's $sp at the return and refuse a
+        # direct save while the cut switch is live. These are synthetic cases.
+        def alu(fn: int, rs: int, rt: int) -> int: return boundary._i(0, rs, rt, _SP << 11 | fn)
+        copies = (boundary._addu(_SP, _A1, 0), boundary._ori(_SP, _A1, 0), boundary._addiu(_SP, _A1, 0),
+                  alu(0x25, _A1, 0), alu(0x25, _A1, _A1), alu(0x24, _A1, _A1),
+                  *(alu(fn, 0, _A1) for fn in (0x00, 0x02, 0x03)))
+
+        def memory(op: int, offset: int, base: int, rt: int = _SP) -> int: return boundary._i(op, base, rt, offset)
+        stored = boundary._sw(_A1, 16, _SP)
+        # The frame walk follows few of these. After the first row (the last two of it are no copies: a maximum,
+        # and an `ori` of a bit that is set already) they name $sp as an operand too, or as their destination in
+        # another field than most, or keep a part of it. Each gives $sp the address in a1 (#6201); the words
+        # before it prepare that.
+        rarer: dict[str, tuple[list[Item], int]] = {
+            "xori": ([], boundary._i(0x0E, _A1, _SP, 0)), "xor zero": ([], alu(0x26, _A1, 0)),
+            "add": ([], alu(0x20, 0, _A1)), "subu zero": ([], alu(0x23, _A1, 0)),
+            "max": ([], alu(0x2C, _A1, _A1)), "ori": ([], boundary._ori(_SP, _A1, 0x20)),
+            "ins 32": ([], 0x7CBDF804), "ins 28": ([], 0x7CBDD804),          # ins sp, a1, 0, size
+            "wsbw": ([0x7C0528E0], 0x7C05E8E0), "wsbh": ([0x7C0528A0], 0x7C05E8A0),
+            "movn": ([], alu(0x0B, _A1, _SP)),                                # movn sp, a1, sp
+            "subu": ([boundary._addu(_A1, _A1, _SP)], alu(0x23, _A1, _SP)),
+            "xor": ([boundary._i(0, _A1, _SP, _A1 << 11 | 0x26)], alu(0x26, _SP, _A1)),
+            "lw": ([stored], memory(0x23, 16, _SP)), "ll": ([stored], memory(0x30, 16, _SP)),
+            "lwr": ([stored], memory(0x26, 16, _SP)), "lwl": ([stored], memory(0x22, 19, _SP)),
+            # A word at an odd address: each half of the pair keeps what the other one loads.
+            "lwl then lwr": ([memory(0x2A, 20, _SP, _A1), memory(0x2E, 17, _SP, _A1), memory(0x22, 20, _S1)],
+                             memory(0x26, 17, _S1)),
+            "lwr then lwl": ([memory(0x2A, 22, _SP, _A1), memory(0x2E, 19, _SP, _A1), memory(0x26, 19, _S1)],
+                             memory(0x22, 22, _S1)),
+        }
+        # An adjustment keeps the frame, so a save at the next piece must still be possible.
+        adjusts: dict[str, tuple[list[Item], int]] = {
+            "aligned by ins": ([], 0x7C1D2804),                               # ins sp, zero, 0, 6
+            "aligned by and": ([boundary._addiu(_A1, 0, -0x40)], alu(0x24, _SP, _A1)),
+            "alloca": ([boundary._addiu(_A1, 0, 0x40)], alu(0x23, _SP, _A1)),
+        }
+        shapes = {name: Shape([*_FRAME, *before, _j("P"), word, "P", _jal("G"), _NOP, boundary._ori(_SP, _S1, 0),
+                               *_epilogue(32, 0x3A)], ("P",), ((0x5A, 0),))
+                  for name, (before, word) in adjusts.items()}
+        for offset in (_BELOW, _ABOVE):
+            backs = (boundary._addu(_SP, _S1, 0), boundary._ori(_SP, _S1, 0),
+                     boundary._addiu(_SP, _SP, -offset))
+            loaded: list[Item] = [stored, boundary._lw(_A1, 16, _SP)]
+            # Of its 32 bytes F frees only 16 in some: then the guest's own $sp is right at the return, and the
+            # one that a tier would give back is not.
+            switches: list[tuple[str, list[Item], list[Item], int, int]] = [
+                *((f"load={bool(load)} out={copy:08x}", load, [_j("P"), copy], back, 32)
+                  for load, copy, back in itertools.product(([], loaded), copies, backs)),
+                *((name, before, [_j("P"), word], backs[2], 16) for name, (before, word) in rarer.items()),
+                *((f"{name} before the jump", before, [word, _j("P"), _NOP], backs[1], 32)
+                  for name, (before, word) in rarer.items())]
+            for name, before, leave, back, freed in switches:
+                code: list[Item] = [*_FRAME, boundary._addiu(_A1, _SP, offset), *before, *leave,
+                                    "P", _jal("G"), _NOP, back, *_epilogue(32, 0x3A)[:-1],
+                                    boundary._addiu(_SP, _SP, freed)]
+                shapes[f"{offset} {name} back={back:08x}"] = Shape(code, ("P",), ((0x5A, freed - 32),))
+        self.shapes = shapes
+        self.words, functions, pieces, others = _image_of(shapes)
+        tiers: tuple[tuple[tuple[int, ...], tuple[str, ...]], ...] = (
+            ((), ()), ((), ("--promote-registers",)), (functions, ()), (pieces, ()), ((*functions, *others), ()))
+        for omitted, extra in tiers:
+            for (name, _), found in self._runs(omitted, extra).items():
+                with self.subTest(shape=name, omitted=omitted[:1], extra=extra):
+                    self.assertEqual((found["r2"], found["r3"]), (0x5A, _PROBE_SP + shapes[name].ends[0][1]))
+                    self.assertEqual(found["interp"] > 0, bool(omitted))
+        with scratch_dir.TemporaryDirectory(prefix="switch_") as tmp:
+            exe, output = boundary._build_depth_probe(self.words, Path(tmp), codegen_args=("--state-resume",))
+            if exe is None:
+                self.fail(output)
+            for i, name in enumerate(shapes):
+                with self.subTest(parked=name):
+                    # Start at F. An outer tail drain would refuse even a sound descriptor.
+                    rc, output, fields = boundary._run_depth_probe(exe, 0, "describe", hex(functions[i]))
+                    for pc in (pieces[i], others[0]):
+                        self.assertIn(f"PARKED {pc:x} " + ("ok" if name in adjusts else
+                                      "tail-chain-live frame 0 has a stack switch in progress"), output)
+                    self.assertEqual((rc, fields.get("r29")), (0, _PROBE_SP + shapes[name].ends[0][1]), output)
+
+    def test_guest_sp_at_return(self) -> None:
+        self.shapes = _return_shapes()
+        self.words, functions, firsts, others = _image_of(self.shapes)
+        for omitted in ((), functions, firsts, others, (*functions, *others)):
+            for (name, a0), found in self._runs(omitted).items():
+                with self.subTest(name, a0=a0, omitted=len(omitted)):
+                    v0, moved = self.shapes[name].ends[a0]
+                    self.assertEqual((found["r2"], found["r3"]), (v0, _PROBE_SP + moved))
+
+    def test_split_switches_across_branch_entries(self) -> None:
+        # Splitting also cuts the outer probe into pieces. Compare like callers.
+        extra = ("--region-split-threshold=1", "--state-resume")
+        every = (*self.functions, *self.others)
+        expected = self._runs(every, extra)
+        for key, found in self._runs(extra=extra).items():
+            with self.subTest(shape=key):
+                self.assertEqual(found.pop("interp") > 0, self.shapes[key[0]].resumed)
+                self.assertGreater(expected[key].pop("interp"), 0)
+                self.assertEqual(found, expected[key])
+
     def test_each_part_of_the_rule_decides_a_shape(self) -> None:
-        """Each mutant breaks one part, and a shape then ends at another $sp than its own, the
-        one the broken part gives. "generated" runs every body translated, "census" under the
+        """Check the return, the switch or the drain before the return note can mask a fault.
+        "generated" runs every body translated, "census" under the
         stack census, "interpreted" each F in the interpreter, "piece" the first piece of each and
         "the rest" all but that piece; recomp.h's rule is mutated for generated code alone, since
         the interpreter's own copy of the header is not."""
         kept = "if ((from < after ? from : after) <= entry && (from < after ? after : from) >= *left) {"
         copied = "return named == SR_TAIL_RELEASES_ALL || sp >= entry;"
-        mutants = (
+        returns: tuple[tuple[str, str, str, str, str, str, int], ...] = (
+            ("a transfer forgets the frame", "generated", "guest_interp.c",
+             "\n        sr_note_stack_handoff(s, next.has_restore == SR_TAIL_OWES);", "", "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("a move from above cannot leave", "generated", "recomp.h",
+             "(after < before || after > call->call_sp)", "(after < before)",
+             "split 010, offset 512, memory False", _ABOVE - 0x20),
+            ("a move from below cannot leave", "generated", "recomp.h",
+             "(after < before || after > call->call_sp)", "(after > call->call_sp)",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+        )
+        ranges = (
+            ("the bottom of the old frame is outside it", "generated", "recomp.h",
+             "after < call->left_sp || after > call->call_sp", "after <= call->left_sp || after > call->call_sp",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("the top of the old frame is outside it", "generated", "recomp.h",
+             "after < call->left_sp || after > call->call_sp", "after < call->left_sp || after >= call->call_sp",
+             "back to entry 512", _ABOVE - 0x20),
+            ("a second switch keeps the first one's frame", "generated", "recomp.h",
+             "        call->left_sp = before;", "        if (!call->left_sp) call->left_sp = before;",
+             "twice, -512 then -512, memory False, grown 32, cuts 10",
+             _BELOW - 0x40),
+        )
+        returns += (
+            # Such a call ends with the $sp the guest had at its return, not with one a piece owes.
+            ("the end of the call gives nothing back", "generated", "recomp.c",
+             "if (boundary->flags & SR_BOUNDARY_SP_RETURNED) s->r[29] = boundary->left_sp;", "",
+             "split 010, offset -512, memory False", _BELOW - 0x20),
+            ("a return hides the guest's $sp", "generated", "codegen.py",
+             'note = "sr_note_stack_return(s); " if own_sp else ""', 'note = ""',
+             "split 110, offset -512, memory False", -0x20),
+            ("a piece that frees another's frame counts as a whole function", "generated", "codegen.py",
+             "if not any(part[3] for part in parts):", "if not any(part[1] for part in parts):",
+             "split 110, offset -512, memory False", -0x20),
+            ("the end of a chain hides the guest's $sp", "the rest", "guest_interp.c",
+             "    sr_note_stack_return(s);\n", "", "split 110, offset 512, memory False", _ABOVE - 0x20),
+            ("the census hides the guest's $sp", "census", "codegen.py",
+             '        "    sr_note_stack_return(s);\\n"\n', "", "split 010, offset -512, memory False",
+             _BELOW - 0x20),
+            ("an outer piece's $sp replaces the guest's", "census", "recomp.h",
+             "(call->flags & SR_BOUNDARY_SP_RETURNED)) return;",
+             "0) return;", "split 011, offset -512, memory False", -0x20),
+        )
+        drains = (
             # The frame walk and the emitter agree which edges leave a body.
             ("a j to code the body holds is no exit", "generated", "codegen.py",
              "if op == 2 and edges is not None and edges.jumps_out(addr, jump_target(addr, w)):",
@@ -1286,20 +1602,43 @@ class StackShapeTests(unittest.TestCase):
              "a second piece that returns on the stack above", 0),
         )
 
+        mutants = returns + ranges + drains
+
+        def options(tier: str) -> tuple[tuple[int, ...], tuple[str, ...]]:
+            omitted: tuple[int, ...] = {
+                "interpreted": self.functions, "piece": self.firsts, "the rest": self.but_the_first}.get(tier, ())
+            extra = ("--stack-census",) if tier == "census" else ()
+            return omitted, extra
+
+        controls = {}
+        for tier in sorted({m[1] for m in ranges + drains}):
+            shapes = tuple(m[5] for m in ranges + drains if m[1] == tier)
+            controls[tier] = self._runs(*options(tier), {"recomp.c": boundary._OBSERVE_DRAIN}, shapes)
+
         def run(mutant: tuple[str, str, str, str, str, str, int]) -> dict[str, int]:
             _name, tier, source, old, new, shape, _wrong = mutant
-            omitted = {"interpreted": self.functions, "piece": self.firsts,
-                       "the rest": self.but_the_first}.get(tier, ())
-            extra = ("--stack-census",) if tier == "census" else ()
-            return self._runs(omitted, extra, {source: (old, new)}, (shape,))[shape, 0]
+            omitted, extra = options(tier)
+            changes = {source: (old, new)}
+            if mutant not in returns:
+                changes["recomp.c"] = boundary._OBSERVE_DRAIN
+            return self._runs(omitted, extra, changes, (shape,))[shape, 0]
 
         with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
             found = list(pool.map(run, mutants))
-        for (name, _tier, _source, _old, _new, shape, wrong), registers in zip(mutants, found, strict=True):
+        for mutant, registers in zip(mutants, found, strict=True):
+            name, tier, _, _, _, shape, wrong = mutant
             with self.subTest(name, shape=shape):
                 v0, moved = self.shapes[shape].ends[0]
                 self.assertNotEqual(moved, wrong)
-                self.assertEqual((registers["r2"], registers["r3"]), (v0, _PROBE_SP + wrong))
+                self.assertEqual(registers["r2"], v0)
+                if mutant in ranges:
+                    self.assertEqual(controls[tier][shape, 0]["split"], 1)
+                    self.assertEqual(registers["split"], 0)
+                    self.assertEqual(registers["r3"], _PROBE_SP + moved)
+                else:
+                    if mutant in drains:
+                        self.assertEqual(controls[tier][shape, 0]["drain"], _PROBE_SP + moved)
+                    self.assertEqual(registers["drain" if mutant in drains else "r3"], _PROBE_SP + wrong)
 
 
 if __name__ == "__main__":

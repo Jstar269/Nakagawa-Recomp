@@ -3469,7 +3469,7 @@ static void tracking_other_state_body(CpuState *s) {
 /* A callback ends the interrupted code's call. */
 static void tracking_scope_pop_body(CpuState *s) {
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
     (void)sr_aot_return_boundary_end(s);
     (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
 }
@@ -3477,7 +3477,7 @@ static void tracking_scope_pop_body(CpuState *s) {
 /* A callback returns with a call of its own still open. */
 static void tracking_scope_corrupt_body(CpuState *s) {
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, 0u, 0u);
     CHECK(!sr_aot_return_boundary_begin(s, PROBE_RA, PROBE_PC, 1u), "the call did not begin");
     (void)sr_aot_return_boundary_scope_end(s, &scope, "synthetic callback");
 }

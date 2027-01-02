@@ -375,6 +375,7 @@ class GeneratedTransferEffectsTests(unittest.TestCase):
 #define MEM_R32(addr) ((void)(addr), loaded_sp)
 static uint32_t loaded_sp;
 SrTailTransfer sr_tail_transfer;
+SrAotReturnBoundary *sr_aot_return_boundary_top;
 void sr_tail_fatal(const char *reason, uint32_t target) { (void)reason; (void)target; abort(); }
 void sr_null_code_pointer(CpuState *s, uint32_t pc) { (void)s; (void)pc; abort(); }
 void sr_raw_syscall(CpuState *s, uint32_t code, uint32_t pc) {
