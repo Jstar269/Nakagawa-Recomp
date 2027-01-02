@@ -163,7 +163,8 @@ Failure classes used by this route, all from the bring-up `failure_class` enum
 | `DISPLAY_PROGRESS_UNVERIFIED` | No offscreen window, or no first frame with visible pixels |
 | `NO_FRAME_SUBMISSIONS` | Presentation evidence is missing or out of order |
 
-The raw player output is kept beside the report as `player-output.log`.
+`player-output.log` holds the player's output followed by the game log it kept in the sandbox.
+The smoke reads both before removing the sandbox. The Linux and Windows player jobs run the launch.
 
 A record that quotes a run (a row of [`COMPATIBILITY.md`](COMPATIBILITY.md#status-words), an issue comment, a
 pull request) cites the report's `build_evidence.source_revision`: the commit the run was built from (the build-and-smoke command refuses
@@ -176,6 +177,10 @@ Movies are not on this route, and a retail movie runs only on a private route. T
 movie records these, from `SR_MPEGAV=1` (also turned on by `SR_MPEGLOG=1`; the fields are described in
 [`DEBUGGING.md`](DEBUGGING.md)), as counters only; no capture or log leaves the private workspace:
 
+- for [#279](https://github.com/Jstar269/Nakagawa-Recomp/issues/279), record `MPEG_PICTURES` per context and
+  `vdel`, `vmatch`, `vcompmatch`, `paired` and `av_mean_us` from `PSMF_AV_PRESENT_FINAL:`. Use a full movie with
+  direct flips. `vmatch` includes `vcompmatch` composited pictures. A mixed run cannot isolate direct flip timing.
+  Drift needs two paired windows. Report whether sound and picture stayed together.
 - from `PSMF_AV_PRESENT_FINAL:`, `adel`, `amatch`, `asuper` and `aevict`: audio blocks delivered, played, overwritten
   by the title before they played, and pushed out of the measurement ring. A nonzero `asuper` is reported with the
   movie's name;
@@ -205,9 +210,9 @@ Every launch runs in a temporary sandbox inside the title's build directory:
   `config/input_profile.json` under that `--user-data-root` folder, where the player reads
   it, so a person's own input profile is never used;
 - video and audio use the dummy drivers and the offscreen presenter, so no window opens;
-- every variable whose name starts with `SR_FLIGHT`, `SR_DATAROOT`, `NK_INPUT_PROFILE` or
-  `SR_INPUT_PROFILE` is removed from the child's environment, so neither a flight
-  recorder nor a person's input-profile override reaches the run.
+- every variable whose name starts with `SR_FLIGHT`, `SR_DATAROOT`, `NK_INPUT_PROFILE`,
+  `SR_INPUT_PROFILE`, `SR_MEMSTICK` or `SR_CODE_CAPTURE` is removed from the child's environment, so
+  no flight recorder, input profile, saves folder or code-capture folder of the person's reaches the run.
 
 The sandbox is deleted when the run ends.
 

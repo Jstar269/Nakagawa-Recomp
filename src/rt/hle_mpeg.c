@@ -1017,7 +1017,10 @@ static int psmf_parse_header(SrPsmfPlayer *p, const uint8_t *h, uint32_t n) {
     return 1;
 }
 int mpeg_is_init(void);   /* mpeg.c */
-#define NID_SCE_MPEG_INIT 0x682a619bu
+/* A title can initialise its own module without entering the host's sceMpegInit. */
+int hle_mpeg_ready(void) {
+    return mpeg_is_init() || hle_import_is_guest_code(NID_SCE_MPEG_INIT);
+}
 #define PSMF_ERR_NOT_YET_INIT 0x80618009u
 #define PSMF_ERR_ALREADY_INIT 0x80618005u
 static uint32_t h_PsmfCreate(CpuState *s) {
@@ -1051,7 +1054,7 @@ static uint32_t h_PsmfCreate(CpuState *s) {
         MEM_W32(A0, 0);
         return PSMF_ERR_PARAM;
     }
-    if (!mpeg_is_init() && !hle_import_is_guest_code(NID_SCE_MPEG_INIT)) {
+    if (!hle_mpeg_ready()) {
         if (psmf_live_players() == 0) MEM_W32(A0, 0);
         return PSMF_ERR_NOT_YET_INIT;
     }
@@ -1999,9 +2002,7 @@ static void hle_register_mpeg_es_buffer_handlers(void) {
     sr_hle_register(0xf8dcb679, "sceMpegQueryAtracEsSize", h_MpegQueryAtracEsSize);
 }
 #endif
-#ifndef SR_MPEG_MEDIA_SELFTEST
-/* Registration groups shared by hle_register_init_mpeg() and the thread fixture, for its
- * interrupt-context check of sceMpegCreate (hle_thread_selftest.c). */
+/* The runtime and both native fixtures use the same lifecycle handlers. */
 static void hle_register_mpeg_init_finish_handlers(void) {
     sr_hle_register(0x682a619b, "sceMpegInit", h_MpegInit);
     sr_hle_register(0x874624d6, "sceMpegFinish", h_MpegFinish);
@@ -2010,11 +2011,7 @@ static void hle_register_mpeg_create_delete_handlers(void) {
     sr_hle_register(0xd8c5f121, "sceMpegCreate", h_MpegCreate);
     sr_hle_register(0x606a4649, "sceMpegDelete", h_MpegDelete);
 }
-#endif
-#ifdef SR_HLE_THREAD_SELFTEST
-/* sr_hle_init() leaves sceMpeg out of the thread selftest. Its interrupt-context check of
- * sceMpegCreate registers these production handlers itself, so the call goes through sr_syscall
- * and the real sub-interrupt delivery path. */
+#if defined(SR_HLE_THREAD_SELFTEST) || defined(SR_MPEG_MEDIA_SELFTEST)
 void sr_hle_test_register_mpeg_create_handlers(void) {
     hle_register_mpeg_init_finish_handlers();
     hle_register_mpeg_create_delete_handlers();

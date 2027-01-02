@@ -4272,6 +4272,9 @@ def audit_entries_with_semantics(
         # A binary waiver approves the bytes it pins, not the path. When it does not cover
         # the audited bytes, each finding it would have waived stands, and one more finding
         # says why the waiver was refused.
+        magic = _magic_kind(raw_bytes, rel) or "none"
+        is_binary = _is_binary_bytes(raw_bytes) if raw_bytes is not None else False
+        vfpu_binary = is_binary and rel.startswith(VFPU_TABLE_PREFIX) and magic == "none"
         waiver_claimed = disp in BINARY_WAIVER_DISPOSITIONS
         waiver_refusal = (
             _binary_waiver_refusal(rel, disp, manifest_comp, sha256, trusted_waiver_base)
@@ -4279,7 +4282,7 @@ def audit_entries_with_semantics(
         )
         if (
             waiver_refusal is None
-            and waiver_claimed
+            and (waiver_claimed or vfpu_binary)
             and trusted_waiver_base is not None
             and trusted_waiver_base.before_admission
             and not trusted_waiver_base.holds(rel)
@@ -4376,7 +4379,6 @@ def audit_entries_with_semantics(
             entry_findings.append(Finding("SIZE", rel, f"unexpectedly large candidate file: {size} bytes"))
 
         # Magic detection
-        magic = _magic_kind(raw_bytes, rel) or "none"
         if magic != "none":
             # Magic detection is an independent defence-in-depth layer and must
             # stay active for explicitly included files. The previous rule
@@ -4398,19 +4400,18 @@ def audit_entries_with_semantics(
                 entry_findings.append(Finding("MAGIC", rel, magic))
 
         text_str = _decode_text_safe(raw_bytes)
-        is_binary = _is_binary_bytes(raw_bytes) if raw_bytes is not None else False
         text_binary_kind = "binary" if is_binary else "text"
 
         if is_binary and magic == "none" and entry.kind not in ("symlink", "gitlink"):
-            if rel.startswith(VFPU_TABLE_PREFIX):
-                # With a trusted base, a table the base carries is exempt only as the bytes the
-                # base carries, and a table the base's profile declares without carrying it is not
-                # exempt; a table new to the base is the admission's decision.
+            if vfpu_binary:
+                # Before admission, a folder name cannot approve new bytes (#6235).
                 if trusted_waiver_base is not None and trusted_waiver_base.unavailable:
                     entry_findings.append(Finding(
                         "MAGIC_UNKNOWN", rel,
                         f"unknown binary magic: the {VFPU_TABLE_PREFIX} exemption needs a merge base "
                         f"to hold the file to ({trusted_waiver_base.unavailable})"))
+                elif waiver_refusal is not None:
+                    entry_findings.append(Finding("MAGIC_UNKNOWN", rel, waiver_refusal[1]))
                 elif (
                     trusted_waiver_base is not None
                     and (rel in trusted_waiver_base.paths or rel in trusted_waiver_base.declared)

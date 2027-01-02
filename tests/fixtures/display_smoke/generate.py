@@ -2031,6 +2031,12 @@ class _GeSceneRun(NamedTuple):
     video: tuple[bytes, ...] = ()   # each recorded picture's digest, when the run recorded
 
 
+def _offscreen_if_headless(env: dict[str, str]) -> None:
+    if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
+                                                            "SDL_VIDEO_DRIVER")):
+        env["SDL_VIDEODRIVER"] = "offscreen"   # SDL's own no-display driver still gives a Vulkan surface
+
+
 def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, str], title: str = "") -> _GeSceneRun:
     """Run one scene at render scale 4 in a hidden window, with checkpoints and a flight bundle.
 
@@ -2043,9 +2049,7 @@ def _ge_scene_run(build_dir: Path, scene: str, work: Path, env_set: dict[str, st
         executable = (build_dir / stem).resolve()
     work.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("SR_")}
-    if os.name != "nt" and not any(env.get(key) for key in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER",
-                                                            "SDL_VIDEO_DRIVER")):
-        env["SDL_VIDEODRIVER"] = "offscreen"   # SDL's own no-display driver still gives a Vulkan surface
+    _offscreen_if_headless(env)
     env.update({
         "SDL_AUDIO_DRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
         "NK_GE_SCENE": scene,
@@ -2133,13 +2137,46 @@ def _ge_scene_same_guest(what: str, base: _GeSceneRun, other: _GeSceneRun, pictu
         raise RuntimeError(f"{what} {'changed' if picture_same else 'did not change'} the picture")
 
 
+# The scene checks guest memory at 1, 12 and 24. Include #6270's two samples too.
+_GLYPH_VBLANKS = (1, 5, 12, 20, 24)
+
+
+def _glyph_vram(dirs: dict[str, Path], at: str, lavapipe: bool) -> str:
+    end = 2 * 512 * 272 * 4   # FB(0) and FB(1) in ge_scene_title_source, adjacent from VRAM offset 0
+    peaks = {"authentic": 0, "key-on": 0}
+    for frame in _GLYPH_VBLANKS:
+        dumps = {}
+        for name, folder in dirs.items():
+            path = folder / f"vram_{frame}.bin"
+            try:
+                dumps[name] = path.read_bytes()
+            except OSError as exc:
+                raise RuntimeError(f"{name} {at} could not read {path.name}") from exc
+            if len(dumps[name]) != 2 * 1024 * 1024:
+                raise RuntimeError(f"{name} {at} wrote the wrong VRAM size at VBLANK {frame}")
+        base = dumps["no-key"]
+        if dumps["key-off"] != base:
+            raise RuntimeError(f"glyphs=off {at} changed VRAM at VBLANK {frame}")
+        for name in peaks:
+            other = dumps[name]
+            if other[end:] != base[end:]:
+                raise RuntimeError(f"{name} {at} changed VRAM outside the framebuffers at VBLANK {frame}")
+            if other != base:
+                peak = max(abs(a - b) for a, b in zip(base[:end], other[:end], strict=True))
+                peaks[name] = max(peaks[name], peak)
+                if name == "authentic" and lavapipe and peak > 2:
+                    raise RuntimeError(f"Authentic {at} pixel difference {peak} exceeds 2 at VBLANK {frame}")
+    return (f"authentic_max={peaks['authentic']} limit={'2' if lavapipe else 'unmeasured'} "
+            f"glyphs_max={peaks['key-on']}")
+
+
 def glyph_scene(build_dir: Path) -> int:
     """Sharp game text (#2110) through the whole runtime: glyphs=on changes the picture and nothing else.
 
     On the turbo clock (SR_NOVBPACE=1) and on the deterministic one, the glyphs scene runs Authentic,
     in an Enhanced run without the glyphs key and with glyphs=off. At render scale 1 the three must be
     the same run, VRAM included. At 4x the two Enhanced ones must be, and Authentic may differ from
-    them in VRAM alone, since Enhanced filters finer there (docs/ENHANCEMENT_CONTRACT.md, section
+    them only in the framebuffers, since Enhanced filters finer there (docs/ENHANCEMENT_CONTRACT.md, section
     11.1). With glyphs=on at 4x it must draw rebuilt glyphs, before and after the page changes, and be
     the run without the key but for the picture (see _ge_scene_same_guest).
     """
@@ -2152,9 +2189,16 @@ def glyph_scene(build_dir: Path) -> int:
             env = {"SR_NOVBPACE" if clock == "turbo" else "SR_DETERMINISTIC_CLOCK": "1",
                    "SR_RESOLUTION_SCALE": str(scale)}
             at = f"on the {clock} clock at {scale}x"
+            env_sets = {name: {"SR_ACE": line, **env} for name, line in lines.items() if name != "key-on" or scale > 1}
+            dirs = {}
+            if scale > 1:
+                for name, settings in env_sets.items():
+                    folder = Path(temp) / f"{clock}-{name}"
+                    folder.mkdir()
+                    dirs[name] = folder
+                    settings.update(SR_VRAMDUMP=",".join(map(str, _GLYPH_VBLANKS)), SR_VRAMDUMP_DIR=str(folder))
             try:
-                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), f"{clock}-{scale}x", {
-                    name: {"SR_ACE": line, **env} for name, line in lines.items() if name != "key-on" or scale > 1})
+                runs = _ge_scene_runs(build_dir, "glyphs", Path(temp), f"{clock}-{scale}x", env_sets)
             except _NoVulkanGe as reason:
                 print(f"DISPLAY_SMOKE_GLYPHS status=NOT_RUN reason={reason}")
                 return 0
@@ -2172,7 +2216,9 @@ def glyph_scene(build_dir: Path) -> int:
                 if not drawn or int(drawn.group(1)) != 24 * GE_SCENE_FRAMES or int(drawn.group(2)) != 4:
                     raise RuntimeError(f"glyphs=on {at} drew {drawn.group(0) if drawn else 'no glyph'}")
                 _ge_scene_same_guest(f"glyphs=on {at}", base, runs["key-on"], False)
-                result += f" bound={drawn.group(1)}"
+                # Only lavapipe has a measured limit for the finer filter (#6270).
+                lavapipe = "sdl3vk: using llvmpipe " in base.log
+                result += f" bound={drawn.group(1)} " + _glyph_vram(dirs, at, lavapipe)
             results.append(f"{clock}-{scale}x[{result}]")
     print(f"DISPLAY_SMOKE_GLYPHS status=PASS {' '.join(results)} 1x:authentic=no-key=key-off:IDENTICAL "
           "4x:no-key=key-off:IDENTICAL authentic:PICTURE_AT_MOST key-on:PICTURE_ONLY")
@@ -3284,9 +3330,9 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
     runs on every present: off, then on. Each records the flight bundle, the first presented guest
     frame and VRAM at a set of VBLANKs. The on run must say it upscaled presents (`banner`, then
     a count above zero matching `count`) and carry the stamp `stamp`; the off run must
-    not. The flight bundles must match after the host-paced present events are projected out, the
+    not. The flight bundles must match after the host present events are projected out, the
     first frames must be the exact stripe pixels and equal, every VRAM dump's framebuffer must be
-    exactly the guest frame it names, and the dumps of a guest frame both runs captured must hold
+    exactly the guest frame it names, and the dumps at each of the eight VBLANKs must hold
     the same VRAM bytes.
 
     `both_keys` (environment, stamp) adds a third run with those variables set as well as `key`: its
@@ -3306,24 +3352,21 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}",
         "none", "none", "--gui", f"--expect-u32=0x{FRAMEBUFFER:08x}:0x{expected:08x}",
     ]
-    # SR_VRAMDUMP takes at most 8 VBLANKs (SR_VRAMDUMP_MAX_VBLANKS): eight in a row early in the run,
-    # where two runs' host pacing has drifted least, so they share guest frames.
-    vblanks = ",".join(str(v) for v in range(6, 14))
+    # The guest fills the live buffer. A host tick during that fill can capture a torn frame.
+    vblanks = range(6, 14)
 
-    def launch(work: Path, upscale: str | None, extra: dict[str, str] | None = None) -> tuple[dict, str]:
+    def launch(work: Path, upscale: str | None, extra: dict[str, str] | None = None) -> tuple[dict, str] | None:
         (work / "capture").mkdir(parents=True)
-        env = os.environ.copy()
-        for name in ("SR_VIDEO", "SR_FBDUMP", "SR_EXIT_AT_VBLANK", "SR_FLIGHT_TRIGGER", "SR_WATCH",
-                     "SR_PRESENT_UPSCALE", "SR_MOVIE_UPSCALE", "SR_PRESENT_SCALING"):
-            env.pop(name, None)
+        env = {key: val for key, val in os.environ.items() if not key.startswith("SR_")}
+        _offscreen_if_headless(env)
         env.update({
             "SR_WINDOW_HIDDEN": "1",
             "SR_FLIGHT": "ge,present;4096",
-            "SR_NOVBPACE": "0",
+            "SR_DETERMINISTIC_CLOCK": "1",
             "SR_FLIGHT_OUTPUT": str(work / "flight.json"),
             "SR_FIRST_FRAME_DUMP": "1",
-            "SR_FPS_CAP": "30",
-            "SR_VRAMDUMP": vblanks,
+            "SR_FPS_CAP": "0",
+            "SR_VRAMDUMP": ",".join(map(str, vblanks)),
             "SR_VRAMDUMP_DIR": str(work / "capture"),
         })
         if upscale:
@@ -3340,6 +3383,15 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
             raise RuntimeError(f"{value} smoke ({upscale or 'off'}) missed its guest check: {combined[-2000:]}")
         if "VRAMDUMP enabled selections=8" not in combined:
             raise RuntimeError(f"the {upscale or 'off'} run refused its VRAM dump selection: {combined[-2000:]}")
+        if "phase=window_ready backend=vulkan" not in combined:
+            if "gui_init: SDL3/Vulkan init failed" in combined and (
+                    "phase=window_unavailable" in combined or "phase=window_ready backend=gdi" in combined):
+                print(f"DISPLAY_SMOKE_{value.upper()} status=NOT_RUN reason=no_vulkan_device_or_window")
+                return None
+            raise RuntimeError(f"the {value} smoke did not report a Vulkan window")
+        if upscale and "this GPU's queue has no compute" in combined:
+            print(f"DISPLAY_SMOKE_{value.upper()} status=NOT_RUN reason=no_compute_queue")
+            return None
         bundle = json.loads((work / "flight.json").read_text(encoding="utf-8"))
         _require_vblank_progress(bundle, upscale or "off")
         return bundle, combined
@@ -3349,7 +3401,10 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         runs = {}
         for label in ("off", value):
             work = root / label
-            bundle, combined = launch(work, None if label == "off" else value)
+            launched = launch(work, None if label == "off" else value)
+            if launched is None:
+                return 0
+            bundle, combined = launched
             runs[label] = (work, bundle, combined)
         off_log, on_log = runs["off"][2], runs[value][2]
         upscaled = re.search(count, on_log)
@@ -3379,7 +3434,10 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
             raise RuntimeError(f"flight bundle enhancements are {stamps}, not none and {stamp}")
         if both_keys:
             extra, combined_stamp = both_keys
-            both, _log = launch(root / "combined", value, extra)
+            launched = launch(root / "combined", value, extra)
+            if launched is None:
+                return 0
+            both, _log = launched
             seen = both["runtime"].get("enhancements")
             if seen != {"present_upscale": combined_stamp}:
                 raise RuntimeError(f"the combined run's flight bundle enhancements are {seen}, "
@@ -3387,7 +3445,7 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         paths = []
         for label in ("off", value):
             target = root / f"{label}.projected.json"
-            projected = _without_host_present_events(runs[label][1])
+            projected = _without_host_present_events(runs[label][1], keep_vblank_count=True)
             # Compared for the guest's events only: the stamp marks the window, not the guest.
             projected["runtime"].pop("enhancements", None)
             target.write_text(json.dumps(projected, sort_keys=True), encoding="utf-8")
@@ -3399,28 +3457,21 @@ def _upscale_smoke(build_dir: Path, key: str, value: str, banner: str, count: st
         if match.returncode != 0 or "MATCH:" not in match.stdout:
             raise RuntimeError(f"{tag} changed the guest's flight events: {match.stdout}{match.stderr}")
 
-        # Which guest frame a VBLANK shows depends on host pacing, which differs from run to run. So
-        # every dump of both runs must hold, in its framebuffer, exactly the guest frame its first
-        # pixel names (VRAM offset 0 is the framebuffer), and every dump of a frame both runs
-        # captured must match the other run's byte for byte, the whole of VRAM.
-        held = []
-        for label in ("off", value):
-            by_frame: dict[bytes, list[tuple[str, bytes]]] = {}
-            for dump in sorted((runs[label][0] / "capture").glob("vram_*.bin")):
+        # The deterministic clock and uncapped presenter give both runs the same eight VBLANKs.
+        for frame in vblanks:
+            dumps = []
+            for label in ("off", value):
+                dump = runs[label][0] / "capture" / f"vram_{frame}.bin"
+                if not dump.is_file() or dump.stat().st_size != 2 * 1024 * 1024:
+                    raise RuntimeError(f"{label} missing or incomplete {dump.name}")
                 data = dump.read_bytes()
                 _require_exact_vram_frame(data, f"{label} {dump.name}")
-                by_frame.setdefault(data[:4], []).append((dump.name, data))
-            held.append(by_frame)
-        common = sorted(set(held[0]) & set(held[1]))
-        if not common:
-            raise RuntimeError("the two runs captured no common guest frame in VRAM")
-        changed = [f"{a} (off) vs {b} (on)" for key in common for a, x in held[0][key]
-                   for b, y in held[1][key] if x != y]
-        if changed:
-            raise RuntimeError(f"{tag} changed guest VRAM: {changed}")
+                dumps.append(data)
+            if dumps[0] != dumps[1]:
+                raise RuntimeError(f"{tag} changed guest VRAM at VBLANK {frame}")
     print(
         f"DISPLAY_SMOKE_{value.upper()} status=PASS upscaled_presents={upscaled.group(1)} guest=MATCH "
-        f"first_frame=EXACT vram_frames={len(common)} vram=IDENTICAL framebuffers=EXACT"
+        f"first_frame=EXACT vram_frames={len(vblanks)} vram=IDENTICAL framebuffers=EXACT"
     )
     return 0
 
@@ -6078,29 +6129,31 @@ def _direct_waits(payload: bytes) -> set[str]:
 # the check that sees a field a walk forgot, also one that the running guest would soon set again. Two
 # identical runs give the words that differ anyway, addresses and host clocks. What differs beyond them is
 # one of these, each the host's: it decides nothing the guest can observe. A static variable is named with
-# its file. A new name here needs its reason.
+# its file, and one inside a function with that function too. A new name here needs its reason.
 DIRECT_HOST_ONLY = {
+    # lld makes the three hidden globals local to hle_kernel_module.c.
     "the buffer a module's file is laid out in before it goes to guest memory, which each load begins anew": (
-        "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap"),
+        "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap "
+        "hle_kernel_module.c:s_prx_stage_base hle_kernel_module.c:s_prx_stage_len hle_kernel_module.c:s_prx_stage_cap"),
     "how often code was bound, which only makes the lookup cache forget what it holds": "sr_code_generation",
-    "which calls from one module into another the log has named": "hle.c:s_linked_n hle.c:s_linked_seen",
+    "which calls from one module into another the log has named": "hle.c:link_started_export.s_linked_n hle.c:link_started_export.s_linked_seen",
     "the host's sound device and its queue, which starts empty (the whole file)": (
         "audio_sdl3.c"),
     "what the save, the load and the checkpoints keep of themselves (two whole files, and their hooks)": (
         "replay_checkpoint.c state_direct.c recomp.c:s_resume sr_sched_state_restore sr_sched_state_point "
         "sr_import_note"),
     "switches of the developer's tools, read or set up when first asked: the loaded process has not asked yet": (
-        "flight_recorder.c:s_tw_configured ge.c:no2dz ge.c:on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
+        "flight_recorder.c:s_tw_configured ge.c:thru_ztest.no2dz ge.c:trace_mtx_write.on ge.c:texdump_maybe.on ge.c:dump_xform_debug.on ge.c:ge_note_unhandled_cmd.on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
         "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
-        "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
+        "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:ge_run_list_inner.snap "
         "hle_audio.c:s_sas_log hle_ge.c:s_ge_async_mode hle_route.c:s_debug_cmd "
-        "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled "
-        "hle.c:s_alloc_guard hle_audio.c:on hle_kernel_interrupt.c:enabled hle_data.c:enabled hle_io.c:s_io_statlog_enabled "
-        "hle_io.c:s_io_iolog_enabled hle_display.c:enabled hle_display.c:exit_init hle_display.c:s_fbdiag "
-        "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
-        "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
-        "hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled hle_route.c:s_sample_count "
-        "recomp.c:s_displog savedata.c:v sched.c:enabled sched.c:s_vblank_q_us sched.c:s_yieldlog"),
+        "gui.c:s_present_cap gui.c:gui_present.s_present_trace hle.c:hle_log_on.enabled hle.c:hle_nidlog_on.enabled hle.c:hle_syslog_on.enabled hle.c:hle_wakelog_on.enabled hle.c:audio_stat_on.on hle.c:s_ge_log_enabled "
+        "hle.c:s_alloc_guard hle_audio.c:on hle_kernel_interrupt.c:hle_debug_thread_log_on.enabled hle_data.c:data_io_log_on.enabled hle_data.c:data_font_log_on.enabled hle_io.c:s_io_statlog_enabled "
+        "hle_io.c:s_io_iolog_enabled hle_display.c:hle_present_trace_on.enabled hle_display.c:sr_vblank_tick.exit_init hle_display.c:s_fbdiag "
+        "hle_display.c:display_after_present.fbdu hle_display.c:h_DisplaySetFrameBuf.gw hle_display.c:vramdump_init_once.initialized hle_display.c:sr_vblank_tick.profile_dump_period "
+        "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:pool_trace_on.on "
+        "hle_kernel_sync.c:msg_pipe_log_on.s_msglog hle_mpeg.c:psmf_log_on.v hle_mpeg.c:psmf_av_on.v hle_route.c:ge_enqueue_trace_enabled.enabled hle_route.c:s_sample_count "
+        "recomp.c:dispatch_try_with_boundary.s_displog savedata.c:sdlog.v sched.c:sched_vblog_on.enabled sched.c:sched_pcsample_on.enabled sched.c:sched_cbsnap_on.enabled sched.c:sched_delaylog_on.enabled sched.c:sched_wakelog_on.enabled sched.c:sched_blocklog_on.enabled sched.c:s_vblank_q_us sched.c:sr_yield.s_yieldlog"),
     "which refusals of an ATRAC call stderr has named": (
         "hle_audio_codec.c:s_atrac_refusals_named hle_audio_codec.c:s_atrac_refusals_named_count"),
     "traces and the names of what ran last, for reports": (
@@ -6112,19 +6165,19 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_serial ge.c:s_ge_run_tail_words "
         "ge.c:s_primitive_profile_through "
         "ge.c:s_sprite_shaded_px "
-        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:blocks hle_audio_codec.c:s_atrac_prime_decodes "
+        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:lwmutex_acquire_timeout.blocks hle_audio_codec.c:s_atrac_prime_decodes "
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
-        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun ace.c:s_title"),
+        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:sr_yield.spun ace.c:s_title"),
     "the ATRAC3 decoder's constant tables, with the marks that they are there: the first song a process opens "
     "computes them, and a state without an open one leaves that to the next": (
-        "atrac.c:qmf_window atrac.c:init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
-        "atrac3.c:spectral_coeff_tab atrac3.c:init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
+        "atrac.c:qmf_window atrac.c:ff_atrac_generate_tables.init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
+        "atrac3.c:spectral_coeff_tab atrac3.c:atrac3_decode_init.init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
         "ff_atrac_sf_table"),
     "the SIGNAL state of the list that ran last: each run starts with its own list's": "g_ge_signal_state",
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:s_output_lr "
         "hle.c:s_hle_recent "
-        "savedata.c:filelist hle_system.c:entries iso_public.c:s_folders iso_public.c:s_folder_clock "
+        "savedata.c:sfo_build.filelist hle_system.c:h_RegGetKeysNum.entries hle_system.c:h_RegGetKeys.entries iso_public.c:s_folders iso_public.c:s_folder_clock "
         "iso_public.c:s_folder"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
@@ -6136,7 +6189,7 @@ DIRECT_HOST_ONLY = {
     "the old window's retry after a refused present; the new window presents the active frame at load": (
         "hle_display.c:s_refused_present"),
     "the picture the host showed last": (
-        "gui.c:s_first_frame hle_display.c:first_present hle_display.c:s_shown_scanout videorec.c:s_state"),
+        "gui.c:convert_fb.s_first_frame hle_display.c:h_DisplaySetFrameBuf.first_present hle_display.c:s_shown_scanout videorec.c:s_state"),
     "host clocks and pacing; a thread gets a new slice and the host's stack bounds each time it runs": (
         "hle_display.c:s_flip_input_ns hle_display.c:s_flip_unshown_input_ns hle_input.c:s_ctrl_last_read_poll_ns "
         "s_ctrl_live_poll_ns hle_input.c:s_ctrl_ring_poll_ns sched.c:s_away_floor_ns sched.c:s_away_pending_ns "
@@ -6164,6 +6217,7 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
     listing = subprocess.run(["nm", "-a", "-p", "-S", str(executable)], check=True, capture_output=True,
                              text=True).stdout
     host_only = {name for names in DIRECT_HOST_ONLY.values() for name in names.split()}
+    by_number = {re.sub(r":\w+\.", ":", name) for name in host_only}
     rows = [line.split() for line in listing.splitlines()]
     start = next(int(row[0], 16) for row in rows if row[-1] == "__data_start")
     found, file = [], ""
@@ -6173,8 +6227,11 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
         elif len(row) == 4 and row[2] in "bBdD" and int(row[0], 16) >= start:
             name = re.sub(r"\.\d+$", "", row[3])
             if row[2] in "bd":
+                # A function's own variable is function.variable from Clang, variable.number from GCC.
+                if file in host_only or name != row[3] and f"{file}:{name}" in by_number:
+                    continue
                 name = f"{file}:{name}"
-            if name in host_only or name.endswith(("noted", "logged")) or (row[2] in "bd" and file in host_only):
+            if name in host_only or name.endswith(("noted", "logged")):
                 continue   # by their endings: what was said once on stderr
             found.append((int(row[0], 16) - start, int(row[1], 16), name))
     return found

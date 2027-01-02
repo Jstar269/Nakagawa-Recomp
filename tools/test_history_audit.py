@@ -259,6 +259,8 @@ class TestHistoryAudit(unittest.TestCase):
             (root / "oracle" / "dump.txt").write_text("synthetic\n", encoding="utf-8")
             run_git(["add", "-A"], cwd=root, check=True)
             run_git(["commit", "-qm", "fixture"], cwd=root, check=True)
+            # A blob that a ref names has no path of its own, so each pass needs the path listing.
+            run_git(["update-ref", "refs/tags/file", "HEAD:notes.md"], cwd=root, check=True)
 
             real_git = history_audit._git
             issued: list[list[str]] = []
@@ -271,6 +273,7 @@ class TestHistoryAudit(unittest.TestCase):
                 shared = history_audit.generate_full_history_audit_report(root, root / "absent.json")
             listings = [cmd for cmd in issued if cmd[:2] == ["rev-list", "--objects"]]
             self.assertEqual(len(listings), 1, "the report must list history exactly once")
+            self.assertEqual(len([cmd for cmd in issued if "--raw" in cmd]), 1, "and its paths exactly once")
             self.assertGreater(shared["summary"]["total_findings"], 0)
             # The oracle/ path finding takes its identity from the tree entry's mode, not
             # from one `git cat-file -t` process per finding.
@@ -279,7 +282,7 @@ class TestHistoryAudit(unittest.TestCase):
                           [(f["code"], f["path"]) for f in shared["findings"]])
 
             listing = history_audit._object_listing(root)
-            info = history_audit._object_info(root, list(history_audit._named_objects(listing)))
+            info = history_audit._object_info(root, listing)
             paths = history_audit._path_listing(root)
             self.assertEqual(
                 [f.to_dict() for f in history_audit.audit_history_tree_paths(root, paths)],
@@ -469,9 +472,9 @@ class TestHistoryAudit(unittest.TestCase):
             )
 
 
-    def _repo_with_removed_blob(self, root, name, text):
-        run_git(("init", "-q"), cwd=root, check=True, capture_output=True)
-        (root / "safe.txt").write_text("safe\n", encoding="utf-8")
+    def _repo_with_removed_blob(self, root, name, text, object_format="sha1"):
+        run_git(("init", "-q", "--object-format", object_format), cwd=root, check=True, capture_output=True)
+        (root / "safe.txt").write_bytes(b"safe\n")
         run_git(["add", "safe.txt"], cwd=root, check=True)
         run_git(["commit", "-qm", "safe"], cwd=root, check=True)
         (root / name).write_text(text, encoding="utf-8")
@@ -487,6 +490,107 @@ class TestHistoryAudit(unittest.TestCase):
         import json
         path.write_text(json.dumps({"schema_version": 1, "reviewed": entries}), encoding="utf-8")
 
+    def test_removed_param_sfo_under_another_name(self):
+        # The PARAM.SFO header from publish_audit._guest_header_kind, with no game data.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._repo_with_removed_blob(root, "note.dat", "\0PSF" + "\0" * 40)
+            findings = history_audit.audit_history_blob_contents(root, private_roots=())
+        self.assertEqual([(f.code, f.path) for f in findings], [("HISTORICAL_BLOB_MAGIC", "note.dat")])
+        self.assertIsNone(history_audit._binary_magic(b"note: \0PSF"))
+
+    def test_a_ref_that_names_a_blob_does_not_hide_it(self):
+        # Git lists such a blob without a path, whether a commit's tree holds it too or not.
+        header = "\0PSF" + "\0" * 40
+        for path in ("folder/note.dat", history_audit.NO_TREE_PATH):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "folder").mkdir()
+                if path == history_audit.NO_TREE_PATH:
+                    self._repo_with_removed_blob(root, "other.dat", "other\n")
+                    (root / "loose").write_text(header, encoding="utf-8")
+                    blob = run_git(["hash-object", "-w", "loose"], cwd=root, check=True,
+                                   capture_output=True, text=True).stdout.strip()
+                else:
+                    blob = self._repo_with_removed_blob(root, path, header)
+                run_git(["update-ref", "refs/tags/file", blob], cwd=root, check=True)
+                report = history_audit.generate_full_history_audit_report(root, root / "absent.json")
+                self.assertEqual([(f["code"], f["commit"], f["path"]) for f in report["findings"]],
+                                 [("HISTORICAL_BLOB_MAGIC", "blob:" + blob[:12], path)])
+                large = history_audit.audit_large_blobs(root, size_threshold=len(header))
+                self.assertIn((blob, path), [(row["sha"], row["path"]) for row in large])
+
+    def _report_rows(self, root):
+        report = history_audit.generate_full_history_audit_report(root, root / "absent.json")
+        return sorted((f["code"], f["commit"], f["path"]) for f in report["findings"])
+
+    def _tree(self, root, files):
+        """A tree with ``files``, by path. ``mktree`` takes names that a file on Windows cannot have."""
+        entries, folders = [], {}
+        for path, text in files.items():
+            folder, separator, rest = path.partition("/")
+            if separator:
+                folders.setdefault(folder, {})[rest] = text
+                continue
+            blob = run_git(["hash-object", "-w", "--stdin"], cwd=root, check=True, capture_output=True,
+                           input=text.encode("utf-8")).stdout.decode("ascii").strip()
+            entries.append(f"100644 blob {blob}\t{path}")
+        entries += [f"040000 tree {self._tree(root, inside)}\t{folder}" for folder, inside in folders.items()]
+        return run_git(["mktree", "-z"], cwd=root, check=True, capture_output=True,
+                       input="\0".join([*entries, ""]).encode("utf-8")).stdout.decode("ascii").strip()
+
+    def test_a_replacement_ref_does_not_hide_an_object(self):
+        # `git replace` makes git show another object under the id. The object itself is still in the history.
+        header = "\0PSF" + "\0" * 40
+        for object_format in ("sha1", "sha256"):
+            for replaced in ("blob", "commit"):
+                with self.subTest(object_format, replaced=replaced), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    blob = self._repo_with_removed_blob(root, "note.dat", header, object_format)
+                    pair = [blob, "HEAD:safe.txt"] if replaced == "blob" else ["HEAD~1", "HEAD~2"]
+                    run_git(["replace", *pair], cwd=root, check=True, capture_output=True)
+                    self.assertEqual(self._report_rows(root),
+                                     [("HISTORICAL_BLOB_MAGIC", "blob:" + blob[:12], "note.dat")])
+                    self.assertEqual(
+                        [row["sha"] for row in history_audit.audit_large_blobs(root, size_threshold=len(header))], [blob])
+
+    def test_a_tree_that_only_a_ref_names_is_scanned_under_its_own_names(self):
+        for object_format in ("sha1", "sha256"):
+            for kind in ("ref", "tag", "tag of a tag", "tag and a ref on the file"):
+                with self.subTest(object_format, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    self._repo_with_removed_blob(root, "other.dat", "other\n", object_format)
+                    # The disc image has the bytes of the committed safe.txt.
+                    tree = self._tree(root, {"note.dat": "\0PSF", "folder/disc.iso": "safe\n"})
+                    safe, note = (run_git(["rev-parse", name], cwd=root, check=True, capture_output=True,
+                                          text=True).stdout.strip() for name in ("HEAD:safe.txt", tree + ":note.dat"))
+                    if kind == "ref":
+                        run_git(["update-ref", "refs/kept/tree", tree], cwd=root, check=True)
+                    else:
+                        run_git(["tag", "-am", "a tree", "one", tree], cwd=root, check=True)
+                    if kind == "tag of a tag":
+                        run_git(["tag", "-am", "a tag", "two", "one"], cwd=root, check=True)
+                        run_git(["tag", "-d", "one"], cwd=root, check=True, capture_output=True)
+                    elif kind == "tag and a ref on the file":
+                        run_git(["update-ref", "refs/tags/file", note], cwd=root, check=True)
+                    self.assertEqual(self._report_rows(root), [
+                        ("HISTORICAL_BLOB_MAGIC", "blob:" + note[:12], "note.dat"),
+                        ("HISTORICAL_PROHIBITED_EXTENSION", "blob:" + safe[:12], "folder/disc.iso")])
+
+    def test_a_name_with_a_line_break_is_reported_whole(self):
+        names = ["a\nb/c", "one\rtwo", "one\u2028two", " "]
+        for object_format in ("sha1", "sha256"):
+            with self.subTest(object_format), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                run_git(["init", "-q", "--object-format", object_format], cwd=root, check=True, capture_output=True)
+                tree = self._tree(root, {name: f"\0PSF{index}" for index, name in enumerate(names)})
+                commit = run_git(["commit-tree", "-m", "names", tree], cwd=root, check=True, capture_output=True,
+                                 text=True).stdout.strip()
+                for ref in ("refs/heads/one", "refs/heads/t\u2028wo"):
+                    run_git(["update-ref", ref, commit], cwd=root, check=True)
+                self.assertEqual(sorted(path for _, _, path in self._report_rows(root)), sorted(names))
+                self.assertEqual(history_audit.get_repository_baseline(root)["total_refs"], 2)
+
     def test_reviewed_blob_is_reported_but_not_a_finding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
@@ -500,7 +604,13 @@ class TestHistoryAudit(unittest.TestCase):
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
-            self.assertEqual(report["reviewed_findings"][0]["reason"], "synthetic fixture")
+            accepted = report["reviewed_findings"][0]
+            self.assertEqual(accepted["reason"], "synthetic fixture")
+            self.assertEqual(accepted["commit"], "blob:" + blob[:12])
+            self._write_reviewed(reviewed, [{
+                "blob": blob[:12] + "0" * 28, "code": accepted["code"],
+                "path": accepted["path"], "reason": "same prefix"}])
+            self.assertEqual(history_audit.generate_full_history_audit_report(root, reviewed)["status"], "FAIL")
 
     def test_reviewed_blob_accepts_its_path_findings(self):
         """A prohibited-extension finding names its blob like a content finding does, so the
@@ -511,7 +621,7 @@ class TestHistoryAudit(unittest.TestCase):
             blob = self._repo_with_removed_blob(root, "guest.prx", "synthetic fixture bytes\n")
             findings = [f for f in history_audit.audit_history_tree_paths(root)
                         if f.code == "HISTORICAL_PROHIBITED_EXTENSION"]
-            self.assertEqual([f.commit for f in findings], ["blob:" + blob[:12]])
+            self.assertEqual([f.to_dict()["commit"] for f in findings], ["blob:" + blob[:12]])
             reviewed = Path(tmp) / "reviewed.json"
             self._write_reviewed(reviewed, [{
                 "blob": blob, "code": "HISTORICAL_PROHIBITED_EXTENSION",
@@ -520,7 +630,7 @@ class TestHistoryAudit(unittest.TestCase):
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
             self._write_reviewed(reviewed, [{
-                "blob": "0" * 40, "code": "HISTORICAL_PROHIBITED_EXTENSION",
+                "blob": blob[:12] + "0" * 28, "code": "HISTORICAL_PROHIBITED_EXTENSION",
                 "path": "guest.prx", "reason": "different content"}])
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "FAIL")
@@ -540,9 +650,11 @@ class TestHistoryAudit(unittest.TestCase):
             run_git(["update-index", "--add", "--cacheinfo", f"160000,{linked},build/sub"],
                     cwd=root, check=True)
             run_git(["commit", "-qm", "gitlink"], cwd=root, check=True)
+            # git log leaves out a submodule that this file asks it to ignore.
+            (root / ".gitmodules").write_text('[submodule "sub"]\n\tpath = build/sub\n\tignore = all\n', encoding="utf-8")
             findings = [f for f in history_audit.audit_history_tree_paths(root)
                         if f.code == "HISTORICAL_PATH_PREFIX"]
-            self.assertEqual([(f.commit, f.path) for f in findings], [(linked[:12], "build/sub")])
+            self.assertEqual([(f.to_dict()["commit"], f.path) for f in findings], [(linked[:12], "build/sub")])
             reviewed = Path(tmp) / "reviewed.json"
             self._write_reviewed(reviewed, [{
                 "commit": linked, "code": "HISTORICAL_PATH_PREFIX",
@@ -551,7 +663,7 @@ class TestHistoryAudit(unittest.TestCase):
             self.assertEqual(report["status"], "OK")
             self.assertEqual(report["summary"]["reviewed_findings"], 1)
             self._write_reviewed(reviewed, [{
-                "commit": "0" * 40, "code": "HISTORICAL_PATH_PREFIX",
+                "commit": linked[:12] + "0" * 28, "code": "HISTORICAL_PATH_PREFIX",
                 "path": "build/sub", "reason": "different commit"}])
             report = history_audit.generate_full_history_audit_report(root, reviewed)
             self.assertEqual(report["status"], "FAIL")
@@ -589,7 +701,7 @@ class TestHistoryAudit(unittest.TestCase):
                 f"Landed from {root_literal}/landings/landing.json and {user_path}.")
             findings = history_audit.audit_history_commit_metadata(
                 root, private_roots=(root_literal.upper(),))
-        codes = sorted((f.code, f.commit, f.path) for f in findings)
+        codes = sorted((f.code, f.to_dict()["commit"], f.path) for f in findings)
         self.assertEqual(codes, [
             ("COMMIT_LOG_LOCAL_PATH", sha[:12], "<commit_message>"),
             ("COMMIT_LOG_PRIVATE_ROOT", sha[:12], "<commit_message>"),
@@ -623,7 +735,7 @@ class TestHistoryAudit(unittest.TestCase):
                 self.assertEqual(report["status"], "OK", report["findings"])
                 self.assertEqual(report["summary"]["reviewed_findings"], 1)
                 self._write_reviewed(reviewed, [{
-                    "commit": "0" * 40, "code": "COMMIT_LOG_PRIVATE_ROOT",
+                    "commit": sha[:12] + "0" * 28, "code": "COMMIT_LOG_PRIVATE_ROOT",
                     "path": "<commit_message>", "reason": "a different commit"}])
                 report = history_audit.generate_full_history_audit_report(root, reviewed)
                 self.assertEqual(report["status"], "FAIL")
@@ -989,7 +1101,7 @@ class TestHistoryAudit(unittest.TestCase):
                 with self.subTest(body=body), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     sha = self._repo_with_message(root, "clean subject", body)
-                    found = [(f.code, f.commit) for f in history_audit.audit_history_commit_metadata(
+                    found = [(f.code, f.to_dict()["commit"]) for f in history_audit.audit_history_commit_metadata(
                         root, private_roots=("Q:/nowhere",))]
                     self.assertIn((code, sha[:12]), found)
 

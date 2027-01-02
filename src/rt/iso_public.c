@@ -660,9 +660,15 @@ static IsoMember *iso_find_member(const char *name) {
 
 static bool iso_same_folder(NkIsoExtent a, NkIsoExtent b) { return a.size && b.size && a.lba == b.lba; }
 
+static int iso_resolve_refused(const char *reason) {
+    (void)nk_iso_refuse(reason);
+    return ISO_LOOKUP_FAILED;
+}
+
 /* Resolve under ISO_LOCK, to a file, or with a NULL file to a folder's two extents, which are
- * not read here. Each descent consumes one component and keeps both child extents. */
-static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2]) {
+ * not read here. Each descent consumes one component and keeps both child extents. Returns 0 or
+ * iso_lookup's codes. */
+static int iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2]) {
     char copy[sizeof(s_folder->path)];
     memcpy(copy, path, strlen(path) + 1);
     char *save = NULL, *part = strtok_r(copy, "/\\", &save);
@@ -673,24 +679,24 @@ static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2
     size_t count = 0;
     unsigned depth = 0;
     while (part) {
-        if (++depth > NK_ISO_MAX_DEPTH) return nk_iso_refuse("ISO_PATH_DEPTH");
-        if (!strcmp(part, "..")) return false;
+        if (++depth > NK_ISO_MAX_DEPTH) return iso_resolve_refused("ISO_PATH_DEPTH");
+        if (!strcmp(part, "..")) return ISO_LOOKUP_FAILED;   /* the callers resolve it */
         char *next = strtok_r(NULL, "/\\", &save);
         if (!strcmp(part, ".")) {
             part = next;
             continue;
         }
-        if (!iso_directory(prefix, primary, joliet)) return false;
+        if (!iso_directory(prefix, primary, joliet)) return ISO_LOOKUP_FAILED;
         IsoMember *found = iso_find_member(part);
-        if (!found) return false;
-        if (found->damage) return nk_iso_refuse(found->damage);
-        if (found->info.is_symlink) return nk_iso_refuse("ISO_SYMLINK_REFUSED");
+        if (!found) return ISO_LOOKUP_ABSENT;
+        if (found->damage) return iso_resolve_refused(found->damage);
+        if (found->info.is_symlink) return iso_resolve_refused("ISO_SYMLINK_REFUSED");
         if (file && !next) {
-            if (found->info.is_dir) return false;
+            if (found->info.is_dir) return ISO_LOOKUP_ABSENT;
             *file = found;
-            return true;
+            return 0;
         }
-        if (!found->info.is_dir) return false;
+        if (!found->info.is_dir) return ISO_LOOKUP_ABSENT;
         above[count][0] = primary;
         above[count++][1] = joliet;
         primary = found->child;
@@ -702,26 +708,26 @@ static bool iso_resolve(const char *path, IsoMember **file, NkIsoExtent folder[2
          * names (#5901); the kept entry forgets them, so that is said once. */
         bool cycle = false;
         for (size_t i = 0; i < count; i++) {
-            if (iso_same_folder(primary, above[i][0])) return nk_iso_refuse("ISO_DIRECTORY_CYCLE");
+            if (iso_same_folder(primary, above[i][0])) return iso_resolve_refused("ISO_DIRECTORY_CYCLE");
             if (iso_same_folder(joliet, above[i][0]) || iso_same_folder(joliet, above[i][1])) cycle = true;
         }
         if (cycle) {
-            if (!primary.size) return nk_iso_refuse("ISO_DIRECTORY_CYCLE");
+            if (!primary.size) return iso_resolve_refused("ISO_DIRECTORY_CYCLE");
             iso_plain_names_only("ISO_DIRECTORY_CYCLE", prefix);
             joliet = found->joliet_child = (NkIsoExtent){0};
         }
         part = next;
     }
-    if (file) return false;
+    if (file) return ISO_LOOKUP_ABSENT;
     folder[0] = primary;
     folder[1] = joliet;
-    return true;
+    return 0;
 }
 
 bool iso_find_file(const char *path, IsoMember *out) {
     char copy[sizeof(s_folder->path)];
     IsoMember *found;
-    if (!iso_normalize_path(path, copy, sizeof(copy)) || !iso_resolve(copy, &found, NULL)) return false;
+    if (!iso_normalize_path(path, copy, sizeof(copy)) || iso_resolve(copy, &found, NULL) != 0) return false;
     *out = *found;
     return true;
 }
@@ -729,7 +735,7 @@ bool iso_find_file(const char *path, IsoMember *out) {
 const IsoDirectory *iso_find_folder(const char *path) {
     char copy[sizeof(s_folder->path)];
     NkIsoExtent folder[2];
-    return iso_normalize_path(path, copy, sizeof(copy)) && iso_resolve(copy, NULL, folder) &&
+    return iso_normalize_path(path, copy, sizeof(copy)) && iso_resolve(copy, NULL, folder) == 0 &&
                    iso_directory(copy, folder[0], folder[1]) ? &s_folder->dir : NULL;
 }
 
@@ -752,8 +758,9 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
 
     ISO_LOCK();
     if (ensure_reader_locked() != 0) {
+        const int failed = get_iso_env() != NULL;   /* else this run has no disc to ask */
         ISO_UNLOCK();
-        return -1;
+        return failed ? ISO_LOOKUP_FAILED : ISO_LOOKUP_ABSENT;
     }
 
     /* An extent names sectors of the open image, so with no image it is not-found too. */
@@ -773,9 +780,11 @@ int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
     }
 
     IsoMember *member;
-    if (!iso_resolve(norm_path, &member, NULL) || !iso_token(member, out_lba)) {
+    int missed = iso_resolve(norm_path, &member, NULL);
+    if (!missed && !iso_token(member, out_lba)) missed = ISO_LOOKUP_FAILED;
+    if (missed) {
         ISO_UNLOCK();
-        return -1;
+        return missed;
     }
 
     *out_size = member->info.size;
@@ -788,7 +797,7 @@ int iso_is_folder(const char *guest_path) {
     if (!iso_normalize_path(guest_path, path, sizeof(path))) return 0;
     NkIsoExtent folder[2];
     ISO_LOCK();
-    bool found = ensure_reader_locked() == 0 && iso_resolve(path, NULL, folder);
+    bool found = ensure_reader_locked() == 0 && iso_resolve(path, NULL, folder) == 0;
     ISO_UNLOCK();
     return found;
 }
@@ -877,7 +886,7 @@ int iso_list(const char *guest_path, uint32_t index, IsoDirEntry *out) {
     NkIsoExtent folder[2];
     if (ensure_reader_locked() == 0 &&
         ((s_folder && !strcmp(path, s_folder->path)) ||
-         (iso_resolve(path, NULL, folder) && iso_directory(path, folder[0], folder[1])))) {
+         (iso_resolve(path, NULL, folder) == 0 && iso_directory(path, folder[0], folder[1])))) {
         const IsoMember *member = iso_listed(index);
         rc = !member ? 0 : iso_list_member(member, out) ? 1 : -1;
     }

@@ -440,25 +440,38 @@ of 3.2 GB together took 7 minutes against v0.1.0's APK, 10 against its Linux arc
 with up to 3 GB of memory.
 Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
 
-These bytes do not count, because unrelated files share them. A run is reported when 64 bytes in a row are left
-outside them, or when one of the two rules for simple data below reports it:
+Programs built with the same library share its tables and texts. `_public_tables` in `tools/stage_install.py`
+lists those that a public source defines byte for byte. In a shared run of at least 64 bytes the scan sets aside
+every whole value of that list and every 32 bytes in a row from one of its tables, and joins what is left.
+The scan refuses a match if 32 bytes in a row remain outside filler.
+Fewer are no finding: two files often share the next number or a few bytes of padding beside a table. Add a
+value only when the scan has reported it and a public source defines every byte.
 
-- a 32-byte stretch of filler: fewer than 8 different byte values, 24 or more zeros, a pattern that repeats every 16
-  bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step;
-- the public tables that `_public_tables` in `tools/stage_install.py` lists with their sources, such as the CRC-32
-  and Deflate tables of zlib, the constants of SHA-256 and the powers of ten. Add one there only when the scan has
-  reported it and a public source defines every byte of it.
+Two kinds of short match can get past this rule. A whole copied file is far longer than either.
+
+- A piece of a public table that is flat or rises by one constant step is not set aside. The limit beside it
+  stays 64 bytes, so 32 bytes of a game next to 32 bytes of such a piece are not reported.
+- At some positions in a package the scan does not see all of a short match beside filler or public data.
+  The limit beside it is then 64 bytes too.
+
+Depending on alignment, up to 13 leading bytes of dtoa's powers of ten used to disappear, because the first
+block looked like filler. The scan now looks up such blocks too.
+Filler cannot take a byte beside the low-bit masks or the 8-bit digits of 2/pi.
+
+For other runs the scan reports 64 consecutive bytes outside filler, or a hit under either rule below.
+A 32-byte block counts as filler if it has fewer than 8 different byte values, at least 24 zeros, a pattern
+that repeats every 16 bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step.
 
 Simple data, such as a picture with a few palette entries, a mask or a table of small numbers, can be filler in every
 32-byte stretch. The second rule judges a long shared run as a whole. It leaves out only the patterns of 16 bytes or
-less, the constant steps and the public tables, and compresses the rest with deflate. A run of 1,024 bytes or more is
+less and the constant steps, and compresses the rest with deflate. A run of 1,024 bytes or more is
 always reported when that rest needs 200 bytes or more and no left-out part is longer than 448 bytes. A run under
 512 bytes, or one whose rest needs less than 128 bytes, is not reported by this rule. A run between those limits may
 be.
 
 The third rule is for pictures and maps of flat areas, in which nearly everything is left out. It takes all runs of
 512 bytes or more in one package file that the other rules do not report, and judges them together. Each is written
-as an outline: the rest, and the first 16 bytes and the length of every left-out part that is no public table. Runs
+as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs
 with the same outline count once. The runs are reported when they have 4,096 bytes or more and their outlines need
 400 bytes or more after deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of
 up to 32,000 bytes inside a run of 64 KiB or more. A longer one may divide the run.
@@ -485,7 +498,7 @@ What the scan does not show:
 
 The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
 
-Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds the player on Ubuntu 24.04, so the binaries need glibc 2.39 or newer; it fails when the runner's glibc is another one or a staged file needs a newer symbol version. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds SDL3's public headers from that build as `bin/include/SDL3` (Ubuntu 24.04 packages no SDL3, so a package build there compiles against these), the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
+Its binaries come from the same dispatch of the [Trusted provenance attestation workflow](../.github/workflows/provenance-attestation.yml) as the Windows bundle ([#4052](https://github.com/Jstar269/Nakagawa-Recomp/issues/4052)). The `candidate_linux_binary_l2` job builds on Ubuntu 22.04. It checks the runner for glibc 2.35 and every staged ELF with `python tools/linux_portable.py --check-bin dist/bin`. It builds the pinned SDL3 and SDL3_ttf in the run, stages the player with `tools/stage_install.py` and keeps that install's `bin/` (the player, `libSDL3.so.0` and `libSDL3_ttf.so.0` as regular files, their notices, the UI fonts and `runtime-manifest.json`), adds SDL3's public headers from that build as `bin/include/SDL3` (Ubuntu 22.04 packages no SDL3, so a package build there compiles against these), the showcase demos and `toolchain.json`, attests the bundle and uploads it as `nakagawa-linux-x64-binaries-<SHA>`. The `candidate_linux_start` job then starts that bundle on a runner with no SDL3 installed.
 
 SDL3 picks its video, audio and controller backends when it is built, from the development packages installed then, and opens them at run time by library name, so a library built without them looks like any other to the runtime manifest. Before the attestation the job runs `python tools/stage_runtime_dlls.py --target dist/bin --verify-desktop-backends`, which reads `libSDL3.so.0` and refuses one that does not name the X11, Wayland, libdecor, PipeWire, PulseAudio, ALSA, udev and D-Bus libraries (`RUNTIME_LIBRARY_BACKEND_MISSING`, [#4055](https://github.com/Jstar269/Nakagawa-Recomp/issues/4055)). It checks that SDL3 can open each one, not that a given desktop has it. Run the same command on any stage built outside that job.
 
@@ -520,7 +533,7 @@ The two Linux jobs run only on a dispatch from `main` for a frozen candidate. Bo
 
 #### Start the finished Linux archive
 
-Before publishing, run this Bash check on a clean Ubuntu 24.04 host with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
+Before publishing, run this Bash check on clean Ubuntu 22.04 and Debian 12 hosts with `xvfb`, `xauth` and the X11 runtime libraries. Use the same `OUT`, `VERSION` and full `CANDIDATE_SHA` as above. The hosted `candidate_linux_start` check exercises the staged folder offscreen. This check opens an X server and starts the player from the audited download in a fresh folder, without repairing any file modes.
 
 ```bash
 (
@@ -576,7 +589,7 @@ PY
 )
 ```
 
-Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. Audio output and controller input still need a person to try them on a desktop.
+Keep the final line, SDL's backend message and the image dimensions with the candidate's release evidence. The first launch must fail at video initialization with no display. The second must report X11 and render the player. A screenshot alone can succeed with a dummy driver. A failed command or missing result blocks this check. On both systems, use the same archive to build and play a game with the [host tools](SETUP.md#linux-x64-archive-experimental). Record the game and result for each system. Audio output and controller input still need a person to try them on a desktop.
 
 ### Build the Windows installer
 
@@ -1030,7 +1043,8 @@ build attestation instead: `gh attestation verify <file> --repo Jstar269/Nakagaw
 
 **What it must pass.** Each finished desktop package goes to a fresh machine. There its checksums and the two scans of
 [Recreate the package](#recreate-the-package) run, for forbidden files and for private paths. Then the packaged player
-draws a page without a window and builds a source-owned title with `--prepare`. On Windows the only build tools it can
+draws a page without a window and builds a source-owned title with `--prepare`. On Linux it must then present eight frames of that title under Xvfb.
+On Windows the only build tools it can
 find are the package's own, which it unpacks itself. It must leave nothing in the user's own folders. If anything fails, nothing is
 published and the last build stays.
 

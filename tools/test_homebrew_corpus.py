@@ -1394,7 +1394,8 @@ else:
             frames = sorted(package.glob("frame_v*.ppm"))
             self.assertEqual({frame.name for frame in frames}, {f"frame_v{vcount}.ppm" for vcount, _ in captures})
             textured, motion, faces = check_cube_frames(frames)
-            print(f"GU_CUBE_RUNTIME_SMOKE presents={CUBE_PRESENTS} textured={textured}/{len(frames)} "
+            # CI looks for this at the start of a line, and unittest -v leaves the test's own line open.
+            print(f"\nGU_CUBE_RUNTIME_SMOKE presents={CUBE_PRESENTS} textured={textured}/{len(frames)} "
                   f"moving_pixels={motion} face_pixels_rgb={faces}")
 
 

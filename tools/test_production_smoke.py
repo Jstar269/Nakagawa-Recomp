@@ -365,6 +365,30 @@ class TestProductionSmoke(unittest.TestCase):
         self.assertEqual(psp_header[:4], b"~PSP")
         self.assertEqual(sorted(settings), ["frames", "mode"])
 
+    def test_direct_state_recognises_only_the_module_staging_buffer(self):
+        # #6245: GNU ld keeps these hidden globals global. lld makes them local.
+        names = ("s_prx_stage_base", "s_prx_stage_len", "s_prx_stage_cap")
+        for kind in ("B", "b"):
+            rows = ["1000 D __data_start", "0000 a hle_kernel_module.c", "1000 8 b s_prx_stage"]
+            rows.extend(f"{0x1008 + i * 4:x} 4 {kind} {name}" for i, name in enumerate(names))
+            rows.extend(["1014 4 b s_prx_staging", "0000 a other.c", "1018 4 b s_prx_stage_len"])
+            with self.subTest(kind=kind), mock.patch.object(display_generator.subprocess, "run") as nm:
+                nm.return_value.stdout = "\n".join(rows)
+                self.assertEqual(display_generator._direct_image_symbols(Path("guest")),
+                                 [(20, 4, "hle_kernel_module.c:s_prx_staging"),
+                                  (24, 4, "other.c:s_prx_stage_len")])
+
+    def test_direct_state_matches_local_switches_in_their_own_file(self):
+        rows = ["1000 D __data_start", "0000 a hle.c", "1000 4 d enabled.12",
+                "1004 4 d hle_log_on.enabled", "1008 4 b read.counter", "0000 a other.c",
+                "100c 4 d hle_log_on.enabled", "0000 a hle.c", "1010 4 d guest_counter.enabled",
+                "1014 4 d hle_log_on.enabled.3"]
+        with mock.patch.object(display_generator.subprocess, "run") as nm:
+            nm.return_value.stdout = "\n".join(rows)
+            self.assertEqual(display_generator._direct_image_symbols(Path("guest")),
+                             [(8, 4, "hle.c:read.counter"), (12, 4, "other.c:hle_log_on.enabled"),
+                              (16, 4, "hle.c:guest_counter.enabled")])
+
     def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
         """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
         bytes whose last 8 are the host's, that number, a counter and an address."""
@@ -3269,6 +3293,53 @@ class TestPresenterContract(unittest.TestCase):
         self.assertIn("formats[0].format = VK_FORMAT_B8G8R8A8_SRGB;", source)
         self.assertIn("return VK_INCOMPLETE;", source)
 
+    def test_upscalers_need_a_clean_guest_and_a_named_device_refusal(self):
+        # The fixture rewrites the active buffer. A host tick can split a stripe (#6272).
+        failed = "gui_init: SDL3/Vulkan init failed\n"
+        absent = "BOOT_EVENT phase=window_unavailable backend=none\n"
+        guest = "DRIVER_EXPECT_U32 status=PASS\nVRAMDUMP enabled selections=8\n"
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {"SR_NOVBPACE": "0"}, clear=True), \
+                mock.patch.object(display_generator, "_read_manifest", return_value={"frames": 60}), \
+                mock.patch.object(display_generator.subprocess, "run") as run:
+            root = Path(temp)
+            for suffix in (".exe", "_image.bin"):
+                (root / (display_generator.ARTIFACT_STEM + suffix)).touch()
+            for smoke in (display_generator.fsr1_smoke, display_generator.anime4k_smoke):
+                for reason in (absent, "BOOT_EVENT phase=window_ready backend=gdi\n"):
+                    run.return_value = subprocess.CompletedProcess([], 0, guest + failed + reason, "")
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(smoke(root), 0)
+                    self.assertIn("status=NOT_RUN reason=no_vulkan_device_or_window", out.getvalue())
+                    env = run.call_args.kwargs["env"]
+                    if os.name != "nt":
+                        self.assertEqual(env["SDL_VIDEODRIVER"], "offscreen")
+                    self.assertNotIn("SR_NOVBPACE", env)
+                    self.assertEqual(env["SR_DETERMINISTIC_CLOCK"], "1")
+                    self.assertEqual(env["SR_FPS_CAP"], "0")
+                for rc, log in ((1, guest), (0, ""), (0, guest + "status=FAIL")):
+                    run.return_value = subprocess.CompletedProcess([], rc, log + failed + absent, "")
+                    with self.assertRaises(RuntimeError):
+                        smoke(root)
+                for log in (failed, absent, ""):
+                    run.return_value = subprocess.CompletedProcess([], 0, guest + log, "")
+                    with self.assertRaisesRegex(RuntimeError, "Vulkan window"):
+                        smoke(root)
+
+                window = guest + "BOOT_EVENT phase=window_ready backend=vulkan\n"
+                event = {"class": "present", "kind": display_generator.FLIGHT_KIND_PRESENT_SET_FRAMEBUF, "arg3": 1}
+                with mock.patch.object(Path, "read_text", return_value=json.dumps({"events": [event]})):
+                    for why in ("this GPU's queue has no compute", "out of memory"):
+                        run.side_effect = [subprocess.CompletedProcess([], 0, window + msg, "")
+                                           for msg in ("", f"upscaling is unavailable ({why})")]
+                        if why == "out of memory":
+                            with self.assertRaisesRegex(RuntimeError, "did not upscale"):
+                                smoke(root)
+                        else:
+                            with contextlib.redirect_stdout(io.StringIO()) as out:
+                                self.assertEqual(smoke(root), 0)
+                            self.assertIn("status=NOT_RUN reason=no_compute_queue", out.getvalue())
+                    run.side_effect = None
+
     def test_glyph_scene_route_links_the_display_smoke_runtime_and_runs_both_clocks(self):
         """#2110: the scene title is the display-smoke title's runtime, driver.o (its main) included, and
         the route runs it on the turbo and the deterministic clock, Authentic, with no glyphs key,
@@ -3327,18 +3398,47 @@ class TestPresenterContract(unittest.TestCase):
                  "log": "GLYPHS: draws (bound=576, tiles_built=4, scale=4)\n"}
         usual = {("4x", "authentic"): finer, ("4x", "key-on"): drawn}
 
-        def judged(planted):
+        # ge_scene_title_source's FB(n) and the lavapipe measurement in #6270.
+        blank = bytes(2 * 1024 * 1024)
+        end = 2 * 512 * 272 * 4
+
+        def judged(planted, fault="", data=blank, device="llvmpipe"):
+            def read(path):
+                return data if fault and path.parent.name.endswith(fault) and path.name == "vram_20.bin" else blank
+
             def runs(_build_dir, _scene, _temp, group, env_sets):
                 scale = group.rsplit("-", 1)[1]
-                return {name: self._ge_scene_run(**{**usual, **planted}.get((scale, name), {})) for name in env_sets}
+                result = {}
+                for name, settings in env_sets.items():
+                    if scale == "4x":
+                        self.assertEqual(settings["SR_VRAMDUMP"], "1,5,12,20,24")
+                    run = self._ge_scene_run(**{**usual, **planted}.get((scale, name), {}))
+                    result[name] = run._replace(log=f"sdl3vk: using {device} (test)\n" + run.log)
+                return result
 
             with tempfile.TemporaryDirectory() as temp, contextlib.redirect_stdout(io.StringIO()) as out, \
-                    mock.patch.object(display_generator, "_ge_scene_runs", runs):
+                    mock.patch.object(display_generator, "_ge_scene_runs", runs), \
+                    mock.patch.object(Path, "read_bytes", read):
                 self.assertEqual(display_generator.glyph_scene(Path(temp)), 0)
             return out.getvalue()
 
         self.assertIn("DISPLAY_SMOKE_GLYPHS status=PASS turbo-1x[", judged({}))
         self.assertIn("status=PASS", judged({("4x", "authentic"): {}}))   # it may differ, and need not
+        for name in ("authentic", "key-on"):
+            for offset in (end, len(blank) - 1):
+                with self.subTest(name=name, offset=offset), self.assertRaisesRegex(RuntimeError, "outside"):
+                    judged({}, name, blank[:offset] + b"x" + blank[offset + 1:])
+            with self.subTest(short=name), self.assertRaisesRegex(RuntimeError, "size"):
+                judged({}, name, blank[:-1])
+        with self.subTest(mode="key-off"), self.assertRaisesRegex(RuntimeError, "changed VRAM"):
+            judged({}, "key-off", b"x" + blank[1:])
+        for offset in (0, end - 1):
+            changed = blank[:offset] + bytes([3]) + blank[offset + 1:]
+            with self.subTest(offset=offset), self.assertRaisesRegex(RuntimeError, "exceeds 2"):
+                judged({}, "authentic", changed)
+        self.assertIn("authentic_max=2", judged({}, "authentic", bytes([2]) + blank[1:]))
+        self.assertIn("authentic_max=3 limit=unmeasured", judged({}, "authentic", changed, "Intel"))
+        self.assertIn("glyphs_max=3", judged({}, "key-on", changed))
         pixel = {"digests": {"vram.04000000": "x"}}
         for where, planted, failure in (
             (("1x", "authentic"), pixel, r"Authentic on the turbo clock at 1x .*vram\.04000000"),

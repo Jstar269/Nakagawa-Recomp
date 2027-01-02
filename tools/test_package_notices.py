@@ -41,6 +41,22 @@ class TestPackageNotices(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
+    def test_failed_import_copy_leaves_no_partial_dll(self) -> None:
+        name = "libgcc_s_seh-1.dll"
+        (self.pkg_dir / "player.exe").write_bytes(synthetic_pe(name))
+        toolchain = self.pkg_dir / "toolchain"
+        (toolchain / "bin").mkdir(parents=True)
+        (toolchain / "bin" / name).write_bytes(synthetic_pe())
+
+        def interrupt(source, destination):
+            Path(destination).write_bytes(b"MZ")
+            raise OSError("interrupted import")
+
+        with mock.patch.object(shutil, "copyfile", interrupt), self.assertRaisesRegex(OSError, "interrupted import"):
+            package_notices.generate_package_notices(self.pkg_dir, toolchain_root=toolchain)
+        self.assertFalse((self.pkg_dir / name).exists())
+        self.assertEqual(list(self.pkg_dir.glob("*.tmp")), [])
+
     def test_packaging_fails_when_bundled_binary_lacks_license_record(self) -> None:
         """Gate: packaging fails with named error when any bundled binary lacks a license record."""
         # Create a synthetic package with a dummy unlicensed DLL
@@ -1700,6 +1716,21 @@ def stop_between(self, target):
     return move(self, target)
 
 
+if role in ("copying", "interrupted"):
+    copy = stage_runtime_dlls.shutil.copyfile
+
+    def hold_copy(source, destination):
+        if Path(source).name == "SDL3_ttf.dll":
+            with Path(destination).open("wb") as out:
+                out.write(b"MZ")
+                out.flush()
+                mark("between")
+                wait_for(["second-waits", "second-ended"], 120)
+                if Path(destination).stat().st_size != 2:
+                    raise RuntimeError("the other step overwrote the open DLL")
+        return copy(source, destination)
+
+    stage_runtime_dlls.shutil.copyfile = hold_copy
 if role in ("first", "killed"):
     Path.rename = stop_between
 if role == "second":
@@ -1710,6 +1741,11 @@ if role == "second":
             mark("second-waits")
             return lock(folder)
         package_notices._sole_writer = told
+if role in ("interrupted", "retry"):
+    stage_runtime_dlls.stage_runtime_dlls(
+        Path(package), roots=["SDL3_ttf.dll"], search_dirs=[Path(dlls)], env={},
+        imports_of=package_notices.parse_pe_imports, notices=False)
+    sys.exit(0)
 try:
     stage_runtime_dlls.stage_runtime_dlls(
         Path(package), search_dirs=[Path(dlls)], env={}, imports_of=lambda path: GRAPH.get(path.name, []),
@@ -1786,6 +1822,25 @@ class TwoStagingStepsTests(unittest.TestCase):
             self.assertIn(name, tree)
         return tree
 
+    def test_killed_copy_leaves_no_partial_dll_for_default_staging(self) -> None:
+        package = self._folder("interrupted")
+        marks = self.tmp / "marks"
+        (self.dlls / "SDL3_ttf.dll").write_bytes(synthetic_pe("SDL3.dll"))
+        (self.dlls / "SDL3.dll").write_bytes(synthetic_pe())
+        writer = self._start(package, marks, "interrupted")
+        self._wait_for(marks / "between", writer)
+        writer.kill()
+        writer.communicate(timeout=30)
+        self.assertNotEqual(writer.returncode, 0)
+        if os.name == "posix":
+            self.addCleanup(os.umask, os.umask(0o022))
+        self._ends_well(self._start(package, marks, "retry"), "default staging after a killed writer")
+        reference = package / "normal-copy"
+        shutil.copyfile(self.dlls / "SDL3.dll", reference)
+        for name in ("SDL3_ttf.dll", "SDL3.dll"):
+            self.assertEqual((package / name).read_bytes(), (self.dlls / name).read_bytes())
+            self.assertEqual((package / name).stat().st_mode, reference.stat().st_mode)
+
     def test_two_steps_on_one_folder_both_end_well(self) -> None:
         alone = self._alone()
         package = self._folder("shared")
@@ -1799,6 +1854,27 @@ class TwoStagingStepsTests(unittest.TestCase):
                 self._ends_well(first, "the first step")
                 self._ends_well(second, "the second step")
                 self.assertEqual(self._tree(package), alone)
+
+    def test_a_second_step_waits_for_the_open_dll(self) -> None:
+        package = self._folder("shared")
+        marks = self.tmp / "marks"
+        first = self._start(package, marks, "copying")
+        self._wait_for(marks / "between", first)
+        second = self._start(package, marks, "second")
+        self._ends_well(first, "the DLL copy")
+        self._ends_well(second, "the waiting step")
+        self.assertEqual(self._tree(package), self._alone())
+
+    def test_an_unfinished_neighbour_names_the_possible_writer(self) -> None:
+        package = self.tmp / "package"
+        package.mkdir()
+        (self.dlls / "bin").mkdir()
+        with (package / "nakagawa_player_ui_test.exe").open("wb") as out:
+            out.write(b"MZ")
+            out.flush()
+            with self.assertRaisesRegex(package_notices.PackageRouteError,
+                                        r"nakagawa_player_ui_test.exe.*another build"):
+                package_notices.generate_package_notices(package, toolchain_root=self.dlls)
 
     def test_a_killed_step_blocks_no_other(self) -> None:
         alone = self._alone()

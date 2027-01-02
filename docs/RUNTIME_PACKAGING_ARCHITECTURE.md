@@ -377,6 +377,10 @@ title built with text support stages them before the asset copy writes the notic
 A build without the text headers can still run without the overlay. The prerequisite
 installer pins SDL3_ttf and its dependencies (`assets/prereq_manifest.json`).
 
+Only one build at a time stages DLLs and writes notices in a folder. A linker can
+still be writing another program there. If the import check names that program,
+let the other build finish and try again.
+
 The MinGW player and game use a delay library for SDL3 so Windows can start them
 without it. Before the first SDL call, `src/core/nk_sdl_startup_win32.c` loads
 SDL3 and, for builds with text support, SDL3_ttf from beside the executable.

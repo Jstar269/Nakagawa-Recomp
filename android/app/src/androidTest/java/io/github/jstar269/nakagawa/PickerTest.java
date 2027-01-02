@@ -143,17 +143,17 @@ public final class PickerTest extends Instrumentation {
         while (SystemClock.elapsedRealtime() < end) {
             ui.waitForIdle(200, 5000);
             AccessibilityNodeInfo node = find(name);
-            boolean file = node != null, title = false;
-            if (!file && !selected) title = (node = find(ExportProvider.TITLE)) != null;
-            if (node == null && !opened) {
+            boolean file = node != null;
+            boolean root = !file && !selected && (node = find(ExportProvider.TITLE)) != null;
+            if (!file && !root && !opened) {
                 node = find("Show roots");
                 if (node == null) node = find("Open from");
             }
             while (node != null && !node.isClickable()) node = node.getParent();
-            // A list that was drawn again meanwhile no longer knows this node: look for it again.
+            // The picker redraws its lists while they load, and a row that is gone refuses the click: look again.
             if (node == null || !node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) continue;
             if (file) return;
-            if (title) selected = true;
+            if (root) selected = true;
             else opened = true;
         }
         throw new AssertionError("DocumentsUI did not offer " + name);

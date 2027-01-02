@@ -3236,7 +3236,7 @@ NkResult nk_pad_mappings_path(char *out_path, size_t out_path_sz) {
     char config_dir[1024] = {0};
     if (!out_path || out_path_sz == 0) return NK_ERROR_GENERIC;
     out_path[0] = '\0';
-    if (!nk_platform_get_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
+    if (!nk_platform_resolve_path(NK_PATH_CONFIG, config_dir, sizeof(config_dir))) return NK_ERROR_GENERIC;
     int n = snprintf(out_path, out_path_sz, "%s%c%s", config_dir, nk_platform_path_separator(),
                      NK_PAD_MAPPINGS_FILE);
     if (n < 0 || (size_t)n >= out_path_sz) {
@@ -3487,6 +3487,13 @@ NkResult nk_pad_mappings_save(const char *path, const char *line, char *diag_buf
                                                   : "the layout could not be written down");
         free(out);
         return NK_ERROR_GENERIC;
+    }
+    /* Only the settings database owns its folder. Other paths must already have one. This
+       call also refuses a folder that is a link, so only the open below says whether it can be used. */
+    if (result == NK_ERROR_FILE_NOT_FOUND && nk_pad_mappings_path(tmp_path, sizeof(tmp_path)) == NK_OK &&
+        strcmp(path, tmp_path) == 0) {
+        *strrchr(tmp_path, nk_platform_path_separator()) = '\0';
+        (void)nk_platform_mkdir_p_private(tmp_path);
     }
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     FILE *f = n > 0 && (size_t)n < sizeof(tmp_path) ? nk_fopen_utf8(tmp_path, "wb") : NULL;

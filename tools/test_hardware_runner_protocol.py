@@ -39,6 +39,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import struct
 import sys
@@ -84,6 +85,7 @@ from psp_oracle.parse_golden import (
     CACHE_OUT_COUNTS,
     CACHE_SPEC,
     EXPECTED_CELLS as FPU_EXPECTED_CELLS,
+    FPU_OUT_COUNTS,
     IO_OUT_COUNTS,
     IO_SPEC,
     MBX_DELETE_WAIT_EXPECTED_FIELDS,
@@ -205,26 +207,11 @@ CAMPAIGN_META = (
 
 
 def _campaign_fpu_line(case_id: str) -> str:
-    if case_id == "fpu-boot-fcr31":
-        return (
-            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 "
-            f"case_id={case_id} status=PASS result=0x00000e00 "
-            "out0=0x00000e00 out1=0x0000001c out2=0x00000000\n"
-        )
-    if case_id == "fpu-ftz-contrast":
-        return (
-            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 "
-            f"case_id={case_id} status=PASS result=0x00000000 "
-            "out0=0x00000000 out1=0x00000000 out2=0x00000000 out3=0x01000000\n"
-        )
-    if case_id == "fpu-done":
-        return (
-            "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 "
-            f"case_id={case_id} status=PASS result=0x00000000 out0=0x0000000f\n"
-        )
+    words = {"fpu-boot-fcr31": [0xE00, 0xE00], "fpu-ftz-contrast": [0, 0, 0, 0, 0x01000000],
+             "fpu-done": [0, 15]}.get(case_id, [0] * (1 + FPU_OUT_COUNTS[case_id]))
     return (
-        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 "
-        f"case_id={case_id} status=PASS result=0x00000000 out0=0x00000000\n"
+        f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-FPU-001 case_id={case_id} status=PASS result=0x{words[0]:08x}"
+        + "".join(f" out{i}=0x{word:08x}" for i, word in enumerate(words[1:])) + "\n"
     )
 
 
@@ -657,7 +644,8 @@ class SimulatedPsplinkTransport:
             if case_id == "transport-write":
                 result_record = (
                     "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-TRANSPORT-001 "
-                    "case_id=host0-write-readback status=PASS result=0x0\n"
+                    "case_id=host0-write-readback status=PASS result=0x00000000 "
+                    "out0=0x00000000 out1=0x00000040 out2=0x00000040 out3=0x00000001 out4=0x000000de\n"
                 )
             elif case_id == "model-profile":
                 result_record = (
@@ -1713,6 +1701,16 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
             len(_parse_campaign_records(_campaign_spec_stream(IO_SPEC), "io-matrix").results),
             IO_SPEC.record_count,
         )
+        # A record that lost one of its words is no measurement, whatever its status says.
+        for case, stream in (
+            ("fpu-vector", _campaign_fpu_stream()), ("cache-alias", _campaign_spec_stream(CACHE_SPEC)),
+            ("io-matrix", _campaign_spec_stream(IO_SPEC)), ("mbx-delete-wait", _campaign_mbx_delete_wait_stream()),
+        ):
+            self.assertTrue(run_psplink_module._campaign_stream_complete(stream, case))
+            for word in re.finditer(r" (?:result|out\d+)=\S+", stream):
+                with self.subTest(case=case, at=word.start()):
+                    self.assertFalse(run_psplink_module._campaign_stream_complete(
+                        stream[:word.start()] + stream[word.end():], case))
 
     def test_thread_k0_block_is_a_strict_fixed_record_sequence(self):
         case = "thread-k0-block"
@@ -5053,7 +5051,7 @@ class ConsoleCaptureRegressionTests(unittest.TestCase):
     def test_every_queued_case_returns_the_typed_record_view(self):
         stream = CAMPAIGN_META + (
             "NAKAGAWA_PSP_TEST schema=1 test_id=SYNTHETIC case_id=row "
-            "status=PASS result=0x0\n"
+            "status=PASS result=0x00000000\n"
         )
         for case_id in CAMPAIGN_QUEUE_CASES:
             with self.subTest(case_id=case_id):

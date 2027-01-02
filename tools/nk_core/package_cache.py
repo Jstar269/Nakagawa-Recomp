@@ -1268,6 +1268,33 @@ def _clang_identity(executable: str, env: Mapping[str, str]) -> list[str] | None
     return [f"version={match[1]}", f"version-line:{line}", *programs]
 
 
+def valid_compiler_identity(identity: str) -> bool:
+    """Check the package toolchain or an older report's driver alone."""
+    driver, *parts = identity.split("|")
+    component = re.compile(r"([^:|\r\n/\\]+):[0-9a-f]{64}")
+    if not component.fullmatch(driver):
+        return False
+    if not parts:
+        return True
+    version, *programs = parts
+    if not re.fullmatch(r"version=[0-9][^\s|]*", version):
+        return False
+    names = []
+    for program in programs:
+        match = component.fullmatch(program)
+        if not match:
+            return False
+        names.append(match[1].lower().removesuffix(".exe"))
+    if names[:1] == ["version-line"]:
+        # Clang prints the compiler and linker, sometimes a separate assembler too.
+        return (len(names) in (3, 4) and re.fullmatch(r"(?:.+-)?clang(?:-[0-9.]+)?", names[1]) is not None
+                and (len(names) == 3 or names[2] == "as" or names[2].endswith("-as"))
+                and re.search(r"(?:^|-)(?:ld(?:\.\w+)?|lld|lld-link|link)(?:-\d+)?$", names[-1]) is not None)
+    return len(names) == len(COMPILER_PROGRAMS) and all(
+        name == role or name.endswith("-" + role) for name, role in zip(names, COMPILER_PROGRAMS, strict=True)
+    )
+
+
 def compiler_identity(
     command: str | None = None,
     *,
