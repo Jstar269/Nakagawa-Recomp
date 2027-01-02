@@ -8385,9 +8385,9 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
 /* ---- GE scene record (#1330, ge_scene.h) ----
  *
  * draw_prim hands each PRIM's record to the one registered consumer before the PRIM is drawn.
- * The pointer starts at ge_scene_probe, which reads SR_GESCENE once at the first PRIM and either
- * registers the dump or clears the pointer, so a run without SR_GESCENE pays one predicted branch
- * per PRIM from then on. */
+ * The pointer starts at ge_scene_probe, which reads SR_GESCENE once, at the first PRIM, patch or
+ * VAP, and either registers the dump or clears the pointer, so a run without SR_GESCENE pays one
+ * predicted branch for each of these commands from then on. */
 static void ge_scene_probe(const GeSceneRecord *rec, void *user);
 static GeSceneConsumer s_scene_fn = ge_scene_probe;
 static void *s_scene_user;
@@ -8454,7 +8454,87 @@ int ge_scene_project_for_test(const GeSceneRecord *rec, uint32_t i, GeVtx *out) 
     return 1;
 }
 
-static void ge_scene_emit(int type, int count, const VFmt *vf, int idxfmt, uint32_t vbase,
+void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out) {
+    const GeState *g = rec->ge;
+    GeSceneCamera *c = &out->camera;
+    /* Cameras are compared by their bytes. Adding 0 turns a -0 into 0. */
+    for (int i = 0; i < 12; i++) c->view[i] = g->view[i] + 0.0f;
+    for (int i = 0; i < 16; i++) c->proj[i] = g->proj[i] + 0.0f;
+    memcpy(c->viewport, g->viewport_raw, sizeof c->viewport);
+    c->offsetx = g->offsetx;
+    c->offsety = g->offsety;
+    out->fbp = ge_fb_addr_of(g);
+    out->triangles = rec->triangles;
+    /* Flat: through mode, a clear, or a projection with constant clip w. Hints, not GE state. */
+    out->flat = rec->through || g->clear || (!g->proj[3] && !g->proj[7] && !g->proj[11]);
+    /* No depth tested and none written: no test, which writes none either, or ALWAYS with writes off. */
+    out->background = !g->ztest_enable || ((g->ztest & 7) == 1 && g->zwrite_disable);
+    out->stencil_ref = (uint8_t)(g->stencil_test >> 8);
+    out->stencil_mask = (uint8_t)(g->stencil_test >> 16);
+    /* The target stores no, one, four or eight stencil bits. Keep the original reference too. */
+    int fmt = g->fbfmt & 3;
+    int stencil = g->stencil_enable && fmt;
+    out->stored_ref = fmt == 1 ? (out->stencil_ref >> 7) * 255 :
+                      fmt == 2 ? (out->stencil_ref >> 4) * 17 : out->stencil_ref;
+    int bits = fmt == 1 ? 0x80 : fmt == 2 ? 0xF0 : 0xFF;     /* the mask's bits that reach them */
+    int fail = g->stencil_op & 7, depth_fail = (g->stencil_op >> 8) & 7, pass = (g->stencil_op >> 16) & 7;
+    out->writes_ref = stencil && (g->stencil_test & 7) && pass == 2 && !(g->mask_alpha & bits);  /* REPLACE */
+    /* EQUAL, and the draw can write neither stencil nor depth: the stencil is masked, or every
+     * operation the draw can reach is KEEP. */
+    int keeps = (g->mask_alpha & bits) == bits || (!fail && !pass && (out->background || !depth_fail));
+    out->tests_ref = stencil && (g->stencil_test & 7) == 2 && out->stencil_mask && keeps &&
+                     (out->background || g->zwrite_disable);
+    out->kind = GE_SCENE_UNKNOWN;
+    out->has_object = 0;
+}
+
+GeSceneStatus ge_scene_classify(GeSceneDraw *draws, size_t count, uint32_t display_fbp) {
+    const GeSceneCamera *camera[GE_SCENE_MAX_CAMERAS];
+    uint64_t votes[GE_SCENE_MAX_CAMERAS] = { 0 };
+    unsigned used = 0, best = 0;
+    int overflow = 0;
+    display_fbp = ge_target_addr(display_fbp);
+    for (size_t i = 0; i < count; i++) {
+        GeSceneDraw *d = &draws[i];
+        d->kind = GE_SCENE_UNKNOWN;
+        d->has_object = 0;
+        if (overflow || d->fbp != display_fbp || d->flat || d->background || d->tests_ref ||
+            !d->triangles) continue;
+        unsigned j = 0;
+        while (j < used && memcmp(camera[j], &d->camera, sizeof d->camera)) j++;
+        if (j == GE_SCENE_MAX_CAMERAS) {
+            overflow = 1;
+            continue;
+        }
+        if (j == used) camera[used++] = &d->camera;
+        votes[j] += d->triangles;
+    }
+    if (overflow) return GE_SCENE_CAMERA_LIMIT;
+    for (unsigned j = 1; j < used; j++)
+        if (votes[j] > votes[best]) best = j;
+
+    uint8_t refs[256] = { 0 };
+    int world = 0;
+    for (size_t i = 0; i < count; i++) {
+        GeSceneDraw *d = &draws[i];
+        if (d->fbp != display_fbp) d->kind = GE_SCENE_HELPER;
+        else if (d->flat) d->kind = GE_SCENE_UI;
+        else if (!used || memcmp(camera[best], &d->camera, sizeof d->camera)) d->kind = GE_SCENE_HELPER;
+        else if (d->tests_ref && world) {
+            d->kind = GE_SCENE_STICKER;
+            for (unsigned r = 0; r < 256; r++)
+                if (refs[r] && !((r ^ d->stencil_ref) & d->stencil_mask)) d->has_object = 1;
+        } else if (d->background && !world) d->kind = GE_SCENE_SKY;
+        else {
+            d->kind = GE_SCENE_WORLD;
+            if (d->triangles && !d->tests_ref) world = 1;   /* only a draw that voted starts the scene */
+            if (d->writes_ref) refs[d->stored_ref] = 1;
+        }
+    }
+    return used ? GE_SCENE_OK : GE_SCENE_NO_CAMERA;
+}
+
+static void ge_scene_emit(int type, int count, uint32_t triangles, const VFmt *vf, int idxfmt, uint32_t vbase,
                           uint32_t ibase, unsigned long prim_index, uint32_t list_addr,
                           uint32_t cmd_addr) {
     GeSceneRecord rec;
@@ -8466,6 +8546,7 @@ static void ge_scene_emit(int type, int count, const VFmt *vf, int idxfmt, uint3
     rec.cmd_addr = cmd_addr;
     rec.prim_index = (uint64_t)prim_index;
     rec.type = (uint32_t)type;
+    rec.triangles = triangles;
     rec.count = (uint32_t)count;
     rec.vtype = ge.vtype;
     rec.through = (uint32_t)vf->through;
@@ -8494,7 +8575,7 @@ static void ge_scene_emit(int type, int count, const VFmt *vf, int idxfmt, uint3
 /* SR_GESCENE: the one-frame dump (ge_scene.h has the format). */
 static FILE *s_scene_dump_file;
 static uint32_t s_scene_dump_frame;
-static unsigned long s_scene_dump_records;
+static GeSceneDumpCounts s_scene_dump_records;
 static char s_scene_dump_path[1024];
 static int s_scene_dump_state = GE_SCENE_DUMP_IDLE;
 static int s_scene_dump_exit_hooked;
@@ -8521,6 +8602,11 @@ static void ge_scene_dump_end(int frame_over) {
 }
 
 static void ge_scene_dump_end_state(int frame_over) {
+    char counts[144];
+    if (s_scene_dump_state != GE_SCENE_DUMP_WRITING && s_scene_dump_state != GE_SCENE_DUMP_WAITING)
+        return;
+    snprintf(counts, sizeof counts, "omitted: %" PRIu64 " Bezier, %" PRIu64 " spline, %" PRIu64 " immediate vertices",
+             s_scene_dump_records.bezier, s_scene_dump_records.spline, s_scene_dump_records.immediate);
     if (s_scene_dump_state == GE_SCENE_DUMP_WRITING) {
         FILE *f = s_scene_dump_file;
         s_scene_dump_file = NULL;
@@ -8529,18 +8615,18 @@ static void ge_scene_dump_end_state(int frame_over) {
             s_scene_dump_state = GE_SCENE_DUMP_WRITE_FAIL;
         } else if (frame_over) {
             s_scene_dump_state = GE_SCENE_DUMP_DONE;
-            fprintf(stderr, "GESCENE: frame %" PRIu32 ": %lu records -> %s\n", s_scene_dump_frame,
-                    s_scene_dump_records, s_scene_dump_path);
+            fprintf(stderr, "GESCENE: frame %" PRIu32 ": %" PRIu64 " records -> %s (%s)\n", s_scene_dump_frame,
+                    s_scene_dump_records.prim, s_scene_dump_path, counts);
         } else {
             s_scene_dump_state = GE_SCENE_DUMP_NOT_CAPTURED;
             fprintf(stderr,
-                    "GESCENE NOT_CAPTURED (GE frame %" PRIu32 " had not ended; its first %lu records are in %s)\n",
-                    s_scene_dump_frame, s_scene_dump_records, s_scene_dump_path);
+                    "GESCENE NOT_CAPTURED (GE frame %" PRIu32 " had not ended; its first %" PRIu64 " records are in %s) (%s)\n",
+                    s_scene_dump_frame, s_scene_dump_records.prim, s_scene_dump_path, counts);
         }
     } else if (s_scene_dump_state == GE_SCENE_DUMP_WAITING) {
         s_scene_dump_state = GE_SCENE_DUMP_NOT_CAPTURED;
-        fprintf(stderr, "GESCENE NOT_CAPTURED (GE frame %" PRIu32 " drew no PRIM before the dump ended)\n",
-                s_scene_dump_frame);
+        fprintf(stderr, "GESCENE NOT_CAPTURED (GE frame %" PRIu32 " drew no PRIM before the dump ended) (%s)\n",
+                s_scene_dump_frame, counts);
     }
 }
 
@@ -8553,12 +8639,13 @@ static void ge_scene_frame_begins(uint32_t frame) {
         ge_scene_dump_end(s_scene_dump_state == GE_SCENE_DUMP_WRITING);
 }
 
+GeSceneDumpCounts ge_scene_dump_counts_for_test(void) { return s_scene_dump_records; }
 int ge_scene_dump_state_for_test(void) { return s_scene_dump_state; }
 void ge_scene_dump_end_for_test(void) { ge_scene_dump_end(0); }
 void ge_scene_dump_rearm_for_test(void) {
     ge_scene_dump_end(0);
     s_scene_dump_state = GE_SCENE_DUMP_IDLE;
-    s_scene_dump_records = 0;
+    s_scene_dump_records = (GeSceneDumpCounts){ 0 };
     s_scene_dump_path[0] = '\0';
     s_scene_fn = ge_scene_probe;
     s_scene_user = NULL;
@@ -8668,6 +8755,10 @@ static void ge_scene_dump_consumer(const GeSceneRecord *rec, void *user) {
         gsb_f32s(&b, v.pos, 3); gsb_f32s(&b, v.nrm, 3); gsb_f32s(&b, v.uv, 2);
         gsb_u32(&b, v.rgba); gsb_f32s(&b, v.weight, GE_SCENE_MAX_WEIGHTS);
     }
+    /* Append after the v1 vertices. */
+    gsb_u32(&b, g->stencil_test); gsb_u32(&b, g->stencil_op);
+    gsb_u32(&b, g->color_test); gsb_u32(&b, g->color_ref); gsb_u32(&b, g->color_test_mask);
+    gsb_u32(&b, g->logic_op); gsb_u32(&b, rec->triangles);
     if (!b.ok || b.n > UINT32_MAX) {
         free(b.p);
         ge_scene_dump_fail("out of memory for a record of");
@@ -8681,7 +8772,7 @@ static void ge_scene_dump_consumer(const GeSceneRecord *rec, void *user) {
         return;
     }
     free(b.p);
-    s_scene_dump_records++;
+    s_scene_dump_records.prim++;
 }
 
 static void ge_scene_probe(const GeSceneRecord *rec, void *user) {
@@ -8722,7 +8813,16 @@ static void ge_scene_probe(const GeSceneRecord *rec, void *user) {
         s_scene_dump_exit_hooked = 1;
     }
     s_scene_fn = ge_scene_dump_consumer;
-    ge_scene_dump_consumer(rec, NULL);
+    if (rec) ge_scene_dump_consumer(rec, NULL);
+}
+
+/* A frame may start or end without a PRIM. Only VAP submits an immediate vertex. */
+static void ge_scene_omit(uint32_t cmd) {
+    if (s_scene_fn == ge_scene_probe) ge_scene_probe(NULL, NULL);
+    if (s_scene_fn != ge_scene_dump_consumer || s_ge_frame != s_scene_dump_frame) return;
+    if (cmd == GE_BEZIER) s_scene_dump_records.bezier++;
+    else if (cmd == GE_SPLINE) s_scene_dump_records.spline++;
+    else s_scene_dump_records.immediate++;
 }
 
 /* When an entire 3D primitive lands behind the near plane (all clip-w <= NEAR_W), dump the raw
@@ -9801,7 +9901,8 @@ static void draw_prim(uint32_t op, unsigned long prim_index, uint32_t list_addr,
 
     /* The scene record (ge_scene.h): one predicted branch without a consumer. */
     if (__builtin_expect(s_scene_fn != NULL, 0))
-        ge_scene_emit(op_type, count, &vf, idxfmt, vbase, ibase, prim_index, list_addr, cmd_addr);
+        ge_scene_emit(op_type, count, type >= 3 && type <= 5 ? ge_time_prim_count(type, c.total) : 0,
+                      &vf, idxfmt, vbase, ibase, prim_index, list_addr, cmd_addr);
 
     /* Narrow transition harness (issue #69): one cached-gate check per draw, before any
      * vertex work; the helper keeps only weighted draws and emits one JSONL record. */
@@ -10747,6 +10848,7 @@ static void ge_cmd_patch(uint32_t op, uint32_t cmd) {
         }
         if (s_ge_timing_model) ge_time_prim_begin(op, 1);
         if (s_texcache_on) texcache_prim(ge.tex_enable && !ge.clear);
+        if (__builtin_expect(s_scene_fn != NULL, 0)) ge_scene_omit(cmd);
         draw_patch(op, cmd == GE_SPLINE);
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) s_cpu_profile_stats.primitive_commands++;
@@ -11186,6 +11288,7 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
             case GE_VTCS: case GE_VTCT: case GE_VTCQ:
             case GE_VCV: case GE_VAP: case GE_VFC: case GE_VSCV:
                 if (cmd == GE_VAP) {
+                    if (__builtin_expect(s_scene_fn != NULL, 0)) ge_scene_omit(cmd);
                     prims += (unsigned long)ge_imm_vertex(data);
 #if SR_GE_LIST_WINDOW_MUTANT != 6
                     ge_list_window_drop(&lw);

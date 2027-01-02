@@ -19,7 +19,7 @@
  *   the live state only for the duration of the call).
  * - Order. Records arrive in list order, one per PRIM command, before that PRIM is drawn.
  *   Bezier and spline patches (draw_patch) and immediate-mode vertices (0xF0-0xF9) are not PRIM
- *   commands and have no record in version 1.
+ *   commands. The dump reports their counts separately.
  * - Versioning. `version` and `size` let a consumer refuse a record it does not know. The dump
  *   format below is the stable contract: fields are only ever appended to it.
  *
@@ -29,6 +29,7 @@
 #ifndef GE_SCENE_H
 #define GE_SCENE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "ge_shared.h"
@@ -62,7 +63,37 @@ typedef struct GeSceneRecord {
     uint32_t index_addr;       /* guest address of the first index; 0 without indices */
     uint32_t index_bytes;      /* bytes of indices the PRIM reads; 0 without indices */
     const GeState *ge;         /* the state the PRIM draws with; valid only during the callback */
+    uint32_t triangles;        /* before clipping; for type 7 those its vertices complete; 0 for
+                                * points, lines and sprites */
 } GeSceneRecord;
+
+/* Copy just the classification inputs during each callback. The caller owns the draws of one
+ * picture in list order and supplies the displayed framebuffer address at presentation. */
+typedef enum {
+    GE_SCENE_UNKNOWN, GE_SCENE_UI, GE_SCENE_HELPER, GE_SCENE_SKY, GE_SCENE_WORLD, GE_SCENE_STICKER
+} GeSceneClass;
+
+typedef struct {
+    float view[12], proj[16];
+    uint32_t viewport[6], offsetx, offsety;
+} GeSceneCamera;
+
+typedef struct {
+    GeSceneCamera camera;
+    uint32_t fbp, triangles;
+    uint8_t flat, background, writes_ref, tests_ref, stencil_ref, stencil_mask, stored_ref;
+    GeSceneClass kind;
+    uint8_t has_object;         /* sticker matches an earlier world REPLACE under its mask */
+} GeSceneDraw;
+
+#define GE_SCENE_MAX_CAMERAS 32
+typedef enum { GE_SCENE_OK, GE_SCENE_NO_CAMERA, GE_SCENE_CAMERA_LIMIT } GeSceneStatus;
+
+void ge_scene_draw(const GeSceneRecord *rec, GeSceneDraw *out);
+/* Two passes. The camera whose depth-tested draws have the most triangles wins; a tie goes to the
+ * first camera. NO_CAMERA means that no draw voted, and leaves only UI and helpers. CAMERA_LIMIT
+ * leaves every kind UNKNOWN, with no partial vote used. */
+GeSceneStatus ge_scene_classify(GeSceneDraw *draws, size_t count, uint32_t display_fbp);
 
 /* One vertex reference, after morphing and before skinning, read by ge.c's own readers. pos, nrm,
  * uv and rgba are blended across the morph targets; weight comes from the first target only, as
@@ -83,7 +114,7 @@ typedef struct GeSceneVertex {
 typedef void (*GeSceneConsumer)(const GeSceneRecord *rec, void *user);
 
 /* Register the one consumer, or none with NULL. Replacing the SR_GESCENE dump closes its file.
- * Without a call, ge.c reads SR_GESCENE at the first PRIM and registers the dump if it is set. */
+ * Without a call, ge.c reads SR_GESCENE at the first PRIM, patch or VAP and registers the dump if it is set. */
 void ge_scene_set_consumer(GeSceneConsumer fn, void *user);
 
 /* Decode vertex reference i (0 <= i < rec->count, in PRIM order, the index applied) during the
@@ -105,16 +136,18 @@ void ge_scene_dump_finish(void);
 
 /* Test use: the SR_GESCENE dump's state; the end-of-run step atexit runs (an open dump becomes
  * NOT_CAPTURED); and a re-arm that closes any dump that way and reads SR_GESCENE again at the next
- * PRIM, as at start-up. */
+ * PRIM, patch or VAP, as at start-up. */
 enum {
     GE_SCENE_DUMP_IDLE,         /* SR_GESCENE not read yet, or not set */
     GE_SCENE_DUMP_CONFIG_FAIL,
-    GE_SCENE_DUMP_WAITING,      /* set; the frame has drawn nothing yet */
+    GE_SCENE_DUMP_WAITING,      /* set; no PRIM of the frame recorded yet */
     GE_SCENE_DUMP_WRITING,
     GE_SCENE_DUMP_DONE,
     GE_SCENE_DUMP_WRITE_FAIL,
     GE_SCENE_DUMP_NOT_CAPTURED
 };
+typedef struct { uint64_t prim, bezier, spline, immediate; } GeSceneDumpCounts;
+GeSceneDumpCounts ge_scene_dump_counts_for_test(void);
 int ge_scene_dump_state_for_test(void);
 void ge_scene_dump_end_for_test(void);
 void ge_scene_dump_rearm_for_test(void);
@@ -122,7 +155,7 @@ void ge_scene_dump_rearm_for_test(void);
 /*
  * The one-frame dump: SR_GESCENE=<GE frame number> with SR_GESCENE_DIR naming an existing
  * directory writes every record of that frame to <dir>/gescene_f<frame>.bin, flushed after each
- * record, and prints `GESCENE: frame <n>: <k> records -> <path>` once a later frame begins. If the
+ * record, and reports the records, omitted patches and VAP vertices at the next frame. If the
  * run ends, or a consumer replaces the dump, before that, it prints `GESCENE NOT_CAPTURED (...)`
  * instead: a file already started keeps the records written so far but is not the whole frame. A
  * bad setting prints `GESCENE CONFIG_FAIL (...)` and writes nothing; a failed create, write or
@@ -154,6 +187,15 @@ void ge_scene_dump_rearm_for_test(void);
  *                 f32 spec_coef, morph_weight[8]
  *   each vertex:  f32 pos[3], nrm[3], uv[2]; u32 rgba; f32 weight[8] (ge_scene_vertex, PRIM order;
  *                 a vertex ge_scene_vertex refuses is written as zeros)
+ *   extension:    u32 stencil_test, stencil_op, color_test, color_ref, color_test_mask, logic_op,
+ *                 triangles. In stencil_test and atest the low three bytes are function, reference,
+ *                 mask. In stencil_op they are stencil fail, depth fail, pass.
+ *
+ * The version in the file header stays 1. A v1 reader that takes the vertices at byte 1260 of each
+ * record and advances by record_bytes still works. One that expects the record to end with its
+ * vertices does not. With end = 1260 + 68 * count, record_bytes == end means the original v1
+ * (extension unknown). At least end + 28 bytes includes the extension at end. Reject shorter or
+ * partial records.
  */
 
 #ifdef __cplusplus
