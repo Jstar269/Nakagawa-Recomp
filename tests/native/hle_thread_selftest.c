@@ -11888,20 +11888,19 @@ static void test_fd_append_progress(void) {
     uint32_t refused = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
     sr_hle_test_io_write_fault(UINT32_MAX, 0u, 0);
     uint32_t cursor = fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 1u);
-    /* #6407. As in the public sceIoLseek description, SEEK_END measures the whole file. */
     uint32_t size = fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u);
-    expect(refused == APPEND_PROGRESS_IO_ERROR && cursor == 1u && size == 6u &&
+    expect(refused == APPEND_PROGRESS_IO_ERROR && cursor == 1u && size == 5u &&
            fd_host_bytes_equal(host, (const uint8_t *)"abcde?", 6u),
-           "a failed append seek keeps the cursor and sees the other handle's byte");
+           "refused append seek must preserve the earlier guest cursor and cached size");
     expect(fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 1u, 0u) == 1u, "reset the position before a no-progress append");
     sr_hle_test_io_write_fault(fd, 0u, 0);
     uint32_t refused_write = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
     sr_hle_test_io_write_fault(UINT32_MAX, 0u, 0);
     expect(refused_write == APPEND_PROGRESS_IO_ERROR &&
            fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 1u) == 1u &&
-           fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u) == 6u &&
+           fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 0u, 2u) == 5u &&
            fd_host_bytes_equal(host, (const uint8_t *)"abcde?", 6u),
-           "zero accepted bytes leave the cursor and the six bytes intact");
+           "zero accepted bytes preserve the earlier append cursor and cached size");
     expect(fd_append_progress_call(APPEND_PROGRESS_SEEK, fd, 1u, 0u) == 1u, "reset the position before short append");
     sr_hle_test_io_write_fault(fd, 2u, 0);
     uint32_t short_write = fd_append_progress_call(APPEND_PROGRESS_WRITE, fd, src, 3u);
@@ -31342,10 +31341,13 @@ static int sd_ui_finished_cancelled(CpuState *cpu) {
            MEM_R32(SDT_PARAM + 0x1cu) == 1u;
 }
 
-/* #6407. The end is the file's current length, derived from the public PSPSDK
- * sceIoLseek description (pspiofilemgr.h). No PSP measurement of two handles. */
-static void test_ms0_shared_length(void) {
-    static const char root[] = HLE_BUILD_ROOT "/hle_ms0_shared_length";
+/* #6407, measured on a PSP-3000 on 2027-01-01 (two boots, equal): an open handle keeps the length the file had
+ * when it was opened. A seek to the end goes there and a read there gives 0 bytes, also after another handle made
+ * the file longer. The file's own length is a deliberate difference. A PSP cuts the file to the length of the
+ * handle that writes or closes last ("AC" below, then 1 byte); here it never shrinks. An append write goes to the
+ * file's real end here; on a PSP it goes to the handle's own end. */
+static void test_ms0_own_length(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_ms0_own_length";
     static const char file[] = "ms0:/LOG.BIN";
     char *old = sdt_root_begin(root);
     sr_hle_init();
@@ -31353,30 +31355,40 @@ static void test_ms0_shared_length(void) {
     const uint32_t flags[] = {3u, 2u, 0x102u}; /* read/write, write only, append */
     for (int wide = 0; wide <= 1; wide++) {
         for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+            const int append = flags[i] == 0x102u;
             expect(names_write(file, "A"), "#6407 start with A");
             uint32_t first = names_call(NAMES_OPEN, file, 3u, 0u);
             uint32_t second = names_call(NAMES_OPEN, file, flags[i], 0u);
+            uint32_t idle = names_call(NAMES_OPEN, file, 2u, 0u);
             uint32_t reader = names_call(NAMES_OPEN, file, NAMES_RDONLY, 0u);
             char why[256];
             expect(!hle_io_state_quiet(why, sizeof(why)) && strstr(why, "a file of the host"),
                    "#6407 a direct state refuses open Memory Stick files");
-            MEM_W8(NAMES_DATA, 'B');
+            fd_guest_copy(NAMES_DATA, "BB", 2u);
             expect(names_fd_call(MS_CELL_LSEEK32, first, 0u, 2u) == 1u &&
-                       names_fd_call(NAMES_WRITE, first, NAMES_DATA, 1u) == 1u &&
-                       names_fd_call(NAMES_CLOSE, first, 0u, 0u) == 0u, "#6407 append B");
-            expect(names_fd_call(NAMES_READ, reader, NAMES_DATA, 3u) == 2u &&
-                       !memcmp(SR_HOST_LINEAR(NAMES_DATA), "AB", 2u), "#6407 reader sees AB");
+                       names_fd_call(NAMES_WRITE, first, NAMES_DATA, 2u) == 2u &&
+                       names_fd_call(MS_CELL_LSEEK32, first, 0u, 2u) == 3u &&
+                       names_fd_call(NAMES_CLOSE, first, 0u, 0u) == 0u && names_read_is(file, "ABB"),
+                   "#6407 the first handle adds BB, and a new handle reads ABB");
             uint32_t high = 0u;
-            uint32_t end = wide ? ms_cell_seek64(second, 0, 2u, &high)
-                                : names_fd_call(MS_CELL_LSEEK32, second, 0u, 2u);
-            expect(end == 2u && !high, wide ? "#6407 sceIoLseek sees AB" : "#6407 sceIoLseek32 sees AB");
+            uint32_t end = wide ? ms_cell_seek64(reader, 0, 2u, &high)
+                                : names_fd_call(MS_CELL_LSEEK32, reader, 0u, 2u);
+            expect(end == 1u && !high && names_fd_call(NAMES_READ, reader, NAMES_DATA, 3u) == 0u,
+                   wide ? "#6407 a reader's end stays (sceIoLseek), and a read there gives 0 bytes"
+                        : "#6407 a reader's end stays (sceIoLseek32), and a read there gives 0 bytes");
+            end = wide ? ms_cell_seek64(second, 0, 2u, &high)
+                       : names_fd_call(MS_CELL_LSEEK32, second, 0u, 2u);
+            expect(end == 1u && !high, wide ? "#6407 a writer's end stays (sceIoLseek)"
+                                            : "#6407 a writer's end stays (sceIoLseek32)");
             MEM_W8(NAMES_DATA, 'C');
             expect(names_fd_call(NAMES_WRITE, second, NAMES_DATA, 1u) == 1u &&
-                       names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u && names_read_is(file, "ABC"),
-                   "#6407 both writes survive as ABC");
-            expect(names_write(file, "D") && names_fd_call(MS_CELL_LSEEK32, reader, 0u, 2u) == 1u,
-                   "#6407 a reader sees a shorter file too");
-            (void)names_fd_call(NAMES_CLOSE, reader, 0u, 0u);
+                       names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
+                       names_read_is(file, append ? "ABBC" : "ACB"),
+                   "#6407 a write at an older end doesn't shorten the file");
+            expect(names_fd_call(NAMES_CLOSE, idle, 0u, 0u) == 0u &&
+                       names_fd_call(NAMES_CLOSE, reader, 0u, 0u) == 0u &&
+                       names_read_is(file, append ? "ABBC" : "ACB"),
+                   "#6407 the last close, by an older handle, doesn't shorten the file");
         }
     }
     sdt_root_end(root, old);
@@ -116546,7 +116558,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_list_in_window();
     test_played_recording_dialogs_and_date();
     test_dialog_draw_failure_releases_pad_and_pause();
-    test_ms0_shared_length();
+    test_ms0_own_length();
     test_savedata_unattended_copy();
     test_savedata_changed_confirmation();
     test_savedata_confirm_with_subfolder();
