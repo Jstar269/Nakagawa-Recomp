@@ -2243,16 +2243,25 @@ static int step_too_many(uint32_t slices) {
     return n >= ACE_STEP_BAD_SLICES;
 }
 
+/* The number of in-betweens changes: its time and its cost start now. */
+static void step_try(AceStep *s, uint64_t now_ns) {
+    s->since_ns = now_ns;
+    s->try_cost_ns = 0;
+    s->try_costs = 0;
+    ace_step_break(s);
+}
+
 static AceStepWhy step_down(AceStep *s, AceStepWhy why, uint64_t now_ns) {
     const uint64_t lasted = now_ns - s->since_ns;
     if (lasted >= ACE_STEP_SETTLED_NS && lasted >= s->pause_ns) s->pause_ns = 0;
     s->pause_ns = s->pause_ns ? s->pause_ns * 2u : ACE_STEP_PAUSE_NS;
-    if (s->pause_ns > ACE_STEP_PAUSE_MAX_NS) s->pause_ns = ACE_STEP_PAUSE_MAX_NS;
+    if (s->pause_ns > ACE_STEP_PAUSE_MAX_NS ||
+        (s->now == 1u && s->try_costs >= ACE_STEP_MIN_COSTS && s->try_cost_ns / s->try_costs > s->pair_ns))
+        s->pause_ns = ACE_STEP_PAUSE_MAX_NS;
     s->now /= 2u;
     s->retry_ns = now_ns + s->pause_ns;
-    s->since_ns = now_ns;
     s->steps[why]++;
-    ace_step_break(s);
+    step_try(s, now_ns);
     return why;
 }
 
@@ -2263,9 +2272,8 @@ AceStepWhy ace_step_frame(AceStep *s, uint64_t now_ns, uint32_t trouble) {
     }
     if (s->now < s->full && now_ns >= s->retry_ns) {
         s->now = !s->now ? 1u : s->now * 2u < s->full ? s->now * 2u : s->full;
-        s->since_ns = now_ns;
         s->retry_ns = now_ns + s->pause_ns;
-        ace_step_break(s);
+        step_try(s, now_ns);
         return ACE_STEP_NONE;
     }
     if (!s->now) return ACE_STEP_NONE;
@@ -2294,6 +2302,8 @@ void ace_step_cost(AceStep *s, uint64_t ns) {
     if (!s->open) return;
     s->cost_ns += ns;
     s->costs++;
+    s->try_cost_ns += ns;
+    s->try_costs++;
 }
 
 /* ---- smooth motion at the display's own rate -------------------------------------------------- */

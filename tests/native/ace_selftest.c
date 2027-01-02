@@ -3862,6 +3862,50 @@ static void cell_step(void) {
     CHECK(step_run(&s, &ns, 600u, slow) <= 6u && !s.now, "a slow device flaps: %llu steps",
           (unsigned long long)s.steps[ACE_STEP_SLOW]);
 
+    /* The same device with the cost measured there, 47 ms for an in-between: the graphics chip needs
+     * longer for it than the two frames last, so the first pause is the longest one. Just under that
+     * time the pauses stay short, and a try is judged by its own in-betweens, not by earlier ones. */
+    const StepDevice far_off = { 4u, 47000000ull }, near_it = { 4u, 33000000ull };
+    ace_step_reset(&s, 1u, STEP_PAIR);
+    ns = 0;
+    CHECK(step_run(&s, &ns, 600u, far_off) == 1u && s.pause_ns == ACE_STEP_PAUSE_MAX_NS,
+          "47 ms each: %llu tries in ten minutes, a pause of %llu s", (unsigned long long)s.steps[ACE_STEP_SLOW],
+          (unsigned long long)(s.pause_ns / STEP_S));
+    ace_step_reset(&s, 1u, STEP_PAIR);
+    ns = 0;
+    CHECK(step_run(&s, &ns, 5u, near_it) == 1u && s.pause_ns == ACE_STEP_PAUSE_NS,
+          "33 ms each: a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+    /* Two in-betweens whose cost is known are too few to say so. */
+    const StepDevice unmeasured = { 4u, 0u };
+    ace_step_reset(&s, 1u, STEP_PAIR);
+    ns = 0;
+    (void)ace_step_frame(&s, ns, 0u);
+    ace_step_cost(&s, far_off.cost);
+    ace_step_cost(&s, far_off.cost);
+    CHECK(step_run(&s, &ns, 5u, unmeasured) == 1u && s.pause_ns == ACE_STEP_PAUSE_NS,
+          "two measured in-betweens: a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+    ace_step_reset(&s, 1u, STEP_PAIR);
+    ns = 0;
+    (void)step_run(&s, &ns, 5u, far_off);
+    while (!s.now) { ns += STEP_PAIR; (void)ace_step_frame(&s, ns, 0u); }
+    (void)step_run(&s, &ns, 200u, fast);
+    CHECK(step_run(&s, &ns, 5u, slow) == 1u && s.pause_ns == ACE_STEP_PAUSE_MAX_NS,
+          "a try shorter than the pause before it left a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+    while (!s.now) { ns += STEP_PAIR; (void)ace_step_frame(&s, ns, 0u); }
+    (void)step_run(&s, &ns, 700u, fast);
+    CHECK(step_run(&s, &ns, 5u, slow) == 1u && s.pause_ns == ACE_STEP_PAUSE_NS,
+          "a try that lasted was judged by an earlier one: a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+
+    /* A scene gets too heavy after minutes that were cheap: the first pause is a short one, and the
+     * next try, which has only dear in-betweens of its own, takes the longest. */
+    ace_step_reset(&s, 1u, STEP_PAIR);
+    ns = 0;
+    (void)step_run(&s, &ns, 200u, fast);
+    CHECK(step_run(&s, &ns, 5u, far_off) == 1u && s.pause_ns == ACE_STEP_PAUSE_NS,
+          "47 ms each after cheap minutes: a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+    CHECK(step_run(&s, &ns, 10u, far_off) == 1u && s.pause_ns == ACE_STEP_PAUSE_MAX_NS,
+          "the cheap in-betweens of an earlier try counted: a pause of %llu s", (unsigned long long)(s.pause_ns / STEP_S));
+
     /* One hitch of a quarter second, wherever it falls against the slices: never a step. */
     for (uint64_t at = 0; at < ACE_STEP_SLICE_NS; at += 7000000ull) {
         ace_step_reset(&s, 1u, STEP_PAIR);
@@ -3930,6 +3974,15 @@ static void cell_step_levels(void) {
     ns = 0;
     CHECK(step_run(&s, &ns, 9u, four_ms) == 1u && s.now == 2u && s.steps[ACE_STEP_DEAR] == 1u,
           "4 ms each: %u of five in-betweens left", s.now);
+    /* At 47 ms each too, fewer are made first, with a short pause; only the step to none takes the
+     * longest pause at once. */
+    ace_step_reset(&s, 5u, STEP_PAIR);
+    const StepDevice far_off = { 0u, 47000000ull };
+    ns = 0;
+    CHECK(step_run(&s, &ns, 1u, far_off) == 1u && s.now == 2u && s.pause_ns == ACE_STEP_PAUSE_NS,
+          "47 ms each: %u of five left, a pause of %llu s", s.now, (unsigned long long)(s.pause_ns / STEP_S));
+    CHECK(step_run(&s, &ns, 3u, far_off) == 2u && !s.now && s.pause_ns == ACE_STEP_PAUSE_MAX_NS,
+          "47 ms each: %u left, a pause of %llu s", s.now, (unsigned long long)(s.pause_ns / STEP_S));
     ace_step_reset(&s, 11u, STEP_PAIR);
     s.now = 0;
     s.pause_ns = ACE_STEP_PAUSE_NS;

@@ -823,7 +823,9 @@ void ace_pace_stats_add(AcePaceStats *s, AcePresentKind kind, uint64_t now_ns);
  * Each step down halves the in-betweens between two real frames, so the one of smooth=x2 becomes
  * none. The pause before the next try starts at ACE_STEP_PAUSE_NS and doubles up to
  * ACE_STEP_PAUSE_MAX_NS. It starts over once a try has lasted a minute and as long as the pause
- * before it. */
+ * before it. When the one in-between of a pair took the graphics chip longer than the two frames
+ * last, no short pause helps and each new try would only cost pictures: the pause is the longest
+ * one at once. */
 #define ACE_STEP_SLICE_NS 250000000ull
 #define ACE_STEP_SLICES 4u
 #define ACE_STEP_BAD_SLICES 3u
@@ -832,6 +834,7 @@ void ace_pace_stats_add(AcePaceStats *s, AcePresentKind kind, uint64_t now_ns);
 #define ACE_STEP_PAUSE_NS 10000000000ull
 #define ACE_STEP_PAUSE_MAX_NS 640000000000ull
 #define ACE_STEP_SETTLED_NS 60000000000ull
+#define ACE_STEP_MIN_COSTS 3u           /* in-betweens of a try whose cost is known, to judge it */
 typedef enum { ACE_STEP_NONE = 0, ACE_STEP_SLOW, ACE_STEP_DEAR, ACE_STEP_WHYS } AceStepWhy;
 
 typedef struct {
@@ -847,6 +850,8 @@ typedef struct {
     uint64_t pause_ns;      /* the latest pause, 0 before the first */
     uint64_t retry_ns;      /* when to try more again, while now < full */
     uint64_t since_ns;      /* when the present number was first tried */
+    uint64_t try_cost_ns;   /* the graphics time of this try's in-betweens, and how many */
+    uint32_t try_costs;
     int started;
     uint64_t steps[ACE_STEP_WHYS]; /* steps down, by reason */
 } AceStep;

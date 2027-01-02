@@ -1654,7 +1654,10 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
     owed at that moment is still shown first. On a display that takes no present but the flips', each flip then goes on
     showing the frame before its own.
   - It tries again after 10 seconds. Each further pause is twice as long, up to 640 seconds, and starts over at 10 once
-    a try has lasted a minute and as long as the pause before it. The first frame of a try has no partner, so it is shown
+    a try has lasted a minute and as long as the pause before it. When the in-betweens of a try took the graphics chip
+    longer than the time between two real frames (33.4 ms, averaged over three or more), a short pause can't help: the
+    next try comes after 640 seconds. Measured on a Retroid Pocket Duo (Adreno 722) in a *Hot Shots Tennis* match: 47
+    to 54 ms each at 1x and 60 to 73 ms at 2x. The first frame of a try has no partner, so it is shown
     as it is and counted in `presents.unpaired`.
   - The player is told once a run, in the toast. The log has an `ACE_SMOOTH:` line for each step and each try.
 - **Only consecutive frames.** An in-between is made of a frame and the one flipped just before it. When that one
