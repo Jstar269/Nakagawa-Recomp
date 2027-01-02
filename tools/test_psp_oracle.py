@@ -4947,6 +4947,10 @@ static const volatile unsigned char *vcw_band_ptr(uint32_t addr) { (void)addr; s
 """ + source[:start] + source[end:] + """
 int main(void) {
     static const int runs[4][3] = {{30, 1, 0}, {29, 1, 0}, {30, 1, -1}, {30, 0, 0}};
+    static const uint32_t ends[7][2] = {{0x08800000u, 4u}, {0x0beffff0u, 16u}, {0x4bffff00u, 0x100u}, {0x041fff00u, 0x100u},
+                                        {0x0bffff00u, 0x101u}, {0x0c000000u, 4u}, {0x04200000u, 4u}};
+    for (unsigned i = 0; i < 7; i++) printf("%d ", vcw_readable(ends[i][0], ends[i][1]));
+    printf("readable\\n");
     for (unsigned b = 0; b < 8; b++) s_vcw_yuv[b] = 0x44000000u + b * 0x8000u;
     for (unsigned i = 0; i < 4; i++) {
         s_reads = 0;
@@ -4960,6 +4964,8 @@ int main(void) {
             program = Path(tmp, "bands")
             subprocess.run(["cc", "-std=c11", "-x", "c", "-", "-o", str(program)], input=source.encode(), check=True)
             rows = subprocess.check_output([str(program)], timeout=10).decode("ascii").splitlines()
+        # User memory reaches 0x0bf00000 on a PSP with 64 MB; nothing is read past 0x0c000000 or past the 2 MiB of video memory.
+        self.assertEqual(rows.pop(0), "1 1 1 1 0 0 0 readable")
         self.assertEqual(rows, [
             "32640 32640 32640 32640 16320 16320 16320 16320 reads 8",
             "32640 30464 32640 30464 16320 16320 15232 15232 reads 8",

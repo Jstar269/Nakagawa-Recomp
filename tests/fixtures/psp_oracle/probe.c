@@ -19010,11 +19010,12 @@ static void vcw_type_cells(int emulated, int type) {
 
 /* ---- items 2 to 4: decode three access units, then convert --------------------------------------- */
 
-/* Whether `len` bytes at a band address can be read from user mode: they lie in user RAM or VRAM. */
+/* Whether `len` bytes at a band address can be read from user mode: they lie in user RAM, which can reach up to 0x0c000000
+   on a PSP with 64 MB, or in VRAM. */
 static int vcw_readable(uint32_t addr, uint32_t len) {
     const uint32_t phys = addr & 0x0fffffffu;
     if (len == 0) return 0;
-    if (phys >= 0x08800000u && phys < 0x0a000000u && len <= 0x0a000000u - phys) return 1;
+    if (phys >= 0x08800000u && phys < 0x0c000000u && len <= 0x0c000000u - phys) return 1;
     if (phys >= 0x04000000u && phys < 0x04200000u && len <= 0x04200000u - phys) return 1;
     return 0;
 }
