@@ -256,6 +256,16 @@ uint32_t sr_hle_resolve_late_import(uint32_t nid) {
     return result;
 }
 
+/* Whether the resident image [base, end) exports nid itself, whichever provider answers for it. */
+int hle_image_exports(uint32_t base, uint32_t end, uint32_t nid) {
+    int found = 0;
+    hle_lock();
+    for (unsigned i = 0; i < s_late_import_n && !found; i++)
+        found = s_late_imports[i].nid == nid && s_late_imports[i].target >= base && s_late_imports[i].target < end;
+    hle_unlock();
+    return found;
+}
+
 /* sr_hle_resolve_late_import without the built-in fallback, for a caller that wants only a
  * loaded image's export. */
 static uint32_t late_import_target(uint32_t nid) {
@@ -2955,6 +2965,7 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     }
 
     uint64_t deadline = 0u;
+    uint32_t usec = 0u;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) {
             fprintf(stderr, "HLE: sceKernelWaitThreadEnd%s timeout at 0x%08x needs four writable bytes "
@@ -2962,12 +2973,15 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
             return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         }
         sched_vtime_refresh();
-        deadline = sched_vtime_deadline_after(MEM_R32(toptr));
+        usec = MEM_R32(toptr);
+        deadline = sched_vtime_deadline_after(usec);
     }
     /* Register before callbacks: even an initial callback can nest a join and
      * allow this target to exit/delete before this invocation first blocks. */
     SrWaitHandle invocation = sched_wait_begin_join(uid, deadline, is_cb);
     if (!invocation) return 0x80020190u;
+    /* The record counts time left on the original limit. Only the plain wait was measured. */
+    if (!is_cb && toptr) deadline = sched_vtime_deadline_after(wait_timing_join_us(usec));
     return thread_end_wait(s, invocation, deadline, is_cb, 0);
 }
 uint32_t hle_thread_end_wait_restored(CpuState *s, int is_cb) {
@@ -3758,11 +3772,12 @@ int sr_thread_dispatch_callbacks(void) {
 
 /* Run guest callback code on the current fiber with a private AOT return base.
  * The interrupted call frames remain below the scope floor and cannot be
- * inspected or popped by callback returns. */
-int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn,
-                                     const char *owner, uint32_t *fatal_target) {
+ * inspected or popped by callback returns. `interrupted_sp` is $sp before
+ * the caller installed the callback's. */
+int hle_dispatch_guest_scoped(CpuState *s, uint32_t fn, uint32_t interrupted_sp,
+                              const char *owner, uint32_t *fatal_target) {
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, interrupted_sp, s->r[29]);
     dispatch_from_host(s, fn);
     const uint32_t flow_kind = s->flow_kind;
     const uint32_t flow_target = s->flow_target;
@@ -3853,7 +3868,7 @@ static uint32_t vtimer_call_handler(CpuState *s, const VTimer *t, uint64_t sched
     s->pc = t->handler;
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     uint32_t fatal_target = 0u;
-    int fatal = hle_dispatch_guest_scoped(s, t->handler, "VTimer handler", &fatal_target);
+    int fatal = hle_dispatch_guest_scoped(s, t->handler, save.r[29], "VTimer handler", &fatal_target);
     uint32_t ret = s->r[2];
     memcpy(s, &save, sizeof(CpuState));
     if (fatal) {
@@ -4531,7 +4546,7 @@ uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp,
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     uint32_t callback_fatal_target = 0u;
     int callback_fatal = hle_dispatch_guest_scoped(
-        s, fn, "GE guest callback with return value", &callback_fatal_target);
+        s, fn, save.r[29], "GE guest callback with return value", &callback_fatal_target);
     uint32_t rv = s->r[2];
     if (ge_log_on())
         fprintf(stderr, "GE_CALL_GUEST_RV: fn=0x%08x returned, v0=0x%08x\n", fn, rv);

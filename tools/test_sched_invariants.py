@@ -1102,6 +1102,14 @@ class PauseRuntimeAssertionTests(unittest.TestCase):
 class SchedSelftestExecutionGateTests(unittest.TestCase):
     """`make sched-selftest-one` runs the argv-only modes against the binary it just built."""
 
+    def test_two_runs_share_no_file(self):
+        source = (ROOT / "tests/native/sched_selftest.c").read_text(encoding="utf-8")
+        self.assertIn("getpid()", function_body(source, "own_file"))
+        for name in ("run_guest_lane_child", "test_deadlock_records_the_boot_event",
+                     "test_flight_recorder_thread_snapshot"):
+            with self.subTest(function=name):
+                self.assertIn("own_file(", source.split(f" {name}(", 1)[1].split("\n\n", 1)[0])
+
     def test_the_selftest_recipe_runs_the_execution_tests_on_its_own_binary(self):
         makefile = read_makefile(ROOT)
         exe = "$(BUILD_DIR)/sched_selftest_$(SCHED_SELFTEST_CONFIG).exe"

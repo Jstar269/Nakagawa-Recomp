@@ -330,6 +330,11 @@ class SaveStateWiringTest(unittest.TestCase):
         for number, command, linked in links:
             self.assertIn("src/rt/nkstate.c", linked, f"mk/selftests.mk:{number}: {command[:160]}")
 
+    def test_direct_pad_uses_the_version_checked_before_restore(self) -> None:
+        direct = (ROOT / "src/rt/state_direct.c").read_text(encoding="utf-8")
+        self.assertIn('{"CTRL", "pad", NKSTATE_CTRL_VERSION, walk_save, walk_load, &s_ctrl_walk}', direct)
+        self.assertIn("#define NKSTATE_CTRL_VERSION 2u", NKSTATE_H)
+
     def test_the_state_segment_is_pinned(self) -> None:
         self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
         self.assertIn("#define NKSTATE_RPLY_VERSION 1u", self.REPLAY_H)
@@ -436,7 +441,7 @@ class WalkedVariableTests(unittest.TestCase):
     #: DIRECT_HOST_ONLY.
     NOT_HELD: dict[str, str] = {
         "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
-        "the scheduler resumes outside a thread": "s_cur",
+        "the scheduler resumes outside threads and interrupt handlers": "s_cur s_interrupted",
         "the start arguments of a program, kept on the host only until its first thread has them; no thread runs before that": (
             "s_root_args s_root_args_size"),
         "lengths of the configured route and the executable's fixed variable tables": (

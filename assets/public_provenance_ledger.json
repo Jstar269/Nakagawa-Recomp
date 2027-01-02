@@ -410,6 +410,22 @@
       }
     },
     {
+      "path": ".recomp-2.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
+      "path": ".recomp-3.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".recomp.json",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -1808,6 +1824,14 @@
       }
     },
     {
+      "path": "docs/FAQ.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
       "path": "docs/FIRST_GAME.md",
       "classification": "reviewed_documentation",
       "evidence": {
@@ -1825,6 +1849,14 @@
     },
     {
       "path": "docs/GHIDRA_WORKFLOW.md",
+      "classification": "reviewed_documentation",
+      "evidence": {
+        "source": "public documentation review",
+        "statement": "generic/public documentation; no private operational evidence"
+      }
+    },
+    {
+      "path": "docs/GLOSSARY.md",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",

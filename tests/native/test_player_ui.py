@@ -8357,6 +8357,10 @@ class NativePlayerUiTests(unittest.TestCase):
     # stick repeats at least as often as on a fast computer, however long a busy one takes to draw a frame.
     STEADY_CLOCK = {"NK_UI_TEST_CLOCK_STEP_MS": "50"}
 
+    # The launcher's clock moves 50 ms a frame, and a WAIT_MS lasts as many frames as it takes. So a held key or
+    # stick repeats at least as often as on a fast computer, however long a busy one takes to draw a frame.
+    STEADY_CLOCK = {"NK_UI_TEST_CLOCK_STEP_MS": "50"}
+
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
         frames = run["frames"]

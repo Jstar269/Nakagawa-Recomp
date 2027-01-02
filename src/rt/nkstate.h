@@ -251,6 +251,9 @@ NkStateStatus nkstate_pages_save(const uint8_t *arena, size_t size, NkStateBuf *
 NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *payload, size_t len,
                                  char *detail, size_t detail_cap);
 
+/* CTRL stores the reserved bytes of each sample explicitly (#6245). */
+#define NKSTATE_CTRL_VERSION 2u
+
 /* "FRMS": the resume frames of each parked guest thread, keyed by thread uid, outermost
  * frame first (#2172; "Resume at a PC" in docs/ARCHITECTURE.md). A frame names a generated
  * body and a point inside it, so it means something only to the generated code that wrote it.

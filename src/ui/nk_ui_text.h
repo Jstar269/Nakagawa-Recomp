@@ -359,6 +359,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ERROR_PSONE_CLASSIC_FORMAT "%s is a PSOne Classic: a PlayStation game for the PSP's PS1 emulator. Nakagawa recompiles PSP games only, so it can't add this package. Choose a PSP game instead."
 #define NK_UI_EN_ERROR_PBP_UNREADABLE_FORMAT "The file is not a PSP package Nakagawa can read (%.200s). Add the game's disc image instead."
 #define NK_UI_EN_ERROR_PBP_NO_DISC_ID_FORMAT "%s does not name a valid disc ID, so Nakagawa can't keep its disc image apart from other games. Add the game's disc image instead."
+#define NK_UI_EN_ERROR_PBP_DISC_ID_MISMATCH "The package and its disc image have different disc IDs. Add the game's disc image instead."
 #define NK_UI_EN_ERROR_DATA_FOLDER_NOT_FOUND_TITLE "Data folder not found"
 #define NK_UI_EN_ERROR_LOGS_FOLDER_TITLE "Couldn't make the logs folder"
 #define NK_UI_EN_ERROR_DATA_FOLDER_NOT_FOUND_FORMAT "%s, then try again."

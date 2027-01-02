@@ -1361,15 +1361,22 @@ class PublicFixtureTest(unittest.TestCase):
     # entry calls move the other cells. They come with no change to this output: on the old and on
     # the expanded inputs main's codegen and this one write identical files.
     # #5706 adds a nop before each predicate check and models the adjacent bc1 in cosim.
+    # Every digest changes because generated code now tells the runtime three things (#6366). A
+    # `jr $ra` that may leave another $sp than the entry's calls `sr_note_stack_return(s);` before
+    # it puts the entry $sp back (29 and 31 in cosim, 3 in snapshot, 1 each in the others). Each of
+    # cosim's two writes that replace $sp stands in a block that keeps the old value and ends in
+    # `sr_note_stack_set(s, _before);`. A `jal` or `bal` that only reads its own address is followed
+    # by `sr_note_pc_read(s, <link>);` (two in cosim's PRX, one in its executable). The notes
+    # change no guest state. On the same eight images main's codegen and this one differ in nothing else.
     MAIN_DIGESTS = {
-        ("cosim", "prx"): "79ef80f6557aa489a506b99ef5cb0cf4a5d5a9e2b73265894a7104cb8c0a6642",
-        ("cosim", "exec"): "637a0343393faf611875a4a7369fadb11884f480ea1fa9ca2e0d2224e50a1c49",
-        ("display_smoke", "prx"): "410e07d306cb8638788e556a7f77835834ac686b039718c45b6a266a149a6ab3",
-        ("display_smoke", "exec"): "bf16654d5c6c04009194ebd52145c9392b773760e9e920fc7f08f1957d40201e",
-        ("production_smoke", "prx"): "4540e104212f0ee2ff2ef6d10e129c48e61f85edbeb3d8aa06497be3254402b0",
-        ("production_smoke", "exec"): "77bb5eda3e87d99152eca0029c6eee04316bb7c74888c2519accc1c318e2b2cf",
-        ("snapshot", "prx"): "0224d869d64757bd60e5021cdb208b035310c8160892ccebcd9d009da1ec92ca",
-        ("snapshot", "exec"): "ee5e1de99992d161d56a98ea21c305ea457dfe4a6c463d7830efae1189e1d4b0",
+        ("cosim", "prx"): "dcb092f4e829ed33e1aa09030b2aa4850b42d176601dfcfa0ab3d55d7d067e36",
+        ("cosim", "exec"): "67b58a80532d6727e27388a661bbff84d8df8d5b94f2525e9e0aa8d4add2f5e3",
+        ("display_smoke", "prx"): "cbf794a42a2b87115f7cea64feb51d48c417fde211b24e75d32e22d2f530101c",
+        ("display_smoke", "exec"): "5102d96f127a6fc31df1ec1502c494ff2153b35ff67ca2ceb1a04a90e2da17f1",
+        ("production_smoke", "prx"): "f37d600822658f32e9842f1a7ee35a81900e1f3538ea95ebbd80641bc15a6746",
+        ("production_smoke", "exec"): "58cf713ae766dc1a0e969246bc43c015a1e3e872b2601ab1ae7b0374d8fe3468",
+        ("snapshot", "prx"): "4f6e5e7447ec8d6e23a98a03a707e3c8a1f589716b1c7f30e51ffe34869fab7c",
+        ("snapshot", "exec"): "5d3179f3f7a2c46969102674f16d5e57976735e9051c7fe9f407f9028860b9d9",
     }
 
     def test_generated_output_is_byte_identical_to_main(self):

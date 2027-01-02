@@ -6021,6 +6021,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
 
+    def test_a_windows_pc_needs_no_vulkan_sdk_for_an_android_title(self) -> None:
+        proc = self._dry_run("compile", *self._android_overrides(), "OS=Windows_NT", "VULKAN_SDK=")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertIn(f"-o {self.build_dir.as_posix()}/libdemo.so", proc.stdout)
+
     def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
         """A title built without the SDL3_ttf headers logged "this runtime was built without the
         SDL3_ttf headers" and its pause menu and message dialogs had no text. The Android build

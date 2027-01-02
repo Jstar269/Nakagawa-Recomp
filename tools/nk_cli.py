@@ -2294,7 +2294,6 @@ def _report_planner_library_refusal(planner_stderr: str, reporter: Any) -> None:
 # as a Windows package is given SDL3.dll.
 LINUX_SDL3_SONAME = "libSDL3.so.0"
 LINUX_BUNDLED_SDL3_ENV = "NK_LINUX_BUNDLED_SDL3"
-LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
 
 
 def _linux_install_bin() -> Path:
@@ -2310,15 +2309,12 @@ def _linux_sdl3_sdk(install_bin: Path, user_root: Path) -> Path:
     copied to <user data>/cache/linux-sdl3. The folder is named by a digest of what it holds,
     so a new release gets its own.
     """
+    import nk_doctor_checks
+
     library = install_bin / LINUX_SDL3_SONAME
-    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
-        raise PackageBuildError(
-            f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is larger than the "
-            f"{LINUX_SDL3_MAX_BYTES} bytes a {LINUX_SDL3_SONAME} can be."
-        )
+    if gap := nk_doctor_checks.linux_bundled_sdl3_gap(library, install_bin / "include" / "SDL3" / "SDL.h"):
+        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {gap}")
     data = library.read_bytes()
-    if data[:4] != b"\x7fELF":
-        raise PackageBuildError(f"LINUX_BUNDLED_SDL3_UNUSABLE: {library} is not an ELF file.")
     headers = [(header.name, header.read_bytes())
                for header in sorted((install_bin / "include" / "SDL3").iterdir())
                if header.is_file() and not header.is_symlink() and header.suffix == ".h"]
@@ -5921,25 +5917,22 @@ def _check_play(root: Path, disc: str, folder: Path, seeds: set[int], added: set
     cache = _require_package_directory(root, root / "cache" / "packages" / disc, "Package cache")
     manifest = package_cache.read_bounded_json(cache / "manifest.json")
     profile = manifest.get("codegen_profile", "none")
-    useful = False
-    outcomes = {}
-    ranges = []
-    if seeds:
-        exe = manifest["executable"]
-        elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
-        spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
-        report: dict = {}
-        _, ranges = analyze.analyze(
-            elf, extra_spans=spans, seeds=seeds,
-            report=report, seed_check=codegen.emitter_seed_check(elf, profile))
-        outcomes = report["miss_seeds"]
-        useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
+    exe = manifest["executable"]
+    elf = analyze.Elf(cache / "selected.elf", base=exe["base"])
+    spans = [(s["start"], s["end"]) for s in exe.get("extra_executable_spans", [])]
+    report: dict = {}
+    _, ranges = analyze.analyze(
+        elf, extra_spans=spans, seeds=seeds or None,
+        report=report, seed_check=codegen.emitter_seed_check(elf, profile))
+    outcomes = report.get("miss_seeds", {})
+    useful = any(outcomes[a] == analyze.SEED_APPLIED for a in added)
     targets = {c.source: c.target for c in captures}
     recorded = {}
-    for i, image in enumerate(code_capture.group_captures(captures)):
-        module = codegen.translate_code_capture(i, image, profile=profile)
-        if isinstance(module, int):
-            raise PackageBuildError("Could not check the recorded code.")
+    images = code_capture.planned_images(captures, elf, report["covered"])
+    pairs = codegen.translate_captures(images, profile=profile)
+    if isinstance(pairs, int):
+        raise PackageBuildError("Could not check the recorded code.")
+    for image, module in pairs:
         status = codegen.capture_outcomes(image, module)
         for name in image.sources:
             recorded[name] = status[targets[name]]

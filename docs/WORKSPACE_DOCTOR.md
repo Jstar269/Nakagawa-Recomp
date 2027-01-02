@@ -1,6 +1,6 @@
 # Workspace Doctor
 
-`tools/nk_doctor.py` is the fail-closed preflight for Nakagawa Recomp. It checks the supported
+`tools/nk_doctor.py` is the fail-closed preflight for Nakagawa Recomp. On Windows it checks the supported
 Windows 11 x64 / PowerShell 7.6+ / CPython 3.15.x (3.14.x also accepted) host contract, current MSYS2 UCRT64 tools,
 Vulkan SDK discovery, the repository, private game-input layout, runtime dependencies, and build
 products without copying, decrypting, extracting, modifying, or uploading private material.
@@ -42,16 +42,20 @@ checks depend on the selected manifest.
 | --- | --- |
 | `repo` | Required public-facing documents, root GPLv3 text, project-metadata transition warnings, core disclaimers, tracked-private-path hygiene when a local Git checkout is available, linked-worktree/build-output accumulation, and path-length advisory |
 | `inputs` | Decrypted MIPS ELF/PRXs, original `~PSP` header, ISO selection/format/disc-ID signal, populated XB extraction tree or configured `SR_DATAROOT`, and save/memstick storage (`SAVE_ROOT`) |
-| `build` | Windows 11/x64, PowerShell/Python, UCRT64 compiler and Make tools, SDL3/Vulkan link inputs, and private code-generation inputs |
-| `products` | Built `<game>.exe`, `<game>_image.bin`, and recorded build profile (`BUILD_PROFILE`) |
-| `run` | Windows/x64/Python, ISO and XB assets (`SR_DATAROOT`), save directory (`SAVE_ROOT`), VFPU tables, runtime DLLs, `<game>.exe`, and `<game>_image.bin` |
+| `build` | Host toolchain, SDL3/Vulkan link inputs, and private code-generation inputs |
+| `products` | Built executable, `<game>_image.bin`, and recorded build profile (`BUILD_PROFILE`) |
+| `run` | Host, Python, ISO and XB assets (`SR_DATAROOT`), save directory (`SAVE_ROOT`), VFPU tables, build products, and Windows runtime DLLs or Linux build tools |
 | `all` | Every check above |
 
 ## What it validates
 
 ### Toolchain identity
 
-The doctor requires Windows 11 x64, PowerShell 7.6+ (`pwsh`), and CPython 3.15.x (3.14.x is also accepted; the check is `>=3.14,<3.16`). It resolves
+On Linux x64 (Experimental), `build`, `run` and `all` check GCC, GNU Make, Python 3.14 or 3.15,
+SDL3 and Vulkan development files. An inconclusive Vulkan probe gives a warning. The product
+check reads the x86-64 ELF header of `<game>`. See [Linux development](LINUX_DEVELOPMENT.md).
+
+On Windows the doctor requires Windows 11 x64, PowerShell 7.6+ (`pwsh`), and CPython 3.15.x (3.14.x is also accepted; the check is `>=3.14,<3.16`). It resolves
 `mingw32-make`, `gcc`, and `g++`, records their first version line, and fails when they do not
 resolve from an MSYS2 UCRT64 path. It checks the SDL3 import library and discovers a usable Vulkan
 SDK using `-vulkan-sdk`, `VULKAN_SDK`, then the newest numerically named `C:\VulkanSDK\<version>`
@@ -91,7 +95,7 @@ inputs to a workspace manifest.
 
 ### Runtime closure
 
-The run scope verifies:
+On Windows the run scope verifies:
 
 - all 15 required VFPU table names and exact byte sizes;
 - an x86-64 `SDL3.dll` from the build directory, repository root, or configured UCRT64 bin path;
