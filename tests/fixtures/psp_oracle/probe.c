@@ -6439,6 +6439,13 @@ static void vram_mirror_defer_color_rows(uint32_t color_offset, int ge_idle,
     }
 }
 
+/* Ends the display run_vram_mirror() began: no buffer, and the stride and format found before. */
+static void vram_mirror_end_display(int stride, int format) {
+    if (sceDisplaySetFrameBuf(NULL, stride, format, PSP_DISPLAY_SETBUF_NEXTFRAME) >= 0) {
+        (void)sceDisplayWaitVblankStart();
+    }
+}
+
 static void run_vram_mirror(int emulated) {
     void *display_address = NULL;
     int display_stride = 0;
@@ -6453,6 +6460,9 @@ static void run_vram_mirror(int emulated) {
     uint32_t depth_offset = 0;
     uint8_t *backup = NULL;
     uint32_t restore_mismatches = 0;
+    int found_stride = 0;
+    int found_format = 0;
+    int display_owned = 0;
 
     probe_step(emulated, "vram-mirror", "setup");
     if (vram_base != 0x04000000u) {
@@ -6461,6 +6471,22 @@ static void run_vram_mirror(int emulated) {
         display_rc = sceDisplayGetFrameBuf(&display_address, &display_stride,
                                            &display_format,
                                            PSP_DISPLAY_SETBUF_IMMEDIATE);
+        /* Standalone PSPLink (game context after a PSPLink reset) displays no buffer. There
+           the probe displays one of its own, as cpu-timing does: 8888 and 512 wide at the
+           start of eDRAM, the place the 2026-10-16 runs found in use. vram_mirror_end_display()
+           sets back what the PSP reported. The STEP line tells the two kinds of run apart. */
+        if (display_rc >= 0 && display_address == NULL) {
+            probe_step(emulated, "vram-mirror", "own-display");
+            found_stride = display_stride;
+            found_format = display_format;
+            display_address = (void *)(uintptr_t)vram_base;
+            display_stride = 512;
+            display_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
+            display_rc = sceDisplaySetFrameBuf(display_address, display_stride, display_format,
+                                               PSP_DISPLAY_SETBUF_NEXTFRAME);
+            display_owned = display_rc >= 0;
+            if (display_owned) (void)sceDisplayWaitVblankStart();
+        }
         if (display_rc < 0 || display_address == NULL || display_stride <= 0 ||
             display_format < 0 || display_format > 3) {
             skip_reason = 2u;
@@ -6507,6 +6533,7 @@ static void run_vram_mirror(int emulated) {
     }
     if (skip_reason != 0) {
         free(backup);
+        if (display_owned) vram_mirror_end_display(found_stride, found_format);
         vram_mirror_skip_stream(emulated, (uint32_t)skip_reason);
         return;
     }
@@ -6646,6 +6673,7 @@ static void run_vram_mirror(int emulated) {
     defer_record("vram-restore", restore_ok ? "PASS" : "FAIL",
                  restore_ok ? 0u : 1u, restore_out, 5);
     free(backup);
+    if (display_owned) vram_mirror_end_display(found_stride, found_format);
     const uint32_t done = VRAM_MIRROR_SEMANTIC_RECORDS;
     defer_record("vram-mirror-done", restore_ok ? "PASS" : "FAIL",
                  restore_ok ? 0u : 1u, &done, 1);
