@@ -155,8 +155,12 @@ class TestGeCaptureWiring(unittest.TestCase):
         # With the host twin's own vertices staged after the authentic ones, a draw takes twice
         # its vertex count from the arena, and the arena advances by what was staged.
         self.assertIn("const uint32_t nstaged = s_tvcpu ? 2u * nverts : nverts;", gpu)
-        self.assertIn("cmd_batch_begin_tnl(nstaged, ntverts, p1)", gpu)
+        self.assertIn("cmd_batch_begin_tnl(nstaged, ntverts, p1, l1 - l0, set1)", gpu)
         self.assertIn("s_cmd_slot->vused += nstaged", gpu)
+        # The corners of light for every pixel (#6401) have an arena of their own, which advances the same way.
+        self.assertIn("s_cmd_slot->lmap + light_base", gpu)
+        self.assertIn("(VkDeviceSize)light_base * sizeof(GpuLightVert)", gpu)
+        self.assertIn("s_cmd_slot->lused += l1 - l0", gpu)
 
     def test_mixed_waits_and_transfer_boundaries_are_explicit(self):
         gpu = (RT / "gpu_sdl3vk" / "ge_gpu.c").read_text(encoding="utf-8")

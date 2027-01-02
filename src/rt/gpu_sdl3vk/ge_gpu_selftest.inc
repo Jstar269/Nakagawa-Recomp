@@ -9763,6 +9763,51 @@ static int pxl_check_kinds(uint32_t *on, uint32_t *off) {
     return !bad;
 }
 
+/* The stencil test, which takes such a draw several passes: two triangles that cut through each other. The light may not
+ * change what the stencil (the alpha) counts, nor the stencil a pixel's light. */
+static int pxl_check_stencil(uint32_t *on, uint32_t *off, uint32_t *plain) {
+    PxlScene s = k_pxl_scenes[3];
+    static const float along[3] = { 0.7f, 1.3f, 1.0f };    /* each corner moved on its line to the eye: the same outline */
+    PxlVtx second[3];
+    memcpy(second, s.v, sizeof second);
+    for (int i = 0; i < 3; i++) for (int k = 0; k < 3; k++) second[i].p[k] *= along[i];
+    const size_t px = (size_t)SCL_W * SCL_H;
+    int bad = 0;
+    /* Way 0: REPLACE by 40h where the depth test passes, one more where it fails. Way 1: only where the stencil is 0,
+     * which the first triangle ends; the second one only inverts it. */
+    for (int way = 0; way < 2; way++) {
+        const unsigned long lit = s_cnt_light_tris;
+        for (int run = 0; run < 3; run++) {                /* both, the corners' light, no stencil test */
+            StpList l; uint32_t at = PXL_VTX;
+            pxl_begin(&l, &s, 0);
+            stp_emit(&l, 0x23, 1); stp_emit(&l, 0xDE, 7u); stp_emit(&l, 0xE7, 0);
+            stp_emit(&l, 0x24, run != 2);
+            stp_emit(&l, 0xDC, way ? 2u | (0xFFu << 16) : 1u | (0x40u << 8) | (0xFFu << 16));
+            stp_emit(&l, 0xDD, way ? 3u | (4u << 8) | (4u << 16) : 0u | (4u << 8) | (2u << 16));
+            pxl_prim(&l, &at, 3u, s.v, 3u);
+            if (run != 2 || !way) pxl_prim(&l, &at, 3u, second, 3u);
+            stp_emit(&l, 0x24, 0); stp_emit(&l, 0x23, 0); stp_emit(&l, 0xDE, 1u);
+            if (!pxl_run(&l, run != 1, run == 0 ? on : run == 1 ? off : plain)) return 0;
+        }
+        size_t colour = 0, count = 0, passed = 0, failed = 0;
+        for (size_t i = 0; i < px; i++) {
+            const uint32_t a = on[i] >> 24;
+            /* Way 1, 1: a pixel on the edge that only the second triangle covers, and draws. */
+            colour += ((on[i] ^ plain[i]) & 0xFFFFFFu) != 0u && !(way && a == 1u);
+            count += a != off[i] >> 24;
+            passed += a == (way ? 1u : 0x40u);
+            failed += a == (way ? 0xFEu : 0x41u);
+        }
+        if (colour || count || passed + failed < 10000u || failed < 1000u || (!way && passed < 1000u) || s_cnt_light_tris == lit) {
+            fprintf(stderr, "gpu coherence selftest [pixel-light]: stencil test %d: %zu pixels have another colour than without it, %zu "
+                    "another stencil than with the corners' light, %zu passed, %zu failed, %lu triangles lit\n", way, colour, count,
+                    passed, failed, s_cnt_light_tris - lit);
+            bad++;
+        }
+    }
+    return !bad;
+}
+
 /* A mesh in which lit triangles and ones that need no light of their own take turns is one batch, and more lit draws
  * than the arenas hold go through in parts, each with its own lamps. */
 static int pxl_check_many(uint32_t *on, uint32_t *off) {
@@ -9837,6 +9882,7 @@ static int coherence_run_pixel_light(void) {
         ok = pxl_check_cone(buf) && ok;
         ok = pxl_check_same(buf, buf + px) && ok;
         ok = pxl_check_kinds(buf, buf + px) && ok;
+        ok = pxl_check_stencil(buf, buf + px, buf + 2u * px) && ok;
         ok = pxl_check_many(buf, buf + px) && ok;
     } else {
         /* Off: none of it exists, and ge.c hands over no lamp. */
