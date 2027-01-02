@@ -105,6 +105,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include "../core/nk_adhoc_relay_client.h"
 #include "../core/nk_adhoc_lan_host.h"
 
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -55732,6 +55733,23 @@ static void test_ctrl_state_walk_holds_the_handed_buttons(void) {
     hle_ctrl_state_walk(&again);
     expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
            "direct state: a loaded pad saves the same bytes");
+    /* #6245: the CTRL layout in hle_ctrl_state_walk has four words, 64 samples, five words
+     * and the live sample. Older builds wrote host padding after the two stick bytes. */
+    const size_t samples[] = {4u * 4u, 4u * 4u + 64u * 16u + 5u * 4u};
+    for (size_t i = 0; i < 2; ++i) {
+        const size_t at = samples[i] + 10u;
+        assert(saved.out_len >= at + 6u);
+        saved.out[at] = 0x55;
+        saved.out[at + 1] = 0xaa;
+        loaded.in_pos = 0;
+        hle_ctrl_state_walk(&loaded);
+        saved.out[at] = saved.out[at + 1] = 0;
+        again.out_len = 0;
+        hle_ctrl_state_walk(&again);
+        expect(!loaded.failed && !again.failed && again.out_len == saved.out_len &&
+               memcmp(again.out, saved.out, saved.out_len) == 0,
+               i ? "direct state: live pad padding is zero" : "direct state: ring padding is zero");
+    }
     updates++;
     sr_hle_test_ctrl_push_sample(PSP_CTRL_CROSS_BIT);
     (void)td24b_dispatch4(NID_CTRL_READ_BUFFER_POSITIVE, PRESS_READ_BUF, 1u, 0u, 0u);

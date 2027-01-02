@@ -1814,7 +1814,7 @@ void sr_ctrl_sample(void) {
     /* With a sampling cycle the samples due before this VBLANK keep the previous input, and
      * the VBLANK itself latches none. */
     if (s_ctrl_sampling_cycle) ctrl_cycle_catch_up();
-    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, input_id };
+    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, 0u, input_id };
     s_ctrl_live_remapped = remapped;   /* counted when a guest sample takes it (hle_input.c) */
     /* Host-side only (late pad sampling, ace.h): when the host input behind this sample was
      * polled, whether the keyboard took it, and the buttons it carries from the pulses consumed

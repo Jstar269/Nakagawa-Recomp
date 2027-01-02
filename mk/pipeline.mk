@@ -285,6 +285,12 @@ atrac3p-objects: $(ATRAC3P_OBJS)
 # an empty recipe and the player links -lvulkan directly.
 .PHONY: player-vulkan-check
 ifeq ($(OS),Windows_NT)
+ifeq ($(NK_TARGET_OS),windows)
+# Check before any of the title's Vulkan users can start in parallel. (An Android title's
+# Vulkan comes from the NDK.)
+VK_SOURCES := $(filter src/rt/gpu_sdl3vk/%,$(RT_SRCS)) src/rt/gui.c src/ui/backend/nk_ui_vk.c
+$(addprefix $(BUILD_DIR)/,$(notdir $(VK_SOURCES:.c=.o))): | player-vulkan-check
+endif
 player-vulkan-check:
 	$(if $(strip $(VULKAN_SDK)),,$(error No usable Vulkan SDK found; set VULKAN_SDK to the SDK root (e.g. mingw32-make player VULKAN_SDK=C:/path/to/VulkanSDK/<version>) or install a current SDK))
 	@"$(PYTHON)" -c "import sys; sys.path.insert(0, 'tools'); from vulkan_sdk import vulkan_sdk_build_error; sys.exit(vulkan_sdk_build_error(sys.argv[1]) or None)" "$(VULKAN_SDK)"

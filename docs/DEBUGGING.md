@@ -719,12 +719,12 @@ read. The list and the counts come from the user's own disc, so they stay privat
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
 `SR_CODE_CAPTURE=<folder>` makes such a stop also write one capture to the folder, and print one more
-line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`. The capture
-holds the target and the main RAM around it, up to 64 KiB on each side, that no executable span and
-no bound module owns. A bound translation of earlier captures owns only the words it translated. A
-call into the rest of its image, an entry no earlier target led to, is captured again. That capture
-lies inside the earlier window, and the two merge when their bytes agree, so the next build seeds
-both targets. The run still stops. Rebuild with the folder:
+line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`.
+The Monster Hunter games in #6296 name pieces in type-zero program headers with no file bytes.
+The build takes the largest word-aligned size at each start in main RAM as a slot. A stop there
+records the slot, including earlier captures. Elsewhere it records up to 64 KiB on each side.
+Neither crosses static code or a loaded program file. A miss inside such a file says why a
+capture cannot bind there. The run still stops. Rebuild with the folder:
 
 ```powershell
 python tools/code_capture.py info <folder>           # the images the captures make
@@ -732,14 +732,28 @@ python tools/code_capture.py info <folder>           # the images the captures m
 ```
 
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
-0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
-word that only looks like code is never translated. The translation's identity is the words it
+0xFFA8 overlay at its own address, starting at the addresses the runs called. The title build and
+Learn from play also check captures within a slot, or within a gap between loaded segments when
+traced code in the main program calls or jumps into the capture. A gap never widens a recording.
+Direct targets and table entries beside a known function need a complete short return, or a stack frame
+that is released on every recorded return path. The build checks the frame and the table's known
+function with the instruction emitter, including delay slots. It accepts a load into `$ra` only from
+an aligned word inside the frame where the straight-line prologue already saved `$ra`. These checks
+cannot establish that the game calls the function. A lone pointer or a neighbour whose instructions
+the emitter refuses gives no evidence. Overlapping recordings can join despite changed
+data if they agree on every shared code word and the result translates exactly the same bodies.
+
+The translation's identity is the words it
 translated, as for the overlays of #1938. At instruction-cache maintenance the runtime binds it only
 while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around the code does not
 matter. When one of those words differs, the translation is unbound, and a call there stops again and
-writes a capture of the new bytes. Captures of the same address with different bytes stay separate
+writes a capture of the new bytes. Captures of the same address with different code stay separate
 images, and they swap as memory changes. A captured target the build cannot translate is named
-(`captured target 0x... has no translation`), and a call to it still stops by name.
+(`captured target 0x... has no translation`), and a call to it still stops by name. A capture whose window ends before all of its image's code also
+keeps a translation of its own, because nothing shows that the rest was in memory with it. The
+runtime uses that one while only its own code is there. Captures with disjoint instruction spans
+can run together, even across gaps. A resident capture gives way only if the new one can bind and
+covers all its instruction spans and callable entries.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
 repository ignores `*.nkcap`, and a capture is never committed or published.

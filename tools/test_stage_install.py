@@ -3321,15 +3321,114 @@ class OriginalBytesTests(unittest.TestCase):
                     for own in (table + self.disc_bytes[501:573], self.disc_bytes[429:501] + table):
                         self._assert_found(self._package(self.own[:300 + lead] + own), self.disc)
 
+    def test_a_games_bytes_around_public_data_are_found(self):
+        own = bytes((3*i*i + 47*i + 97) % 251 for i in range(64))
+        for name, table in stage_install._public_tables().items():
+            mid = len(table) // 2
+            cases = {
+                "before": own + table,
+                "after": table + own,
+                "both": own[:32] + table + own[32:],
+                "inside": table[:mid] + own[:34] + table[mid:],  # its first byte may continue a table by chance
+                "in three pieces": own[:11] + table + own[11:22] + table + own[22:33],
+                "beside a fragment": own[:32] + table[:32],
+            }
+            if "inflate.c" in name or name.startswith(("AES Te", "AES Td")):
+                # #6372 review. The first byte continues the table at zlib
+                # offset 57 or Te0 offset 296, leaving only 63 bytes.
+                cases["continued"] = table[:table.index(own[:1], 32)] + own
+            for case, run in cases.items():
+                if len(run) >= 64:
+                    with self.subTest(name=name, case=case):
+                        self.disc.write_bytes(run)
+                        self._assert_found(self._package(run), self.disc)
+
+    def test_public_data_with_a_few_shared_bytes_beside_it_is_public(self):
+        """Two programs built with one library can share its tables and texts, and the next bytes are often the
+        same by chance: v0.1.0's packages share up to five with discs that have nothing else of theirs (#6372)."""
+        for name, table in stage_install._public_tables().items():
+            mid = len(table) // 2
+            runs = {
+                "cut at both ends": table[1:-1],
+                "the next number": table + b"\1\0",
+                "padding around it": bytes(4) + table + bytes(1),
+                "long padding around it": bytes(700) + table + bytes(700),
+            }
+            if len(table) >= 128:  # a shorter one has no 32 whole bytes on both sides
+                runs["one byte changed"] = table[:mid] + bytes([table[mid] ^ 1]) + table[mid + 1:]
+            for case, run in runs.items():
+                if len(run) >= 64:
+                    with self.subTest(name=name, case=case):
+                        self.disc.write_bytes(run)
+                        self.assertEqual(self._scan(self._package(run), self.disc), 2)
+
+    def test_a_linker_may_drop_or_reorder_a_librarys_texts(self):
+        for name, group in stage_install._library_texts().items():
+            texts = [t + bytes(4 - len(t) % 4) for t in group.split(b"\0") if t]
+            with self.subTest(name=name):
+                for run in [b"".join(reversed(texts)), *(b"".join(texts[:i] + texts[i + 1:]) for i in range(len(texts)))]:
+                    if len(run) >= 64:
+                        self.disc.write_bytes(run)
+                        self.assertEqual(self._scan(self._package(run), self.disc), 2)
+                # A text that is not the library's own, among them.
+                other = b"Player 2 wins the match in Nagasaki!"
+                run = b"".join([*texts[:2], other, *texts[2:]])
+                self.disc.write_bytes(run)
+                self._assert_found(self._package(run), self.disc)
+
+    def test_filler_cannot_cut_the_start_of_a_table(self):
+        # dtoa.c, tens. At some alignments the first block has fewer than
+        # eight values. The former scan lost up to 13 bytes at this end.
+        own = bytes((3*i*i + 47*i + 97) % 251 for i in range(32))
+        table, = (v for k, v in stage_install._public_tables().items() if "dtoa.c, tens" in k)
+        for lead in range(32):
+            with self.subTest(lead=lead):
+                self.disc.write_bytes(table)
+                self.assertEqual(self._scan(self._package(self.own[:lead] + table), self.disc), 2)
+                self.disc.write_bytes(own + table)
+                self._assert_found(self._package(self.own[:lead] + own + table), self.disc)
+
+    def test_aes_with_its_round_constants(self):
+        # #6372 reported all 10,280 bytes, including rcon in nk_psp_aes.c.
+        source = (TOOLS.parent / "src/core/nk_psp_aes.c").read_text(encoding="utf-8")
+        printed = source.split("rcon[] = {")[1].split("};")[0]
+        words = [int(w, 16) for w in re.findall(r"0x[0-9a-fA-F]{8}", printed)]
+        layout = b"".join(stage_install._aes_tables().values()) + struct.pack("<10I", *words)
+        self.disc.write_bytes(layout)
+        self.assertEqual(self._scan(self._package(layout), self.disc), 2)
+        run = layout[:-20] + bytes((3*i*i + 47*i + 97) % 251 for i in range(32)) + layout[-20:]
+        self.disc.write_bytes(run)
+        self._assert_found(self._package(run), self.disc)
+
+    def test_newlib_numbers_in_full(self):
+        # Newlib mprec.c (tinytens, bigtens, tens) and ef_rem_pio2.c
+        # (two_over_pi), blobs 1f534b068e38 and f1191d09f828 in mirror/newlib-cygwin.
+        powers = (1e-16, 1e-32, 1e-64, 1e-128, 1e-256, 1e16, 1e32, 1e64, 1e128, 1e256,
+                  1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+                  1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24)
+        digits = bytes.fromhex(
+            "A2F9836E4E441529FC2757D1F534DDC0DB6295993C439041FE5163ABDEBBC561B7246E3A"
+            "424DD2E006492EEA09D1921CFE1DEB1CB129A73EE88235F52EBB4484E99C7026B45F7E41"
+            "3991D639835339F49C845F8BBDF9283B1FF897FFDE05980FEF2F118B5A0A6D1F6D367ECF"
+            "27CB09B74F463F669E5FEA2D7527BAC7EBE5F17B3D0739F78A5292EA6BFB5FB11F8D5D08"
+            "56033046FC7B6BABF0CFBC209AF4361DA9E391615EE61B086599855F14A068408DFFD880"
+            "4D73273106061556CA73A8C960E27BC08C6B")
+        tables = stage_install._public_tables()
+        self.assertIn(struct.pack("<35d", *powers), tables.values())
+        self.assertIn(struct.pack("<198I", *digits), tables.values())
+
     def test_the_public_tables_match_their_sources(self):
         # First and last words as the named sources print them.
         words = {
             "dtoa.c, tens": ("<d", 1.0, 1e22),
             "MD5": ("<I", 0xD76AA478, 0xEB86D391),
-            "two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
-            "ef_rem_pio2.c": ("<I", 0x3FC90F00, 0x42490F00),
+            "mprec.c": ("<d", 1e-16, 1e24),
+            "e_rem_pio2.c, two_over_pi": ("<I", 0xA2F983, 0xC08C6B),
+            "ef_rem_pio2.c, two_over_pi": ("<I", 0xA2, 0x6B),
+            "ef_rem_pio2.c, npio2_hw": ("<I", 0x3FC90F00, 0x42490F00),
             "e_rem_pio2.c, npio2_hw": ("<I", 0x3FF921FB, 0x404921FB),
             "PIo2": ("<d", 1.57079625129699707031e+00, 2.16741683877804819444e-51),
+            "e_pow.c": ("<d", 1.44269504088896338700e+00, -7.02846165095275826516e-09),
             "SHA-256": ("<I", 0x428A2F98, 0xC67178F2),
             "SHA-512": ("<Q", 0x428A2F98D728AE22, 0x6C44198C4A475817),
             "Blowfish": ("<I", 0x243F6A88, 0x3AC372E6),
@@ -3347,6 +3446,13 @@ class OriginalBytesTests(unittest.TestCase):
                 ends = (table[:struct.calcsize(word)], table[-struct.calcsize(word):])
                 self.assertEqual(ends, tuple(struct.pack(word, *(end if isinstance(end, tuple) else (end,)))
                                              for end in (first, last)))
+        source = (TOOLS.parent / "src/core/nk_psp_aes.c").read_text(encoding="utf-8")  # the public file, as imported
+        for name in (f"{direction}{number}" for direction in ("Te", "Td") for number in range(5)):
+            with self.subTest(name):
+                numbers, = re.findall(rf"\b{name}\[256\] = \{{(.*?)\}};", source, re.DOTALL)
+                printed = [int(word, 16) for word in re.findall(r"0x([0-9a-fA-F]+)", numbers)]
+                table, = (table for label, table in tables.items() if label.startswith(f"AES {name} "))
+                self.assertEqual(table, struct.pack("<256I", *printed))
         for zeros in range(8):
             crc = [zlib.crc32(bytes([value]) + bytes(zeros), 0xFFFFFFFF) ^ 0xFFFFFFFF for value in range(256)]
             self.assertIn(struct.pack("<256I", *crc), tables.values())
@@ -3355,18 +3461,39 @@ class OriginalBytesTests(unittest.TestCase):
         """Each table lets its bytes through the release scan, so a changed or a new one shows here: compare
         it with the public source its label names, byte for byte, before its digest is added."""
         reviewed = (  # the first 16 digits of each table's SHA-256, in the order of _public_tables
-            "54163634aebd5768", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35", "da23a731f5cb6c49",
-            "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54", "959a3233ba53857d",
-            "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa", "7543b37fa53fde2c",
-            "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b", "3389c80ad68d015d",
-            "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f", "906a3584938396dd",
-            "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "555a5cf4dd430d6c", "ec3438eea867cafc",
-            "1aef2c040b32bf51", "6aac5c2fe5275f44", "2eecc4b8a1581693",
+            "54163634aebd5768", "2409b5fe45e5ac1c", "08a9923239a5ef5d", "12f3e0576d447eb3", "bcc6da7033d7bd35",
+            "da23a731f5cb6c49", "173fc2842cc37c43", "dfe0020bb6f2d7f2", "fbfa46a6e618f71c", "3ba5013cda6edd54",
+            "959a3233ba53857d", "0053f121cdcaf9f5", "74ef7306e7452d68", "125cf2084d7eec18", "1b2102001d189daa",
+            "7543b37fa53fde2c", "459cb7f92764cf14", "7806668bb0276057", "532a0dcc2bd0e0c8", "4067d216ec38439b",
+            "3389c80ad68d015d", "c0d7b4c0af5062f5", "36b8fda0bfb1d93a", "9476220840d3ce82", "ec8e82df4e7a3b3f",
+            "906a3584938396dd", "783fb0a44be7670e", "15a0e7628178b3fe", "e8058399671d1308", "09fdc69aa887ac8d",
+            "00f9e0a8d0a09aee", "0270bff41cb170c3", "4cf8dc711cd3210d", "c40a9a77ee05e10a", "0f4764044bf2e91e",
+            "a9bec6bc6dbfe7e4", "62e6f13b53d67fdd", "663c46f42434e8ef", "9e20fa9f578e4437", "a376766054f7ba10",
+            "555a5cf4dd430d6c", "ec3438eea867cafc", "1aef2c040b32bf51", "598d4b26f80c03d6", "2eecc4b8a1581693",
+            "e47588a34ad373c5", "8bfd3517a9123f38", "82b863ee154fb4a7", "6e497ba9d0086c60",
         )
         found = {label: hashlib.sha256(table).hexdigest()[:16]
                  for label, table in stage_install._public_tables().items()}
         self.assertEqual({label: digest for label, digest in found.items() if digest not in reviewed}, {})
         self.assertEqual(tuple(found.values()), reviewed)
+
+    def test_the_inflate_messages_are_what_zlib_says(self):
+        """Python's zlib refuses five damaged blocks with the five messages, in the order of inflate.c."""
+        table, = (table for label, table in stage_install._public_tables().items() if "zlib, inflate.c" in label)
+        said = [text.decode("ascii") for text in table.split(b"\0") if text]
+        dynamic = "101" + "00000" + "00000" + "0000"  # last block, own codes, the smallest counts
+        for text, bits in zip(said, (
+            "111",  # a block type that does not exist
+            "100" + "0" * 37,  # a stored block whose two lengths do not match
+            "101" + "1" * 14,  # own codes, more than there can be
+            dynamic + "100" * 4,  # four codes of one bit
+            dynamic + "100" * 2 + "000" * 2 + "000",  # a repeat before there is a length
+        ), strict=True):
+            with self.subTest(text):
+                bits = bits.ljust(-(-len(bits) // 8) * 8, "0")
+                block = bytes(int(bits[at:at + 8][::-1], 2) for at in range(0, len(bits), 8))
+                with self.assertRaisesRegex(zlib.error, f"{text}$"):
+                    zlib.decompress(block + bytes(8), -15)
 
     def test_the_deflate_tables_read_and_write_what_zlib_does(self):
         """zlib's own stream of fixed codes, decoded with inflate's tables and written again with deflate's, gives
@@ -3554,7 +3681,8 @@ class OriginalBytesTests(unittest.TestCase):
         self._assert_simple_data_found(spans)
         table = b"".join(bytes([value]) * 64 for value in range(12, 16))
         blocks = frozenset(table[at:at + 32] for at in range(len(table) - 31))
-        with mock.patch.object(stage_install, "_public_blocks", lambda: blocks):
+        with (mock.patch.object(stage_install, "_public_blocks", lambda: blocks),
+              mock.patch.object(stage_install, "_public_values", lambda: re.compile(re.escape(table)))):
             self._assert_simple_data_found(spans)
 
     def test_an_8_bit_picture_of_one_colour_spans_is_found(self):

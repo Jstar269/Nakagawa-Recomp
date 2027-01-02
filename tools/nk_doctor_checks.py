@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ from nk_doctor_core import (
     _find_executable,
     _parse_elf,
     _parse_psp_header,
+    _read_prefix,
     _run_version,
     _scan_disc_id,
     _validate_iso,
@@ -211,10 +213,18 @@ def _is_macos_host() -> bool:
     return platform.system() == "Darwin"
 
 
+def is_linux_host() -> bool:
+    return platform.system() == "Linux" and not _is_windows_host()
+
+
+def _is_x64() -> bool:
+    return platform.machine().lower() in {"amd64", "x86_64"}
+
+
 def check_platform(report: Report) -> None:
     is_windows = _is_windows_host()
-    if not is_windows and report.scope == "build":
-        if _is_macos_host():
+    if not is_windows:
+        if _is_macos_host() and report.scope == "build":
             report.info(
                 "HOST_PLATFORM",
                 "macOS (Darwin) host: --scope build checks the macOS build tools "
@@ -225,34 +235,26 @@ def check_platform(report: Report) -> None:
             _check_host_arch_macos(report)
             _check_python_version(report)
             return
-        # Linux (native or WSL 2) is a supported development route for the build scope
-        # (docs/LINUX_DEVELOPMENT.md); games still run on Windows only, so the run and all
-        # scopes keep the Windows host checks below.
+        hosts = "Windows 11 x64 is supported. Linux x64 is Experimental."
+        if not is_linux_host():
+            report.fail("HOST_PLATFORM", "Unsupported host", detail=platform.platform(), remediation=hosts)
+            return
         report.info(
             "HOST_PLATFORM",
-            f"{platform.system() or 'Non-Windows'} host: --scope build checks the Linux build tools "
-            "(gcc, make, python); building and running games is supported on Windows 11 x64 only",
+            hosts,
             detail=platform.platform(),
             metadata={"system": platform.system(), "machine": platform.machine()},
         )
         _check_host_x64(report)
         _check_python_version(report)
         return
-    if is_windows:
-        report.pass_(
-            "HOST_WINDOWS",
-            "Windows host detected",
-            metadata={"platform": platform.platform(), "machine": platform.machine()},
-        )
-    else:
-        report.fail(
-            "HOST_WINDOWS",
-            "The complete Nakagawa Recomp build/runtime is Windows-only",
-            detail=platform.platform(),
-            remediation="Run Build/Run diagnostics on Windows 11 x64.",
-        )
+    report.pass_(
+        "HOST_WINDOWS",
+        "Windows host detected",
+        metadata={"platform": platform.platform(), "machine": platform.machine()},
+    )
     build, product_type = _windows_version_info()
-    if is_windows and build is not None and product_type == 1 and build >= 22000:
+    if build is not None and product_type == 1 and build >= 22000:
         report.pass_(
             "HOST_WINDOWS_11",
             "Windows 11 is the supported host platform",
@@ -263,11 +265,7 @@ def check_platform(report: Report) -> None:
         report.fail(
             "HOST_WINDOWS_11",
             "Windows 11 x64 is the supported host platform",
-            detail=(
-                f"Windows build {build}, product type {product_type}"
-                if is_windows
-                else platform.platform()
-            ),
+            detail=f"Windows build {build}, product type {product_type}",
             remediation="Use a current Windows 11 x64 development machine; Windows 10 is not a supported/tested target.",
             metadata={"build": build, "product_type": product_type}
             if build is not None or product_type is not None
@@ -292,8 +290,7 @@ def _check_host_arch_macos(report: Report) -> None:
 
 
 def _check_host_x64(report: Report) -> None:
-    machine = platform.machine().lower()
-    if machine in {"amd64", "x86_64"}:
+    if _is_x64():
         report.pass_("HOST_X64", "x86-64 host architecture detected", detail=platform.machine())
     else:
         report.fail(
@@ -343,6 +340,14 @@ def linux_tool_version_gap(code: str, banner: str) -> str | None:
     return None
 
 
+def linux_tool_is_known(code: str, banner: str) -> bool:
+    """Whether the version line is one that GCC, Clang or GNU Make prints."""
+    if code == "TOOL_MAKE":
+        return re.match(r"GNU Make \d+\.\d+", banner) is not None
+    return re.match(r"(?:\S+-)?(?:gcc|cc)(?:-[\d.]+)? (?:\(.*\) )?\d+\.\d+|(?:\S+ )*clang version \d+\.\d+",
+                    banner) is not None
+
+
 def check_linux_build_tools(report: Report) -> None:
     """On a non-Windows host: gcc, make and the Makefile's `python` are on PATH and run."""
     python_name = os.environ.get("PYTHON") or "python"
@@ -380,6 +385,10 @@ def check_linux_build_tools(report: Report) -> None:
                 continue
         elif gap := linux_tool_version_gap(code, version):
             report.fail(code, gap, path=executable, detail=version, remediation=remediation)
+            continue
+        elif not linux_tool_is_known(code, version):
+            report.warn(code, f"`{name}` runs, but its version line names no known tool, so its version is not checked",
+                        path=executable, detail=version, remediation=remediation)
             continue
         report.pass_(code, f"`{name}` is on PATH and runs", path=executable, detail=version)
 
@@ -551,13 +560,23 @@ def check_build_toolchain(
     root: Path | None = None,
     sdl3_path: Path | None = None,
 ) -> None:
-    """The build scope's toolchain checks: MSYS2 UCRT64 on Windows, Homebrew/Xcode on macOS, Linux tools elsewhere."""
+    """Check the tools used to build games on this host."""
     if _is_windows_host():
         check_toolchain(report, msys_path, vulkan_sdk, root, sdl3_path=sdl3_path)
     elif _is_macos_host():
         check_macos_build_tools(report, vulkan_sdk, sdl3_path=sdl3_path)
-    else:
+    elif is_linux_host() and _is_x64():
         check_linux_build_tools(report)
+        environ = os.environ.copy()
+        if sdl3_path:
+            environ["SDL3_DIR"] = str(sdl3_path)
+        check = linux_build_library_gaps(environ, sdl3_gap=lambda: linux_sdl3_gap(sdl3_path, root))
+        if check.refusal:
+            report.fail("BUILD_LIBRARIES_MISSING", check.refusal.removeprefix("BUILD_LIBRARIES_MISSING: "))
+        if check.unanswered:
+            report.warn("BUILD_LIBRARIES_UNCHECKED", check.unanswered)
+        if not check.refusal and not check.unanswered:
+            report.pass_("BUILD_LIBRARIES", "Found SDL3 and Vulkan development files")
 
 
 DEEPEST_EXPECTED_BUILD_PATH = Path("build") / "synthetic" / "vfpu_oracle" / "nakagawa.stdout.txt"
@@ -1471,11 +1490,31 @@ def discover_sdl3_provider(
     raise Sdl3ProviderError(f"SDL3 dependency is missing. Install with: {hint}.")
 
 
-def linux_sdl3_gap() -> str | None:
+LINUX_SDL3_MAX_BYTES = 64 * 1024 * 1024
+
+
+def linux_bundled_sdl3_gap(library: Path, header: Path) -> str | None:
+    """Why a release's own SDL3 library and header cannot be built against, or None when they can."""
+    if library.stat().st_size > LINUX_SDL3_MAX_BYTES:
+        return f"{library} is larger than the {LINUX_SDL3_MAX_BYTES} bytes a {library.name} can be."
+    start = _read_prefix(library, 64)
+    if start[:4] != b"\x7fELF":
+        return f"{library} is not an ELF file."
+    if len(start) != 64 or start[4:6] != b"\x02\x01" or start[16:20] != b"\x03\0\x3e\0":
+        return f"{library} is not an x86-64 shared library."
+    return None if header.is_file() and header.stat().st_size else f"{header} is missing or empty."
+
+
+def linux_sdl3_gap(explicit: Path | None = None, root: Path | None = None) -> str | None:
     """Why SDL3's development files cannot be used here, or None when they can."""
     try:
-        discover_sdl3_provider()
+        discover_sdl3_provider(explicit)
     except Sdl3ProviderError as exc:
+        # The archive's source/ sits beside bin/ (nk_cli._linux_bundled_sdl3_environment).
+        if root and not explicit and not (os.environ.get("SDL3_DIR") or os.environ.get("SDL3_PATH")):
+            library, header = root.parent / "bin/libSDL3.so.0", root.parent / "bin/include/SDL3/SDL.h"
+            if library.is_file() and header.is_file():
+                return linux_bundled_sdl3_gap(library, header)
         return str(exc)
     return None
 
@@ -2970,6 +3009,31 @@ def check_typography_runtime(
         )
 
 
+def build_executable_name(game_name: str) -> str:
+    return game_name if is_linux_host() else f"{game_name}.exe"
+
+
+def _validate_linux_x64(path: Path) -> tuple[bool, str]:
+    try:
+        header = _read_prefix(path, 64 + 64 * 56)
+        # A Windows PC has no such permission to look at.
+        runs = os.name == "nt" or os.access(path, os.X_OK)
+    except OSError as exc:
+        return False, f"cannot read ELF: {exc}"
+    if len(header) < 64 or header[:7] != b"\x7fELF\x02\x01\x01":
+        return False, "missing or invalid little-endian ELF64 header"
+    if header[16:18] not in (b"\x02\0", b"\x03\0") or header[18:20] != b"\x3e\0":
+        return False, "expected an x86-64 executable or PIE"
+    # What tells a position-independent executable from a shared library: it names its loader.
+    table, size, count = struct.unpack_from("<Q", header, 32)[0], *struct.unpack_from("<HH", header, 54)
+    if header[16:18] == b"\x03\0" and not any(
+            header[at:at + 4] == b"\x03\0\0\0" for at in range(table, table + size * count, size or 1)):
+        return False, "a shared library, not an ELF executable"
+    if not runs:
+        return False, "an ELF executable without permission to run"
+    return True, "x86-64 ELF"
+
+
 def check_build_products(
     report: Report,
     game_name: str = "recomp",
@@ -2977,18 +3041,20 @@ def check_build_products(
     build_dir: Path | None = None,
 ) -> None:
     build = build_dir if build_dir is not None else resolve_build_dir(report.root, game_name)
-    exe = build / f"{game_name}.exe"
+    exe = build / build_executable_name(game_name)
     image = build / f"{game_name}_image.bin"
     shown_exe = _shown_path(report.root, exe)
     shown_image = _shown_path(report.root, image)
     if exe.is_file():
-        ok, detail = _validate_pe_x64(exe)
+        ok, detail = _validate_linux_x64(exe) if is_linux_host() else _validate_pe_x64(exe)
         if ok:
             report.pass_("BUILD_EXE", f"Validated {shown_exe}", path=exe, detail=detail)
         else:
-            report.fail("BUILD_EXE", f"{shown_exe} is not a valid x86-64 PE executable", path=exe, detail=detail)
+            kind = "ELF" if is_linux_host() else "PE"
+            report.fail("BUILD_EXE", f"{shown_exe} is not a valid x86-64 {kind} executable", path=exe, detail=detail)
     else:
-        report.fail("BUILD_EXE", f"Missing {shown_exe}", path=exe, remediation="Run BuildFull or BuildFast first.")
+        fix = "Build the game first." if is_linux_host() else "Run BuildFull or BuildFast first."
+        report.fail("BUILD_EXE", f"Missing {shown_exe}", path=exe, remediation=fix)
     if image.is_file() and image.stat().st_size > 0:
         report.pass_("BUILD_IMAGE", f"Found nonempty {shown_image}", path=image, metadata={"bytes": image.stat().st_size})
     else:

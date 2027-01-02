@@ -975,7 +975,7 @@ typedef enum {
  * (corroborated by uOFW sceKernelGetSystemTimeLow, PSPAutotests ctrl/vblank, and emulator consensus). */
 /* `input_id` is the scripted-input delivery id current when the sample was latched (0 when
  * nothing scripted was), so a guest read can report which scripted state it was handed. */
-typedef struct { uint32_t btn; uint32_t ts; uint8_t lx, ly; uint32_t input_id; } CtrlSample;
+typedef struct { uint32_t btn; uint32_t ts; uint8_t lx, ly; uint16_t reserved; uint32_t input_id; } CtrlSample;
 
 
 /* ---- state-qualified acceptance routes (issue #64) --------------------------------
