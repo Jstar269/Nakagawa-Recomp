@@ -290,13 +290,22 @@ resumed; with `SR_GE_TIMING=1`, issue #1296, a drawing list's completion
 time; and with `SR_GE_THREAD=1`, issue #4276, a list the GE thread has ended) is serviced the same way: after any owed display episode and before alarms, in interrupt
 context, and only while interrupts are enabled; while a thread waits, its
 deadline is an idle wake source. One resume differs: when a masked window owes
-its own display episode and none was owed before it, the alarms and VTimers due
-at the resume run first, by due time and one call each, then the display
+its own display episode and none was owed before it, one timer interrupt (the
+alarms and VTimers due at the resume, below) runs first, then the display
 episode, then the GE completion. A PSP runs an alarm before that display episode
 (`PSP-HLE-INTR-002`, `docs/HARDWARE_ORACLE.md`); where the GE completion goes is
 an unmeasured choice. A drawing list's time comes from the GE time
 model in `src/rt/ge.c`, measured on a PSP-3000 (issue #1296,
 `CASE=ge-timing`). Project decision.
+Alarms and VTimers share one list, in the order of their times, and one timer
+interrupt, as measured on a PSP-3000 (`PSP-HLE-INTR-003` and `-004`, issue
+#6438). The interrupt comes for the first timer, but no sooner than 210 us
+after the last one's end, or after a program put a timer into the list; a timer
+due from 205 us on keeps its time. It reads the clock once and goes through the
+list once: a repeating timer goes back in by its new time and gets another call
+in the same round only when it then stands behind the running one. The idle wake
+time is that of the interrupt, not of the schedule. Thread delays and timed waits stand in
+the same list on a PSP and do not here yet (#6101).
 
 ### 3.7 Vblank waits and display observations
 
@@ -615,7 +624,8 @@ rationale, per the reading rule in §0.
 | `sched_interrupt_handler_enter` | §3.6 | Makes the caller's next guest call an interrupt episode, for a handler a PSP runs in an interrupt but this runtime calls from a thread's own import (a GE signal handler): no thread is current and no other interrupt is serviced until `sched_interrupt_handler_leave`. Returns the state to restore. Project decision for the seam; that a thread switch waits for the interrupt's return is read from uofw f7b06231 `src/kd/interruptman/start.S` (reference only, UNMEASURED). |
 | `sched_interrupt_handler_leave` | §3.6 | Restores what `sched_interrupt_handler_enter` returned. It makes no switch: the caller calls `sched_preempt` once its own state allows one. Project decision. |
 | `sched_servicing_interrupts` | §3.6 | 1 while an interrupt episode is running, else 0. The HLE GE route asks it before it runs a finish callback: one raised inside an episode waits for the episode's return, except, when nothing is already waiting, the GE interrupt's own completion and one raised inside a finish callback that is already running, which joins that run. It changes no state. Project decision: a read-only view of the scheduler's interrupt service. That nothing else is taken until a PSP handler returns is measured for a VBLANK against an alarm, either way round, and for two alarms (`PSP-HLE-INTR-002`, `hold-*`); for a GE interrupt it is inferred from the PSP's interrupt model and unmeasured. |
-| `sched_set_vtimer_hooks` | §3.6 | Installs the HLE VTimer handler source: a next-deadline query (the earliest guest time at which a running VTimer with a handler reaches its schedule), a list of the timers whose handler is due now (uid and deadline, at most `SR_SCHED_VTIMER_DUE_MAX`), and a service step that runs one due handler once, that of the given uid or for uid 0 the most overdue one, in interrupt context, at the alarms' priority. Between the two the earlier deadline goes first, as measured on a PSP-3000 (`PSP-HLE-INTR-002`); equal deadlines, alarm first here, are unmeasured. The list lets the resume of a masked window that owes a VBLANK give each due timer one call before it. While a thread waits, the deadline is an idle wake source like an alarm's. NULL hooks leave the scheduler unchanged. Project decision (issue #308) for the delivery seam; handler semantics: pspautotests `tests/threads/vtimers` expectations recorded on a PSP (2ed7c9c5). |
+| `sched_timer_list_add` | §3.6 | Called before a program puts an alarm or a VTimer into the scheduler's list: refreshes the clock and sets the timer interrupt again, no nearer than 210 us, unless its time has already come. Measured for an alarm and a VTimer that a thread sets (`PSP-HLE-INTR-004`, issue #6438). |
+| `sched_set_vtimer_hooks` | §3.6 | Installs the HLE VTimer handler source: a next-deadline query (the earliest guest time at which a running VTimer with a handler reaches its schedule), a list of the timers whose handler is due now (uid and deadline, at most `SR_SCHED_VTIMER_DUE_MAX`), and a service step that runs the handler of the given uid once if it is due, in interrupt context, in the timer interrupt that the alarms share. Between the two the earlier deadline goes first, as measured on a PSP-3000 (`PSP-HLE-INTR-002`); equal deadlines, alarm first here, are unmeasured. While a thread waits, the deadline is an idle wake source like an alarm's. NULL hooks leave the scheduler unchanged. Project decision (issue #308) for the delivery seam; handler semantics: pspautotests `tests/threads/vtimers` expectations recorded on a PSP (2ed7c9c5). |
 | `sched_guest_thread_running` | §3.1 | Returns nonzero while a guest thread is current, and zero when scheduler control is outside a guest thread. Used to refuse LoadExec when no caller continuation can be retired. Project decision. |
 | `sched_request_guest_reset` | §3.1 | Latches a request for the scheduler to stop the current guest dispatch at its next boundary after the requesting thread exits. The driver consumes it before replacing guest state. Project decision; LoadExec reset behavior is documented in `ARCHITECTURE.md`. |
 | `sched_reset_for_loadexec` | §3.1 | Runs only after `sched_run` returns to the host scheduler coroutine. Releases each old TCB's resources, wait handles, AOT return state and host fiber before clearing scheduler-owned guest threads. It refuses calls made while a guest coroutine is current. Project decision; `sched_init` remains process-start-only. |

@@ -3594,9 +3594,11 @@ void     sched_set_ge_timing_hooks(SrSchedGeNextDeadline next_deadline, SrSchedG
 void     sched_set_ge_waiting_hook(SrSchedGeServiceDue deliver_waiting);
 /* VTimer handlers (hle.c): the earliest guest-time deadline of a running VTimer with a
  * handler (UINT64_MAX when none), the list of the handlers due now (at most `max`; returns how
- * many it wrote), and the interrupt-service step that runs one due handler once: the timer `uid`,
- * or the most overdue one for uid 0.  With no hooks registered the scheduler behaves as before. */
+ * many it wrote), and the interrupt-service step that runs the handler of timer `uid` once if it is
+ * due.  With no hooks registered the scheduler behaves as before. */
 #define SR_SCHED_VTIMER_DUE_MAX 64u
+/* A timer handler's return of 1 to 99 us counts as 100 us: VTimers (PSP-HLE-INTR-001) and alarms (#6438). */
+#define SR_TIMER_MIN_RETURN_US 100u
 typedef struct {
     uint64_t deadline;
     uint32_t uid;
@@ -3842,6 +3844,7 @@ uint32_t sched_resume_thread(uint32_t uid);         /* sceKernelResumeThread */
 uint32_t sched_rotate_thread_ready_queue(int priority); /* sceKernelRotateThreadReadyQueue; 0 = caller's priority */
 uint32_t sched_alarm_info(uint32_t uid, uint32_t words[5]);
 uint32_t sched_alarm_set(uint64_t clock_us, uint32_t handler, uint32_t common); /* sceKernelSetAlarm: UID, or an error >= 0x80000000 */
+void     sched_timer_list_add(void);                /* before a program puts a timer into the list: refreshes the clock and sets the timer interrupt again */
 uint32_t sched_alarm_cancel(uint32_t uid);          /* sceKernelCancelAlarm; 0 or UNKNOWN_ALMID */
 uint32_t sched_delete_thread(uint32_t uid);          /* sceKernelDeleteThread object removal */
 int      sched_thread_cancel_wakeup(uint32_t uid);  /* sceKernelCancelWakeupThread; uid 0=current */

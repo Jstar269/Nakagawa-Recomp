@@ -1364,7 +1364,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
 | Interrupt and dispatch masks, the thread that turned dispatch off, the ends of the ready queue, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463`; `s_dispatch_suspender` and `s_ready_back` | held (`SCHD`) |
 | Wait records of thread end, message pipe, variable pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
-| Alarms | `s_alarms`, `src/rt/sched.c` | held (`SCHD`) |
+| Alarms, and the earliest time of the next timer interrupt | `s_alarms` and `s_timer_gate_us`, `src/rt/sched.c` | held (`SCHD`) |
 | DMA channel | `s_xfer_obj`, `src/rt/sched.c` | a state waits until the copy has ended |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
 | Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |

@@ -548,11 +548,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # The scheduler runs alarm handlers in interrupt context at the next service point.
     "h_SetAlarm": {
         "status": "partial",
-        "limitation": "the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits)",
+        "limitation": "the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; a return below 100 us counts as 100 us, and no call comes sooner than 210 us after the Set or after the last timer handler unless it is due 205 us or more after it, both as measured (#6438; 207 us at 333 MHz is not modelled), while what a PSP does when a handler sets or cancels another alarm is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) follows the same rule, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits)",
         "evidence": [
             "tests/native/hle_thread_selftest.c:test_alarm_one_shot_fires_once_at_its_time_with_its_argument",
             "tests/native/hle_thread_selftest.c:test_alarm_rearm_by_return_value",
             "tests/native/sched_selftest.c:test_alarm_rearm_counts_from_the_scheduled_time",
+            "tests/native/sched_selftest.c:test_late_timers_follow_the_psp_record",
+            "tests/native/sched_selftest.c:test_a_timer_set_by_a_thread_starts_the_pause_anew",
             "tests/native/hle_thread_selftest.c:test_alarm_handler_runs_under_interrupt_context_rules",
             "tests/native/hle_thread_selftest.c:test_alarm_idle_scheduler_advances_to_the_deadline",
             "tests/native/sched_selftest.c:test_alarm_runs_at_its_deadline_in_interrupt_context",
@@ -5869,8 +5871,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-TIMER-ORDER-001: timer-order-vtimer-handler, timer-order-vtimer-event)",
             "tests/native/hle_thread_selftest.c:test_vtimer_handler_registration_and_errors",
             "tests/native/hle_thread_selftest.c:test_vtimer_handler_runs_at_its_schedule_and_reschedules",
+            "tests/native/hle_thread_selftest.c:test_a_vtimer_set_near_waits_for_the_timer_interrupt",
         ],
-        "limitation": "registration, the error codes, the handler arguments and the reschedule rule follow the recorded cells; a NULL time pointer is not measured (the PSP crashes) and stops the run by name, as does a Set from inside the timer's own handler (#341)",
+        "limitation": "registration, the error codes, the handler arguments and the reschedule rule follow the recorded cells, and so do the order of late timers and the 210 us that a near call waits (#6438), which at 333 MHz are 207 us and not modelled; a NULL time pointer is not measured (the PSP crashes) and stops the run by name, as does a Set from inside the timer's own handler (#341)",
     },
     "h_SetVTimerHandlerWide": {
         "status": "partial",

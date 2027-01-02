@@ -1956,10 +1956,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): msgpipe send block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_msgpipe_blocking
 - **`h_SetAlarm`** (`sceKernel`): `sceKernelSetAlarm` (0x6652b8ca)
-  - Limitation: the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; whether a return below 100 us is raised to 100 us, as a VTimer handler return is, is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) is accepted without a measurement, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits)
+  - Limitation: the handler runs in interrupt context at the next interrupt-service point once the guest-time deadline passes (so it can run later than the deadline, and only while CPU interrupts are enabled) and a non-zero return re-arms the alarm that many microseconds after the call's scheduled time, as measured (PSP-HLE-INTR-001), so a late call owes the scheduled points it fell behind; a return below 100 us counts as 100 us, and no call comes sooner than 210 us after the Set or after the last timer handler unless it is due 205 us or more after it, both as measured (#6438; 207 us at 333 MHz is not modelled), while what a PSP does when a handler sets or cancels another alarm is not measured; a NULL handler returns the invalid-address code without a measurement, the table holds 4286 alarms before the measured out-of-resources code (PSP-ALARM-001 counted 4289 and 4286; the console's count follows its free kernel memory, which is not modelled), SetAlarm(0) follows the same rule, the interrupt-context rules for blocking waits made from a handler are the per-API ones (unmeasured for most waits)
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_one_shot_fires_once_at_its_time_with_its_argument
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_rearm_by_return_value
   - Evidence: tests/native/sched_selftest.c:test_alarm_rearm_counts_from_the_scheduled_time
+  - Evidence: tests/native/sched_selftest.c:test_late_timers_follow_the_psp_record
+  - Evidence: tests/native/sched_selftest.c:test_a_timer_set_by_a_thread_starts_the_pause_anew
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_handler_runs_under_interrupt_context_rules
   - Evidence: tests/native/hle_thread_selftest.c:test_alarm_idle_scheduler_advances_to_the_deadline
   - Evidence: tests/native/sched_selftest.c:test_alarm_runs_at_its_deadline_in_interrupt_context
@@ -1977,11 +1979,12 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sysclock_alarm
   - Evidence: PSPAutotests 59f23c04 tests/threads/alarm/set/set.expected and refer/refer.expected
 - **`h_SetVTimerHandler`** (`sceKernel`): `sceKernelSetVTimerHandler` (0xd8b299ae)
-  - Limitation: registration, the error codes, the handler arguments and the reschedule rule follow the recorded cells; a NULL time pointer is not measured (the PSP crashes) and stops the run by name, as does a Set from inside the timer's own handler (#341)
+  - Limitation: registration, the error codes, the handler arguments and the reschedule rule follow the recorded cells, and so do the order of late timers and the 210 us that a near call waits (#6438), which at 333 MHz are 207 us and not modelled; a NULL time pointer is not measured (the PSP crashes) and stops the run by name, as does a Set from inside the timer's own handler (#341)
   - Evidence: PSPAutotests tests/threads/vtimers/sethandler.expected at 2ed7c9c5 (store of schedule, handler and common; uid 0 0x800201BF; unknown uid 0x800201BE)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-TIMER-ORDER-001: timer-order-vtimer-handler, timer-order-vtimer-event)
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_registration_and_errors
   - Evidence: tests/native/hle_thread_selftest.c:test_vtimer_handler_runs_at_its_schedule_and_reschedules
+  - Evidence: tests/native/hle_thread_selftest.c:test_a_vtimer_set_near_waits_for_the_timer_interrupt
 - **`h_SetVTimerHandlerWide`** (`sceKernel`): `sceKernelSetVTimerHandlerWide` (0x53b00e9a)
   - Limitation: the 64-bit argument placement (a2/a3, handler and common from the stack) follows the public signature and the shared registration cells; the Wide form has no hardware cell of its own, and a Set from inside the timer's own handler stops the run by name (#341)
   - Evidence: PSPAutotests tests/threads/vtimers/sethandler.expected at 2ed7c9c5 (the Wide form takes the time as a 64-bit value and behaves like SetVTimerHandler)

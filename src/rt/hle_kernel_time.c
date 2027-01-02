@@ -114,6 +114,7 @@ static uint32_t h_StartVTimer(CpuState *s) {
     VTimer *t = vtimer_lookup(A0);
     if (!t) return VTIMER_BAD_ID;
     if (t->running) return 1u;
+    if (t->handler) sched_timer_list_add();
     t->started_us = vtimer_now_us();
     t->running = 1;
     return 0;
@@ -150,14 +151,18 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
  *     handler clears the handler and leaves the schedule and common as they were.
  *   - uid 0 returns 0x800201BF, an unknown or deleted uid 0x800201BE.
  *   - The handler runs once the timer's own time reaches the schedule, also when the schedule
- *     is already past at Set (it then runs at once, and again for each return still behind).
+ *     is already past at Set (it then runs soon after, and again for each return still behind).
  *     It gets (uid, SceKernelSysClock *scheduled, SceKernelSysClock *actual, common); the Wide
  *     form's handler gets the same pointers. A non-zero return is the delay to the next call,
  *     counted from the scheduled time; zero clears the handler and keeps the schedule.
  *   - CancelVTimerHandler clears the handler and keeps the schedule and common. From inside the
  *     timer's own handler it returns 0x800201BF for that timer and 0x800201BE for uid 0.
  * The handler runs as a timer interrupt (sched_set_vtimer_hooks), on a nested guest frame like
- * the GE callbacks. Not measured, so the run stops by name: a NULL time pointer (the test
+ * the GE callbacks. When it comes, beside other timers and soon after a Set, is the rule of the timer
+ * interrupt it shares with the alarms (sched.c, scheduler_timer_interrupt). A Set, and a Start or a new
+ * time with a handler in place, put the timer into the scheduler's list (sched_timer_list_add);
+ * a Set does on a PSP (#6438), the other two are inferred from it.
+ * Not measured, so the run stops by name: a NULL time pointer (the test
  * notes it crashes) and a SetVTimerHandler from inside the timer's own handler. */
 #define VTIMER_ZERO_ID 0x800201bfu
 
@@ -168,10 +173,12 @@ static uint32_t vtimer_set_handler(uint32_t uid, uint64_t time, uint32_t handler
     if (!t) return VTIMER_BAD_ID;
     if (s_vtimer_in_handler == uid)
         return hle_unmodelled_stop(api, "from the timer's own handler is not measured");
-    t->handler = handler;
+    t->handler = 0u;               /* out of the list while the timer interrupt is set again */
     if (handler) {
+        if (t->running) sched_timer_list_add();
         t->schedule = time;
         t->common = common;
+        t->handler = handler;
     }
     return 0;
 }
@@ -242,6 +249,12 @@ static uint32_t h_GetVTimerTime(CpuState *s) {
  * measured. A NULL or unwritable SetVTimerTime pointer is not measured (the test notes the NULL
  * case crashes), so the run stops by name. */
 static uint64_t vtimer_swap_time(VTimer *t, uint64_t value) {
+    if (t->running && t->handler) {
+        const uint32_t handler = t->handler;
+        t->handler = 0u;           /* out of the list, as in vtimer_set_handler */
+        sched_timer_list_add();
+        t->handler = handler;
+    }
     uint64_t now = vtimer_now_us();
     uint64_t previous = vtimer_elapsed_at(t, now);
     t->accum_us = value;

@@ -962,9 +962,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     A host0 step record sits between each pair of `SetAlarm` calls (and between `StartVTimer` and the alarm), so the nominally equal delays were not equal due times. The 17,125 us and 13,579 us gaps are of the order of that record's cost, and the 53,561 us gap is the 70,000 us difference of the two delays less about 16,400 us. The cells therefore show delivery in due-time order (the 30000 us alarm ran before the earlier-set 100000 us alarm). In the equal-delay pairs the callback that ran first was also the one set first and due first, so they do not show how two alarms with the same due time are ordered. After their handlers returned 0, `CancelAlarm` on each of the six alarm UIDs returned 0x8002019F, `StopVTimer` of the still-running timer returned 1, and `DeleteVTimer` returned 0.
 
     Runtime comparison (`src/rt/sched.c`, `src/rt/hle.c`): the alarm cells match. Due alarms run in
-    deadline order, ties in set order (`scheduler_alarm_due_slot`), so the 30000 us alarm precedes
-    the earlier-set 100000 us one and the first-set alarm precedes the second. `SetAlarm(0)` is due at
-    the next interrupt-service point, and a one-shot whose handler returned 0 is released, so
+    deadline order, ties in set order (`scheduler_timer_behind`), so the 30000 us alarm precedes
+    the earlier-set 100000 us one and the first-set alarm precedes the second. `SetAlarm(0)` comes with
+    the timer interrupt that the call sets, 210 us later, and a one-shot whose handler returned 0 is released, so
     `CancelAlarm` on it returns `SCHED_ERROR_UNKNOWN_ALMID` (0x8002019F).
     `test_alarm_delivery_order_matches_the_timer_order_probe` pins these orders. The VTimer handler
     cells do not match: `sceKernelSetVTimerHandler` is refused by name with 0x80020002, because the
@@ -3169,26 +3169,74 @@ One console is one data point; see §11. Nothing here closes issue #70
     alarm inside another alarm's handler each run after that handler has returned, 70 to 220 us later.
 
   Runtime comparison: `src/rt/sched.c` ran a VBLANK before every due alarm. At the resume of a window that owes a
-  VBLANK it now runs the due timers first, by due time and one call each
+  VBLANK it now runs one timer interrupt first, in the order of the due times
   (`test_alarms_of_a_masked_window_run_before_its_vblank` and
   `test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank` in `tests/native/sched_selftest.c`). Which of
   the two a PSP takes first when both come due with interrupts enabled is a matter of time order there, and stays as it
   was here. The other rows match in order. A rescheduling alarm that fell behind (`mask-alarm-again`) gets one call at
-  the resume here too, and each later call that is already late is due 215 us after the one before it, which leaves the
-  interrupted thread time to go on (#6367). Six things are this runtime's choice and not measured; #6438 lists the
-  first and the third for a run on a PSP:
-  - a repeating alarm beside other work that takes long, such as another alarm's, a VTimer's, a VBLANK's or its own
-    handler. Every cell has short handlers, or one long one and an alarm that does not repeat. Here no alarm gets a
-    second call in one interrupt service, and the 215 us count from the return of that service's last handler. Another
-    service can follow before any thread runs, when another timer came due meanwhile or a thread is only about to start.
-    If it finds the 215 us over, the second call comes before that thread. A stronger thread that the first call woke can
-    also run past that time, and the second call interrupts it;
-  - a late call of such an alarm against another alarm's or against a later VBLANK: a pending VBLANK goes first, then the
-    alarms by the time each call is due, then in set order;
-  - a next call that is not late but less than 215 us away: it keeps its scheduled time;
-  - several timers before one VBLANK;
-  - a GE completion that waited in the window: it runs after its VBLANK, and so after those timers;
+  the resume here too, and its later calls follow the rule of the next entry. Three things are this runtime's choice
+  and not measured:
+  - a late timer against a VBLANK that comes due after the resume: a pending VBLANK goes first;
+  - a GE completion that waited in the window: it runs after its VBLANK, and so after the window's timers;
   - a timer's handler reading the VCOUNT: the resume has already credited it.
+
+- **Late timers: PSP-3000 runs of `intr-late-timers` and `intr-late-turns` (2027-01-01)**: one PSP-3000, system software
+  6.60, game context, at 222 and at 333 MHz. `intr-late-timers` ran on boots 658, 660 and 668, `intr-late-turns` on
+  boots 680 and 682; all five launches are acceptance-eligible. The programs declare no SDK version; five cells of the second
+  one ran again with 6.06 declared, without a difference. Their source is not in the repository yet
+  ([#6438](https://github.com/Jstar269/nakagawa-recomp/issues/6438)). The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2027-01-01) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-INTR-003` | late alarms and VTimers, one and two together, 30 cells of three passes at each clock | which thread of the system a rare short gap belongs to | MEASURED: the same order of calls on every boot |
+  | `PSP-HLE-INTR-004` | two and three late timers, a thread's wait between them, calls of a thread in the pause, 36 rows of 100 repeats | a handler that sets or cancels another timer; two timers with the same time | MEASURED: one order per row, the same on both boots |
+
+  **The rule.** A PSP keeps one list in the order of the times. Alarms, VTimers, thread delays and waits with a time
+  limit stand in it together.
+  1. The timer interrupt is set for the first entry, but never nearer than about 205 to 210 us from now. It is set again
+     at the end of each timer interrupt, and each time a program puts something into the list.
+  2. At the interrupt the PSP reads the time once and goes through the list once. An entry is due if its time is up by
+     that one reading.
+  3. A repeating timer goes back into the list by its new time. The same round reaches it only if it then stands behind
+     the entry that is being called. Otherwise it waits for the next interrupt.
+
+  A return of 1 to 99 us counts as 100 us, for alarms as for VTimers.
+
+  | Question | PSP, 222 MHz | Here |
+  | --- | --- | --- |
+  | One late alarm or VTimer: from a handler's return to the next call, the first time after a masked window / later | 215 (214 to 220) / 210 us (209 to 215); at 333 MHz 210 / 207 us | 215 / 210 us at every clock |
+  | The handler takes 100 or 300 us | the pause counts from its return | the same |
+  | The next call is due up to 200 us after the return, or earlier | after the same pause | the same |
+  | The next call is due 205 us after the return, or later | at its time, and about 6 us | at its time |
+  | A return of 1, 20, 50, 80, 99 or 100 us / of 101 us | the schedule moves by 100 us / by 101 us | the same |
+  | Two late timers with one period: two alarms, two VTimers, or one of each | they take turns, 5 to 11 us apart, and no thread runs in between | the same, without the microseconds between |
+  | Three late timers with one period | A B V A B V, and so on | the same |
+  | A second late alarm with one call | directly after the first one's handler, before the thread that it woke | the same |
+  | A timer that falls due while another one's handler runs | with the next interrupt, and after a timer that stands in front of it then | the same |
+  | A every 100 us, far behind B (every 500 us); a bar is a pause | A B, bar, A B, bar, A B | the same |
+  | A every 1,000, B every 100, V every 500 us | A B A V A V A, bar, B V A, bar, B V, bar, B V, bar, B | the same |
+  | A thread that a handler wakes, resumes or raises | begins about 90 us after the handler's return, before the interrupted thread; the late timer's next call interrupts it | the same order; it begins at once |
+  | The same by `sceKernelRotateThreadReadyQueue` in the handler | the same | the interrupted thread goes on first (#6366) |
+  | A late VTimer and an owed VBLANK whose handler takes 300 us | VTimer, VBLANK handler, VTimer, then the thread | the same |
+  | A thread sets an alarm 117 us into the pause | the late alarm comes 211 us after that call, 328 after its own last one | 210 and 327 us |
+  | A thread sets an alarm or a VTimer for less than about 205 us | it comes about 210 us after that call | 210 us |
+  | A thread's delay or timed wait that ends between two late calls | it ends in the same round, and the second call follows 12 us later | not modelled (#6101) |
+  | `sceKernelDelayThread(100)` or `(300)` in the pause | the thread goes on after 261 or 471 us | not modelled (#6101) |
+
+  INFERRED, as the one reading that fits every row: the PSP takes the following entry before it calls a handler. That a
+  program's `sceKernelStartVTimer` and `sceKernelSetVTimerTime` set the interrupt again when the timer has a handler, and that an
+  interrupt whose time has come is not put off by such a call, is inferred too.
+
+  Runtime comparison: `src/rt/sched.c` (`scheduler_timer_interrupt`) follows the rule for alarms and VTimers. Before it, every
+  late call of an alarm or a VTimer ran at once, and no near call waited.
+  `test_late_timers_follow_the_psp_record` and the tests after it in `tests/native/sched_selftest.c` hold the rows, and
+  `tests/native/hle_thread_selftest.c` holds the VTimer calls. Still open:
+  - a handler that sets or cancels another timer. Here the next timer is looked up after the handler: one that was cancelled is
+    not called, and one that now stands behind the running timer is, when it was due as the interrupt began;
+  - the exact pause at other clocks than 222 MHz;
+  - two timers with exactly the same time: an alarm goes before a VTimer here, then the one that was set or made first;
+  - thread delays and waits with a time limit, which neither wait for the interrupt nor set it here until #6101;
+  - one pause of 232 to 237 us, the fourth after the VTimer and the VBLANK, in every pass at 222 MHz: nothing explains it yet.
 
 - **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
   on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five
@@ -4660,8 +4708,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   Runtime comparison. Alarms (`src/rt/sched.c`) rescheduled from the delivery time, so each late call
   pushed the grid back. They now reschedule from the call's scheduled time, and a call that falls behind
   owes the scheduled points it missed (`test_alarm_rearm_counts_from_the_scheduled_time` in
-  `tests/native/sched_selftest.c`). Alarm call times cannot show whether a return below 100 us is raised to
-  100 us, because consecutive calls land about 215 us apart, so the runtime uses the return as returned.
+  `tests/native/sched_selftest.c`). These alarm call times could not show whether a return below 100 us is raised to
+  100 us, because consecutive calls land about 215 us apart; the later runs of `intr-late-timers` read the schedule and showed
+  that it is (`PSP-HLE-INTR-003`).
   VTimer handlers (`src/rt/hle.c`) already rescheduled from the scheduled time; a return below 100 us now
   reschedules 100 us on (`test_vtimer_handler_return_below_100us_reschedules_100us_on` in
   `tests/native/hle_thread_selftest.c`). The VBLANK cells match the scheduler's model (one coalesced episode per

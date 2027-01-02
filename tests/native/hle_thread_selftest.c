@@ -53302,12 +53302,18 @@ static void test_alarm_registration_and_error_codes(void) {
     expect(alm_cancel(s_tcb[0].uid) == ALM_UNKNOWN_ALMID,
            "CancelAlarm of another object's UID (a thread) returns UNKNOWN_ALMID");
 
-    /* A zero clock is accepted and becomes due at the next service point. */
+    /* A zero clock is accepted. Its call comes with the timer interrupt that the call sets, and a PSP sets
+     * none nearer than about 210 us (#6438). */
     uid = alm_set(0u, ALM_HANDLER_ENTRY, 0x3u);
+    const uint64_t zero_set = s_vtime_us;
     expect(uid != 0u && uid < 0x80000000u && s_alm_calls == 0u,
            "SetAlarm(0) is accepted and does not run the handler inline");
+    s_vtime_us = zero_set + 209u;
     scheduler_service_pending();
-    expect(s_alm_calls == 1u && s_alm_commons[0] == 0x3u, "SetAlarm(0) fires at the next service point");
+    expect(s_alm_calls == 0u, "SetAlarm(0) does not fire within 210 us of the call");
+    s_vtime_us = zero_set + 210u;
+    scheduler_service_pending();
+    expect(s_alm_calls == 1u && s_alm_commons[0] == 0x3u, "SetAlarm(0) fires 210 us after the call");
 
     /* Exhausting the table is an out-of-resources error, and a cancel makes room. A PSP holds
      * over 1000 alarms at once (pspautotests tests/threads/alarm/set, issue #5681); PSP-ALARM-001
@@ -53441,9 +53447,10 @@ static void test_alarm_delivery_order_matches_the_timer_order_probe(void) {
     s_vtime_us = 5000u;
     uint32_t zero = alm_set(0u, ALM_HANDLER_ENTRY, 0x30u);
     expect(s_alm_calls == 0u, "SetAlarm(0) does not run its handler inline");
+    s_vtime_us = 5210u;
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_alm_commons[0] == 0x30u,
-           "SetAlarm(0) runs at the next service point");
+           "SetAlarm(0) runs with the timer interrupt it sets, 210 us later");
     expect(alm_cancel(zero) == ALM_UNKNOWN_ALMID,
            "CancelAlarm of the fired SetAlarm(0) returns UNKNOWN_ALMID");
 
@@ -53464,8 +53471,8 @@ static void test_alarm_handler_runs_under_interrupt_context_rules(void) {
     s_alm_mode = ALM_MODE_CANCEL_SELF;
     s_alm_periods[0] = 1000u;
     s_vtime_us = 0u;
-    s_alm_self_uid = alm_set(100u, ALM_HANDLER_ENTRY, 1u);
-    s_vtime_us = 100u;
+    s_alm_self_uid = alm_set(300u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 300u;
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_alm_cancel_rc == 0u,
            "a handler can cancel its own alarm");
@@ -53477,14 +53484,14 @@ static void test_alarm_handler_runs_under_interrupt_context_rules(void) {
     alm_fixture();
     s_alm_mode = ALM_MODE_SET_ANOTHER;
     s_vtime_us = 0u;
-    alm_set(100u, ALM_HANDLER_ENTRY, 1u);
-    s_vtime_us = 100u;
+    alm_set(300u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 300u;
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_alm_spawned_uid != 0u && s_alm_spawned_uid < 0x80000000u,
            "a handler can arm another alarm, which does not run inline");
-    s_vtime_us = 400u;
+    s_vtime_us = 600u;
     scheduler_service_pending();
-    expect(s_alm_calls == 2u && s_alm_commons[1] == 0x99u && s_alm_times[1] == 400u,
+    expect(s_alm_calls == 2u && s_alm_commons[1] == 0x99u && s_alm_times[1] == 600u,
            "the alarm armed from a handler fires at its own deadline");
 
     /* pspautotests tests/display/waitcontext.expected, Alarm mid frame and Alarm in vblank. */
@@ -53492,7 +53499,7 @@ static void test_alarm_handler_runs_under_interrupt_context_rules(void) {
         alm_fixture();
         s_alm_mode = ALM_MODE_WAIT_VBLANK;
         s_vbl_edge_valid = 1;
-        uint32_t delay = inside ? 100u : 8000u;
+        uint32_t delay = inside ? 300u : 8000u;
         alm_set(delay, ALM_HANDLER_ENTRY, inside);
         s_vtime_us = delay;
         expect(sched_display_is_vblank() == inside, "alarm fixture has the requested display phase");
@@ -53504,8 +53511,8 @@ static void test_alarm_handler_runs_under_interrupt_context_rules(void) {
     alm_fixture();
     s_alm_mode = ALM_MODE_LOCK_MUTEX;
     s_vtime_us = 0u;
-    alm_set(100u, ALM_HANDLER_ENTRY, 1u);
-    s_vtime_us = 100u;
+    alm_set(300u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 300u;
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_alm_intr_ctx[0] == 1,
            "the blocking-wait probe ran inside the alarm handler");
@@ -104017,8 +104024,8 @@ static void test_ace_load_skip_declines_in_alarm(void) {
     s_ace_alarm_skips[0] = s_ace_alarm_skips[1] = -1;
     s_ace_alarm_v0 = 0u;
     s_vtime_us = 0u;
-    (void)alm_set(100u, ALM_HANDLER_ENTRY, 1u);
-    s_vtime_us = 100u;
+    (void)alm_set(300u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 300u;
     scheduler_service_pending();
     expect(s_alm_calls == 1u && s_ace_alarm_skips[0] == 0 && s_ace_alarm_skips[1] == 0,
            "ace load skip (alarm): with no thread to delay, neither skip is taken");
@@ -109248,9 +109255,14 @@ static void test_vtimer_handler_catches_up_and_refuses_cancel_inside(void) {
     for (unsigned i = 0; i < 8u; i++) s_vth_returns[i] = 1000u;
     s_vth_cancel_inside = 1;
     expect(vth_set(vt, 9000u, VTH_ENTRY, 0u) == 0u, "a schedule already behind is accepted");
-    vth_run_until(2010000u);
-    expect(s_vth_calls == 2u && s_vth_sched[0] == 9000u && s_vth_sched[1] == 10000u,
-           "a schedule behind the timer runs at once, and again while the next one is behind");
+    vth_run_until(2010209u);
+    expect(s_vth_calls == 0u, "no timer interrupt comes within 210 us of the Set");
+    vth_run_until(2010210u);
+    expect(s_vth_calls == 1u && s_vth_sched[0] == 9000u, "a schedule behind the timer runs then");
+    vth_run_until(2010419u);
+    expect(s_vth_calls == 1u, "nor one within 210 us of the last handler");
+    vth_run_until(2010420u);
+    expect(s_vth_calls == 2u && s_vth_sched[1] == 10000u, "and the next one while it is behind, one per interrupt");
     expect(s_vth_cancel_self_rc == VTH_ZERO_ID && s_vth_cancel_zero_rc == VT_BAD_ID_ERR,
            "inside its handler, cancelling the timer returns 0x800201BF and uid 0 0x800201BE");
     vth_run_until(2011000u);
@@ -109377,8 +109389,12 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
     for (unsigned i = 0; i < 4u; i++) s_vth_returns[i] = 1u;
     s_vth_returns[4] = 0u;
     expect(vth_set(vt, 10000u, VTH_ENTRY, 0u) == 0u, "SetVTimerHandler returns 0");
-    for (unsigned i = 0; i < 5u; i++) vth_run_until(2000000u + 10000u + 100u * i);
-    expect(s_vth_calls == 5u, "one call per 100 us scheduled step, five in all");
+    for (unsigned i = 0; i < 5u; i++) {
+        vth_run_until(2000000u + 10000u + 210u * i - 1u);
+        expect(s_vth_calls == i, "no call sooner than 210 us after the last (PSP: 10015, 10240, 10454, 10668, 10882)");
+        vth_run_until(2000000u + 10000u + 210u * i);
+        expect(s_vth_calls == i + 1u, "one call per timer interrupt, five in all");
+    }
     expect(s_vth_sched[0] == 10000u && s_vth_sched[1] == 10100u && s_vth_sched[2] == 10200u &&
                s_vth_sched[3] == 10300u && s_vth_sched[4] == 10400u,
            "a return of 1 reschedules 100 us after the scheduled time");
@@ -109395,6 +109411,9 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
     s_vth_returns[2] = 1000u;
     s_vth_returns[3] = 0u;
     expect(vth_set(vt, 10000u, VTH_ENTRY, 0u) == 0u, "SetVTimerHandler returns 0");
+    vth_run_until(2010000u);
+    vth_run_until(2015000u);
+    vth_run_until(2045000u);
     vth_run_until(2046000u);
     expect(s_vth_calls == 4u && s_vth_uid[3] == vt && s_vth_sched[0] == 10000u &&
                s_vth_sched[1] == 15000u && s_vth_sched[2] == 45000u && s_vth_sched[3] == 46000u,
@@ -109405,7 +109424,7 @@ static void test_vtimer_handler_return_below_100us_reschedules_100us_on(void) {
 
 /* #325 (PSP-HLE-INTR-002 measured one timer with a VBLANK): both VTimers that came due inside a
  * CpuSuspendIntr window run before the window's VBLANK, one call each, and the first one's later
- * call after it.
+ * call after it and after the pause (#6438).
  * MUTANT: ignore the uid in vtimer_service_one -- the first timer takes the second one's turn. */
 static void test_vtimers_of_a_masked_window_run_before_its_vblank(void) {
     int saved_pace = s_pace_on;
@@ -109422,13 +109441,101 @@ static void test_vtimers_of_a_masked_window_run_before_its_vblank(void) {
     s_vtime_us = 2010000u;
     sched_resume_interrupts(token);
     s_vbl_next_us = UINT64_MAX;
-    expect(s_vth_calls == 3u && s_vblank_episodes_served == episodes + 1u,
-           "the resume delivers three timer calls and one VBLANK");
+    const uint64_t resumed = s_vtime_us;
+    expect(s_vth_calls == 2u && s_vblank_episodes_served == episodes + 1u,
+           "the resume delivers two timer calls and one VBLANK");
     expect(s_vth_uid[0] == a && s_vth_sched[0] == 4000u && s_vth_uid[1] == b &&
                s_vth_sched[1] == 8000u && s_vth_episodes[1] == episodes,
            "each timer has run once before the VBLANK");
-    expect(s_vth_uid[2] == a && s_vth_sched[2] == 6000u && s_vth_episodes[2] == episodes + 1u,
-           "the first timer's late second call follows the VBLANK");
+    vth_run_until(resumed + 214u);
+    expect(s_vth_calls == 2u, "no timer call in the 215 us after the window's last one");
+    vth_run_until(resumed + 215u);
+    expect(s_vth_calls == 3u && s_vth_uid[2] == a && s_vth_sched[2] == 6000u && s_vth_episodes[2] == episodes + 1u,
+           "the first timer's late second call comes as they end");
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* A VTimer and an alarm through the real imports (#6438, intr-late-turns). */
+#define VTL_ALARM_ENTRY 0x08a20100u
+static void vtl_alarm_fn(CpuState *cpu) {
+    const unsigned n = s_vth_calls++;
+    if (n < 8u) s_vth_uid[n] = cpu->r[4];
+    cpu->r[2] = n < 8u ? s_vth_returns[n] : 0u;
+}
+
+/* The order of calls in one timer interrupt: 'V' the VTimer, 'A' the alarm.
+ * MUTANT: give a schedule behind a restarted timer the Start as its time -- the second case fails. */
+static void test_late_vtimer_and_alarm_take_turns(void) {
+    int saved_pace = s_pace_on;
+    for (int restarted = 0; restarted < 2; restarted++) {
+        vth_fixture();
+        sr_test_register_guest_fn(VTL_ALARM_ENTRY, vtl_alarm_fn);
+        uint32_t vt = vt_create_named("vtl");
+        expect(vt_call(NID_VT_START, vt, 0u) == 0u, "the timer starts");
+        for (unsigned i = 0; i < 6u; i++) s_vth_returns[i] = 500u;
+        const uint32_t token = sched_suspend_interrupts();
+        const uint32_t alarm = alm_set(2700u, VTL_ALARM_ENTRY, 'A');
+        if (restarted) {
+            /* Stopped at 1000 with a handler for 500, and started again at 2003000: 500 us behind then. */
+            s_vtime_us = 2001000u;
+            expect(vt_call(NID_VT_STOP, vt, 0u) == 1u && vth_set(vt, 500u, VTH_ENTRY, 0u) == 0u,
+                   "the timer stops, and gets a schedule behind its time");
+            s_vtime_us = 2003000u;
+            expect(vt_call(NID_VT_START, vt, 0u) == 0u, "the timer starts again");
+        } else {
+            expect(vth_set(vt, 2500u, VTH_ENTRY, 0u) == 0u, "the handler is set");
+        }
+        s_vtime_us = 2012000u;
+        sched_resume_interrupts(token);
+        expect(s_vth_calls == 8u && s_vth_uid[0] == vt && s_vth_uid[1] == 'A' && s_vth_uid[2] == vt &&
+                   s_vth_uid[3] == 'A' && s_vth_uid[4] == vt && s_vth_uid[5] == 'A' && s_vth_uid[6] == vt &&
+                   s_vth_uid[7] == 'A',
+               restarted ? "a restarted VTimer keeps its place among the late timers"
+                         : "a late VTimer and a late alarm take turns in one interrupt");
+        expect(alm_cancel(alarm) == ALM_UNKNOWN_ALMID && vt_refer(vt, VT_INFO_SIZE) == 0u &&
+                   MEM_R32(VT_INFO + 64u) == 0u,
+               "both end with a zero return");
+        expect(vt_call(NID_VT_DELETE, vt, 0u) == 0u, "the timer deletes");
+    }
+    s_cur = -1;
+    s_pace_on = saved_pace;
+}
+
+/* A thread's Set puts the timer into the scheduler's list, and so do a Start and a new time with a handler in
+ * place: no timer interrupt comes within 210 us of it, for that timer or for another one. ReferVTimerStatus
+ * reports the schedule that was asked for.
+ * MUTANT: leave sched_timer_list_add() out of any of the three -- its case fails; call it with the timer still in
+ *   the list -- the last case fails. */
+static void test_a_vtimer_set_near_waits_for_the_timer_interrupt(void) {
+    int saved_pace = s_pace_on;
+    static const char *const what[4] = {"a Set", "a Start with a handler in place",
+                                        "a new time with a handler in place", "a second Set of a timer that is due"};
+    char msg[160];
+    for (unsigned how = 0; how < 4u; how++) {
+        vth_fixture();
+        uint32_t vt = vt_create_named("vth-near");
+        if (how == 1u) expect(vth_set(vt, 50u, VTH_ENTRY, 0u) == 0u, "a handler for 50 us on a stopped timer");
+        s_vtime_us = 2001000u;
+        if (how != 1u) expect(vt_call(NID_VT_START, vt, 0u) == 0u, "the timer starts");
+        uint64_t set_at = 2002000u, schedule = 50u;
+        if (how == 0u) schedule = 1050u;
+        if (how >= 2u) {
+            schedule = how == 2u ? 20000u : 1050u;
+            expect(vth_set(vt, how == 2u ? 20000u : 990u, VTH_ENTRY, 0u) == 0u, "a handler is set earlier");
+        }
+        s_vtime_us = set_at;
+        if (how == 0u || how == 3u) expect(vth_set(vt, 1050u, VTH_ENTRY, 0u) == 0u, "Set 50 us ahead");
+        else if (how == 1u) expect(vt_call(NID_VT_START, vt, 0u) == 0u, "Start 50 us ahead of the schedule");
+        else expect(vt_call64(NID_VT_SET_TIME_WIDE, vt, 19950u) == 1000u, "SetVTimerTimeWide to 50 us before the schedule");
+        vth_run_until(set_at + 209u);
+        snprintf(msg, sizeof msg, "%s: no call within 210 us, though the schedule is 50 us ahead", what[how]);
+        expect(s_vth_calls == 0u && vt_refer(vt, VT_INFO_SIZE) == 0u && vt_info_u64(56u) == schedule, msg);
+        vth_run_until(set_at + 210u);
+        snprintf(msg, sizeof msg, "%s: the call comes 210 us after it", what[how]);
+        expect(s_vth_calls == 1u && s_vth_sched[0] == schedule, msg);
+        expect(vt_call(NID_VT_DELETE, vt, 0u) == 0u, "the timer deletes");
+    }
     s_cur = -1;
     s_pace_on = saved_pace;
 }
@@ -116146,6 +116253,9 @@ static int hle_selftest_main(int argc, char **argv) {
         test_vtimer_delete_inside_a_handler_is_refused();
         test_vtimer_handler_return_below_100us_reschedules_100us_on();
         test_vtimers_of_a_masked_window_run_before_its_vblank();
+        test_late_vtimer_and_alarm_take_turns();
+        test_a_vtimer_set_near_waits_for_the_timer_interrupt();
+        test_alarm_registration_and_error_codes();
         fprintf(stderr, "vtimer: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -116653,6 +116763,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_handlers_count_as_interrupt_handlers();
     test_vtimer_handler_return_below_100us_reschedules_100us_on();
     test_vtimers_of_a_masked_window_run_before_its_vblank();
+    test_late_vtimer_and_alarm_take_turns();
+    test_a_vtimer_set_near_waits_for_the_timer_interrupt();
     test_lwmutex_hardware_codes();
     test_trylock600_cells();
     test_thread_exit_status_zero_uid();

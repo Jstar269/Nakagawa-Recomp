@@ -914,7 +914,7 @@ static Walk s_ge_list_walk = {hle_ge_state_walk};
 /* In load order: the settings first, then the registers and frames need the threads, the frames need guest memory. */
 static const NkStateExporter k_exporters[] = {
     {"SETT", "settings", 1u, walk_save, walk_load, &s_settings_walk},
-    {"SCHD", "scheduler", 1u, walk_save, walk_load, &s_sched_walk},
+    {"SCHD", "scheduler", 2u, walk_save, walk_load, &s_sched_walk},
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids and the user partition", 1u, walk_save, walk_load, &s_kernel_walk},

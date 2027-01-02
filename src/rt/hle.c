@@ -3794,15 +3794,17 @@ VTimer *vtimer_lookup(uint32_t uid) {
         if (s_vtimers[i].used && s_vtimers[i].uid == uid) return &s_vtimers[i];
     return NULL;
 }
-/* The shortest reschedule a handler return gets (PSP-HLE-INTR-001, PSP-3000 6.6.1). */
-#define VTIMER_MIN_DELAY_US 100u
-
 uint32_t s_vtimer_in_handler;   /* uid whose handler is running, else 0 */
 
-/* Guest time at which a running timer with a handler reaches its schedule, else UINT64_MAX. */
+/* Guest time at which a running timer with a handler reaches its schedule, else UINT64_MAX. A schedule
+ * that lay behind the timer's time at its last start gives a time before that start, so that each call
+ * the timer still owes has a place of its own among the other timers. */
 static uint64_t vtimer_handler_deadline(const VTimer *t) {
     if (!t->used || !t->running || !t->handler || s_vtimer_in_handler == t->uid) return UINT64_MAX;
-    if (t->schedule <= t->accum_us) return t->started_us;
+    if (t->schedule <= t->accum_us) {
+        const uint64_t behind = t->accum_us - t->schedule;
+        return t->started_us > behind ? t->started_us - behind : 0u;
+    }
     uint64_t left = t->schedule - t->accum_us;
     return left > UINT64_MAX - t->started_us ? UINT64_MAX : t->started_us + left;
 }
@@ -3864,7 +3866,7 @@ static uint32_t vtimer_call_handler(CpuState *s, const VTimer *t, uint64_t sched
     return ret;
 }
 
-/* Every handler that is due now, for the scheduler's resume of a masked window. */
+/* Every handler that is due now, for the scheduler's timer interrupt. */
 _Static_assert(VTIMER_MAX <= SR_SCHED_VTIMER_DUE_MAX, "the due list holds every VTimer");
 static unsigned vtimer_list_due(SrSchedVtimerDue *out, unsigned max) {
     const uint64_t now = sched_vtime_us();
@@ -3876,20 +3878,12 @@ static unsigned vtimer_list_due(SrSchedVtimerDue *out, unsigned max) {
     return n;
 }
 
-/* The scheduler's VTimer interrupt step: run one due handler once, the one of timer `only`, or
- * the most overdue one when `only` is 0. */
-static void vtimer_service_one(uint32_t only) {
-    uint64_t now = sched_vtime_us();
-    int best = -1;
-    uint64_t best_deadline = UINT64_MAX;
-    for (int i = 0; i < VTIMER_MAX; i++) {
-        if (only != 0u && s_vtimers[i].uid != only) continue;
-        uint64_t d = vtimer_handler_deadline(&s_vtimers[i]);
-        if (d <= now && d < best_deadline) { best = i; best_deadline = d; }
-    }
-    if (best < 0) return;
-    VTimer *t = &s_vtimers[best];
-    const uint32_t uid = t->uid, handler = t->handler;
+/* The scheduler's VTimer interrupt step: run the handler of timer `uid` once if it is due. */
+static void vtimer_service_one(uint32_t uid) {
+    const uint64_t now = sched_vtime_us();
+    VTimer *t = vtimer_lookup(uid);
+    if (!t || vtimer_handler_deadline(t) > now) return;
+    const uint32_t handler = t->handler;
     const uint64_t scheduled = t->schedule;
     s_vtimer_in_handler = uid;
     uint32_t delay = vtimer_call_handler(s_cpu, t, scheduled, vtimer_elapsed_at(t, now));
@@ -3898,8 +3892,12 @@ static void vtimer_service_one(uint32_t only) {
     if (!t || t->handler != handler || t->schedule != scheduled) return;
     /* A return below 100 us reschedules 100 us on (PSP-HLE-INTR-001, vtimer-ret-1us: returns
      * of 1 gave scheduled times 10000, 10100, 10200, 10300, 10400). */
-    if (delay == 0u) t->handler = 0u;
-    else t->schedule = scheduled + (delay < VTIMER_MIN_DELAY_US ? VTIMER_MIN_DELAY_US : delay);
+    if (delay == 0u) {
+        t->handler = 0u;
+        return;
+    }
+    if (delay < SR_TIMER_MIN_RETURN_US) delay = SR_TIMER_MIN_RETURN_US;
+    t->schedule = delay > UINT64_MAX - scheduled ? UINT64_MAX : scheduled + delay;
 }
 
 /* Direct save states (state_direct.h). No handler runs at a save point (sched_state_quiet). */
