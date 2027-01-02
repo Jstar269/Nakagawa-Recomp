@@ -558,6 +558,8 @@ static uint32_t s_lead_peak_ch;
 static long s_lead_last_ms;
 
 static void audio_lead_note(uint32_t vbl, int ch, int queued) {
+    /* With no output device the lead is the model's, which is no measurement of a host queue. */
+    if (!sched_clock_deterministic() && !sr_audio_is_active()) queued = -1;
     s_lead_outputs++;
     if (queued < 0) {
         s_lead_noqueue++;
@@ -579,8 +581,7 @@ static void audio_lead_note(uint32_t vbl, int ch, int queued) {
 
 static void audio_note_lead(int ch, int queued) {
     if (!audio_stat_on()) return;
-    /* With no output device the lead is the model's, which is no measurement of a host queue. */
-    audio_lead_note(sr_audio_vbl(), ch, sched_clock_deterministic() || sr_audio_is_active() ? queued : -1);
+    audio_lead_note(sr_audio_vbl(), ch, queued);
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST

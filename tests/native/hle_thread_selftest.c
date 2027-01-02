@@ -34854,7 +34854,12 @@ static void test_audio_guest_view_is_the_same_with_and_without_a_host_device(voi
  * second block is refused until the first has played. Before, every block was taken at once: the sound
  * thread of Prinny: Can I Really Be the Hero? never waited, and its main thread never ran.
  *
- * MUTANT: audio_vq_on leaves out sr_audio_is_active() -- the second block is taken at once. */
+ * MUTANT: audio_vq_on leaves out sr_audio_is_active() -- the second block is taken at once.
+ * MUTANT: audio_vq_on leaves it out for channel 8 -- an Output2 block has no rest.
+ * MUTANT: audio_wait notes a late wake for the model too -- the margin grows for a device that isn't there.
+ * MUTANT: audio_lead_note takes the model's lead for a host queue's -- the window has a measurement. */
+extern uint32_t sr_hle_test_audio_late_frames(int reset);
+extern void sr_hle_test_audio_wait_was_late(uint64_t us);
 static void test_audio_without_an_output_device_still_plays_in_guest_time(void) {
     enum { OUTPUT_PANNED = 0xe2d56b2du, OUTPUT_BUSY = 0x80260002u, BUF = 0x08a00000u };
     CpuState cpu;
@@ -34894,6 +34899,43 @@ static void test_audio_without_an_output_device_still_plays_in_guest_time(void) 
     const uint64_t waited = sr_hle_test_audio_wait_total_us();
     expect(waited >= 91428u && waited <= 91474u,   /* 960 + 3 * 1024 frames, and up to two more */
            "no output device: the four after it wait until one block is left");
+
+    /* A late wake makes the host's queue keep more in reserve. Without a device there is no such queue. */
+    const uint32_t margin = sr_hle_test_audio_late_frames(1);
+    sr_hle_test_audio_wait_was_late(40000u);
+    (void)audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x8000u, BUF);
+    expect(sr_hle_test_audio_wait_total_us() > waited && sr_hle_test_audio_late_frames(0) == margin,
+           "no output device: a wake 40 ms late keeps nothing in reserve");
+    (void)sr_hle_test_audio_late_frames(1);
+
+    /* Output2 has the model's slot 8: its block plays in guest time too. */
+    sr_hle_test_audio_wait_reset();
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RESERVE, 1024u, 0u, 0u) == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, BUF, 0u) == 1024u &&
+               sr_hle_test_audio_wait_total_us() == 0u &&
+               audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_REST_SAMPLE, 0u, 0u, 0u) == 1024u,
+           "no output device: an Output2 block is left to play");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING, 0x8000u, BUF, 0u) == 1024u &&
+               sr_hle_test_audio_wait_total_us() >= 23219u && sr_hle_test_audio_wait_total_us() <= 23243u,
+           "no output device: and the next one waits until it has played");
+
+    /* SR_AUDIOSTAT reports a host queue's lead, so the model's is no measurement here. Under the deterministic clock the
+     * model's lead is what it reports, as before, with a device or without. */
+    int peak = -1;
+    uint32_t peak_ch = 0u;
+    unsigned long noqueue = 0u;
+    long last_ms = 0;
+    for (int det = 0; det < 2; det++) {
+        s_det_clock = det;
+        sr_hle_test_audio_lead_reset();
+        sr_hle_test_audio_lead_feed(10u, 0, 4410);
+        expect(sr_hle_test_audio_lead_window(&peak, &peak_ch, &noqueue, &last_ms) == 1u &&
+                   peak == (det ? 4410 : 0) && noqueue == (det ? 0u : 1u),
+               det ? "no output device: the deterministic clock's lead is counted" :
+                     "no output device: the model's lead is not a measured one");
+    }
+    s_det_clock = 0;
+    sr_hle_test_audio_lead_reset();
     sr_hle_test_audio_wait_hook(NULL);
     s_wait_clock = NULL;
     sr_hle_test_audio_reset();
@@ -35860,8 +35902,6 @@ static void test_audio_output_is_free_after_its_waiting_thread_ends(void) {
  * MUTANT: clear the waiter whoever holds it in audio_block_until_one_period -- the old owner's
  *   return frees the channel while the new owner waits. */
 enum { AUDIO_REOWN_MAIN = 0x089904c0u, AUDIO_REOWN_OLD = 0x08990500u, AUDIO_REOWN_NEW = 0x08990540u };
-extern uint32_t sr_hle_test_audio_late_frames(int reset);
-extern void sr_hle_test_audio_wait_was_late(uint64_t us);
 static uint32_t s_audio_reown_first, s_audio_reown_third, s_audio_reown_last;
 static unsigned s_audio_reown_first_pushes;
 static int s_audio_reown_parked, s_audio_reown_old_back, s_audio_reown_new_back, s_audio_reown_overlap;
