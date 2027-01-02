@@ -1974,16 +1974,36 @@ with `depth_8888: true` rotates address bits 5 through 9 left once before applyi
 
 Set `SR_GESCENE=<frame>` and `SR_GESCENE_DIR=<existing-directory>` to write every PRIM of one GE
 frame to `gescene_f<frame>.bin`: each draw's identity, the GE state it draws with (matrices, lights,
-material, texture, targets) and its vertices in model space, before skinning. The format is
-versioned and documented in `src/rt/ge_scene.h`. The runtime prints
-`GESCENE: frame <n>: <k> records -> <path>` once a later frame begins. It prints
-`GESCENE NOT_CAPTURED (...)` if the run ends first, by any exit, `SR_EXIT_AT_VBLANK` and the other
-debug stops included; a file already started then holds only part of the frame. It prints
+material, texture, targets and fragment tests) and its vertices in model space, before skinning.
+The version 1 header and vertex offsets stay the same. After the vertices come the stencil test
+and operations, colour test, reference and mask, logic operation and triangle count. The packed
+alpha test, both write masks and fixed blend colours are in the original output block. See
+`src/rt/ge_scene.h` for offsets and how to detect the extension by record length.
+
+At the next frame the runtime prints `GESCENE: frame <n>: <k> records -> <path>` followed by the
+omitted Bezier and spline command counts and immediate vertex count (one per VAP). A frame with
+only those commands reports the counts with `GESCENE NOT_CAPTURED` and writes no file. It also prints
+`GESCENE NOT_CAPTURED (...)` if the run ends before the next frame, by any exit, `SR_EXIT_AT_VBLANK`
+and the other debug stops included; a file already started then holds only part of the frame. It prints
 `GESCENE CONFIG_FAIL (...)` for a frame number that is not plain digits or is above 4294967295, an
 `SR_GESCENE_DIR` too long for a path, or an unset or empty `SR_GESCENE_DIR`, and
 `GESCENE WRITE_FAIL (...)` if the file cannot be created (a folder that does not exist), written or
 closed. Off by default and host-side; with no dump, nothing the GE draws changes. The file holds
 decoded game geometry: like a VRAM dump, it is private evidence and never published.
+
+Code that registers a consumer with `ge_scene_set_consumer`, which ends the dump, can collect
+`ge_scene_draw` snapshots until presentation and pass them in order to `ge_scene_classify` with the
+displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears and
+constant-w projections on the display count as UI. Of the remaining draws, those that test depth and are
+no stencil overlay vote with their triangles for their camera: view, projection, viewport and screen
+offset. A depth test that always passes, with depth writes off, counts as no depth test. The camera with
+the most triangles wins, and the first wins ties. Draws with other cameras are helpers. The rest use the
+winning camera. Before the first draw that voted, a draw without a depth test is sky. After it, an
+overlay that tests the stencil for equality and can write neither stencil nor depth is a sticker. All
+others are the scene. Check `has_object` before using a sticker's reference. It reports a matching
+earlier scene write under the test mask, without checking pixel coverage or a clear in between.
+`GE_SCENE_NO_CAMERA` means that no draw voted, also when a game draws its whole scene without a depth
+test. More than 32 cameras with votes return `GE_SCENE_CAMERA_LIMIT` with no classes.
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 
