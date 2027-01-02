@@ -4085,7 +4085,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303}
-                         | {260, 261, 262, 301, 304, 305, 306, 307, 308, 312}
+                         | {260, 261, 262, 301, 304, 305, 306, 307, 308, 312, 664}
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292}
                          | {230, 231, 232, 233, 234, 236, 291}
                          | {275, 276, 277, 278, 279, 1275}
@@ -7169,13 +7169,14 @@ class GuTeardownContractTests(unittest.TestCase):
                           if "#define NK_PROBE_DIALOG_FRAME " in body],
                          ["HLE_CASE_SAVEDATA_NODATA", "HLE_CASE_UTILITY_ATTENDED_NETCONF",
                           "HLE_CASE_UTILITY_ATTENDED_SHARING", "HLE_CASE_UTILITY_ATTENDED_GAMEDATA",
-                          "HLE_CASE_GAMEDATA_DISC"])
-        for cells in ("hle_nd_cells", "hle_ud_attend_cells", "gi_cells"):
+                          "HLE_CASE_GAMEDATA_DISC", "HLE_CASE_SAVEDATA_SHOWN"])
+        for cells in ("hle_nd_cells", "hle_ud_attend_cells", "gi_cells", "sh_cells"):
             self.assertEqual(text.count("static int hle_run(void)\n{\n    return hle_over_frame("
                                         f"{cells});\n}}\n"), 1)
         # Every poll loop with a dialog to answer draws the picture first and shows it after the
         # vblank.
-        for loop in ("static int hle_nd_run(", "static void hle_ud_attend_drive(", "static uint32_t gi_drive("):
+        for loop in ("static int hle_nd_run(", "static void hle_ud_attend_drive(", "static uint32_t gi_drive(",
+                     "static uint32_t sh_drive("):
             body = text[text.index(loop):]
             body = body[:body.index("\n}\n")]
             order = [body.index("hle_frame_begin("), body.index("(void)sceDisplayWaitVblankStart();"),
@@ -8265,6 +8266,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #3387: a row's name is put together from its run and its part; GamedataDiscProbeTests checks them.
         ("hle-gamedata-disc", 308, "hle_gamedata_disc", "hle_utility_imports.S",
          "HLE_CASE_GAMEDATA_DISC", "PSP-HLE-UTILITY-DIALOG-006"),
+        # #1386: SavedataShownProbeTests runs its rows.
+        ("hle-savedata-shown", 664, "hle_savedata_shown", "hle_utility_imports.S",
+         "HLE_CASE_SAVEDATA_SHOWN", "PSP-HLE-SAVEDATA-SHOWN-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -8453,6 +8457,12 @@ class HleMeasureProbeTests(unittest.TestCase):
             "nkUtilGamedataInstallUpdate": 0x4AECD179,
             "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
             "nkUtilGamedataInstallAbort": 0x180F7B62,
+        },
+        ("hle_utility_imports.S", 664): {
+            "nkUtilSavedataInitStart": 0x50C4CD57,
+            "nkUtilSavedataGetStatus": 0x8874DBE0,
+            "nkUtilSavedataUpdate": 0xD4B95FFB,
+            "nkUtilSavedataShutdownStart": 0x9790B33C,
         },
         # hle-adhocctl-switch: the net module pair and no dialog call.
         ("hle_utility_imports.S", 204): {
@@ -8837,7 +8847,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
                                     re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207",
-                                                    "230", "232", "234", "308", "233"])
+                                                    "230", "232", "234", "308", "664", "233"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
@@ -8847,7 +8857,7 @@ class HleMeasureProbeTests(unittest.TestCase):
                                  ("hle-adhoc-pdp", 207), ("hle-net-args", 230),
                                  ("hle-user-misc", 231), ("hle-utility-args", 232),
                                  ("hle-impose-language", 233), ("hle-utility-busy", 234),
-                                 ("hle-gamedata-disc", 308),
+                                 ("hle-gamedata-disc", 308), ("hle-savedata-shown", 664),
                                  ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
@@ -22594,6 +22604,117 @@ class GamedataDiscProbeTests(unittest.TestCase):
         self.assertNotRegex(self.section, r"kuKernelCall|CpuSuspendIntr|\bmfc0\b|\bmtc0\b|\bcache\b")
 
 
+class SavedataShownProbeTests(unittest.TestCase):
+    """CASE=hle-savedata-shown (664, PSP-HLE-SAVEDATA-SHOWN-001) in probe_hle_measure.c (#1386). Its cells run here against a
+    made-up savedata utility. What a PSP does in the modes 23 and -1 is the run's business alone."""
+
+    HOST = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { unsigned st_mode; } SceIoStat;
+typedef struct { unsigned Buttons; } SceCtrlData;
+#define HLE_SENTINEL 0xA5A5A5A5u
+static int s_hle_main_thread, s_status, s_polls, s_mode, s_shut, s_folder, s_finished;
+static uint32_t s_clock;
+static const char *s_way;
+static int way(const char *name) { return !strcmp(s_way, name); }
+static void hle_step(const char *step) { (void)step; }
+static void hle_frame_begin(uint32_t colour) { (void)colour; }
+static void hle_frame_end(void) {}
+static int sceDisplayWaitVblankStart(void) { s_clock += 16683u; return 0; }
+static uint32_t sceKernelGetSystemTimeLow(void) { return s_clock; }
+static int sceIoGetstat(const char *path, SceIoStat *stat) { (void)path; (void)stat; return s_folder ? 0 : (int)0x80010002u; }
+static int sceCtrlPeekBufferPositive(SceCtrlData *pad, int n) {
+    pad->Buttons = s_polls == 9 && s_mode == 2 ? 0x4000u | 0x80000000u : 0u; return n; }
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("%s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts(""); }
+static void hle_finish(int ok) { printf("finish %d\n", ok); }
+static void hle_park_until_stop(void) { exit(0); }
+static int hle_over_frame(int (*run)(void)) { return run(); }
+static uint32_t *s_block;
+int nkUtilSavedataInitStart(void *block) {
+    s_block = block; s_mode = (int)s_block[12]; s_polls = 0; s_status = 1;
+    if (way("refused") && s_mode == 23) { s_status = 0; return (int)0x80110002u; }
+    return 0; }
+int nkUtilSavedataGetStatus(void) {
+    s_polls++;
+    if (s_status == 1 && s_polls > 3) s_status = 2;
+    else if (s_status == 2 && s_polls > 9 && !(way("stays") && s_mode == 23)) { s_status = 3; s_block[7] = 0x80110307u; }
+    else if (s_status == 4) { s_status = 0; s_folder |= way("folder") && s_mode == 2; }
+    return s_status; }
+int nkUtilSavedataUpdate(int speed) { (void)speed; if (s_status != 2) abort(); return 0; }
+int nkUtilSavedataShutdownStart(void) { if (s_status != 3) abort(); s_status = 4; return 0; }
+"""
+    HOST_MAIN = r"""
+int main(int argc, char **argv) {
+    (void)argc; s_way = argv[1]; s_folder = way("there");
+    hle_finish(hle_run());
+    return 0; }
+"""
+    makefile: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        probe = (fixture / "probe_hle_measure.c").read_text(encoding="utf-8")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_SHOWN\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_SAVEDATA_SHOWN */", start)]
+
+    def _runs(self, *ways: str) -> dict[str, list[list[str]]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the savedata-shown probe")
+        code = self.section.split("\n", 1)[1].replace("#include <pspctrl.h>\n", "")
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "savedata_shown"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for way in ways:
+                done = subprocess.run([str(program), way], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{way}: {done.stdout[-400:]}")
+                out[way] = [line.split() for line in done.stdout.splitlines()]
+        return out
+
+    def test_every_way_gives_the_same_rows_and_a_dialog_that_stays_ends_the_run(self) -> None:
+        runs = self._runs("plain", "refused", "stays", "folder", "there")
+        for way, rows in runs.items():
+            names = [(row[0], len(row) - 3) for row in rows if row[0] != "finish"]
+            self.assertEqual(names, list(parse_golden.HLE_SAVEDATA_SHOWN_ROWS), way)
+        said = {way: [row[1] for row in rows] for way, rows in runs.items()}
+        self.assertEqual(said, {
+            "plain": ["PASS"] * 5 + ["1"], "refused": ["PASS"] * 5 + ["1"],
+            "stays": ["PASS"] * 4 + ["SKIP", "0"],       # mode -1 isn't asked after it
+            "folder": ["PASS"] * 3 + ["SKIP"] * 2 + ["0"], "there": ["PASS"] + ["SKIP"] * 4 + ["0"]})
+        load = runs["plain"][2][3:]
+        self.assertEqual(load[1], "0")                                 # gone
+        self.assertEqual(load[4], "1230")                              # every status in order
+        self.assertEqual((load[7], load[10], load[12]), ("0", "4000", "80110307"))
+        self.assertEqual(load[17:20], ["1", "1c", "80110307"])         # one word of the block changed
+        self.assertEqual(runs["refused"][3][3:5], ["80110002", "2"])
+        stays = runs["stays"][3][3:]
+        self.assertEqual((stays[1], stays[3], stays[7], stays[16]), ("1", "2", "a5a5a5a5", "a5a5a5a5"))
+        self.assertLess(int(stays[2], 16), 60100)
+
+    def test_four_dialogs_for_one_missing_save_and_no_file_call_that_writes(self) -> None:
+        self.assertEqual(re.findall(r'\{"(\w+)", (\w+), 0xFF', self.section),
+                         [("quiet", "0u"), ("load", "2u"), ("m23", "23u"), ("minus1", "0xFFFFFFFFu")])
+        self.assertEqual(set(re.findall(r"\bsceIo(\w+)\(", self.section)), {"Getstat"})
+        gate = self.makefile.split("ifeq ($(CASE),hle-savedata-shown)\nLIBS", 1)[1].split("\nendif\n", 1)[0]
+        self.assertIn("sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C\n", gate)
+        self.assertEqual(self.section.count("nkUtilSavedataShutdownStart("), 2)      # its declaration and one call
+        self.assertIn("} else if (status == SH_ST_FINISHED && w[7] == HLE_SENTINEL) {\n            hle_step(\"shutdown\");\n"
+                      "            w[7] = (uint32_t)nkUtilSavedataShutdownStart();\n", self.section)
+        self.assertIn("s_hle_main_thread = -1;", self.section)
+        self.assertGreater(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["hle-savedata-shown"], 4 * 62)
+
+
 class HleUtilityDialogsProbeTests(unittest.TestCase):
     """CASE=hle-utility-dialogs (161, PSP-HLE-UTILITY-DIALOG-001) in probe_hle_measure.c: #1386's
     dialog status timing and wrong-state answers in game context. These pin the safety design:
@@ -26722,6 +26843,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "MEASURED"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-gamedata-disc", "PSP-HLE-UTILITY-DIALOG-006", "NOT_RUN"),
+            ("hle-savedata-shown", "PSP-HLE-SAVEDATA-SHOWN-001", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-net-args", "PSP-HLE-NET-ARGS-001", "MEASURED"),
             ("hle-user-misc", "PSP-HLE-USER-MISC-001", "MEASURED"),

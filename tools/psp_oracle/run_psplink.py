@@ -351,6 +351,8 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # hle-gamedata-disc gives its four dialogs 110, 320, 320 and 35 s at most. Stopped earlier, one could still be
     # writing to the Memory Stick.
     "hle-gamedata-disc": 840,
+    # hle-savedata-shown gives each of its four dialogs 62 s at most.
+    "hle-savedata-shown": 300,
     # The movie cases bound each library call at 5 s and stop at the first that does not return.
     # Stopping them earlier would leave the media modules loaded.
     "hle-mpeg-lifecycle": 90,

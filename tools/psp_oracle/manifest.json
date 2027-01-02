@@ -11424,6 +11424,22 @@
       "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; a game disc with PSP_GAME/INSDIR in the drive; a person at the console for the whole launch; one hle-gamedata-disc launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
     },
     {
+      "id": "PSP-HLE-SAVEDATA-SHOWN-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 664, ATTENDED: savedata dialogs in the modes 23 and -1, over a picture of this program's own, with AUTOLOAD and LOAD of the same missing save as controls. No hardware run is cited.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_savedata_shown.prx",
+      "apis": ["sceUtilitySavedataInitStart", "sceUtilitySavedataGetStatus", "sceUtilitySavedataUpdate", "sceUtilitySavedataShutdownStart"],
+      "diagnostic_case_ids": ["hle-savedata-shown"],
+      "case_ids": ["precheck", "quiet", "load", "m23", "minus1", "hle-savedata-shown-done"],
+      "invariant": "#1386: four dialogs for a save that is not there, from InitStart until the status is NONE, polled every vblank: every status in order, the four calls' answers, the words result, bind and dataSize, which words of the block changed, and the buttons a person pressed. Update is called while RUNNING only and ShutdownStart at FINISHED only (NOT_RUN until measured).",
+      "issues": [1386],
+      "risk": "ATTENDED, POWER RISK: needs a person at the console, who presses Cross, then Circle, when a dialog stays. A dialog still up after 60 seconds ends the run with a program that refuses to be unloaded, and that boot then needs a power cycle (boot 183 had that with LOAD, without a picture). The program writes nothing on the Memory Stick and begins only when ms0:/PSP/SAVEDATA/NKPROBC02TRY is not there. No radio use",
+      "reset": "game context: standalone PSPLink entered from the XMB by one owner-present soft reset; a person at the console for the whole launch; one hle-savedata-shown launch per boot; after a run that ended with a stuck dialog or a silent PSPLink, the owner power-cycles the console before any further launch"
+    },
+    {
       "id": "PSP-HLE-ADHOCCTL-SWITCH-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

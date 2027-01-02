@@ -129,6 +129,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_ASYNC_POOLS 291
 #define HLE_CASE_FONT_CALLS 250
 #define HLE_CASE_GAMEDATA_DISC 308
+#define HLE_CASE_SAVEDATA_SHOWN 664
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -254,6 +255,11 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-gamedata-disc"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-DIALOG-006"
 #define HLE_LOG "host0:/hle_gamedata_disc_log.txt"
+#define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
+#elif PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_SHOWN
+#define HLE_CAMPAIGN_ID "hle-savedata-shown"
+#define HLE_TEST_ID "PSP-HLE-SAVEDATA-SHOWN-001"
+#define HLE_LOG "host0:/hle_savedata_shown_log.txt"
 #define NK_PROBE_DIALOG_FRAME   /* a person answers its dialogs */
 #elif PSP_ORACLE_CASE == HLE_CASE_ADHOCCTL_SWITCH
 #define HLE_CAMPAIGN_ID "hle-adhocctl-switch"
@@ -14499,6 +14505,204 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_GAMEDATA_DISC */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_SHOWN
+/* hle-savedata-shown (664, PSP-HLE-SAVEDATA-SHOWN-001), #1386: what the savedata utility does with the modes 23 and -1,
+   which no list of modes names. Nobody knows whether such a dialog shows itself and waits, and a dialog that stays needs the
+   power switch (boot 183), so this is a program of its own.
+
+   Game context, a person at the console. Four dialogs for a save that is not there, each over a picture of one colour:
+
+   - quiet, grey, mode 0 (AUTOLOAD): ends by itself. Nothing to press.
+   - load, green, mode 2 (LOAD): says that there is no data and waits. Cross.
+   - m23, blue, and minus1, red: wait ten seconds. When something is shown, or the colour stays, press Cross, then Circle.
+
+   Memory Stick: nothing is written by this program. Every dialog is for the folder SH_DIR, and none begins when that folder
+   is there before. The utility could only make that one; a row says whether it did, and then no further dialog begins.
+
+   Update is called while RUNNING only and ShutdownStart at FINISHED only: on boot 276 a ShutdownStart while RUNNING never
+   returned and the PSP switched itself off. A dialog that is still up after SH_LIMIT_US ends the run: the rows after it are
+   SKIP, the program refuses to be unloaded, and the PSP needs its power switch.
+
+   Rows:
+   - precheck (1): SH_DIR's sceIoGetstat.
+   - <run> (24): InitStart; how it ended (SH_*); ms until then; the status at the end; every status in order, one digit each;
+     ms of the first RUNNING and of the first FINISHED; ShutdownStart; Update calls; the last Update's answer; all buttons
+     pressed, and ms of the first; the words result (+0x1c), bind (+0x34) and dataSize (+0x7c); bytes of the buffer that
+     are not 0xA5; SH_DIR's sceIoGetstat; how many words of the block changed, and offset and value of the first three.
+     The times and the buttons are the person's, and a status of 4 is seen or not, by the moment of the poll; nothing else
+     should change from run to run. */
+#include <pspctrl.h>
+
+#define SH_GAME "NKPROBC02"
+#define SH_SAVE "TRY"
+#define SH_DIR "ms0:/PSP/SAVEDATA/" SH_GAME SH_SAVE
+#define SH_ABSENT 0x80010002u        /* sceIoGetstat: no such file or directory */
+#define SH_LIMIT_US 60000000u
+#define SH_IDLE_US 5000000u          /* a dialog that never starts */
+#define SH_WORDS 24u
+#define SH_BUTTONS 0x1FFFFu          /* the ones a finger presses */
+#define SH_BLOCK_WORDS 0x180u
+
+enum { SH_ST_NONE, SH_ST_INIT, SH_ST_RUNNING, SH_ST_FINISHED, SH_ST_SHUTDOWN };
+enum { SH_GONE, SH_STUCK, SH_REFUSED, SH_NEVER_BEGAN, SH_NO_STATUS };
+
+int nkUtilSavedataInitStart(void *param);
+int nkUtilSavedataGetStatus(void);
+int nkUtilSavedataUpdate(int speed);
+int nkUtilSavedataShutdownStart(void);
+
+typedef struct {
+    const char *name;
+    uint32_t mode;
+    uint32_t colour;
+} ShRun;
+
+static uint32_t s_sh_block[SH_BLOCK_WORDS] __attribute__((aligned(64)));
+static uint32_t s_sh_given[SH_BLOCK_WORDS];
+static uint8_t s_sh_data[1024] __attribute__((aligned(64)));
+static uint32_t s_sh_stat;               /* SH_DIR's sceIoGetstat, the last time */
+static int s_sh_up;                      /* a dialog did not go away */
+
+static uint32_t sh_stat(void)
+{
+    static SceIoStat stat;
+    hle_step("folder-there");
+    return s_sh_stat = (uint32_t)sceIoGetstat(SH_DIR, &stat);
+}
+
+/* SceUtilitySavedataParam, by the offsets that case 180's assertions check against the header. */
+static void sh_fill(uint32_t mode)
+{
+    char *const block = (char *)s_sh_block;
+    memset(s_sh_block, 0, sizeof(s_sh_block));
+    memset(s_sh_data, 0xA5, sizeof(s_sh_data));
+    s_sh_block[0] = sizeof(s_sh_block);
+    s_sh_block[1] = 1u;                  /* English */
+    s_sh_block[2] = 1u;                  /* Cross accepts */
+    s_sh_block[3] = 17u;                 /* the priorities of its threads */
+    s_sh_block[4] = 19u;
+    s_sh_block[5] = 18u;
+    s_sh_block[6] = 16u;
+    s_sh_block[0x1cu / 4u] = HLE_SENTINEL;
+    s_sh_block[0x30u / 4u] = mode;
+    s_sh_block[0x34u / 4u] = HLE_SENTINEL;
+    strcpy(block + 0x3c, SH_GAME);
+    strcpy(block + 0x4c, SH_SAVE);
+    strcpy(block + 0x64, "DATA.BIN");
+    s_sh_block[0x74u / 4u] = (uint32_t)(uintptr_t)s_sh_data;
+    s_sh_block[0x78u / 4u] = sizeof(s_sh_data);
+    s_sh_block[0x7cu / 4u] = HLE_SENTINEL;
+    memcpy(block + 0x5dc, "NKPROBC02KEY0001", 16u);      /* made up */
+    memcpy(s_sh_given, s_sh_block, sizeof(s_sh_given));
+}
+
+/* One dialog, from InitStart until it is gone. Returns how it ended. */
+static uint32_t sh_drive(const ShRun *run, uint32_t *w)
+{
+    static SceCtrlData pad;
+    uint32_t last = HLE_SENTINEL, active = 0;
+    hle_step(run->name);
+    const uint32_t from = sceKernelGetSystemTimeLow();
+    w[0] = (uint32_t)nkUtilSavedataInitStart(s_sh_block);
+    if ((int)w[0] < 0) {
+        w[3] = (uint32_t)nkUtilSavedataGetStatus();
+        return SH_REFUSED;
+    }
+    for (;;) {
+        hle_frame_begin(run->colour);
+        const uint32_t status = (uint32_t)nkUtilSavedataGetStatus(), ms = (sceKernelGetSystemTimeLow() - from) / 1000u;
+        w[2] = ms;
+        w[3] = status;
+        if (status > SH_ST_SHUTDOWN) return SH_NO_STATUS;
+        if (status != last) {
+            last = status;
+            w[4] = w[4] << 4 | status;
+            if (status == SH_ST_RUNNING) {
+                w[5] = ms;
+                hle_step("running");
+            } else if (status == SH_ST_FINISHED) {
+                w[6] = ms;
+            }
+        }
+        const uint32_t held = sceCtrlPeekBufferPositive(&pad, 1) > 0 ? pad.Buttons & SH_BUTTONS : 0u;
+        if (held != 0u && w[10] == 0u) w[11] = ms;
+        w[10] |= held;
+        if (status == SH_ST_NONE) {
+            if (active) return SH_GONE;
+            if (ms >= SH_IDLE_US / 1000u) return SH_NEVER_BEGAN;
+        } else {
+            active = 1u;
+        }
+        if (ms >= SH_LIMIT_US / 1000u) return SH_STUCK;
+        if (status == SH_ST_RUNNING) {
+            w[8]++;
+            w[9] = (uint32_t)nkUtilSavedataUpdate(1);
+        } else if (status == SH_ST_FINISHED && w[7] == HLE_SENTINEL) {
+            hle_step("shutdown");
+            w[7] = (uint32_t)nkUtilSavedataShutdownStart();
+        }
+        (void)sceDisplayWaitVblankStart();
+        hle_frame_end();
+    }
+}
+
+static void sh_run(const ShRun *run)
+{
+    uint32_t w[SH_WORDS] = {0};
+    if (s_sh_up || s_sh_stat != SH_ABSENT) {
+        hle_record(run->name, "SKIP", s_sh_stat, w, SH_WORDS);
+        return;
+    }
+    w[5] = w[6] = w[7] = w[9] = w[11] = HLE_SENTINEL;
+    sh_fill(run->mode);
+    for (uint32_t i = 0; i < 120u; i++) {        /* time to see the colour */
+        hle_frame_begin(run->colour);
+        (void)sceDisplayWaitVblankStart();
+        hle_frame_end();
+    }
+    w[1] = sh_drive(run, w);
+    s_sh_up = w[1] != SH_GONE && w[1] != SH_REFUSED;
+    w[12] = s_sh_block[0x1cu / 4u];
+    w[13] = s_sh_block[0x34u / 4u];
+    w[14] = s_sh_block[0x7cu / 4u];
+    for (uint32_t i = 0; i < sizeof(s_sh_data); i++) w[15] += s_sh_data[i] != 0xA5u;
+    w[16] = s_sh_up ? HLE_SENTINEL : sh_stat();
+    for (uint32_t i = 0; i < SH_BLOCK_WORDS; i++) {
+        if (s_sh_block[i] == s_sh_given[i]) continue;
+        if (w[17] < 3u) {
+            w[18u + 2u * w[17]] = i * 4u;
+            w[19u + 2u * w[17]] = s_sh_block[i];
+        }
+        w[17]++;
+    }
+    hle_record(run->name, "PASS", w[12], w, SH_WORDS);
+}
+
+static int sh_cells(void)
+{
+    static const ShRun runs[4] = {
+        {"quiet", 0u, 0xFF404040u}, {"load", 2u, 0xFF105010u}, {"m23", 23u, 0xFF702010u}, {"minus1", 0xFFFFFFFFu, 0xFF101070u},
+    };
+    (void)sh_stat();
+    hle_record("precheck", "PASS", s_sh_stat, &s_sh_stat, 1u);
+    for (uint32_t i = 0; i < 4u; i++) sh_run(&runs[i]);
+    if (s_sh_up) {
+        hle_step("dialog-still-up-do-not-unload-power-cycle-needed");
+        s_hle_main_thread = -1;              /* module_stop refuses */
+        hle_finish(0);
+        hle_park_until_stop();               /* the picture stays on: a dark screen is the normal end */
+    }
+    return s_sh_stat == SH_ABSENT;
+}
+
+static int hle_run(void)
+{
+    return hle_over_frame(sh_cells);
+}
+
+#endif /* HLE_CASE_SAVEDATA_SHOWN */
 
 /* ------------------------------------------------------------------------- */
 

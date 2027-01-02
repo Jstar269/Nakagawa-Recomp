@@ -28,6 +28,7 @@
    (hle-utility-attended-sharing) game sharing's four calls and the net module pair, case 191
    (hle-utility-attended-gamedata) the gamedata install dialog's four calls.
    Case 308 (hle-gamedata-disc) declares the gamedata install dialog's four calls and its Abort.
+   Case 664 (hle-savedata-shown) declares savedata's four calls.
    Case 204 (hle-adhocctl-switch) declares the net module pair and no dialog call.
    Case 207 (hle-adhoc-pdp) declares the same net module pair and no dialog call.
    Case 230 (hle-net-args) declares that pair too. Cases 231 (hle-user-misc) and 233
@@ -199,6 +200,12 @@
     IMPORT_FUNC  "sceUtility", 0x4AECD179, nkUtilGamedataInstallUpdate
     IMPORT_FUNC  "sceUtility", 0x32E32DCB, nkUtilGamedataInstallShutdownStart
     IMPORT_FUNC  "sceUtility", 0x180F7B62, nkUtilGamedataInstallAbort
+#endif
+#if PSP_ORACLE_CASE == 664
+    IMPORT_FUNC  "sceUtility", 0x50C4CD57, nkUtilSavedataInitStart
+    IMPORT_FUNC  "sceUtility", 0x8874DBE0, nkUtilSavedataGetStatus
+    IMPORT_FUNC  "sceUtility", 0xD4B95FFB, nkUtilSavedataUpdate
+    IMPORT_FUNC  "sceUtility", 0x9790B33C, nkUtilSavedataShutdownStart
 #endif
 #if PSP_ORACLE_CASE == 233
 

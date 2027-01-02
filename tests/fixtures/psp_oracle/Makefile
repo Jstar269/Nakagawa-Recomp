@@ -303,6 +303,9 @@ CASE_ID = 191
 # 308: #3387's install of the game disc in the drive, to its end, with a person at the console.
 else ifeq ($(CASE),hle-gamedata-disc)
 CASE_ID = 308
+# 664: #1386's savedata dialogs in the modes 23 and -1, with a person at the console.
+else ifeq ($(CASE),hle-savedata-shown)
+CASE_ID = 664
 # 204: #4084's ad hoc control calls with the WLAN switch in the position the run finds it.
 else ifeq ($(CASE),hle-adhocctl-switch)
 CASE_ID = 204
@@ -1084,6 +1087,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-gamedata-disc)
 TARGET = $(BUILD_DIR)/hle_gamedata_disc
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-savedata-shown)
+TARGET = $(BUILD_DIR)/hle_savedata_shown
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-net-args)
 TARGET = $(BUILD_DIR)/hle_net_args
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -1792,6 +1798,14 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0xEFD3C963
 USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB27B8,0x42EC03AC,0x55F4717D,0x68963324,0x6A638D83,0x810C4BC3,0xACE946E8,0xB29DDF9C,0xE3EB004C,0xEB092469,0xF27A9C51,0x1117C65F,0x54F5FB11
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceNet --forbid-library sceHttp
+endif
+# hle-savedata-shown (664): savedata's four calls and no other dialog, and the buttons. It removes, renames and makes nothing.
+ifeq ($(CASE),hle-savedata-shown)
+LIBS := -lpspgu $(LIBS)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceCtrl=0x3A622550
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceNet --forbid-library sceHttp --forbid-library sceUmdUser
 endif
 # hle-adhocctl-switch (204): the WLAN switch and power state (never sceWlanGetEtherAddr, the
 # console's MAC), the net module pair, Init and Term of sceNet and sceNetAdhoc, and from

@@ -2422,6 +2422,10 @@ _register_campaign_probe(
           *GAMEDATA_DISC_ROWS["quiet"], ("quiet-sfo", 4), ("removed-0", 8),
           *GAMEDATA_DISC_ROWS["cut"], ("removed-1", 8))),
 )
+# hle-savedata-shown (664, probe_hle_measure.c): #1386, four savedata dialogs, two of them in the modes 23 and -1; a row is
+# SKIP when a dialog before it never went away.
+HLE_SAVEDATA_SHOWN_ROWS = (("precheck", 1), ("quiet", 24), ("load", 24), ("m23", 24), ("minus1", 24))
+_register_campaign_probe("hle-savedata-shown", "PSP-HLE-SAVEDATA-SHOWN-001", HLE_SAVEDATA_SHOWN_ROWS)
 # hle-io-seek (162, probe_hle_measure.c): #1380's seeks on a flash0: file (64- and 32-bit), the
 # sceIoIoctl file commands on a probe-owned ms0: file, two writes on descriptors opened without
 # PSP_O_WRONLY, then the same ioctl seek on disc0:/UMD_DATA.BIN (last: the only calls that could
@@ -5268,6 +5272,8 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "disc-times",
     # hle-gamedata-disc: SKIP where the disc, the space or the dialog before does not allow a dialog.
     "hle-gamedata-disc",
+    # hle-savedata-shown: SKIP after a dialog that never went away.
+    "hle-savedata-shown",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",
