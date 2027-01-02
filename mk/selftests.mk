@@ -770,6 +770,21 @@ ge-patch-tess-selftest: $(RT_GE_O)
 
 native-core-tests: ge-patch-tess-selftest
 
+# ge-time-model-selftest - the GE time model (SR_GE_TIMING=1, #1296, #6092) on the production GE object against every
+# published cell of PSP-GE-TIME-001 to -005 and the cost tables of PSP-GE-TIMING-001: the probe's own lists, each cost within
+# the spread of two boots of the PSP, and a table with the PSP's number, the model's before and now, and both ratios. Also: a
+# large list's cost does not wrap, the model off changes nothing, a GPU backend is charged alike, and the texture cache of the
+# model lives until a TEXFLUSH. No game input.
+GE_TIME_MODEL_SELFTEST := $(BUILD_DIR)/ge_time_model_selftest$(EXE_EXT)
+
+ge-time-model-selftest: $(RT_GE_O)
+	$(CC) $(CFLAGS) -Werror $(LDFLAGS) -o $(GE_TIME_MODEL_SELFTEST) \
+		tests/native/ge_time_model_selftest.c $(RT_GE_O) src/rt/ge_capture.c \
+		src/rt/flight_recorder.c src/rt/perf.c src/rt/ace.c -lm
+	$(GE_TIME_MODEL_SELFTEST)
+
+native-core-tests: ge-time-model-selftest
+
 # ge-scene-selftest -- the GE scene record (src/rt/ge_scene.h, #1330 phase 1) on the production
 # ge.o: source-owned display lists (static, indexed, skinned, morphed, lit, a second target, a
 # through-mode sprite) through ge_run_list() with a GPU backend stand-in. The record's vertices,

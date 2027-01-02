@@ -2876,13 +2876,11 @@ both renderers share, so the software renderer and the Vulkan renderer draw the 
 - **Guest memory.** The vertex and index data in guest memory and the GE state the game reads back are unchanged.
   What a present commits to guest VRAM does change, which makes the feature guest-visible (section 11.3.7).
 - **GE timing.** With the GE timing model off (the default) the extra triangles cost host time only. With
-  `SR_GE_TIMING=1` the model charges a patch's control points and then the rows and spans of every triangle drawn,
-  the finer ones included, so factor F on a division d costs exactly the GE time of the division d x F, which is not
-  the time of the PSP's division d. On 8888 targets without depth test, for untextured spans and textures that run
-  at fill rate, each added triangle adds a fixed row charge on spans under 48 pixels, so a small patch costs
-  more and a patch whose wide spans the finer grid cuts below 48 pixels can cost less. Elsewhere (depth-tested,
-  16-bit targets, most textured spans) a span is charged per pixel, and the cost changes only with the coverage
-  of the finer surface, in either direction. List completion, `sceGeDrawSync`,
+  `SR_GE_TIMING=1` the model charges each section of a patch by the points of its grid, as measured on a PSP
+  (`PSP-GE-TIME-001`), and every triangle whose pixels cost more than its share of that, the finer ones included. So
+  factor F on a division d costs exactly the GE time of the division d x F, which is not the time of the PSP's
+  division d. A small patch costs more. A large one can cost more or less, because the finer grid has more points and
+  shorter rows. List completion, `sceGeDrawSync`,
   `sceGeListSync` and the finish interrupt move with it (section 11.3.7).
 - **Stamps.** `PATCH_TESS: on (factor=<F>, at most 262144 vertices a patch draw)` at start, followed by the line
   section 11.3.7 describes, and `PATCH_TESS: exit (quads=<n>, capped_draws=<n>)` when the run ends, through
@@ -4765,15 +4763,13 @@ The feature of section 10.14 (#2053). How it draws is described there; this entr
 - **VRAM bytes:** differ in those frames, at the pixels where the finer surface differs from the PSP's facets.
 - **Readbacks:** differ the same way, for a GE or display readback, save picture or screenshot that covers them, and
   for a render-to-texture pass that draws patches.
-- **Timing:** differs with the GE timing model on. With `SR_GE_TIMING=1` every finer triangle's rows and spans are
-  charged, so factor F on a division d costs what the division d x F costs, not what the PSP's division d costs
-  (section 10.14). Where the fixed row charge applies (8888 without depth test, spans under 48 pixels),
-  a list with small patches completes later in guest time, and `sceGeDrawSync`, `sceGeListSync` and the finish
-  interrupt wait longer, and a list with large patches can complete earlier; elsewhere the change follows the
-  finer surface's coverage, in either direction. With the model off (the
-  default) the GE timing is the PSP path's. The VBLANK schedule and the media clocks are unchanged either way. The
-  finer triangles are host work on the GE thread, the thread the guest runs on, so a guest frame with many patches
-  can take longer in host time. Not measured on a title.
+- **Timing:** differs with the GE timing model on. With `SR_GE_TIMING=1` a patch is charged by the points of the
+  finer grid and by the pixels of its triangles, so factor F on a division d costs what the division d x F costs, not
+  what the PSP's division d costs (section 10.14). A list with small patches completes later in guest time, and
+  `sceGeDrawSync`, `sceGeListSync` and the finish interrupt wait longer; a list with large patches can complete later
+  or earlier. With the model off (the default) the GE timing is the PSP path's. The VBLANK schedule and the media
+  clocks are unchanged either way. The finer triangles are host work on the GE thread, the thread the guest runs on,
+  so a guest frame with many patches can take longer in host time. Not measured on a title.
 - **I/O speed:** unchanged.
 - **Tier:** Enhanced. **Default:** off, and Ace-only: an authentic run has no launch line, so it is never on there.
   It is in no graphics preset, because it changes GE timing.

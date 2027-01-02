@@ -30,9 +30,9 @@
 //   psp-cap     a draw the PSP's own 65535-vertex cap lowers is lowered first and multiplied
 //               after: four patches at 127x127 draw 126x126 times F, not 127x127 times F.
 //   timing      with the GE timing model on, factor F on a division d costs exactly the GE clocks
-//               of the division d*F, which differ from the PSP's d: the dome costs less, the ribbon and
-//               the small patch more. On 8888 without depth test, each added triangle adds a fixed
-//               row charge on spans under 48 pixels; elsewhere the charge is per pixel.
+//               of the division d*F, which differ from the PSP's d. The model charges a patch by the
+//               points of its grid, as the PSP was measured to (PSP-GE-TIME-001), so the small patch
+//               costs more at every factor; a large one, whose pixels count too, can cost more or less.
 //   alloc       a patch draw whose control-point copy, u weights or vertex rows cannot be
 //               allocated draws nothing and is counted (ge_patch_alloc_failures), not dropped
 //               silently; the same draw with the allocations served draws. The link wraps
@@ -538,19 +538,18 @@ int main(void) {
     }
 
     /* timing: with the GE timing model on, factor F on division d costs exactly the GE clocks
-     * of the division d*F, and that is not the PSP's d: the model charges each triangle's rows
-     * and spans. The fixture is 8888, untextured, without depth test, the case that charges a
-     * fixed amount per row on spans under 48 pixels (ge_time_row_clk); elsewhere a span costs
-     * per pixel. A finer grid costs less for the dome, whose wide spans it cuts below 48 pixels,
-     * and more for the ribbon (21614 to 21936 clocks at factor 2) and for a 30-pixel patch (one
-     * more fixed row charge per triangle). The contract states the change. */
+     * of the division d*F, and that is not the PSP's d. The model charges a section by the points of
+     * its grid, and its tiles' pixels only where they cost more than that (ge_time_patch). For the
+     * 30-pixel patch the points decide: 2x1 has 6 and costs the least a section can, 4x2 has 15 and 8x4
+     * has 45, so a finer grid costs more. For the dome and the ribbon the pixels count too, and a finer
+     * grid's shorter rows can cost more or less: the dome more at factor 2, both less at 3 and 4. */
     {
         const uint32_t tiny_at = s_vtx;
         for (int v = 0; v < 4; v++)
             for (int u = 0; u < 4; u++) vtx(200.0f + 10.0f * (float)u, 100.0f + 10.0f * (float)v, 0xFFFFFFFFu);
         const Patch tiny_p = { tiny_at, 0x0404u, 0 };
-        const struct { const Patch *p; const char *name; int direction; /* 1: finer costs more, -1: costs less */ } shapes[] = {
-            { &dome_p, "bezier", -1 }, { &ribbon_p, "spline", 1 }, { &tiny_p, "small bezier", 1 },
+        const struct { const Patch *p; const char *name; int more; /* 1: finer costs more, 0: it only differs */ } shapes[] = {
+            { &dome_p, "bezier", 0 }, { &ribbon_p, "spline", 0 }, { &tiny_p, "small bezier", 1 },
         };
         ge_timing_set_enabled(1);
         int ok = 1;
@@ -566,7 +565,7 @@ int main(void) {
                 ge_patch_tess_set(f);
                 run_patches(shapes[s].p, 1, 2, 1, 0);
                 const double got = ge_timing_run_clk();
-                const int direction_ok = shapes[s].direction > 0 ? got > psp : got < psp;
+                const int direction_ok = shapes[s].more ? got > psp : got != psp;
                 if (got != fine || !direction_ok) {
                     snprintf(detail, sizeof detail, "%s factor %d: %.3f clocks, division %dx%d %.3f, the PSP's %.3f",
                              shapes[s].name, f, got, 2 * f, f, fine, psp);
@@ -576,7 +575,7 @@ int main(void) {
             }
         }
         snprintf(what, sizeof what, "factors 2 to 4 on 2x1 cost the clocks of the division 2F x F, not the PSP's "
-                 "2x1 (the dome less, the ribbon and the small patch more)%s%s", ok ? "" : ": ", detail);
+                 "2x1 (the small patch more)%s%s", ok ? "" : ": ", detail);
         check(ok, "timing", what);
         ge_timing_set_enabled(0);
         ge_patch_tess_set(1);

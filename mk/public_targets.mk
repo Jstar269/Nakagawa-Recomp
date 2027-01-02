@@ -163,6 +163,7 @@ PUBLIC_TARGETS := \
 	ge-tnl-census-selftest \
 	xr-selftest \
 	ge-patch-tess-selftest \
+	ge-time-model-selftest \
 	ge-scene-selftest \
 	ge-flight-overhead \
 	vfpu-tables-selftest \
@@ -419,6 +420,7 @@ HELP_DESCRIPTION_ge-specular-skip-mutants := prove the GE CPU-profile selftest k
 HELP_DESCRIPTION_ge-tnl-census-selftest := run the GPU T&L decline census selftest (#318) on the production GE object
 HELP_DESCRIPTION_xr-selftest := run the OpenXR (VR) module selftest (#791) against a fake OpenXR runtime: no headset or loader needed
 HELP_DESCRIPTION_ge-patch-tess-selftest := run the finer Bezier and spline patch selftest on the production GE object (no GPU)
+HELP_DESCRIPTION_ge-time-model-selftest := run the GE time model (SR_GE_TIMING=1) against the PSP's published times and print the table
 HELP_DESCRIPTION_ge-scene-selftest := run the GE scene record selftest (#1330): the dump, a consumer and the no-consumer identity on the production GE object, and the fixed-function colour-stage plan (#3494) against ge.c's arithmetic
 HELP_DESCRIPTION_ge-flight-overhead := measure the disarmed flight recorder cost on the GE draw path (recorder linked vs absent; no game data)
 HELP_DESCRIPTION_vfpu-tables-selftest := run the VFPU table-loader selftest

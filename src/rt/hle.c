@@ -4576,7 +4576,8 @@ uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp,
  *     finishes after it.  Measured (CASE=ge-timing, C5/T15): a list enqueued while the GE is
  *     busy finishes after the running one, and back-to-back lists show no measurable gap.
  *   - The cost of each chunk is ge.c's GE time model, in GE clocks, measured on a PSP-3000
- *     (CASE=ge-timing, PSP-GE-TIMING-001, PR #1321; issue #1296's third comment).  The GE clock
+ *     (CASE=ge-timing, PSP-GE-TIMING-001, PR #1321; issue #1296's third comment; CASE=ge-time-*,
+ *     PSP-GE-TIME-001 to -005, issue #6092).  The GE clock
  *     is the bus clock, so clocks become guest time at the emulated bus clock
  *     (sr_power_bus_clock_mhz) at the moment the work is charged.
  *   - Completion is an interrupt source the scheduler delivers (sched_set_ge_timing_hooks):
@@ -4602,8 +4603,8 @@ int ge_timing_on(void) {
         s_ge_timing = on && strcmp(on, "1") == 0;
         ge_timing_set_enabled(s_ge_timing);
         if (s_ge_timing)
-            fprintf(stderr, "GE_TIMING: on, GE time model measured on PSP-3000 (CASE=ge-timing, "
-                            "issue #1296), bus clock %u MHz\n", (unsigned)sr_power_bus_clock_mhz());
+            fprintf(stderr, "GE_TIMING: on, GE time model measured on PSP-3000 (CASE=ge-timing and "
+                            "ge-time-*, issues #1296 and #6092), bus clock %u MHz\n", (unsigned)sr_power_bus_clock_mhz());
     }
     return s_ge_timing;
 }

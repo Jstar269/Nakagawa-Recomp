@@ -4683,103 +4683,191 @@ static int vtx_nonfinite(const Vtx *a, const Vtx *b, const Vtx *c) {
     return 0;
 }
 
-/* ---- GE time model (opt-in, SR_GE_TIMING=1; issue #1296) ---------------------------------
+/* ---- GE time model (opt-in, SR_GE_TIMING=1; issues #1296 and #6092) ----------------------
  *
  * hle.c owns the GE timeline and list completion.  This block charges the work each
  * ge_run_list call hands the GE, in GE clocks.  The GE clock is the bus clock (measured: every
  * cost at 333/166 MHz is 0.665x its 222/111 MHz value), so hle.c converts clocks to guest time
  * with the emulated bus clock.
  *
- * Every coefficient is measured on a PSP-3000 (firmware 6.6x), 2026-10-25, with the PSP oracle
- * probe case CASE=ge-timing proposed in PR #1321 (record PSP-GE-TIMING-001, probe commits
- * d8d3d0f2 and e9ad91d9).  The derived table is the third comment on issue #1296; raw logs are
- * private.  Each constant names the cell of the #1296 measurement matrix (T0..T15) it comes
- * from, where the table attributes it to one.
+ * Every coefficient comes from one PSP-3000 (system software 6.61) in the game context, run by
+ * the PSP oracle probe; docs/HARDWARE_ORACLE.md has the tables.  A constant names its source:
+ *   PSP-GE-TIMING-001  CASE=ge-timing, boot 46, 2026-10-27 (cells T0..T15, issue #1296)
+ *   PSP-GE-TIME-001    CASE=ge-time-vertex, boot 464, 2026-12-28 (three values corrected by the
+ *                      second boot, 2027-01-01, in a comment on issue #6092)
+ *   PSP-GE-TIME-002    CASE=ge-time-through, boot 472, 2026-12-28
+ *   PSP-GE-TIME-003    CASE=ge-time-texture, boot 474, 2026-12-28 (its list stopped early)
+ *   PSP-GE-TIME-004    CASE=ge-time-fill, boot 476, 2026-12-28
+ *   PSP-GE-TIME-005    CASE=ge-time-misc, boot 466, 2026-12-28 (its list stopped early)
+ * "Fit" means a rule fitted to those cells, not something the PSP showed by itself.  The selftest
+ * tests/native/ge_time_model_selftest.c runs every published cell and prints how far off it is.
  *
  * Structure:
- *   list  = GE_T_LIST_CLK (T0: enqueue to finish of an empty FINISH/END list; hle.c charges it)
- *         + GE_T_WORD_CLK per other command word (T1-T3: NOP, state and matrix words alike)
- *         + per PRIM: GE_T_PRIM_CLK beyond its word, plus, for each primitive in it,
- *           max(its vertex work, its raster work)
- *         + CLUT loads (T13) and block transfers (T14), serially.
- *   Vertex and raster work overlap per primitive.  The data supports that and nothing wider:
- *   a two-triangle quad costs roughly the larger of setup and fill, sprite count and
- *   height make no difference to a fill (T5), and tiny triangles cost their vertex work alone
- *   (T6, T7).  No cell shows one large fill hiding the vertex work of other primitives, so the
- *   overlap is not taken across a whole PRIM.  The quad's measured +5-10% over the larger
- *   stage is a range, not a coefficient, and is not charged.  The #1296 per-frame totals were
- *   given between full overlap and none; this per-primitive overlap lies between the two.
- *   Not modelled: depth-rejected pixels are charged as drawn, clipping adds no work, and the
- *   CPU-side cost of the enqueue call (measured about 10 us while the GE is busy) is the
- *   caller's, not the GE's.
+ *   list  = GE_T_LIST_CLK (an empty list, enqueue to finish; hle.c charges it)
+ *         + GE_T_WORD_CLK per other command word
+ *         + per PRIM: for each primitive, max(its vertex work, its pixel work); the PRIM's own
+ *           set-up counts as vertex work of its first primitive
+ *         + per patch: max(its sections' work, its triangles' pixel work)
+ *         + palette loads and block transfers, serially.
+ *   The overlap is taken for each primitive, not across a PRIM: no cell shows one large fill hiding
+ *   the vertex work of other primitives beyond the little of GE_T_LEAD_CLK.
+ *   Pixel work is the sum over the rows a primitive covers: the row's fill, by the blocks of the
+ *   target it touches, and the lines of the texture cache it has to load.
+ *   A depth-rejected pixel costs what a drawn one does (PSP-GE-TIME-004 z-fail-*, untextured).
+ *   Not modelled: clipping and culling add no work, and the CPU-side cost of the enqueue call
+ *   (measured about 10 us while the GE is busy) is the caller's, not the GE's.  "The GE time
+ *   model" in docs/DEBUGGING.md lists what else is missing, and the PSP test for each.
  *
- * UNMEASURED_NEAREST: a class the matrix did not measure is charged as the structurally
- * nearest measured class, and every such use carries this tag and names the class it borrows.
- * It is a stand-in until a cell measures it, never a measured value. */
-#define GE_T_LIST_CLK          1665.0  /* T0: empty list, enqueue to finish interrupt */
-#define GE_T_WORD_CLK          2.03    /* T1-T3: one command word (NOP, state, matrix) */
-#define GE_T_PRIM_CLK          58.0    /* one PRIM beyond its command word */
-#define GE_T_THROUGH_TRI_CLK   18.3    /* T6: one through-mode 1-pixel triangle in a list */
-#define GE_T_VTX_POS_F32_CLK   6.1     /* T7: transformed vertex, position f32, list or strip */
-#define GE_T_VTX_POS_S16_CLK   5.0     /* T8: position 16-bit */
-#define GE_T_VTX_POS_S8_CLK    9.4     /* T8: position 8-bit */
-#define GE_T_VTX_INDEX16_CLK   38.9    /* T7: indexed (u16) transformed vertex, position f32 */
-#define GE_T_VTX_COLOR_CLK     2.0     /* T8: + colour 8888 */
-#define GE_T_VTX_UV_CLK        4.05    /* T8: + uv f32 */
-#define GE_T_VTX_NORMAL_CLK    6.1     /* T8: + normal f32 */
-#define GE_T_VTX_WEIGHT1_CLK   10.6    /* T10: skinning, one f32 weight */
-#define GE_T_VTX_WEIGHTN_CLK   7.0     /* T10: each further f32 weight */
-#define GE_T_VTX_LIGHTS4_CLK   1.2     /* T9: 4 lights (0 or 1 light: +0) */
-#define GE_T_ROW_8888_CLK      1.0     /* T5: 8888 sprite row up to 32 px: 1 + 0.274*w */
-#define GE_T_PX_8888_NARROW    0.274   /* T5 */
-#define GE_T_PX_8888_WIDE      0.52    /* T5: 8888 row from 64 px up, per pixel */
-#define GE_T_PX_5650           0.27    /* 5650 fill, 64-px strips, per pixel */
-#define GE_T_PX_8888_DEPTH     0.76    /* T4/T12: colour+depth clear and depth test+write, 8888 */
-#define GE_T_PX_5650_DEPTH     0.28    /* T4: colour+depth clear, 5650 */
-#define GE_T_LINEAR_FILTER     1.10    /* T11: linear filtering adds 10-20%; charged at the low end */
-#define GE_T_CLUT16_CLK        5.2     /* T13: CLUT load, per entry, 16 entries */
-#define GE_T_CLUT256_CLK       1.07    /* T13: CLUT load, per entry, 256 entries */
-#define GE_T_XFER_RAM_CLK      0.68    /* T14: block transfer per byte, RAM to eDRAM */
-#define GE_T_XFER_EDRAM_CLK    0.44    /* T14: block transfer per byte, eDRAM to eDRAM */
+ * UNMEASURED_NEAREST: a class no run measured is charged as the structurally nearest measured
+ * class, and every such use carries this tag and names the class it borrows.  It is a stand-in
+ * until a cell measures it, never a measured value. */
+#define GE_T_LIST_CLK          1665.0  /* PSP-GE-TIMING-001 T0, 2026-10-27: empty list, enqueue to finish interrupt */
+#define GE_T_WORD_CLK          2.03    /* PSP-GE-TIMING-001 T1-T3, 2026-10-27: one command word (NOP, state, matrix) */
+#define GE_T_PRIM_CLK          58.0    /* PSP-GE-TIMING-001 T6 per PRIM, 2026-10-27: one PRIM beyond its command word */
+#define GE_T_LEAD_CLK          64.0    /* PSP-GE-TIME-002 line-32x0, 2026-12-28: how far vertex work runs ahead of the pixels (fit) */
+#define GE_T_XFER_RAM_CLK      0.68    /* PSP-GE-TIMING-001 T14, 2026-10-27: block transfer per byte, RAM to eDRAM */
+#define GE_T_XFER_EDRAM_CLK    0.44    /* PSP-GE-TIMING-001 T14, 2026-10-27: block transfer per byte, eDRAM to eDRAM */
+
+/* One vertex.  PSP-GE-TIME-001 and -002, 2026-12-28.  The published numbers hold a PRIM and its words, 0.09 clocks for
+ * each of its 768 vertices; here those are charged apart, so these are less by that much (0.512 a byte there is 0.51). */
+#define GE_T_VTX_BYTE_CLK      0.51    /* -001, -002: reading a vertex, per byte, every morph target counted (fit) */
+#define GE_T_VTX_MIN_CLK       4.97    /* -001 c-pos16, p8-uv8; -002 tri-p16: no vertex costs less */
+#define GE_T_VTX_BYTES3_CLK    9.37    /* -001 c-pos8: a lone 8-bit position, off the rule by bytes */
+#define GE_T_VTX_BYTES10_CLK   5.81    /* -001 p16-uv16, p16-n8; -002 tri-p16-uv16, sprite-uv16: 10 bytes, off the rule */
+#define GE_T_VTX_MORPH_CLK     3.88    /* -001 morph2-p16: no morph target costs less */
+#define GE_T_IDX_CLK           31.35   /* -001 i16 to i8-pos8, p16-all16-i16: an indexed vertex (fit) */
+#define GE_T_IDX_BYTE_CLK      1.3     /* the same cells: per byte of the index (fit) */
+#define GE_T_IDX_VTX_BYTE_CLK  0.38    /* the same cells: per byte of the vertex (fit) */
+#define GE_T_WEIGHT_CLK        3.6     /* -001 c-w32-1 to w8-8: a skinned vertex (fit) */
+#define GE_T_WEIGHT_EACH_CLK   6.95    /* the same cells: per weight, of 8, 16 or 32 bits alike (fit) */
+#define GE_T_WEIGHT_NORMAL_CLK 3.0     /* -001 w8-4-p16-n8, w8-8-p16-n8-uv16: per weight more with a normal (fit) */
+#define GE_T_LIGHT_CLK         11.0    /* -001 c-lights0 to spot-spec4: a lit vertex (fit) */
+#define GE_T_LIGHT_DIR_CLK     0.59    /* -001 c-lights1 to c-lights4: per directional light */
+#define GE_T_LIGHT_DIR_SPEC_CLK 1.38   /* -001 dir-spec1, dir-spec4: per directional light with specular */
+#define GE_T_LIGHT_POINT_CLK   11.06   /* -001 point1 to spot4: per point or spot light */
+#define GE_T_LIGHT_POINT_SPEC_CLK 19.1 /* -001 spot-spec4: per spot light with specular */
+
+/* One Bezier or spline section.  PSP-GE-TIME-001 bez-*, spl-*, 2026-12-28. */
+#define GE_T_PATCH_CLK         72.0    /* a section (fit to division 4 and up) */
+#define GE_T_PATCH_POINT_CLK   9.65    /* per point of its grid, (division + 1) squared (fit) */
+#define GE_T_PATCH_BYTE_CLK    0.51    /* per byte of a point beyond its position: GE_T_VTX_BYTE_CLK, fits bez-4x4-4-uvc */
+#define GE_T_PATCH_MIN_CLK     223.0   /* bez-4x4-1, bez-4x4-2 less their 3 words: no section costs less */
+
+/* One row of pixels.  A block is 64 bytes of the colour or the depth buffer: PSP-GE-TIME-002 and -004,
+ * 2026-12-28, cost 1 + 0.254 w while a row touches one or two of them, and jump with the third.  The
+ * block is a fit: it explains the widths, and why some 16-bit widths cost more than others. */
+#define GE_T_ROW_CLK           1.0     /* -004 w4-* to w32-*, 2026-12-28: a row (fit) */
+#define GE_T_ROW_PX_CLK        0.254   /* the same cells and z-w16-8888: per pixel, all four formats alike (fit) */
+#define GE_T_ROW_MIN_CLK       2.0     /* -002 spr-2x16, -004 w4-*: no row costs less */
+#define GE_T_ROW_3_8888_CLK    17.1    /* -004 w33-8888 to w48-8888: more at 3 blocks, 32 bits (fit) */
+#define GE_T_ROW_3_16BIT_CLK   14.0    /* -004 w47-565 to w63-565: more at 3 blocks, 16 bits (fit) */
+#define GE_T_ROW_BLOCK_CLK     4.05    /* -004 w60-8888 to w96-8888, -002 spr-80x16 to spr-480x128: per block from 4 on (fit) */
+#define GE_T_ROW_BLOCKS_CLK    (-1.9)  /* the same cells (fit) */
+#define GE_T_ROW_ODD_CLK       2.7     /* -004 w63-8888, -002 spr-80x16: more with an odd number of blocks, 32 bits (fit) */
+#define GE_T_ROW_PART_CLK      1.4     /* -004 w56-8888 to w63-8888: more per end inside a block, at 4 blocks (fit) */
+#define GE_T_ROW_Z_3_CLK       12.4    /* -004 z-w32-8888, 2026-12-28: more at 3 blocks of colour and depth */
+#define GE_T_ROW_Z_BLOCK_CLK   4.8     /* -004 z-w48-8888, z-w64-8888, z-test-8888: per block from 5 on (fit) */
+#define GE_T_ROW_Z_BLOCKS_CLK  2.75    /* the same cells (fit) */
+#define GE_T_ROW_Z_16BIT_CLK   0.6     /* -004 z-w48-565, z-w64-565: more with depth on a 16-bit target, from 2 colour blocks on */
+#define GE_T_SPRITE_2_CLK      26.2    /* -002 spr-32x2, 2026-12-28: no sprite across two blocks costs less (one cell) */
+#define GE_T_TRI_CLK           (-2.5)  /* -002 tris-2x16 to tris-16x16, 2026-12-28: a triangle inside one block against its rows (fit) */
+
+/* One line.  PSP-GE-TIME-002 line-*, lines-*, 2026-12-28. */
+#define GE_T_LINE_ROW_CLK      2.06    /* line-0x8 to line-32x128: a row of a line that is not flat (fit) */
+#define GE_T_LINE_CLK          (-1.4)  /* the same cells (fit) */
+#define GE_T_LINE_STRIP_ROW_CLK 1.86   /* lines-32x32: a row of a strip's segment */
+#define GE_T_LINE_STRIP_MIN_CLK 9.1    /* lines-8x0: no segment of a strip costs less */
+
+/* One line of the texture cache: 16 bytes of each of 8 rows (PSP-GE-TEXCACHE-002, 2026-12-26).
+ * PSP-GE-TIME-003, 2026-12-28, with T11 and s3 of PSP-GE-TIMING-001, 2026-10-27. */
+#define GE_T_TEX_LINE_CLK      162.0   /* c-8888-64 to 8888-512-x4: loading a line of a linear texture (fit) */
+#define GE_T_TEX_STRIDE_CLK    8.5     /* the same cells: more per 256 bytes of its stride (fit) */
+#define GE_T_TEX_LINE_SWZ_CLK  50.0    /* *s-* cells: a line of a swizzled texture, of every stride (fit) */
+#define GE_T_TEX_LINE_DXT_CLK  61.0    /* PSP-GE-TIMING-001 T11 and s3 dxt1, 2026-10-27: 4 x 8 texels of DXT1 (fit) */
+#define GE_T_TEX_FIRST_CLK     32.0    /* PSP-GE-TIME-005 sw-none-8888, sw-flush-*, sw-tex-*, 2026-12-28: more per line ... */
+#define GE_T_TEX_FIRST_LINES   8       /* ... for the lines those 16 x 16 sprites load: 2 of CLUT8, 8 of 8888 */
+/* The cache: two halves, for even and odd groups of 8 texel rows, each keeping the lines read last.
+ * A fit to the times: 36 to 44 lines a half fit within 9 %, 32 and 48 are 13 and 16 % off.  PSP-GE-TEXCACHE-002 leaves the
+ * real size and order open, and this is not the count of SR_GPU_STATS=2 below, which takes the most it can hold. */
+#define GE_TEX_TIME_HALVES     2
+#define GE_TEX_TIME_LINES      40
+
+/* Palette loads, command word included, for 1, 2, 4, 8, 16 and 32 blocks of 32 bytes.
+ * PSP-GE-TIME-005 clut32-*, clut16-*, 2026-12-28. */
+static const double s_ge_clut_load_clk[6] = { 65.0, 61.0, 72.0, 89.0, 136.0, 201.0 };
+#define GE_T_CLUT_ADDR_CLK     20.0    /* PSP-GE-TIMING-001 T13, 2026-10-27, against clut32-2 and clut32-32: more for a load whose address
+                                        * was written since the last one (19 and 22; fit across two runs) */
+
+/* No host runs a list this long.  In nanoseconds it still fits 64 bits at every bus clock a PSP has, so what
+ * hle_ge.c and ge_thread.c add to their timeline can't wrap. */
+#define GE_T_RUN_MAX_CLK       0x1p50
 
 static int s_ge_timing_model;          /* ge_timing_set_enabled(); 0 skips every charge */
 static double s_ge_run_clk;            /* GE clocks of the current ge_run_list call */
-static unsigned long s_ge_run_tail_words; /* FINISH and the terminating END: part of T0 */
-static double s_ge_prim_vtx_share;     /* vertex clocks of one primitive of the current PRIM */
+static unsigned long s_ge_run_tail_words; /* FINISH and the terminating END: part of GE_T_LIST_CLK */
+static double s_ge_prim_vtx_share;     /* vertex clocks of one primitive of the current PRIM or patch */
+static double s_ge_prim_setup_clk;     /* the PRIM's set-up, until its first primitive */
+static double s_ge_prim_lead_clk;      /* how far the vertex work is ahead of the pixel work */
+static int s_ge_prim_line_strip;       /* the current PRIM is a line strip */
+static int s_ge_clut_addr_new;         /* the palette's address was written since the last load */
+/* The lines the modelled cache holds, in each half the one read last first: the guest address of a line's first byte,
+ * plus 1 (0: empty).  It outlives a list, as the PSP's does, and only a TEXFLUSH empties it. */
+static uint32_t s_ge_tex_time_lines[GE_TEX_TIME_HALVES][GE_TEX_TIME_LINES];
 unsigned long g_ge_list_commands = 0;  /* command words fetched by the current ge_run_list call */
 
-void ge_timing_set_enabled(int on) { s_ge_timing_model = on != 0; }
+static void ge_time_tex_flush(void) { memset(s_ge_tex_time_lines, 0, sizeof s_ge_tex_time_lines); }
+
+void ge_timing_set_enabled(int on) {
+    if (s_ge_timing_model != (on != 0)) {
+        ge_time_tex_flush();
+        s_ge_clut_addr_new = 0;
+    }
+    s_ge_timing_model = on != 0;
+}
 double ge_timing_list_clk(void) { return GE_T_LIST_CLK; }
 double ge_timing_run_clk(void) {
     unsigned long words = g_ge_list_commands > s_ge_run_tail_words
                               ? g_ge_list_commands - s_ge_run_tail_words : 0ul;
-    return s_ge_run_clk + (double)words * GE_T_WORD_CLK;
+    return fmin(s_ge_run_clk + (double)words * GE_T_WORD_CLK, GE_T_RUN_MAX_CLK);
 }
 
-/* Vertex work of one submitted vertex in the current state. */
-static double ge_time_vertex_clk(const VFmt *vf, int idxfmt) {
-    /* T6 timed 1-pixel triangles in a list: 18.3 clk each, three vertices.  Transformed lists
-     * and strips cost the same per vertex (T7), so through mode is charged per vertex too.
-     * UNMEASURED_NEAREST: through-mode attribute formats other than T6's, and through-mode
-     * strips, fans, sprites, lines and points, as the T6 per-vertex cost. */
-    if (vf->through) return GE_T_THROUGH_TRI_CLK / 3.0;
-    double c;
-    if (idxfmt)               c = GE_T_VTX_INDEX16_CLK; /* UNMEASURED_NEAREST: index8 and u32, and indexed non-f32 positions, as indexed u16 with f32 */
-    else if (vf->pos_fmt == 2) c = GE_T_VTX_POS_S16_CLK;
-    else if (vf->pos_fmt == 1) c = GE_T_VTX_POS_S8_CLK;
-    else                       c = GE_T_VTX_POS_F32_CLK; /* pos_fmt 0 decodes as f32 (decode_vtype) */
-    if (vf->col_fmt) c += GE_T_VTX_COLOR_CLK;  /* UNMEASURED_NEAREST: 5650/5551/4444 as 8888 */
-    if (vf->tc_fmt)  c += GE_T_VTX_UV_CLK;     /* UNMEASURED_NEAREST: uv 8/16 as f32 */
-    if (vf->nrm_fmt) c += GE_T_VTX_NORMAL_CLK; /* UNMEASURED_NEAREST: normal 8/16 as f32 */
-    if (vf->w_n)     /* UNMEASURED_NEAREST: weights 8/16 as f32 */
-        c += GE_T_VTX_WEIGHT1_CLK + GE_T_VTX_WEIGHTN_CLK * (double)(vf->w_n - 1);
-    if (ge.lighting_enable) {
-        int lights = 0;
-        for (int i = 0; i < 4; i++) lights += ge.light_on[i] != 0;
-        /* UNMEASURED_NEAREST: 2 lights as 1 (+0), 3 lights as 4. */
-        if (lights >= 3) c += GE_T_VTX_LIGHTS4_CLK;
+/* The lights' work on one vertex. */
+static double ge_time_light_clk(void) {
+    double c = GE_T_LIGHT_CLK;
+    for (int i = 0; i < 4; i++) {
+        if (!ge.light_on[i]) continue;
+        const uint32_t type = ge.light_type[i] >> 8 & 3u, comp = ge.light_type[i] & 3u;
+        /* A powered diffuse light costs the plain one (dir-pow4).  UNMEASURED_NEAREST: component 3 as the plain
+         * one, type 3 as a spot light, a powered point or spot light as a plain one, and a point light with specular as a
+         * spot light with it.  UNMEASURED_NEAREST: lights of different kinds as the sum of their own costs. */
+        if (type == 0u) c += comp == 1u ? GE_T_LIGHT_DIR_SPEC_CLK : GE_T_LIGHT_DIR_CLK;
+        else            c += comp == 1u ? GE_T_LIGHT_POINT_SPEC_CLK : GE_T_LIGHT_POINT_CLK;
     }
-    /* UNMEASURED_NEAREST: a morphed vertex (morph_n > 1) as one unmorphed vertex. */
+    return c;
+}
+
+/* Vertex work of one submitted vertex in the current state: the longest of reading it, skinning
+ * it and lighting it.  Through and transform mode cost the same by the format. */
+static double ge_time_vertex_clk(const VFmt *vf, int idxfmt) {
+    static const double index_bytes[4] = { 0.0, 1.0, 2.0, 4.0 };
+    double c;
+    if (idxfmt) {
+        /* UNMEASURED_NEAREST: indexed vertices of more than 16 bytes, morphed ones and those of
+         * through mode on the line through the eight cells of 3 to 16 bytes. */
+        c = GE_T_IDX_CLK + GE_T_IDX_BYTE_CLK * index_bytes[idxfmt & 3] + GE_T_IDX_VTX_BYTE_CLK * vf->stride;
+    } else {
+        c = vf->stride == 3 ? GE_T_VTX_BYTES3_CLK : vf->stride == 10 ? GE_T_VTX_BYTES10_CLK
+                                                                     : GE_T_VTX_BYTE_CLK * vf->stride;
+        if (c < GE_T_VTX_MIN_CLK) c = GE_T_VTX_MIN_CLK;
+        /* UNMEASURED_NEAREST: 3 to 8 targets of short vertices, per target, as 2 of them. */
+        if (vf->morph_n > 1 && c < GE_T_VTX_MORPH_CLK * vf->morph_n) c = GE_T_VTX_MORPH_CLK * vf->morph_n;
+    }
+    if (vf->through) return c;
+    /* UNMEASURED_NEAREST: an indexed vertex that is skinned or lit, and one that is both, as the longest of the
+     * steps, which is what every cell with reading and one more step shows. */
+    if (vf->w_n)
+        c = fmax(c, GE_T_WEIGHT_CLK + vf->w_n * (GE_T_WEIGHT_EACH_CLK + (vf->nrm_fmt ? GE_T_WEIGHT_NORMAL_CLK : 0.0)));
+    if (ge.lighting_enable) c = fmax(c, ge_time_light_clk());
     return c;
 }
 
@@ -4803,95 +4891,219 @@ static uint64_t ge_prim_vertex_refs(int type, int count) {
     return (uint64_t)ge_time_prim_count(type, count) * per_prim[type & 7];
 }
 
-/* A PRIM (or a patch, `patch` != 0) is about to run: charge its fixed and vertex work and set
- * the share that overlaps each primitive's raster work. */
-static void ge_time_prim_begin(uint32_t op, int patch) {
+/* A PRIM is about to run: charge its set-up and vertex work, and set the share that overlaps each
+ * primitive's pixel work. */
+static void ge_time_prim_begin(uint32_t op) {
     VFmt vf; decode_vtype(ge.vtype, &vf);
-    int idxfmt = (int)((ge.vtype >> 11) & 3);
-    int count = patch ? (int)(op & 0xFFu) * (int)((op >> 8) & 0xFFu) : (int)(op & 0xFFFFu);
-    double vtx = ge_time_vertex_clk(&vf, idxfmt) * (double)count;
+    const int type = (int)((op >> 16) & 7u), count = (int)(op & 0xFFFFu);
+    const double vtx = ge_time_vertex_clk(&vf, (int)((ge.vtype >> 11) & 3)) * (double)count;
+    const unsigned long prims = ge_time_prim_count(type, count);
     s_ge_run_clk += GE_T_PRIM_CLK + vtx;
-    /* UNMEASURED_NEAREST: bezier/spline patches as a PRIM of their control points, with no
-     * overlap between them and the tessellated triangles' raster work (no cell times patches). */
-    unsigned long prims = patch ? 0ul : ge_time_prim_count((int)((op >> 16) & 7u), count);
     s_ge_prim_vtx_share = prims ? vtx / (double)prims : 0.0;
+    /* PSP-GE-TIME-005 sw-none-t8, 2026-12-28: a PRIM of one 16 x 16 sprite costs the sprite's pixels alone. */
+    s_ge_prim_setup_clk = GE_T_PRIM_CLK;
+    s_ge_prim_line_strip = type == 2;
 }
 
-/* One primitive's raster work: only what exceeds its overlapping vertex share costs time. */
+/* A patch of `sections` sections is about to be drawn, each as a grid of tu x tv tiles: charge its
+ * sections, whose work overlaps the pixel work of the tiles' primitives (kind 0: two triangles a tile, 1: three
+ * lines, else points). */
+static void ge_time_patch(const VFmt *vf, int sections, int tu, int tv, int kind) {
+    /* UNMEASURED_NEAREST: a normal as bytes read, as the uv and colour of bez-4x4-4-uvc; 8- and 16-bit attributes as
+     * float ones; unequal divisions by their points; weights, lights, a made normal and made texture coordinates as
+     * nothing; and patches of lines or points as patches of triangles. */
+    const double more = (vf->tc_fmt ? 8.0 : 0.0) + (vf->col_fmt ? 4.0 : 0.0) + (vf->nrm_fmt ? 12.0 : 0.0);
+    const double points = (double)(tu + 1) * (double)(tv + 1);
+    const double section = GE_T_PATCH_CLK + points * (GE_T_PATCH_POINT_CLK + GE_T_PATCH_BYTE_CLK * more);
+    const double clk = (double)sections * fmax(section, GE_T_PATCH_MIN_CLK);
+    const double tiles = (double)sections * (double)tu * (double)tv;
+    s_ge_run_clk += clk;
+    /* bez-4x4-1 to -16: the pixels of a patch of 30 x 16 cost nothing more.  UNMEASURED_NEAREST: a larger patch,
+     * whose tiles' pixels cost more than their share, as the primitives of a PRIM. */
+    s_ge_prim_vtx_share = clk / (kind == 0 ? 2.0 * tiles : kind == 1 ? 3.0 * tiles : (double)sections * points);
+    s_ge_prim_setup_clk = 0.0;
+    s_ge_prim_line_strip = 0;
+}
+
+static void ge_time_prim_end(void) { s_ge_prim_vtx_share = s_ge_prim_setup_clk = 0.0; s_ge_prim_line_strip = 0; }
+
+/* One primitive's pixel work: only what exceeds its overlapping vertex share costs time.  While the pixels take longer, the
+ * vertex work runs ahead, and a primitive with few pixels behind them takes back what it is ahead: of the lines of
+ * line-32x0 every fourth costs less than its vertices, and the PSP takes the pixels' time for all of them.
+ * UNMEASURED_NEAREST: how far ahead it gets; line-32x0 needs more than 48 clocks, and no cell sets an upper end. */
 static void ge_time_raster(double clk) {
-    if (clk > s_ge_prim_vtx_share) s_ge_run_clk += clk - s_ge_prim_vtx_share;
+    const double over = clk - (s_ge_prim_vtx_share + s_ge_prim_setup_clk);
+    s_ge_prim_setup_clk = 0.0;
+    const double charged = fmax(over, -s_ge_prim_lead_clk);
+    s_ge_run_clk += charged;
+    s_ge_prim_lead_clk = fmin(s_ge_prim_lead_clk + charged, GE_T_LEAD_CLK);
 }
 
-/* Texel-fetch cost per pixel of the bound texture (T11, nearest filtering), or 0 where the
- * texture runs at the untextured fill rate.  Rows: 8888, 5650, CLUT8, CLUT4, DXT1; columns:
- * 64, 128, 256 and 512 square, swizzled 512.  A negative cell was not measured. */
-static double ge_time_texel_clk(void) {
-    static const double cells[5][5] = {
-        { 5.25, 6.3,  6.9,  7.8,  2.1  },   /* 8888 */
-        { 0.0,  3.2,  3.4,  3.6,  1.3  },   /* 5650 (64x64 at fill rate) */
-        { 0.0,  1.07, 1.86, 1.88, 0.88 },   /* CLUT8 (64x64 at fill rate) */
-        { 0.0,  -1.0, -1.0, 1.14, 0.65 },   /* CLUT4 (64x64 at fill rate; 128, 256 not measured) */
-        { 2.2,  2.4,  2.6,  2.43, -1.0 },   /* DXT1 (no swizzled form) */
-    };
-    int row;
-    switch (ge.tex_fmt & 0xFu) {
-        case 3: row = 0; break;
-        case 0: row = 1; break;
-        case 5: row = 2; break;
-        case 4: row = 3; break;
-        case 8: row = 4; break;
-        case 1: case 2: case 6: row = 1; break; /* UNMEASURED_NEAREST: 5551, 4444, CLUT16 as 5650 (16 bpp) */
-        case 7: row = 0; break;                 /* UNMEASURED_NEAREST: CLUT32 as 8888 (32 bpp) */
-        default: row = 4; break;                /* UNMEASURED_NEAREST: DXT3, DXT5 as DXT1 */
+/* The 64-byte blocks that `w` pixels of `bytes` each touch from column `x` of a buffer at `base`. */
+static int ge_time_blocks(uint32_t base, int x, int w, int bytes) {
+    const int first = (int)(base & 63u) + x * bytes;
+    return (first + w * bytes - 1) / 64 - first / 64 + 1;
+}
+
+/* Fill work of one row of `w` pixels from column `x` in the current state.  Blending, alpha,
+ * colour and stencil tests, dither, fog, logic operations, masks and antialiasing add nothing (PSP-GE-TIME-004, 2026-12-28,
+ * on 8888 and 5650), a clear of colour or alpha costs the plain fill, and a clear of depth what
+ * a depth test does, passed, failed or written.
+ * UNMEASURED_NEAREST: those states on 5551 and 4444 as on 5650. */
+static double ge_time_row_clk(int x, int w) {
+    if (w <= 0) return 0.0;
+    const int wide = (ge.fbfmt & 3u) == 3u, bytes = wide ? 4 : 2;
+    const int depth = ge.clear ? (ge.clear_mode & 0x400u) != 0 : ge.ztest_enable != 0;
+    const uint32_t base = ge_fb_addr();
+    const double row = fmax(GE_T_ROW_CLK + GE_T_ROW_PX_CLK * w, GE_T_ROW_MIN_CLK);
+    const int n = ge_time_blocks(base, x, w, bytes);
+    if (wide && depth) {
+        /* UNMEASURED_NEAREST: a narrow row whose colour lies across two blocks, 3 with its depth, as the
+         * 32 pixels of z-w32-8888, which touch as many. */
+        const int all = n + ge_time_blocks(ge.zbp, x, w, 2);
+        if (all <= 2) return row;
+        if (all == 3) return row + GE_T_ROW_Z_3_CLK;
+        /* 4 blocks: interpolated, half-way between the cells with 3 and with 5 (no cell has 4 alone). */
+        if (all == 4) return row + 0.5 * (GE_T_ROW_Z_3_CLK + 5.0 * GE_T_ROW_Z_BLOCK_CLK + GE_T_ROW_Z_BLOCKS_CLK);
+        return row + GE_T_ROW_Z_BLOCK_CLK * all + GE_T_ROW_Z_BLOCKS_CLK;
     }
-    /* UNMEASURED_NEAREST: a non-square texture by its larger side; sides under 64 as 64 and
-     * over 512 as 512 (the texture-cache geometry behind the size steps is not measured). */
-    unsigned side = (unsigned)(ge.tex_w > ge.tex_h ? ge.tex_w : ge.tex_h);
-    int col = 0;
-    while (col < 3 && (64u << col) < side) col++;
-    double v;
-    if (ge.tex_swizzle && cells[row][4] >= 0.0) {
-        v = cells[row][4];  /* UNMEASURED_NEAREST: swizzled sizes other than 512 as swizzled 512 */
-    } else {
-        /* UNMEASURED_NEAREST: a size the row did not measure as the nearest measured size by
-         * powers of two, the larger on a tie. */
-        v = cells[row][col];
-        for (int d = 1; v < 0.0 && d < 4; d++) {
-            if (col + d < 4 && cells[row][col + d] >= 0.0) v = cells[row][col + d];
-            else if (col - d >= 0 && cells[row][col - d] >= 0.0) v = cells[row][col - d];
+    double more = 0.0;
+    if (n == 3) {
+        more = wide ? GE_T_ROW_3_8888_CLK : GE_T_ROW_3_16BIT_CLK;
+    } else if (n > 3) {
+        /* An odd number of blocks costs the next even one.  16 bits: w96-565 and w63-565 have 4 blocks;
+         * UNMEASURED_NEAREST: more than 4 as on 8888, without what an odd number adds there. */
+        more = GE_T_ROW_BLOCK_CLK * (n + (n & 1)) + GE_T_ROW_BLOCKS_CLK;
+        if (wide && (n & 1)) more += GE_T_ROW_ODD_CLK;
+        if (wide && n == 4) {
+            const int first = (int)(base & 63u) + x * bytes;
+            more += GE_T_ROW_PART_CLK * ((first % 64 != 0) + ((first + w * bytes) % 64 != 0));
         }
     }
-    /* UNMEASURED_NEAREST: linear on only one of the minify/magnify filters as linear. */
-    if ((ge.tex_filter & 1u) || ((ge.tex_filter >> 8) & 1u)) v *= GE_T_LINEAR_FILTER;
-    return v;
+    if (depth && n >= 2) more += GE_T_ROW_Z_16BIT_CLK;
+    return row + more;
 }
 
-/* Raster work of one span `w` pixels wide in the current fill state.  Fill and texel fetch
- * overlap (T11: a small enough texture runs at the untextured fill rate), so a textured row
- * costs the larger of the two. */
-static double ge_time_row_clk(int w) {
-    if (w <= 0) return 0.0;
-    /* UNMEASURED_NEAREST: a colour-only clear as a plain fill of the same format. */
-    int depth = ge.clear ? (ge.clear_mode & 0x400u) != 0 : ge.ztest_enable != 0;
-    double fill;
-    if ((ge.fbfmt & 3u) == 3u) {
-        if (depth)        fill = GE_T_PX_8888_DEPTH * w; /* UNMEASURED_NEAREST: depth on spans narrower than the full-screen cells, as full-screen */
-        else if (w <= 32) fill = GE_T_ROW_8888_CLK + GE_T_PX_8888_NARROW * w;
-        else if (w >= 64) fill = GE_T_PX_8888_WIDE * w;
-        else if (w < 48)  fill = GE_T_ROW_8888_CLK + GE_T_PX_8888_NARROW * w; /* UNMEASURED_NEAREST: 33-47 px as the up-to-32 band */
-        else              fill = GE_T_PX_8888_WIDE * w;  /* UNMEASURED_NEAREST: 48-63 px as the from-64 band */
+/* One texture level as the time model reads it. */
+typedef struct GeTimeTex {
+    uint32_t base;        /* its first byte */
+    uint32_t group;       /* bytes from one group of 8 texel rows to the next */
+    uint32_t step;        /* bytes from one line of a group to the next */
+    int w, h;             /* its size in texels */
+    int across;           /* texels of a row in one line */
+    double su, sv;        /* its texels per texel of level 0 */
+    double line_clk;      /* loading one line */
+    double first_clk;     /* more for the first lines of a primitive */
+    double half;          /* 0.5 with linear filtering, which reads the texels on both sides of the point; else 0 */
+} GeTimeTex;
+
+static GeTimeTex ge_time_tex_level(uint32_t level, int linear) {
+    static const uint8_t bits_of[16] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8, 8, 8, 8, 8, 8 };
+    const TexLevel l = tex_level(level);
+    const uint32_t fmt = ge.tex_fmt & 15u, bits = bits_of[fmt];
+    const uint32_t stride = ge_tex_row_bytes(l.bufw ? l.bufw : (uint32_t)l.w, bits);
+    GeTimeTex t = {0};
+    t.base = SR_PHYS(l.addr);
+    t.w = l.w > 0 ? l.w : 1;
+    t.h = l.h > 0 ? l.h : 1;
+    t.su = ge.tex_w > 0 ? (double)t.w / ge.tex_w : 1.0;
+    t.sv = ge.tex_h > 0 ? (double)t.h / ge.tex_h : 1.0;
+    t.half = linear ? 0.5 : 0.0;
+    if (fmt >= 8u) {
+        /* Kept unpacked, 4 x 8 texels a line: two blocks of 4 x 4, one below the other.
+         * UNMEASURED_NEAREST: DXT3 and DXT5 as DXT1. */
+        t.across = 4;
+        t.step = bits * 2u;
+        t.group = stride * 8u;
+        t.line_clk = GE_T_TEX_LINE_DXT_CLK;
+        return t;
+    }
+    t.across = (int)(128u / bits);
+    t.group = stride * 8u;
+    if (ge.tex_swizzle) {
+        /* UNMEASURED_NEAREST: the first lines of a small primitive as the others (sw-* are linear textures). */
+        t.step = 128u;
+        t.line_clk = GE_T_TEX_LINE_SWZ_CLK;
     } else {
-        /* UNMEASURED_NEAREST: 16-bit fill at other span widths as the 64-px strips; 5551 and
-         * 4444 as 5650; a 16-bit depth test as the 5650 colour+depth clear. */
-        fill = (depth ? GE_T_PX_5650_DEPTH : GE_T_PX_5650) * w;
+        /* UNMEASURED_NEAREST: a stride over 2048 bytes as 2048. */
+        t.step = 16u;
+        t.line_clk = GE_T_TEX_LINE_CLK + GE_T_TEX_STRIDE_CLK * (double)(stride < 2048u ? stride : 2048u) / 256.0;
+        t.first_clk = GE_T_TEX_FIRST_CLK;
     }
-    /* Blend, alpha test, dither and fog add nothing on 8888 (T12).  UNMEASURED_NEAREST: on
-     * 16-bit targets, and stencil, colour test, logic op and masks anywhere, as adding nothing. */
-    if (ge.tex_enable && !ge.clear) {
-        double texel = ge_time_texel_clk() * w;
-        if (texel > fill) fill = texel;
+    return t;
+}
+
+/* The levels and the filter a span reads whose footprint is `rho` texels a pixel (the larger axis), by the same
+ * rules the sampler takes them from (shade): returns how many levels, 1 or 2.  `q` is the span's 1/w.
+ * At one texel a pixel the magnifying filter counts (PSP-GE-TIME-003 8888-512-mag, -min, 2026-12-28).
+ * UNMEASURED_NEAREST: the minifying filter below that size; mip levels, each as a texture of its size, and both levels
+ * of a blend; a texture in eDRAM as one in main RAM. */
+static int ge_time_tex_pick(GeTimeTex t[2], double rho, float q) {
+    uint32_t level = 0u;
+    int frac = 0, minify = rho > 1.0;
+    if (ge_tex_mip_active(&ge)) {
+        const int detail16 = tex_detail16(ge_lod_log16((float)rho), q);
+        ge_tex_level_pick(detail16, ge.tex_filter, ge.tex_max_level, &level, &frac);
+        minify = detail16 > 0;
     }
-    return fill;
+    const int linear = (ge.tex_filter & (minify ? 1u : 0x100u)) != 0u;
+    t[0] = ge_time_tex_level(level, linear);
+    if (!frac) return 1;
+    t[1] = ge_time_tex_level(level + 1u, linear);
+    return 2;
+}
+
+static int ge_time_textured(void) { return ge.tex_enable && !ge.clear && ge.tex_addr; }
+
+/* The texel `c` of an axis of `size` texels, wrapped or clamped into it. */
+static int ge_time_texel(double c, int size, int clamp) {
+    c = floor(c);
+    if (clamp) return c < 0.0 ? 0 : c >= (double)size ? size - 1 : (int)c;
+    c -= floor(c / size) * size;
+    return c < 0.0 ? 0 : c >= (double)size ? size - 1 : (int)c;
+}
+
+/* Read one line of the modelled cache: 1 when it has to be loaded.  The line read longest ago makes way. */
+static int ge_time_tex_read(uint32_t key, unsigned half) {
+    uint32_t *line = s_ge_tex_time_lines[half];
+    int i = 0;
+    while (i < GE_TEX_TIME_LINES - 1 && line[i] != key) i++;
+    const int load = line[i] != key;
+    memmove(line + 1, line, (size_t)i * sizeof *line);
+    line[0] = key;
+    return load;
+}
+
+/* Texture work of one row of `px` pixels: the lines it has to load, one after the other and on top of the fill.
+ * `from` and `to` are u, v and their divisor at the centres of its first and last pixel.  `loaded`: the lines this
+ * primitive has loaded so far.  The row is walked in even steps, one for each line it crosses, two where w changes along it, and no more
+ * than one a pixel. */
+static double ge_time_tex_row(const GeTimeTex *t, const double from[3], const double to[3], int px, int *loaded) {
+    if (!(from[2] > 0.0) || !(to[2] > 0.0)) return 0.0;
+    const double u0 = from[0] / from[2] * t->su, u1 = to[0] / to[2] * t->su;
+    const double v0 = from[1] / from[2] * t->sv, v1 = to[1] / to[2] * t->sv;
+    if (!(fabs(u0) < 1e9 && fabs(u1) < 1e9 && fabs(v0) < 1e9 && fabs(v1) < 1e9)) return 0.0;
+    double lines = fabs(floor(u1 / t->across) - floor(u0 / t->across)) + fabs(floor(v1 / 8.0) - floor(v0 / 8.0)) + 1.0;
+    if (from[2] != to[2]) lines = 2.0 * lines - 1.0;
+    const int n = lines < (double)px ? (int)lines : px;
+    double clk = 0.0;
+    for (int i = 0; i < n; i++) {
+        const double f = n > 1 ? (double)i / (n - 1) : 0.0;
+        const double d = from[2] + f * (to[2] - from[2]);
+        const double u = (from[0] + f * (to[0] - from[0])) / d * t->su, v = (from[1] + f * (to[1] - from[1])) / d * t->sv;
+        const int ca = ge_time_texel(u - t->half, t->w, (int)(ge.tex_wrap & 1u)) / t->across;
+        const int cb = ge_time_texel(u + t->half, t->w, (int)(ge.tex_wrap & 1u)) / t->across;
+        const int ga = ge_time_texel(v - t->half, t->h, (int)(ge.tex_wrap >> 8 & 1u)) / 8;
+        const int gb = ge_time_texel(v + t->half, t->h, (int)(ge.tex_wrap >> 8 & 1u)) / 8;
+        for (int k = 0; k < 4; k++) {
+            if ((k & 1 && cb == ca) || (k & 2 && gb == ga)) continue;
+            const uint32_t c = (uint32_t)(k & 1 ? cb : ca), g = (uint32_t)(k & 2 ? gb : ga);
+            if (!ge_time_tex_read((t->base + g * t->group + c * t->step) | 1u, g & 1u)) continue;
+            clk += t->line_clk + (*loaded < GE_T_TEX_FIRST_LINES ? t->first_clk : 0.0);
+            ++*loaded;
+        }
+    }
+    return clk;
 }
 
 /* The scissor rectangle the rasteriser clips to, as inclusive pixel bounds. */
@@ -4903,70 +5115,169 @@ static void ge_time_scissor(int *x1, int *y1, int *x2, int *y2) {
     *y2 = ge.scis_y2 < 271 ? (int)ge.scis_y2 : 271;
 }
 
-/* A sprite: its rows, clipped to the scissor, each one span of its width (T5). */
-static void ge_time_sprite(const Vtx *p0, const Vtx *p1) {
-    int xa = (int)fminf(p0->x, p1->x), xb = (int)fmaxf(p0->x, p1->x);
-    int ya = (int)fminf(p0->y, p1->y), yb = (int)fmaxf(p0->y, p1->y);
+/* A sprite: the rows it covers inside the scissor, all of one width (T5: its height makes no difference). */
+static void ge_time_sprite(const Vtx *p0, const Vtx *p1, int persp) {
+    const GeSprite s = ge_sprite_prepare(p0, p1, persp);
     int cx1, cy1, cx2, cy2;
     ge_time_scissor(&cx1, &cy1, &cx2, &cy2);
-    if (xa < cx1) xa = cx1;
-    if (xb > cx2 + 1) xb = cx2 + 1;
-    if (ya < cy1) ya = cy1;
-    if (yb > cy2 + 1) yb = cy2 + 1;
+    const int xa = s.x.first > cx1 ? s.x.first : cx1, xb = s.x.end < cx2 + 1 ? s.x.end : cx2 + 1;
+    const int ya = s.y.first > cy1 ? s.y.first : cy1, yb = s.y.end < cy2 + 1 ? s.y.end : cy2 + 1;
     if (xa >= xb || ya >= yb) { ge_time_raster(0.0); return; }
-    ge_time_raster((double)(yb - ya) * ge_time_row_clk(xb - xa));
+    double clk = (double)(yb - ya) * ge_time_row_clk(xa, xb - xa);
+    /* UNMEASURED_NEAREST: sprites of one or two rows and less than 32 pixels that lie across two blocks, as the 32 x 2 one. */
+    if (ge_time_blocks(ge_fb_addr(), xa, xb - xa, (ge.fbfmt & 3u) == 3u ? 4 : 2) == 2) clk = fmax(clk, GE_T_SPRITE_2_CLK);
+    if (ge_time_textured()) {
+        /* Across (a) and down (b) the sprite; a turned one runs along v and then along u. */
+        const double da = ge_sprite_slope(s.x, persp), db = ge_sprite_slope(s.y, persp);
+        const double a0 = ge_sprite_start(s.x, persp, da), b0 = ge_sprite_start(s.y, persp, db);
+        GeTimeTex tex[2];
+        const int levels = ge_time_tex_pick(tex, fmax(fabs(da), fabs(db)), persp ? p1->rw : 1.0f);
+        const int along = s.turned ? 1 : 0;
+        int loaded = 0;
+        for (int l = 0; l < levels; l++) {
+            const double scale = tex[l].sv;
+            double was_lo = 0.0, was_hi = 0.0, was_clk = 1.0;
+            for (int y = ya; y < yb; y++) {
+                double from[3], to[3];
+                const double b = b0 + (double)(y - s.y.first) * db;
+                from[along] = a0 + (double)(xa - s.x.first) * da;
+                to[along] = a0 + (double)(xb - 1 - s.x.first) * da;
+                from[1 - along] = to[1 - along] = b;
+                from[2] = to[2] = 1.0;
+                /* A row that reads the same lines as the one above, which found them all, finds them too. */
+                const double lo = floor((b * scale - tex[l].half) / 8.0), hi = floor((b * scale + tex[l].half) / 8.0);
+                if (!s.turned && was_clk == 0.0 && lo == was_lo && hi == was_hi) continue;
+                was_lo = lo;
+                was_hi = hi;
+                was_clk = ge_time_tex_row(&tex[l], from, to, xb - xa, &loaded);
+                clk += was_clk;
+            }
+        }
+    }
+    ge_time_raster(clk);
 }
 
-/* A triangle: each covered row, clipped to the scissor, as one span of its covered width.
- * UNMEASURED_NEAREST: triangle spans as sprite spans of the same width (T5 timed sprites;
- * T6/T7 triangles were one pixel). */
-static void ge_time_tri(const Vtx *A, const Vtx *B, const Vtx *C) {
+/* A value given at a triangle's three corners: at (x, y), and its change per pixel. */
+typedef struct { double at, dx, dy; } GeTimePlane;
+static GeTimePlane ge_time_plane(const Vtx *A, const Vtx *B, const Vtx *C, double area, double a, double b, double c) {
+    const double ax = (double)A->x - C->x, ay = (double)A->y - C->y, bx = (double)B->x - C->x, by = (double)B->y - C->y;
+    GeTimePlane p = { c, ((a - c) * by - (b - c) * ay) / area, ((b - c) * ax - (a - c) * bx) / area };
+    p.at -= p.dx * C->x + p.dy * C->y;
+    return p;
+}
+static double ge_time_plane_at(const GeTimePlane *p, double x, double y) { return p->at + p->dx * x + p->dy * y; }
+
+/* A triangle: each row it covers inside the scissor, as a sprite's row of that place and width, a little less for the
+ * whole where all lie in one block (PSP-GE-TIME-002 tris-*: the 16 tiles within 5 %; why is open).
+ * UNMEASURED_NEAREST: triangles that are not right-angled. */
+static void ge_time_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     double area = (double)(B->x - A->x) * (C->y - A->y) - (double)(C->x - A->x) * (B->y - A->y);
     if (area == 0.0) return;
     if (ge.cull_enable && !ge.clear && area < 0.0) return;   /* culled, as raster_tri culls */
     int cx1, cy1, cx2, cy2;
     ge_time_scissor(&cx1, &cy1, &cx2, &cy2);
-    int miny = (int)floorf(fminf(A->y, fminf(B->y, C->y)));
-    int maxy = (int)ceilf(fmaxf(A->y, fmaxf(B->y, C->y)));
-    if (miny < cy1) miny = cy1;
-    if (maxy > cy2) maxy = cy2;
+    const float top = fmaxf(floorf(fminf(A->y, fminf(B->y, C->y))), (float)cy1);
+    const float bottom = fminf(ceilf(fmaxf(A->y, fmaxf(B->y, C->y))), (float)cy2);
+    if (!(top <= bottom)) { ge_time_raster(0.0); return; }
     const Vtx *v[3] = { A, B, C };
+    const int textured = ge_time_textured();
+    GeTimePlane u = {0}, t = {0}, d = { 1.0, 0.0, 0.0 }, q = { 1.0, 0.0, 0.0 };
+    if (textured) {
+        u = ge_time_plane(A, B, C, area, A->u, B->u, C->u);
+        t = ge_time_plane(A, B, C, area, A->v, B->v, C->v);
+        if (persp) d = q = ge_time_plane(A, B, C, area, A->rw, B->rw, C->rw);
+        if (persp && C->proj) d = ge_time_plane(A, B, C, area, A->rq, B->rq, C->rq);
+    }
+    const double grow = fmax(fmax(fabs(u.dx), fabs(u.dy)), fmax(fabs(t.dx), fabs(t.dy)));
+    int loaded = 0, left = INT_MAX, right = 0;
     double clk = 0.0;
-    for (int y = miny; y <= maxy; y++) {
+    for (int y = (int)top; (float)y <= bottom; y++) {
         double yc = (double)y + 0.5, xl = 1e30, xr = -1e30;
         for (int e = 0; e < 3; e++) {
-            const Vtx *p = v[e], *q = v[(e + 1) % 3];
-            if ((p->y <= yc) == (q->y <= yc)) continue;   /* this edge does not cross the row */
-            double x = p->x + (yc - p->y) * (q->x - p->x) / (q->y - p->y);
+            const Vtx *p = v[e], *n = v[(e + 1) % 3];
+            if ((p->y <= yc) == (n->y <= yc)) continue;   /* this edge does not cross the row */
+            double x = p->x + (yc - p->y) * (n->x - p->x) / (n->y - p->y);
             if (x < xl) xl = x;
             if (x > xr) xr = x;
         }
         if (xl > xr) continue;
-        int x0 = (int)ceil(xl - 0.5), x1 = (int)ceil(xr - 0.5);   /* pixel centres in [xl, xr) */
-        if (x0 < cx1) x0 = cx1;
-        if (x1 > cx2 + 1) x1 = cx2 + 1;
-        clk += ge_time_row_clk(x1 - x0);
+        /* pixel centres in [xl, xr) */
+        const double x0 = fmax(ceil(xl - 0.5), (double)cx1), x1 = fmin(ceil(xr - 0.5), (double)cx2 + 1.0);
+        if (x1 <= x0) continue;
+        const int px = (int)(x1 - x0);
+        clk += ge_time_row_clk((int)x0, px);
+        if ((int)x0 < left) left = (int)x0;
+        if ((int)x1 > right) right = (int)x1;
+        if (!textured) continue;
+        /* The size of a texel comes from the middle of the row (raster_tri takes it from a pixel near each). */
+        const double mid = 0.5 * (x0 + x1), dm = ge_time_plane_at(&d, mid, yc);
+        if (!(dm > 0.0)) continue;
+        GeTimeTex tex[2];
+        const int levels = ge_time_tex_pick(tex, grow / dm, (float)ge_time_plane_at(&q, mid, yc));
+        const double from[3] = { ge_time_plane_at(&u, x0 + 0.5, yc), ge_time_plane_at(&t, x0 + 0.5, yc), ge_time_plane_at(&d, x0 + 0.5, yc) };
+        const double to[3] = { ge_time_plane_at(&u, x1 - 0.5, yc), ge_time_plane_at(&t, x1 - 0.5, yc), ge_time_plane_at(&d, x1 - 0.5, yc) };
+        for (int l = 0; l < levels; l++) clk += ge_time_tex_row(&tex[l], from, to, px, &loaded);
     }
+    if (left < right && ge_time_blocks(ge_fb_addr(), left, right - left, (ge.fbfmt & 3u) == 3u ? 4 : 2) == 1) clk += GE_T_TRI_CLK;
     ge_time_raster(clk);
 }
 
-/* UNMEASURED_NEAREST: a line as spans, one per row it crosses, each the line's run per row;
- * a point as a one-pixel span. */
+/* A line: a flat one as one row of its pixels without the last, any other as the rows it crosses, each of the same
+ * number of pixels.  UNMEASURED_NEAREST: a textured line or point as a plain one; a smoothed line as a plain one (aa-* are
+ * sprites). */
 static void ge_time_line(const Vtx *A, const Vtx *B) {
-    int rows = (int)fabsf(B->y - A->y) + 1;
-    int w = ((int)fabsf(B->x - A->x) + 1 + rows - 1) / rows;
-    ge_time_raster((double)rows * ge_time_row_clk(w));
+    int cx1, cy1, cx2, cy2;
+    ge_time_scissor(&cx1, &cy1, &cx2, &cy2);
+    if (cx1 > cx2 || cy1 > cy2) { ge_time_raster(0.0); return; }
+    /* The part inside the scissor: PSP time outside it is unmeasured, and charged as none. */
+    const double at[2] = { A->x, A->y }, by[2] = { (double)B->x - A->x, (double)B->y - A->y };
+    const double lo[2] = { cx1, cy1 }, hi[2] = { cx2 + 1.0, cy2 + 1.0 };
+    double t0 = 0.0, t1 = 1.0;
+    for (int i = 0; i < 2; i++) {
+        if (by[i] == 0.0) {
+            if (at[i] < lo[i] || at[i] >= hi[i]) t1 = -1.0;
+            continue;
+        }
+        const double a = (lo[i] - at[i]) / by[i], b = (hi[i] - at[i]) / by[i];
+        t0 = fmax(t0, fmin(a, b));
+        t1 = fmin(t1, fmax(a, b));
+    }
+    if (t0 > t1) { ge_time_raster(0.0); return; }
+    /* Held inside the scissor, as the rounding of a far end's share, or an end that is no number, may not be. */
+    const int dx = (int)fmin(fabs(by[0]) * (t1 - t0), hi[0] - lo[0]), dy = (int)fmin(fabs(by[1]) * (t1 - t0), hi[1] - lo[1]);
+    const int left = (int)fmin(fmax(at[0] + by[0] * (by[0] < 0.0 ? t1 : t0), lo[0]), hi[0]);
+    double clk;
+    if (dy == 0) {
+        clk = ge_time_row_clk(left, dx > 0 ? dx : 1);
+    } else {
+        const int rows = dy + 1, run = (dx + rows) / rows;
+        clk = s_ge_prim_line_strip ? 0.0 : GE_T_LINE_CLK;
+        /* A strip's segment leaves its last pixel, and so that row, to the next one. */
+        for (int r = 0; r < (s_ge_prim_line_strip ? dy : rows); r++) {
+            const double row = ge_time_row_clk(left + r * run, run);
+            clk += s_ge_prim_line_strip && row <= GE_T_ROW_MIN_CLK ? GE_T_LINE_STRIP_ROW_CLK : fmax(row, GE_T_LINE_ROW_CLK);
+        }
+    }
+    if (s_ge_prim_line_strip) clk = fmax(clk, GE_T_LINE_STRIP_MIN_CLK);
+    ge_time_raster(clk);
 }
-static void ge_time_point(void) { ge_time_raster(ge_time_row_clk(1)); }
 
-/* A CLUT load of `bytes`: T13 measured 16 entries at 5.2 clk each and 256 at 1.07, a fixed
- * part and a per-entry part; this charges the line through the two cells.
- * UNMEASURED_NEAREST: entry counts outside 16..256 on the same line. */
+/* A point costs its vertex: PSP-GE-TIME-002 point, point-pf, 2026-12-28. */
+static void ge_time_point(const Vtx *A) {
+    ge_time_raster(ge_time_row_clk(A->x > 0.0f && A->x < 1024.0f ? (int)A->x : 0, 1));
+}
+
+/* A palette load of `bytes`.  It costs by its blocks of 32 bytes, whatever their entries; between the
+ * measured numbers of blocks this interpolates. */
 static void ge_time_clut_load(uint32_t bytes) {
-    double e = (double)(bytes / ((ge.clut_fmt & 3u) == 3u ? 4u : 2u));
-    double per = (256.0 * GE_T_CLUT256_CLK - 16.0 * GE_T_CLUT16_CLK) / (256.0 - 16.0);
-    double fixed = 16.0 * GE_T_CLUT16_CLK - 16.0 * per;
-    if (e > 0.0) s_ge_run_clk += fixed + per * e;
+    const double blocks = (double)(bytes / 32u);
+    if (blocks < 1.0) return;
+    int i = 0;
+    while (i < 4 && blocks > (double)(2u << i)) i++;
+    const double at = (double)(1u << i), share = (blocks - at) / at;
+    s_ge_run_clk += s_ge_clut_load_clk[i] + share * (s_ge_clut_load_clk[i + 1] - s_ge_clut_load_clk[i]) - GE_T_WORD_CLK;
+    if (s_ge_clut_addr_new) s_ge_run_clk += GE_T_CLUT_ADDR_CLK;
+    s_ge_clut_addr_new = 0;
 }
 
 /* A block transfer of `bytes` reading from `src` (T14).
@@ -5159,7 +5470,7 @@ static inline float edge_to_float(long long e) {
 static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (vtx_nonfinite(A, B, C)) return;
     const int wing = s_wing != NULL;
-    if (s_ge_timing_model && !wing) ge_time_tri(A, B, C);   /* before the GPU hook: both backends charge alike */
+    if (s_ge_timing_model && !wing) ge_time_tri(A, B, C, persp);   /* before the GPU hook: both backends charge alike */
     if (__builtin_expect(s_texcache_on, 0) && !wing) texcache_draw((const Vtx *const[]){ A, B, C }, 3, persp);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
@@ -5633,7 +5944,7 @@ static void draw_point_vtx(const Vtx *A, int persp) {
     if (s_wide_d) s_wide_run.count = 0;
     if (s_motion_tap) s_motion_tap->line_point(s_motion_tap->user, 1);
     if (vtx_nonfinite(A, NULL, NULL)) return;
-    if (s_ge_timing_model) ge_time_point();
+    if (s_ge_timing_model) ge_time_point(A);
     if (s_gpu && s_gpu->point) {
         uint64_t profile_started = ge_cpu_profile_begin();
         int handled = s_gpu->point(A, persp);
@@ -7036,7 +7347,7 @@ static float sprite_sample(GeSpriteStep step, double start, double dir, int p) {
 static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
-    if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1);
+    if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1, persp);
     if (__builtin_expect(s_texcache_on, 0) && !wing) texcache_draw((const Vtx *const[]){ p0, p1 }, 2, persp);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
@@ -7822,13 +8133,10 @@ static void ge_note_mip_draw(void) {
  * grid on its finer neighbours' edges. The finer side's extra edge vertices can still leave a
  * crack against a lowered neighbour, which is why such a draw is counted (s_patch_capped) and the
  * run's `PATCH_TESS: exit` line reports the count.
- * It alters GE timing (SR_GE_TIMING): ge_time_prim_begin charges a patch's control points, and with the GE timing model on
- * (SR_GE_TIMING) raster_tri also charges every triangle drawn, the finer ones included, so a
- * factor F on division d costs what division d*F costs, not what the PSP's d costs: on 8888
- * without depth test (untextured or fill-rate textured spans) a span under 48 pixels carries a fixed row
- * charge, so a small patch costs more (one more per triangle) and a large one whose spans the finer grid
- * cuts below 48 pixels can cost less; depth-tested, 16-bit and most textured spans are charged per
- * pixel, so the cost follows the finer surface's coverage in either direction. List completion, sceGeDrawSync, sceGeListSync and the
+ * It alters GE timing (SR_GE_TIMING): with the model on, ge_time_patch charges a patch by the points of the grid it
+ * is drawn with, and raster_tri every triangle whose pixels cost more than its share of that, the finer ones
+ * included. So a factor F on division d costs what division d*F costs, not what the PSP's d costs: a small patch
+ * costs more, and a large one more or less, as its rows get shorter. List completion, sceGeDrawSync, sceGeListSync and the
  * finish interrupt move with it. With the model off the extra triangles cost host time only. Off (F = 1) is the PSP's path exactly. */
 #define GE_PATCH_TESS_MAX 4
 #define GE_PATCH_TESS_MAX_VERTS 262144u
@@ -7916,6 +8224,7 @@ static void draw_patch(uint32_t op,int spline){
         if(f<s_patch_tess)s_patch_capped++;
         tu*=f;tv*=f;
     }
+    if(s_ge_timing_model)ge_time_patch(&vf,pu*pv,tu,tv,prim);
     /* Each grid vertex is evaluated once: the u weights of a patch's tu+1 columns are computed
      * once per patch, and two rows of evaluated vertices (the tile row's top and bottom edges)
      * are kept, so a tile reads its four corners from them. Every corner is evaluated with the
@@ -10733,7 +11042,8 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
             ge.tex_lod_bias = (float)(int8_t)(uint8_t)(data >> 16) / 16.0f;
             break;
         case GE_TEXLODSLOPE: ge.tex_lod_slope = decode_float24(data); break;
-        case GE_TEXFLUSH:                                 /* no texture cache to flush, but the counted one */
+        case GE_TEXFLUSH:                                 /* no texture cache to flush, but the counted and the timed one */
+            if (s_ge_timing_model) ge_time_tex_flush();
             if (s_texcache_on) { texcache_flush(); s_texcache_n.flushes++; }
             break;
         case GE_TEXSYNC: break;
@@ -10768,8 +11078,8 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
             ge_cpu_profile_end(GE_CPU_CLUT_LOAD, profile_started);
             break;
         }
-        case GE_CLUTADDR:      ge.clut_addr=(ge.clut_addr&0xFF000000)|(data&0x00FFFFFF); break;
-        case GE_CLUTADDRUPPER: ge.clut_addr=(ge.clut_addr&0x00FFFFFF)|((data&0xFF0000)<<8); break;
+        case GE_CLUTADDR:      ge.clut_addr=(ge.clut_addr&0xFF000000)|(data&0x00FFFFFF); s_ge_clut_addr_new=s_ge_timing_model; break;
+        case GE_CLUTADDRUPPER: ge.clut_addr=(ge.clut_addr&0x00FFFFFF)|((data&0xFF0000)<<8); s_ge_clut_addr_new=s_ge_timing_model; break;
         case GE_CLUTFORMAT: ge.clut_fmt=data; break;
     default: return 0;
     }
@@ -10826,10 +11136,10 @@ static void ge_cmd_prim(uint32_t op, uint32_t prim_cmd, uint32_t list_addr, int 
         if (flight_ge_enabled)
             sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_DRAW,
                              list_addr, prim_cmd, (op >> 16) & 7u, op & 0xffffu);
-        if (s_ge_timing_model) ge_time_prim_begin(op, 0);
+        if (s_ge_timing_model) ge_time_prim_begin(op);
         if (s_texcache_on) texcache_prim(ge.tex_enable && !ge.clear);
         draw_prim(op, prim_index, list_addr, prim_cmd);
-        s_ge_prim_vtx_share = 0.0;
+        ge_time_prim_end();
         if (s_cpu_profile) {
             s_cpu_profile_stats.primitive_commands++;
             s_cpu_profile_stats.primitive_vertices += op & 0xFFFFu;
@@ -10846,11 +11156,10 @@ static void ge_cmd_patch(uint32_t op, uint32_t cmd) {
             s_cpu_profile_stats.primitive_profile_patch_control_vertices +=
                 (uint64_t)(op & 0xFFu) * (uint64_t)((op >> 8) & 0xFFu);
         }
-        if (s_ge_timing_model) ge_time_prim_begin(op, 1);
         if (s_texcache_on) texcache_prim(ge.tex_enable && !ge.clear);
         if (__builtin_expect(s_scene_fn != NULL, 0)) ge_scene_omit(cmd);
         draw_patch(op, cmd == GE_SPLINE);
-        s_ge_prim_vtx_share = 0.0;
+        ge_time_prim_end();
         if (s_cpu_profile) s_cpu_profile_stats.primitive_commands++;
         ge_cpu_profile_end(GE_CPU_PRIMITIVE, profile_started);
 
@@ -11034,7 +11343,7 @@ static void ge_list_begin(uint32_t list_addr, int resume) {
     g_ge_list_through_cmds=0; g_ge_list_transform_cmds=0;
     g_ge_list_through_vertices=0; g_ge_list_transform_vertices=0;
     g_ge_list_through_sprites=0; g_ge_list_transform_sprites=0;
-    g_ge_list_commands=0; s_ge_run_clk=0.0; s_ge_run_tail_words=0; s_ge_prim_vtx_share=0.0;
+    g_ge_list_commands=0; s_ge_run_clk=0.0; s_ge_run_tail_words=0; s_ge_prim_lead_clk=0.0; ge_time_prim_end();
 }
 
 /* The commands ge_set_draw_observer counts as draws: each can write the framebuffer or depth. */
@@ -11459,6 +11768,8 @@ void ge_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_imm_n);
     SR_STATE_FIELD(io, s_imm_win);
     SR_STATE_FIELD(io, s_prim_tail);     /* a PRIM of type 7 goes on with them in a later list */
+    SR_STATE_FIELD(io, s_ge_tex_time_lines);   /* what SR_GE_TIMING=1 charges for the next texture depends on them */
+    SR_STATE_FIELD(io, s_ge_clut_addr_new);    /* and for the next palette */
     SR_STATE_FIELD(io, s_zbuf);
     SR_STATE_FIELD(io, s_zbuf_guest_base);
     SR_STATE_FIELD(io, s_zbuf_guest_stride);

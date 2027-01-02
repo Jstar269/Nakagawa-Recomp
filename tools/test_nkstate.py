@@ -562,6 +562,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_fbcap_armed s_fbcap_legacy s_fbsnap_after s_fbsnap_every s_fbsnap_last s_fbsnap_win_hi "
             "s_fbsnap_win_lo s_fbsnap_win_n s_ge3d s_ge3d_sigs s_ge_arm_x0 s_ge_arm_x1 s_ge_arm_y0 "
             "s_ge_arm_y1 s_ge_capture_own_store s_ge_finish_report_lines s_ge_log_env_reads "
+            "s_ge_prim_lead_clk s_ge_prim_line_strip s_ge_prim_setup_clk "
             "s_ge_prim_vtx_share s_ge_trace_callback s_ge_trace_hle s_ge_trace_seq "
             "s_hle_devctl_refusal_log_count s_hle_devctl_refusals s_hle_libfont_startup_stops "
             "s_hle_unmodelled_stops s_hle_unsupported_summary_registered s_in3d s_io_iolog_env_reads "
