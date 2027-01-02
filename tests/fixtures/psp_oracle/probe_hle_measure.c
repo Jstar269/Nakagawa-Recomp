@@ -20098,8 +20098,9 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES
 
 /* #1386, #3511, #6398: what the savedata utility answers when something is wrong: buffers that are too small, empty names,
-   damaged files, unknown modes; GETSIZE for a save that exists; what LIST matches; how long each step lasts; and Update
-   and ShutdownStart at the wrong moment. Only modes that end without a person are used. Nothing is drawn.
+   damaged files; GETSIZE for a save that exists; what LIST matches; how long each step lasts; and Update
+   and ShutdownStart at the wrong moment. Only modes that end without a person are used, so the modes 23 and -1 are not
+   asked: a dialog that shows itself stays, because nothing is drawn here, and the PSP may then need its power switch.
 
    Memory Stick: only the seven folders of k_sv_folders, all named NKPROB..., with at most 8 KB in each file. Row control
    lists ms0:/PSP/SAVEDATA first; when a name there starts with NKPROB, or the list does not end, nothing is written and
@@ -20171,8 +20172,6 @@ static int hle_run(void)
    - clean (10): own and foreign entries and the end of the list before the folders are removed; for the seven folders
      sceIoGetstat after it, which must say absent. Its result is 1 when one is left.
    - clean-list (3): the same three words afterwards: own must be 0 and foreign what it was in row control.
-   - modes (14): modes 23 and -1 for a save that isn't there, last: result; status; call; bind; dataSize; bytes of the buffer that
-     are not 0xA5; folder files afterwards. Result: as above.
 
    "folder files": bit 0 the folder is there, bit 1 PARAM.SFO, bit 2 DATA.BIN.
 
@@ -20231,10 +20230,10 @@ static const HleArgRow k_sv_rows[] = {
     {"t-makedata", 24u}, {"t-writedata", 24u},
     {"moment-0", 20u}, {"moment-1", 20u}, {"moment-2", 20u}, {"no-update", 6u},
     {"no-poll-0", 6u}, {"no-poll-1", 6u}, {"no-poll-2", 6u},
-    {"clean", 10u}, {"clean-list", 3u}, {"modes", 14u},
+    {"clean", 10u}, {"clean-list", 3u},
 };
 #define SV_ROWS SV_COUNT(k_sv_rows)
-#define SV_CLEAN_ROW (SV_ROWS - 3u)
+#define SV_CLEAN_ROW (SV_ROWS - 2u)
 
 enum { SV_KEY, SV_BARE, SV_M, SV_OTHER, SV_TRY, SV_NOSAVE, SV_NOGAME, SV_FOLDERS };
 /* The folder, and the game and save name that give it. */
@@ -21222,31 +21221,6 @@ static int sv_clean(void)
     return ok && w[0] == 0u && w[1] == s_sv_foreign && w[2] == 1u && !s_sv_failed;
 }
 
-static int sv_modes(void)
-{
-    uint32_t w[14], refused = 0;
-    SvRun r;
-    for (uint32_t i = 0; i < 2u; i++) {
-        uint32_t *c = w + 7u * i;
-        sv_ask(i ? 0xFFFFFFFFu : 23u, SV_GAME, "TRY", "DATA.BIN", 1);
-        memset(s_sv_data, 0xA5, sizeof(s_sv_data));
-        sv_buffer(s_sv_data, SV_ROOM);
-        if (!sv_dialog(i ? "mode-minus-1" : "mode-23", &r)) {
-            return 0;
-        }
-        refused += sv_call(&r) != 0u;
-        c[0] = r.result;
-        c[1] = r.status;
-        c[2] = sv_call(&r);
-        c[3] = sv_get(s_sv_param, 0x34u);
-        c[4] = sv_get(s_sv_param, 0x7cu);
-        c[5] = sv_written(s_sv_data, SV_ROOM) & 0xFFFFu;
-        c[6] = sv_there(SV_TRY);
-    }
-    sv_row(refused, w);
-    return (w[6] | w[13]) == 0u;
-}
-
 static struct {
     int (*part)(void);
     volatile int answer;
@@ -21290,7 +21264,7 @@ static int sv_early(void)
     return now - s_began < SV_SOFT_US;
 }
 
-/* The folders are removed whatever happened before, unless a worker is late. The unknown modes come after that. */
+/* The folders are removed whatever happened before, unless a worker is late. */
 static int hle_run(void)
 {
     static int (*const parts[])(void) = {
@@ -21307,7 +21281,6 @@ static int hle_run(void)
         }
         hle_arg_skip_to(k_sv_rows, SV_CLEAN_ROW);
         ok = sv_within_time(sv_clean) && ok;
-        ok = ok && sv_within_time(sv_modes);
     }
     if (!s_hle_restart_needed && s_sv_stuck) {
         hle_need_restart(HLE_STEP_LINE("dialog-stays") HLE_STEP_LINE("restart-needed"));

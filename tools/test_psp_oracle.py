@@ -24733,19 +24733,18 @@ int main(int argc, char **argv) {
         self.assertEqual(rows["no-poll-0"][2:], ["1", "1", "4", "0", "0", "0"])
         self.assertEqual(rows["clean"][1:], ["0", "4", "3", "1"] + ["80010002"] * 7)
         self.assertEqual(rows["clean-list"][1:], ["0", "0", "3", "1"])
-        self.assertEqual(rows["modes"][2:9], ["80110300", "1230", "0", "a5a5a5a5", "a5a5a5a5", "0", "0"])
 
     def test_a_dialog_that_stays_ends_the_run_after_the_cleanup(self) -> None:
-        for step in ("save-m", "load-bare-half-15", "list-form-7", "make-nosave-13", "mode-23"):
+        for step in ("save-m", "load-bare-half-15", "list-form-7", "make-nosave-13"):
             lines = self._runs(f"stays {step}")[f"stays {step}"]
             with self.subTest(step=step):
                 self.assertEqual(lines[-2:], ["restart dialog-stays restart-needed ",
                                               "end ok 0 restart 1 own 0 others 3 open 0 changes 1 dialogs 1"])
                 later = [line for line in lines[lines.index(f"step {step}") + 1:] if line.startswith("step ")]
-                self.assertEqual(later, [] if step == "mode-23" else ["step clean-before", "step clean-remove", "step clean-after"])
+                self.assertEqual(later, ["step clean-before", "step clean-remove", "step clean-after"])
 
     def test_a_late_worker_starts_nothing_new(self) -> None:
-        for step in ("control-list", "save-key", "edge-need", "change-good-20", "key-sfo-half-0", "clean-remove", "mode-minus-1"):
+        for step in ("control-list", "save-key", "edge-need", "change-good-20", "key-sfo-half-0", "clean-remove"):
             lines = self._runs(f"hang {step}")[f"hang {step}"]
             with self.subTest(step=step):
                 self.assertEqual(lines[-3:-1], [f"step {step}", "restart worker-timeout restart-needed "])
@@ -24758,6 +24757,7 @@ int main(int argc, char **argv) {
             r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
             (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
         code = re.sub(r"/\*.*?\*/", "", self.section, flags=re.DOTALL)
+        self.assertNotRegex(code, r"sv_ask\([^;]*(0xFFFFFFFF|\b23u)")    # a dialog that may show itself needs a person
         called = {"0x" + nids[name] for name in re.findall(r"\b(sceIo\w+)\(", code)}
         self.assertLessEqual(called, set(pins["IoFileMgrForUser"].split(",")))
         for name in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):

@@ -2409,7 +2409,7 @@ HLE_SAVEDATA_CODES_ROWS = (
     ("bare-sfo-empty", 24), ("bare-restored", 24), ("t-getsize", 24), ("t-list", 24), ("t-sizes", 24),
     ("t-autoload", 24), ("t-readdata", 24), ("t-autosave", 24), ("t-makedata", 24), ("t-writedata", 24),
     ("moment-0", 20), ("moment-1", 20), ("moment-2", 20), ("no-update", 6), ("no-poll-0", 6), ("no-poll-1", 6),
-    ("no-poll-2", 6), ("clean", 10), ("clean-list", 3), ("modes", 14),
+    ("no-poll-2", 6), ("clean", 10), ("clean-list", 3),
 )
 _register_campaign_probe("hle-savedata-codes", "PSP-HLE-SAVEDATA-CODES-001", HLE_SAVEDATA_CODES_ROWS)
 
