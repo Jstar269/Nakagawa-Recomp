@@ -2302,11 +2302,12 @@ _register_campaign_probe("hle-net-teardown", "PSP-HLE-NET-TEARDOWN-001", HLE_NET
 # hle-disc-stat (350, probe_hle_measure.c): #6331's and #6326's stat words, path forms and seeks of a game disc, and the UMD
 # callback. Every row but the first is SKIP without a disc in the drive.
 HLE_DISC_STAT_ROWS = (
-    ("drive", 6), ("control", 11), ("stat-no-sdk", 24), ("sdk", 3), ("stat-sfo", 24), ("stat-umd-data", 24),
+    ("drive", 6), ("control", 11), ("nosdk-sfo", 24), ("nosdk-umd-data", 24), ("nosdk-sysdir", 24), ("nosdk-game", 24),
+    ("nosdk-own", 24), ("versions", 10), ("sdk", 3), ("stat-sfo", 24), ("stat-umd-data", 24),
     ("stat-sysdir", 24), ("stat-game", 24), ("stat-root", 24), ("stat-missing", 24), ("stat-font", 24),
     ("stat-own", 24), ("dread-sfo", 24), ("dread-umd-data", 24), ("dread-sysdir", 24), ("dread-game", 24),
     ("dread-dot", 24), ("dread-dotdot", 24), ("dread-font", 24), ("dread-own", 24), ("lists", 24), ("raw-sfo", 5),
-    ("raw-umd-data", 5), ("raw-sysdir", 5), ("raw-game", 5), ("raw-root", 5), ("raw-game-dot", 5), ("dates", 20),
+    ("raw-umd-data", 5), ("raw-sysdir", 5), ("raw-game", 5), ("raw-root", 5), ("raw-game-dot", 5), ("dates", 21),
     ("path-0", 24), ("path-1", 24), ("path-2", 24), ("path-3", 24), ("path-4", 24), ("path-5", 24), ("chdir", 24),
     ("relative-0", 24), ("relative-1", 24), ("chdir-thread", 2), ("seek-sfo-0", 24), ("seek-sfo-1", 24),
     ("seek32-sfo", 24), ("read-sfo", 18), ("seek-umd-data-0", 24), ("seek-umd-data-1", 24), ("seek32-umd-data", 24),
@@ -2317,6 +2318,14 @@ HLE_DISC_STAT_ROWS = (
     ("on-times-timer", 9), ("drive-end", 6),
 )
 _register_campaign_probe("hle-disc-stat", "PSP-HLE-DISC-STAT-001", HLE_DISC_STAT_ROWS)
+
+# hle-disc-dread (353, probe_hle_measure.c): #6331's sceIoDread with a filled entry, and once more after the end of a list.
+# It MAY HANG. A run that ends at the step end-root-again, without row end-root, is the expected one and is a FAIL.
+HLE_DISC_DREAD_ROWS = (
+    ("drive", 6), ("sdk", 3), ("filled-font", 11), ("filled-ms", 11), ("filled-root", 11), ("filled-game", 11),
+    ("end-ms", 4), ("end-font", 4), ("end-root", 4),
+)
+_register_campaign_probe("hle-disc-dread", "PSP-HLE-DISC-DREAD-001", HLE_DISC_DREAD_ROWS)
 
 # hle-sound-codecs (351, probe_hle_measure.c): #286's sceAudiocodec parameter words and #2807's sceMp3 songs. The program's
 # comment names every word; t- rows hold times and counts, everything else repeats.

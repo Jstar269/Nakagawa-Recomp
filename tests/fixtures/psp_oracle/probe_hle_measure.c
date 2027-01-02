@@ -133,6 +133,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_NET_TEARDOWN 349
 #define HLE_CASE_DISC_STAT 350
 #define HLE_CASE_SOUND_CODECS 351
+#define HLE_CASE_DISC_DREAD 353
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -350,6 +351,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-disc-stat"
 #define HLE_TEST_ID "PSP-HLE-DISC-STAT-001"
 #define HLE_LOG "host0:/hle_disc_stat_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD
+#define HLE_CAMPAIGN_ID "hle-disc-dread"
+#define HLE_TEST_ID "PSP-HLE-DISC-DREAD-001"
+#define HLE_LOG "host0:/hle_disc_dread_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
 #define HLE_CAMPAIGN_ID "hle-sound-codecs"
 #define HLE_TEST_ID "PSP-HLE-SOUND-CODECS-001"
@@ -9785,7 +9790,8 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR || PSP_ORACLE_CASE == HLE_CASE_MPEG_FEED || \
     PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
     PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || \
-    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+    PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || \
+    PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9920,6 +9926,7 @@ static void mv_row(const char *case_id, int made, uint32_t rc, const uint32_t *o
 
 /* 0: the stub is as built. 1: the kernel wrote a jump or a system call into it. 2: it wrote the
    placeholder of a library that is not there (jr ra with system call 0x15, or with none). */
+__attribute__((unused))
 static uint32_t mv_linked(const void *function, uint32_t nid)
 {
     const volatile uint32_t *stub = (const volatile uint32_t *)function;
@@ -9939,6 +9946,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 
 #if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && PSP_ORACLE_CASE != HLE_CASE_NET_TEARDOWN && \
     PSP_ORACLE_CASE != HLE_CASE_DISC_STAT && PSP_ORACLE_CASE != HLE_CASE_SOUND_CODECS && \
+    PSP_ORACLE_CASE != HLE_CASE_DISC_DREAD && \
     (!defined(HLE_PENDING) || PENDING_MOVIE)
 #if PSP_ORACLE_CASE == 310
 #define MV_REST_STUBS \
@@ -12322,7 +12330,7 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
     PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || \
     PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || \
-    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS
+    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -15894,13 +15902,32 @@ static int hle_run(void)
 #endif /* HLE_CASE_NET_TEARDOWN */
 
 /* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD
+
+/* Two cases that need a game disc in the drive: hle-disc-stat (350), below, and hle-disc-dread (353), at the end.
+
+   The first form of 350 stopped a PSP-3000 in its listing of disc0:/, with a bus error at 0x2E34 of sceIsofs_driver. It had
+   filled the entry with 0xCC, all but d_private, and it called sceIoDread once more after the 0 that ends a list. The second
+   is the likely reason, not the first:
+   - The registers that were saved hold this program's own loop over the names at its end, so at least one sceIoDread with the
+     filled entry had already answered.
+   - By the public uOFW source of the driver (7827f3df, src/kd/isofs/isofs.c, isofsDrvDread) it clears all 352 bytes of the
+     entry before it uses any, so it follows nothing that was filled. At the end of a list it sets its pointer to the next
+     record to 0, and the next call reads a byte there. The saved registers fit that read: $ra still points behind the call
+     that clears the entry, and the register that holds this pointer was 0.
+   That is read, not measured: 353 measures it.
+
+   So 350 passes only an entry of zeros and one of values that the public headers allow, and it asks nothing after the end
+   of a list. 353 MAY HANG: it does both of the things above, the call after the end of the disc's list last of all. It runs
+   only with the owner's yes and with the owner beside the PSP. */
+
 #if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT
 
 /* #6331, #6326: what sceIoGetstat and sceIoDread write for a file and a folder of the game disc, beside the disc's own
    directory records; which forms of a path disc0: takes; seeks and reads over the ends; and what the UMD callback gets.
    It needs a game disc in the drive: without one, row drive says so and every other row is SKIP. It names only what
    every disc has. No byte of a file, no other name and no title is recorded; of the directory sectors only the place,
-   size, date, flags and name length of those names. The program declares SDK 6.06 in row sdk.
+   size, date, flags and name length of those names. The program declares SDK 2.00 in row versions and 6.06 in row sdk.
 
    It writes one file of 16 bytes in a folder of its own on the Memory Stick and removes both; if the folder exists
    already, nothing in it is touched and row control is FAIL. The drive is ready again at the end. All parts share one
@@ -15912,24 +15939,31 @@ static int hle_run(void)
    - control (11): mkdir, open, write and close of the own file, sceIoGetstat of it, its size (16); sceIoGetstat of a missing
      name on ms0: and on disc0:, both of which must fail; of the font on flash0:, and of PARAM.SFO; mv_linked of
      sceUmdRegisterUMDCallBack (1: linked). FAIL, and nothing after it, when one of them is wrong. Word 1 is a handle.
+   - nosdk-... (24): the same words as stat-..., before this program declares an SDK version; nosdk-own is the own file.
+   - versions (10): five words each for 0x02000010 and 0x02000011: the answer to declaring it, the version after, and the three
+     words of PARAM.SFO's ctime. By uOFW's source the driver adds the record's GMT offset to a disc's date from 0x02000011 on.
    - sdk (3): the version before, the answer to declaring 0x06060010, the version after.
    - stat-... (24): result sceIoGetstat. Words 0-21 are the 88 bytes: mode, attributes, size (two words), then four words
      each for ctime, atime and mtime (year | month << 16, day | hour << 16, minute | second << 16, microsecond), then six
      private words. The buffer holds 0xCC before. Word 22: a bit for each word that the call wrote whole (a second call
      over 0x33 left the same). Word 23: bit 0 the 16 bytes behind are untouched, bit 1 the second call answered the same.
-     stat-no-sdk is stat-sfo before the SDK version was declared. stat-own's dates are the time of the run and differ.
+     stat-own's and nosdk-own's dates are the time of the run and differ.
    - dread-... (24): the same words of sceIoDread's entry; result its answer, or HLE_SENTINEL when the name was not listed.
-     Word 23: bit 0 as above, bit 1 a second listing had it at the same place, bit 2 bytes behind the name's end were
-     written, bit 3 d_private (0 before: a PSP writes through it otherwise) is not 0, bit 4 the last word was written.
+     The entry is all zeros before, and in a second listing a folder of 1999 with a name of 255 letters (ds_allowed_entry);
+     word 22's bits are the words that both left the same. d_private and the word behind it are 0 before both calls: on a
+     Memory Stick a PSP writes through d_private. Word 23: bit 0 as above, bit 1 the second listing had it at the same place,
+     bit 2 bytes behind the name's end were written, bit 3 d_private is not 0, bit 4 the last word is not 0.
      dread-dot and dread-dotdot are "." and ".." of the disc's root. dread-own's dates differ.
    - lists (24): six words for each of disc0:/, disc0:/PSP_GAME, flash0:/font and the own folder: sceIoDopen (a handle), the
-     answer that ended the list, one more sceIoDread, sceIoDclose, the places of "." and "..", counted from 1, 0 for none.
+     answer that ended the list, the entries before it, sceIoDclose, the places of "." and "..", counted from 1, 0 for none.
    - raw-... (5): the disc's own directory record through umd0:, result 1 when found: first sector, size, the date's bytes
      0-3 (years since 1900, month, day, hour), its bytes 4-6 (minute, second, GMT offset in quarters of an hour) with the
      flags on top, the length of the name. raw-root is the root's record in sector 16, raw-game-dot PSP_GAME's own ".".
-   - dates (20): four words each for PARAM.SFO, UMD_DATA.BIN, SYSDIR, PSP_GAME and the root: which of ctime, atime and mtime
-     (bits 0-2) equal the disc's record, for sceIoGetstat and for sceIoDread (the root: its ".");
-     ctime and mtime less the record, in minutes.
+   - dates (21): four words each for PARAM.SFO, UMD_DATA.BIN, SYSDIR, PSP_GAME and the root, in minutes: the GMT offset in the
+     disc's record; then how far ctime lies behind the record's own date and hour: of sceIoGetstat without a version, of
+     sceIoGetstat with 6.06, and of sceIoDread with 6.06 (the root: only the last, its "."). When the second and the third
+     differ by the first, the hour that moves is the disc's time zone. Word 20: the same difference for the own file,
+     which has no zone.
    - path-N, relative-N (24): six forms of a path, k_ds_paths and k_ds_relative, four words each: sceIoGetstat; what it is
      (ds_what) and, from bit 8, the size that SEEK_END of the opened file finds: 1 PARAM.SFO's, 2 UMD_DATA.BIN's, 0x80 another;
      sceIoOpen; sceIoDopen. Result: the closes that failed. Descriptors are handles.
@@ -15961,40 +15995,23 @@ static int hle_run(void)
    the disc: sizes, places and dates. In the off and on rows the state right after the call, and how many changes a look
    sees, depend on times too. Times are in us. */
 
-#include <pspumd.h>
-#include <unistd.h>
-
-__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
-        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
-        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
-int nkSdkVersion(void);
-int nkSdkDeclare606(int version);
-
 #define DS_LIMIT_US 180000000u    /* for all parts together */
-#define DS_WAIT_US 5000000u       /* for one change of the drive */
-#define DS_QUIET_US 500000u
-#define DS_STAT_WORDS 22u
-#define DS_ENTRY_WORDS 88u        /* SceIoDirent: the stat, 256 bytes of name, d_private, one more word */
-#define DS_PRIVATE 86u
-#define DS_GUARD 4u
-#define DS_LIST_MAX 64u
-#define DS_SECTOR 2048u
-#define DS_BUFFER 16384u
 #define DS_OWN_DIR "ms0:/NKDSTAT"
 #define DS_OWN DS_OWN_DIR "/A.BIN"
 #define DS_FONT "flash0:/font/ltn0.pgf"
 #define DS_SFO "disc0:/PSP_GAME/PARAM.SFO"
 #define DS_ARGUMENT 0x4E4B0001u
-#define DS_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
 
 static const HleArgRow k_ds_rows[] = {
-    {"drive", 6u}, {"control", 11u}, {"stat-no-sdk", 24u}, {"sdk", 3u},
+    {"drive", 6u}, {"control", 11u},
+    {"nosdk-sfo", 24u}, {"nosdk-umd-data", 24u}, {"nosdk-sysdir", 24u}, {"nosdk-game", 24u}, {"nosdk-own", 24u},
+    {"versions", 10u}, {"sdk", 3u},
     {"stat-sfo", 24u}, {"stat-umd-data", 24u}, {"stat-sysdir", 24u}, {"stat-game", 24u}, {"stat-root", 24u},
     {"stat-missing", 24u}, {"stat-font", 24u}, {"stat-own", 24u},
     {"dread-sfo", 24u}, {"dread-umd-data", 24u}, {"dread-sysdir", 24u}, {"dread-game", 24u}, {"dread-dot", 24u},
     {"dread-dotdot", 24u}, {"dread-font", 24u}, {"dread-own", 24u}, {"lists", 24u},
     {"raw-sfo", 5u}, {"raw-umd-data", 5u}, {"raw-sysdir", 5u}, {"raw-game", 5u}, {"raw-root", 5u}, {"raw-game-dot", 5u},
-    {"dates", 20u},
+    {"dates", 21u},
     {"path-0", 24u}, {"path-1", 24u}, {"path-2", 24u}, {"path-3", 24u}, {"path-4", 24u}, {"path-5", 24u},
     {"chdir", 24u}, {"relative-0", 24u}, {"relative-1", 24u}, {"chdir-thread", 2u},
     {"seek-sfo-0", 24u}, {"seek-sfo-1", 24u}, {"seek32-sfo", 24u}, {"read-sfo", 18u},
@@ -16007,6 +16024,133 @@ static const HleArgRow k_ds_rows[] = {
     {"off-times", 9u}, {"on-times-look", 9u}, {"on-times-cb", 9u}, {"on-times-timer", 9u},
     {"drive-end", 6u},
 };
+
+#else /* HLE_CASE_DISC_DREAD */
+
+/* #6331: the two things that the first form of 350 did and no game does. Each folder is listed with an entry of zeros and
+   with the filled one; after that each list is asked once more after its end, the disc's last. No name and no size is
+   recorded, and nothing is written anywhere. By the source above the PSP stops in the last row: then the last step is
+   end-root-again and row end-root is missing, which makes the run FAIL and is the answer all the same. Rows:
+   - drive (6), sdk (3): as in 350.
+   - filled-... (11): flash0:/font, ms0:/PSP, disc0:/ and disc0:/PSP_GAME. Four words for the listing with zeros and four for the
+     one filled with 0xCC but for d_private: sceIoDopen (a handle), the entries, the answer that ended the list, sceIoDclose.
+     Then a bit for each of the 22 words of the stat that was the same in both listings of every entry; the entries whose
+     names agree; and bit 0 the 16 bytes behind the entry are untouched, bit 1 d_private stayed 0, bit 2 the last word no
+     longer held 0xCCCCCCCC, after every filled call.
+   - end-... (4): ms0:/PSP, flash0:/font and disc0:/, with an entry of zeros: sceIoDopen (a handle), the answer that ended the
+     list, one more sceIoDread, sceIoDclose. */
+
+#define DS_LIMIT_US 60000000u     /* for all parts together */
+
+static const HleArgRow k_ds_rows[] = {
+    {"drive", 6u}, {"sdk", 3u},
+    {"filled-font", 11u}, {"filled-ms", 11u}, {"filled-root", 11u}, {"filled-game", 11u},
+    {"end-ms", 4u}, {"end-font", 4u}, {"end-root", 4u},
+};
+
+#endif
+
+#include <pspumd.h>
+#include <unistd.h>
+
+__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
+#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT
+        MV_STUB("nk_sysmem", 0x7591C7DB, nkSdkDeclare)
+#endif
+        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare(int version);
+int nkSdkDeclare606(int version);
+
+#define DS_WAIT_US 5000000u       /* for one change of the drive */
+#define DS_QUIET_US 500000u
+#define DS_STAT_WORDS 22u
+#define DS_ENTRY_WORDS 88u        /* SceIoDirent: the stat, 256 bytes of name, d_private, one more word */
+#define DS_PRIVATE 86u
+#define DS_GUARD 4u
+#define DS_LIST_MAX 64u
+#define DS_SECTOR 2048u
+#define DS_BUFFER 16384u
+#define DS_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+/* Before every call and every row. A late worker starts nothing new. */
+static void ds_go(void)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+}
+
+static void ds_step(const char *step)
+{
+    ds_go();
+    hle_step(step);
+    ds_go();
+}
+
+static void ds_row(uint32_t result, const uint32_t *w)
+{
+    ds_go();
+    hle_arg_row(k_ds_rows, result, w);
+}
+
+static uint32_t ds_now(void) { return sceKernelGetSystemTimeLow(); }
+
+static uint32_t ds_state(void)
+{
+    ds_go();
+    return (uint32_t)sceUmdGetDriveStat();
+}
+
+static uint32_t ds_fill(uint32_t pass) { return pass ? 0x33333333u : 0xCCCCCCCCu; }
+
+/* 1 when the words behind a buffer still hold what the pass put there. */
+static uint32_t ds_clean(const uint32_t *behind, uint32_t pass)
+{
+    uint32_t clean = 1;
+    for (uint32_t i = 0; i < DS_GUARD; i++) {
+        clean &= behind[i] == ds_fill(pass);
+    }
+    return clean;
+}
+
+/* ---- what both cases begin with ---- */
+
+/* Whether there is a disc that can be read. It starts the drive when it isn't ready. */
+static int ds_drive(void)
+{
+    uint32_t w[6];
+    ds_step("drive");
+    w[0] = (uint32_t)sceUmdCheckMedium();
+    w[1] = ds_state();
+    w[2] = 1u;
+    w[5] = (int)w[0] > 0 && (w[1] & PSP_UMD_READY) == 0u;
+    const uint32_t from = ds_now();
+    if (w[5]) {
+        ds_go();
+        w[2] = (uint32_t)sceUmdActivate(1, "disc0:");
+        ds_go();
+        if ((int)w[2] >= 0) (void)sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DS_WAIT_US);
+    }
+    w[3] = ds_now() - from;
+    w[4] = ds_state();
+    ds_row(w[4], w);
+    return (int)w[0] > 0 && (w[4] & PSP_UMD_READY) != 0u;
+}
+
+/* Row sdk. Every other row after it is measured under 6.06. */
+static void ds_sdk_row(void)
+{
+    uint32_t w[3];
+    ds_step("sdk");
+    w[0] = (uint32_t)nkSdkVersion();
+    w[1] = (uint32_t)nkSdkDeclare606(0x06060010);
+    w[2] = (uint32_t)nkSdkVersion();
+    ds_row(w[1], w);
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT
 
 /* The five names, in the order of the rows; ds_what answers a number of this list, counted from 1. */
 enum { DS_IS_SFO, DS_IS_UMD_DATA, DS_IS_SYSDIR, DS_IS_GAME, DS_IS_ROOT, DS_NAMES };
@@ -16071,45 +16215,14 @@ typedef struct DsEntry {
 
 static uint32_t s_ds_stat[DS_NAMES][24];       /* the rows of the five names */
 static uint32_t s_ds_listed[DS_NAMES][24];
+static uint32_t s_ds_nosdk[DS_NAMES][24];      /* the same before a version is declared, the own file in the root's place */
+static uint32_t s_ds_own[24];
 static uint8_t s_ds_record[DS_NAMES][8];       /* date and flags of the disc's own record */
 static uint32_t s_ds_found;                    /* a bit for each name whose record was found */
 static uint8_t s_ds_buffer[2][DS_BUFFER] __attribute__((aligned(64)));
 static char s_ds_folder[128];
 
-/* Before every call and every row. A late worker starts nothing new. */
-static void ds_go(void)
-{
-    for (; s_hle_restart_needed;) {
-        sceKernelSleepThread();
-    }
-}
-
-static void ds_step(const char *step)
-{
-    ds_go();
-    hle_step(step);
-    ds_go();
-}
-
-static void ds_row(uint32_t result, const uint32_t *w)
-{
-    ds_go();
-    hle_arg_row(k_ds_rows, result, w);
-}
-
 /* ---- sceIoGetstat and sceIoDread ---- */
-
-static uint32_t ds_fill(uint32_t pass) { return pass ? 0x33333333u : 0xCCCCCCCCu; }
-
-/* 1 when the words behind a buffer still hold what the pass put there. */
-static uint32_t ds_clean(const uint32_t *behind, uint32_t pass)
-{
-    uint32_t clean = 1;
-    for (uint32_t i = 0; i < DS_GUARD; i++) {
-        clean &= behind[i] == ds_fill(pass);
-    }
-    return clean;
-}
 
 /* Words 0-22 of a row: the first pass's stat, and a bit for each word that both passes left the same. */
 static void ds_words(const uint32_t *first, const uint32_t *second, uint32_t *w)
@@ -16162,7 +16275,7 @@ static void ds_entry(DsEntry *e, const uint32_t *d, uint32_t pass, uint32_t plac
         return;    /* only the second listing had it: the row stays unmarked */
     }
     const uint8_t *a = (const uint8_t *)e->raw, *b = (const uint8_t *)d;
-    const uint32_t name = DS_STAT_WORDS * 4u, end = name + 256u;
+    const uint32_t name = DS_STAT_WORDS * 4u, end = name + 255u;    /* the 256th byte is 0 in both */
     uint32_t behind = 0;
     for (uint32_t i = name + (uint32_t)strlen(e->name) + 1u; i < end; i++) {
         behind |= a[i] == b[i];
@@ -16172,11 +16285,27 @@ static void ds_entry(DsEntry *e, const uint32_t *d, uint32_t pass, uint32_t plac
     bits |= (uint32_t)(e->place == place && e->rc == rc) << 1;
     bits |= behind << 2;
     bits |= (uint32_t)(e->raw[DS_PRIVATE] != 0u || d[DS_PRIVATE] != 0u) << 3;
-    bits |= (uint32_t)(e->raw[DS_PRIVATE + 1u] == d[DS_PRIVATE + 1u]) << 4;
+    bits |= (uint32_t)(e->raw[DS_PRIVATE + 1u] != 0u || d[DS_PRIVATE + 1u] != 0u) << 4;
     e->w[23] = bits;
 }
 
-/* Lists `folder` twice. What isn't in `want` is looked at for its name alone and forgotten. */
+/* Something its public header (pspiofilemgr_dirent.h) allows in every field: a folder's mode and attributes, a size, three
+   dates, numbers, a name. d_private and the word behind it are 0. */
+static void ds_allowed_entry(uint32_t *d)
+{
+    static const uint32_t stat[DS_STAT_WORDS] = {
+        0x11FFu, 0x0010u, 0x00012345u, 1u,    /* FIO_S_IFDIR with all rights, FIO_SO_IFDIR, st_size */
+        1999u | 9u << 16, 8u | 7u << 16, 6u | 5u << 16, 4u, 1998u | 8u << 16, 7u | 6u << 16, 5u | 4u << 16, 3u,
+        1997u | 7u << 16, 6u | 5u << 16, 4u | 3u << 16, 2u, 0x101u, 0x102u, 0x103u, 0x104u, 0x105u, 0x106u,
+    };
+    memset(d, 0, DS_ENTRY_WORDS * sizeof(*d));
+    memcpy(d, stat, sizeof(stat));
+    memset(d + DS_STAT_WORDS, 'N', 255u);
+}
+
+/* Lists `folder` twice, with an entry of zeros and then with an allowed one, so that a word both left the same is one that
+   the call wrote. It stops at the answer that ends the list: no sceIoDread may come after it (above). What isn't in `want`
+   is looked at for its name alone and forgotten. */
 static void ds_list(const char *folder, DsEntry *want, uint32_t count, uint32_t *sum)
 {
     static uint32_t d[DS_ENTRY_WORDS + DS_GUARD] __attribute__((aligned(64)));
@@ -16195,11 +16324,12 @@ static void ds_list(const char *folder, DsEntry *want, uint32_t count, uint32_t 
             break;
         }
         for (; rc > 0 && place < DS_LIST_MAX;) {
-            memset(d, pass ? 0x33 : 0xCC, sizeof(d));
-            d[DS_PRIVATE] = 0u;
+            memset(d, 0, DS_ENTRY_WORDS * sizeof(*d));
+            if (pass) ds_allowed_entry(d);
+            for (uint32_t i = 0; i < DS_GUARD; i++) d[DS_ENTRY_WORDS + i] = ds_fill(pass);
             ds_go();
             rc = sceIoDread(fd, (SceIoDirent *)(void *)d);
-            place++;
+            place += rc > 0;
             for (uint32_t k = 0; rc > 0 && k < count; k++) {
                 if (strncmp((const char *)&d[DS_STAT_WORDS], want[k].name, 256u) == 0) {
                     ds_entry(&want[k], d, pass, place, (uint32_t)rc);
@@ -16208,9 +16338,7 @@ static void ds_list(const char *folder, DsEntry *want, uint32_t count, uint32_t 
         }
         if (pass == 0u) {
             sum[1] = (uint32_t)rc;
-            d[DS_PRIVATE] = 0u;
-            ds_go();
-            sum[2] = (uint32_t)sceIoDread(fd, (SceIoDirent *)(void *)d);
+            sum[2] = place;
         }
         ds_go();
         rc = sceIoDclose(fd);
@@ -16320,31 +16448,34 @@ static int ds_minutes(int year, int month, int day, int hour, int minute)
     return ((365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1) * 24 + hour) * 60 + minute;
 }
 
-/* Which of the three dates of a stat equal the disc's record; with `less`, ctime and mtime less the record. */
-static uint32_t ds_same_dates(const uint32_t *w, const uint8_t *r, uint32_t *less)
+/* The same of a stat's ctime, or -1 when it holds no date. */
+static int ds_ctime(const uint32_t *w)
 {
-    uint32_t same = 0;
-    for (uint32_t i = 0; i < 3u; i++) {
-        uint16_t t[6];
-        memcpy(t, &w[4u + 4u * i], sizeof(t));
-        same |= (uint32_t)(t[0] == 1900u + r[0] && t[1] == r[1] && t[2] == r[2] && t[3] == r[3] && t[4] == r[4] && t[5] == r[5]) << i;
-        if (less && i != 1u && t[0] >= 1900u && t[0] < 2156u && t[1] >= 1u && t[1] <= 12u && t[2] >= 1u && t[2] <= 31u) {
-            less[i / 2u] = (uint32_t)(ds_minutes(t[0], t[1], t[2], t[3], t[4]) - ds_minutes(1900 + r[0], r[1], r[2], r[3], r[4]));
-        }
+    uint16_t t[6];
+    memcpy(t, &w[4], sizeof(t));
+    if (t[0] < 1900u || t[0] > 2155u || t[1] < 1u || t[1] > 12u || t[2] < 1u || t[2] > 31u || t[3] > 23u || t[4] > 59u) {
+        return -1;
     }
-    return same;
+    return ds_minutes(t[0], t[1], t[2], t[3], t[4]);
 }
 
 static void ds_dates_row(void)
 {
-    uint32_t w[20];
-    hle_arg_fill(w, 20u);
+    uint32_t w[21];
+    hle_arg_fill(w, 21u);
     for (uint32_t i = 0; i < DS_NAMES; i++) {
-        if (s_ds_found >> i & 1u) {
-            w[i * 4u] = ds_same_dates(s_ds_stat[i], s_ds_record[i], &w[i * 4u + 2u]);
-            w[i * 4u + 1u] = s_ds_listed[i][0] == HLE_SENTINEL ? HLE_SENTINEL : ds_same_dates(s_ds_listed[i], s_ds_record[i], NULL);
+        const uint8_t *r = s_ds_record[i];
+        const int stats[3] = {i == DS_IS_ROOT ? -1 : ds_ctime(s_ds_nosdk[i]), ds_ctime(s_ds_stat[i]), ds_ctime(s_ds_listed[i])};
+        if (!(s_ds_found >> i & 1u)) {
+            continue;
+        }
+        w[i * 4u] = (uint32_t)((int)(int8_t)r[6] * 15);
+        for (uint32_t k = 0; k < 3u; k++) {
+            if (stats[k] >= 0) w[i * 4u + 1u + k] = (uint32_t)(stats[k] - ds_minutes(1900 + r[0], r[1], r[2], r[3], r[4]));
         }
     }
+    const int before = ds_ctime(s_ds_nosdk[DS_IS_ROOT]), after = ds_ctime(s_ds_own);
+    if (before >= 0 && after >= 0) w[20] = (uint32_t)(after - before);
     ds_row(s_ds_found, w);
 }
 
@@ -16354,6 +16485,24 @@ static void ds_stat_row(const char *step, const char *path, uint32_t *w)
 {
     ds_step(step);
     const uint32_t rc = ds_stat(path, w);
+    ds_row(rc, w);
+}
+
+/* PARAM.SFO's date on both sides of the version from which the driver is said to move it. Only numbers that begin with
+   0x0200, which a PSP took in case ge-signal-handlers: for one it doesn't know the call never returns (uOFW,
+   src/kd/sysmem/misc.c). */
+static void ds_versions_row(void)
+{
+    static const int versions[2] = {0x02000010, 0x02000011};
+    uint32_t w[10], s[24], rc = HLE_SENTINEL;
+    ds_step("versions");
+    for (uint32_t i = 0; i < 2u; i++) {
+        ds_go();
+        w[i * 5u] = (uint32_t)nkSdkDeclare(versions[i]);
+        w[i * 5u + 1u] = (uint32_t)nkSdkVersion();
+        rc = ds_stat(DS_SFO, s);
+        memcpy(&w[i * 5u + 2u], &s[4], 3u * sizeof(*w));
+    }
     ds_row(rc, w);
 }
 
@@ -16388,7 +16537,7 @@ static int ds_dates(void)
     c[6] = ds_stat("ms0:/NKNOTHERE.BIN", w);
     c[7] = ds_stat("disc0:/NKNOTHERE.BIN", w);
     c[8] = ds_stat(DS_FONT, w);
-    c[9] = ds_stat(DS_SFO, w);    /* w is row stat-no-sdk */
+    c[9] = ds_stat(DS_SFO, w);
     c[10] = mv_linked((const void *)sceUmdRegisterUMDCallBack, 0xAEE7404Du);
     int ok = made && (int)c[1] >= 0 && c[2] == sizeof(bytes) && c[3] == 0u && c[4] == 0u && c[5] == sizeof(bytes) &&
              (int)c[6] < 0 && (int)c[7] < 0 && c[8] == 0u && c[9] == 0u && c[10] == 1u;
@@ -16397,18 +16546,17 @@ static int ds_dates(void)
     hle_record("control", ok ? "PASS" : "FAIL", c[9], c, 11u);
 
     if (ok) {
-        ds_row(c[9], w);
-        ds_step("sdk");
-        w[0] = (uint32_t)nkSdkVersion();
-        w[1] = (uint32_t)nkSdkDeclare606(0x06060010);
-        w[2] = (uint32_t)nkSdkVersion();
-        ds_row(w[1], w);
+        for (uint32_t i = 0; i < DS_NAMES; i++) {
+            ds_stat_row(k_ds_rows[s_arg_next].case_id, i == DS_IS_ROOT ? DS_OWN : k_ds_names[i], s_ds_nosdk[i]);
+        }
+        ds_versions_row();
+        ds_sdk_row();
         for (uint32_t i = 0; i < DS_NAMES; i++) {
             ds_stat_row(k_ds_rows[s_arg_next].case_id, k_ds_names[i], s_ds_stat[i]);
         }
         ds_stat_row("stat-missing", "disc0:/PSP_GAME/NKNOTHERE", w);
         ds_stat_row("stat-font", DS_FONT, w);
-        ds_stat_row("stat-own", DS_OWN, w);
+        ds_stat_row("stat-own", DS_OWN, s_ds_own);
 
         ds_step("list-root");
         ds_list("disc0:/", root, 4u, lists);
@@ -16667,8 +16815,6 @@ static DsCall s_ds_calls[8];
 static volatile uint32_t s_ds_called;
 static uint32_t s_ds_times[2][9][3];      /* off, on: of each round the call, the first callback, the state */
 
-static uint32_t ds_now(void) { return sceKernelGetSystemTimeLow(); }
-
 /* It runs in the drive part's own thread, while that waits. */
 static int ds_callback(int count, int event, void *argument)
 {
@@ -16686,12 +16832,6 @@ static void ds_forget_calls(void)
     for (uint32_t i = 0; i < DS_COUNT(s_ds_calls); i++) {
         s_ds_calls[i] = (DsCall){HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
     }
-}
-
-static uint32_t ds_state(void)
-{
-    ds_go();
-    return (uint32_t)sceUmdGetDriveStat();
 }
 
 /* One sceUmdDeactivate or sceUmdActivate, and everything that follows from it. 1 when the state came. */
@@ -16863,29 +17003,109 @@ static int ds_drive_calls(void)
     return ready && (w[3] & PSP_UMD_READY) != 0u;
 }
 
-/* ---- the run ---- */
+/* The drive is stopped only in the last part. */
+static int (*const k_ds_parts[])(void) = {ds_drive, ds_dates, ds_paths, ds_other_thread, ds_seeks, ds_drive_calls};
 
-/* Whether there is a disc that can be read. It starts the drive when it isn't ready. */
-static int ds_drive(void)
+#else /* HLE_CASE_DISC_DREAD */
+
+static uint32_t s_ds_kept[DS_LIST_MAX][DS_ENTRY_WORDS];    /* the listing with zeros */
+static uint32_t s_ds_d[DS_ENTRY_WORDS + DS_GUARD] __attribute__((aligned(64)));
+
+/* One listing into the four words at `w`. `same`, `names` and `bits` are words 8 to 10 of a filled row. */
+static void ds_list_as(const char *folder, uint32_t filled, uint32_t *w, uint32_t *same, uint32_t *names, uint32_t *bits)
 {
-    uint32_t w[6];
-    ds_step("drive");
-    w[0] = (uint32_t)sceUmdCheckMedium();
-    w[1] = ds_state();
-    w[2] = 1u;
-    w[5] = (int)w[0] > 0 && (w[1] & PSP_UMD_READY) == 0u;
-    const uint32_t from = ds_now();
-    if (w[5]) {
-        ds_go();
-        w[2] = (uint32_t)sceUmdActivate(1, "disc0:");
-        ds_go();
-        if ((int)w[2] >= 0) (void)sceUmdWaitDriveStatWithTimer(PSP_UMD_READY, DS_WAIT_US);
+    int rc = 1;
+    const int fd = sceIoDopen(folder);
+    w[0] = (uint32_t)fd;
+    if (fd < 0) {
+        return;
     }
-    w[3] = ds_now() - from;
-    w[4] = ds_state();
-    ds_row(w[4], w);
-    return (int)w[0] > 0 && (w[4] & PSP_UMD_READY) != 0u;
+    for (w[1] = 0; rc > 0 && w[1] < DS_LIST_MAX;) {
+        memset(s_ds_d, filled ? 0xCC : 0, sizeof(s_ds_d));
+        s_ds_d[DS_PRIVATE] = 0u;
+        for (uint32_t i = 0; i < DS_GUARD; i++) s_ds_d[DS_ENTRY_WORDS + i] = ds_fill(0u);
+        ds_go();
+        rc = sceIoDread(fd, (SceIoDirent *)(void *)s_ds_d);
+        if (!ds_clean(s_ds_d + DS_ENTRY_WORDS, 0u)) *bits &= ~1u;
+        if (rc > 0 && filled) {
+            const uint32_t *zero = s_ds_kept[w[1]];
+            for (uint32_t i = 0; i < DS_STAT_WORDS; i++) {
+                *same &= ~((uint32_t)(s_ds_d[i] != zero[i]) << i);
+            }
+            *names += strncmp((const char *)&s_ds_d[DS_STAT_WORDS], (const char *)&zero[DS_STAT_WORDS], 256u) == 0;
+            *bits &= ~((uint32_t)(s_ds_d[DS_PRIVATE] != 0u) << 1 | (uint32_t)(s_ds_d[DS_PRIVATE + 1u] == ds_fill(0u)) << 2);
+        } else if (rc > 0) {
+            memcpy(s_ds_kept[w[1]], s_ds_d, sizeof(s_ds_kept[0]));
+        }
+        w[1] += rc > 0;
+    }
+    w[2] = (uint32_t)rc;
+    ds_go();
+    w[3] = (uint32_t)sceIoDclose(fd);
 }
+
+static int ds_filled(void)
+{
+    static const char *const folders[4][2] = {
+        {"filled-font", "flash0:/font"}, {"filled-ms", "ms0:/PSP"}, {"filled-root", "disc0:/"}, {"filled-game", "disc0:/PSP_GAME"},
+    };
+    ds_sdk_row();
+    for (uint32_t i = 0; i < DS_COUNT(folders); i++) {
+        uint32_t w[11];
+        hle_arg_fill(w, 8u);
+        w[8] = (1u << DS_STAT_WORDS) - 1u;
+        w[9] = 0;
+        w[10] = 7u;
+        ds_step("with-zeros");
+        ds_list_as(folders[i][1], 0u, w, &w[8], &w[9], &w[10]);
+        ds_step(folders[i][0]);
+        ds_list_as(folders[i][1], 1u, w + 4, &w[8], &w[9], &w[10]);
+        ds_row(0u, w);
+    }
+    memset(s_ds_kept, 0, sizeof(s_ds_kept));
+    return 1;
+}
+
+/* The disc comes last: by the source above its driver stops the PSP in the one call after the end. */
+static int ds_after_the_end(void)
+{
+    static const char *const folders[3][3] = {
+        {"end-ms", "end-ms-again", "ms0:/PSP"}, {"end-font", "end-font-again", "flash0:/font"},
+        {"end-root", "end-root-again", "disc0:/"},
+    };
+    for (uint32_t i = 0; i < DS_COUNT(folders); i++) {
+        uint32_t w[4];
+        int rc = 1;
+        hle_arg_fill(w, 4u);
+        ds_step(folders[i][0]);
+        const int fd = sceIoDopen(folders[i][2]);
+        w[0] = (uint32_t)fd;
+        for (uint32_t k = 0; fd >= 0 && rc > 0 && k <= DS_LIST_MAX; k++) {
+            memset(s_ds_d, 0, sizeof(s_ds_d));
+            ds_go();
+            rc = sceIoDread(fd, (SceIoDirent *)(void *)s_ds_d);
+            w[1] = (uint32_t)rc;
+        }
+        if (rc == 0) {
+            memset(s_ds_d, 0, sizeof(s_ds_d));
+            ds_step(folders[i][1]);
+            w[2] = (uint32_t)sceIoDread(fd, (SceIoDirent *)(void *)s_ds_d);
+        }
+        if (fd >= 0) {
+            ds_go();
+            w[3] = (uint32_t)sceIoDclose(fd);
+        }
+        ds_row(0u, w);
+    }
+    memset(s_ds_d, 0, sizeof(s_ds_d));
+    return 1;
+}
+
+static int (*const k_ds_parts[])(void) = {ds_drive, ds_filled, ds_after_the_end};
+
+#endif
+
+/* ---- the run ---- */
 
 static struct {
     int (*part)(void);
@@ -16921,13 +17141,12 @@ static int ds_within_time(int (*part)(void))
     return sceKernelDeleteThread(worker) < 0 ? 0 : s_ds_part.answer;
 }
 
-/* The drive is stopped only in the last part. A part that fails ends the run. */
+/* A part that fails ends the run. */
 static int hle_run(void)
 {
-    static int (*const parts[])(void) = {ds_drive, ds_dates, ds_paths, ds_other_thread, ds_seeks, ds_drive_calls};
     int ok = 1;
-    for (uint32_t i = 0; ok && i < DS_COUNT(parts); i++) {
-        ok = ds_within_time(parts[i]);
+    for (uint32_t i = 0; ok && i < DS_COUNT(k_ds_parts); i++) {
+        ok = ds_within_time(k_ds_parts[i]);
     }
     if (s_hle_restart_needed) {
         return 0;    /* no row after it: the run has failed */
@@ -16936,7 +17155,7 @@ static int hle_run(void)
     return ok;
 }
 
-#endif /* HLE_CASE_DISC_STAT */
+#endif /* HLE_CASE_DISC_STAT || HLE_CASE_DISC_DREAD */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS

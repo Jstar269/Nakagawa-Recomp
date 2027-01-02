@@ -762,6 +762,10 @@ CASE_ID = 350
 # (probe_hle_measure.c, PSP-HLE-SOUND-CODECS-001).
 else ifeq ($(CASE),hle-sound-codecs)
 CASE_ID = 351
+# 353: #6331: sceIoDread with a filled entry and once more after the end of a list, which 350 no longer does. MAY HANG: only
+# with the owner's yes and the owner beside the PSP (probe_hle_measure.c, PSP-HLE-DISC-DREAD-001).
+else ifeq ($(CASE),hle-disc-dread)
+CASE_ID = 353
 else ifeq ($(CASE),hle-mpeg-atrac)
 CASE_ID = 310
 else ifeq ($(CASE),hle-printf)
@@ -1058,6 +1062,9 @@ TARGET = $(BUILD_DIR)/hle_disc_stat
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-sound-codecs)
 TARGET = $(BUILD_DIR)/hle_sound_codecs
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-disc-dread)
+TARGET = $(BUILD_DIR)/hle_disc_dread
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
@@ -1783,11 +1790,20 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceHttp --forbid-library sceSsl -
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
 # hle-disc-stat (350): eight calls of the drive, the file calls by name (no rename, no change of attributes, no device
-# command) and the SDK version pair.
+# command), the SDK version pair and the call that declares an older one.
 ifeq ($(CASE),hle-disc-stat)
 LIBS += -lpspumd
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x4A9E5E29,0x56202973,0x6B4A146C,0xAEE7404D,0xBD2BDE07,0xC6183D47,0xE83742BA
 USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x06A70004,0x109F50BC,0x1117C65F,0x27EB27B8,0x42EC03AC,0x55F4717D,0x68963324,0x6A638D83,0x810C4BC3,0xACE946E8,0xB29DDF9C,0xE3EB004C,0xEB092469,0xF27A9C51
+USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D61D02,0x9D9A5BA1,0xA291F107,0xFC114573,0x7591C7DB,0x358CA1BB
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet
+endif
+# hle-disc-dread (353): the four calls that find and start the drive, the three of a listing (the other file calls are the
+# C library's and the log's) and the SDK version pair.
+ifeq ($(CASE),hle-disc-dread)
+LIBS += -lpspumd
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x56202973,0x6B4A146C,0xC6183D47
 USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D61D02,0x9D9A5BA1,0xA291F107,0xFC114573,0x358CA1BB
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet

@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351, 353}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8488,6 +8488,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #286, #2807: HleSoundCodecsProbeTests checks its rows.
         ("hle-sound-codecs", 351, "hle_sound_codecs", None,
          "HLE_CASE_SOUND_CODECS", "PSP-HLE-SOUND-CODECS-001"),
+        # #6331: HleDiscStatProbeTests checks its rows too.
+        ("hle-disc-dread", 353, "hle_disc_dread", None,
+         "HLE_CASE_DISC_DREAD", "PSP-HLE-DISC-DREAD-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -9276,8 +9279,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         ion_start = probe.index("#define HLE_ION_DIR ")
         ion_lines = (probe.count("\n", 0, ion_start),
                      probe.count("\n", 0, probe.index("#endif", ion_start)))
-        # hle-disc-stat's rows make several calls each too; HleDiscStatProbeTests checks which step is before which row.
-        ds_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n")
+        # The rows of hle-disc-stat and hle-disc-dread make several calls each too; HleDiscStatProbeTests checks which step
+        # is before which row.
+        ds_start = probe.rindex(HleDiscStatProbeTests.START)
         ds_lines = (probe.count("\n", 0, ds_start),
                     probe.count("\n", 0, probe.index("static int hle_run(void)", ds_start)))
         # hle-sound-codecs' waits stand in the run of its control row; HleSoundCodecsProbeTests checks the steps.
@@ -9302,7 +9306,7 @@ class HleMeasureProbeTests(unittest.TestCase):
             if ion_lines[0] <= index <= ion_lines[1]:
                 continue  # inside a row that has written its step (above)
             if ds_lines[0] <= index <= ds_lines[1]:
-                continue  # the same, for hle-disc-stat
+                continue  # the same, for hle-disc-stat and hle-disc-dread
             if sc_lines[0] <= index <= sc_lines[1]:
                 continue  # the same, for hle-sound-codecs
             if pdp_lines[0] <= index <= pdp_lines[1]:
@@ -23237,11 +23241,13 @@ int main(int argc, char **argv) {
 
 
 class HleDiscStatProbeTests(unittest.TestCase):
-    """CASE=hle-disc-stat (350, PSP-HLE-DISC-STAT-001): #6331's and #6326's stat of a game disc. Its parts run here against
-    a small made-up disc and drive. They show which calls are made, in which order, and what reaches a row. What a PSP
-    answers is the run's business alone."""
+    """CASE=hle-disc-stat (350, PSP-HLE-DISC-STAT-001): #6331's and #6326's stat of a game disc; CASE=hle-disc-dread (353,
+    PSP-HLE-DISC-DREAD-001): the sceIoDread calls that 350 leaves out. Their parts run here against a small made-up disc and
+    drive. They show which calls are made, in which order, and what reaches a row. What a PSP answers is the run's business
+    alone."""
 
     CASE = "hle-disc-stat"
+    START = "#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD\n\n/* Two cases"
     HOST = r"""
 #include <setjmp.h>
 #include <stddef.h>
@@ -23252,6 +23258,8 @@ class HleDiscStatProbeTests(unittest.TestCase):
 typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize; typedef long long SceOff;
 typedef struct SceIoStat SceIoStat; typedef struct SceIoDirent SceIoDirent;
 typedef int (*SceKernelCallbackFunction)(int, int, void *);
+#define HLE_CASE_DISC_STAT 350
+#define HLE_CASE_DISC_DREAD 353
 #define HLE_SENTINEL 0xA5A5A5A5u
 #define HLE_STEP_LINE(step) step " "
 #define THREAD_ATTR_USER 0x80000000u
@@ -23297,9 +23305,12 @@ static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked")
 static void sceKernelDcacheWritebackInvalidateAll(void) {}
 static int s_sdk;
 int nkSdkVersion(void) { return s_sdk; }
-int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
+/* For a number a PSP doesn't know, neither call comes back. */
+int nkSdkDeclare(int version) { if (version >> 16 != 0x0200) exit(2); s_sdk = version; return 0; }
+int nkSdkDeclare606(int version) { if (version >> 16 != 0x0606) exit(2); s_sdk = version; return 0; }
 
-/* The files. A disc's stat has its date in ctime and mtime here, and its atime and last five words stay unwritten. */
+/* The files. A stat has its date in ctime and mtime here, and its atime and last five words stay unwritten. From SDK
+   2.00.11 on the disc's zone is added, nine hours for each of its files. */
 typedef struct { const char *path, *name; int folder; unsigned size, lbn; unsigned char date[7]; } File;
 static const File k_files[] = {
     {"disc0:/", ".", 1, 2048, 22, {105, 1, 2, 3, 4, 5, 36}},
@@ -23325,7 +23336,11 @@ static void stat_of(const File *f, uint32_t *w) {
     uint16_t t[6];
     for (int i = 0; i < 6; i++) t[i] = f->date[i];
     t[0] += 1900;
-    if (mode("nine-hours-back")) t[3] -= 9;
+    if (s_sdk >= 0x02000011 && !mode("zone-ignored") && (f->date[6] || mode("own-moves"))) t[3] += 9;
+    if (t[3] > 23) {
+        t[3] -= 24;
+        if (++t[2] > (t[1] == 2 ? 28 : 31)) { t[2] = 1; if (++t[1] > 12) { t[1] = 1; t[0]++; } }
+    }
     w[0] = f->folder ? 0x116d : 0x216d; w[1] = f->folder ? 0x10 : 0x20; w[2] = f->size; w[3] = 0;
     memcpy(w + 4, t, 12); w[7] = 0;
     memcpy(w + 12, t, 12); w[15] = 0;
@@ -23339,7 +23354,7 @@ int sceIoGetstat(const char *path, SceIoStat *stat) {
     return 0;
 }
 /* Descriptors: 3 + file, 20 umd0:, 21 sce_lbn, 30.. folders. */
-static long long s_at; static int s_list, s_listed;
+static long long s_at; static int s_listed, s_over, s_filled, s_after;
 static int s_folder;
 int sceIoOpen(const char *path, int flags, int perm) {
     if (flags & PSP_O_WRONLY) {
@@ -23373,25 +23388,52 @@ int sceIoChdir(const char *path) {
 }
 char *getcwd(char *p, size_t n) { return strcpy(p, "host0:/start"); }
 int sceIoDopen(const char *path) {
-    s_listed = 0;
+    s_listed = s_over = 0;
     s_folder = !strcmp(path, "disc0:/") ? ROOT : !strcmp(path, "disc0:/PSP_GAME") ? GAME :
-               !strcmp(path, "flash0:/font") ? FONT : !strcmp(path, "ms0:/NKDSTAT") ? OWN : -1;
+               !strcmp(path, "flash0:/font") ? FONT :
+               !strcmp(path, PSP_ORACLE_CASE == HLE_CASE_DISC_STAT ? "ms0:/NKDSTAT" : "ms0:/PSP") ? OWN : -1;
     if (s_folder < 0) return 0x80010002;
     s_open++;
     return 30;
 }
 int sceIoDclose(int fd) { s_open--; return 0; }
+static int date_ok(const uint32_t *w) {
+    const uint16_t *t = (const uint16_t *)w;
+    return t[1] <= 12 && t[2] <= 31 && t[3] <= 23 && t[4] <= 59 && t[5] <= 59 && w[3] < 1000000;
+}
+/* Every field zero or something that the public headers allow; d_private and the last word always zero. */
+static int allowed(const uint32_t *d) {
+    const uint32_t type = d[0] >> 12;
+    return d[86] == 0 && d[87] == 0 && type <= 4 && type != 3 && !(d[1] & ~0x3fu) && date_ok(d + 4) && date_ok(d + 8) &&
+           date_ok(d + 12) && memchr(d + 22, 0, 256);
+}
+static int filled(const uint32_t *d) {
+    for (int i = 0; i < 88; i++) if (d[i] != (i == 86 ? 0 : 0xCCCCCCCCu)) return 0;
+    return 1;
+}
 int sceIoDread(int fd, SceIoDirent *entry) {
     static const int lists[FILES][4] = {
         [ROOT] = {ROOT, UMD_DATA, GAME, -1}, [GAME] = {SFO, SYSDIR, -1}, [FONT] = {FONT, -1}, [OWN] = {OWN, -1}};
     uint32_t *d = (uint32_t *)entry;
     const int i = lists[s_folder][s_listed];
-    if (d[86]) exit(4);    /* a PSP writes through d_private */
+    if (!allowed(d)) {
+        if (PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || !filled(d)) exit(4);
+        s_filled++;
+    }
+    if (s_over++) {    /* once more after the end: a PSP's disc driver reads through a pointer that is 0 */
+        if (PSP_ORACLE_CASE == HLE_CASE_DISC_STAT) exit(10);
+        s_after++;
+        if (mode("stops") && s_folder == ROOT) { s_gone = 1; longjmp(s_worker, 1); }
+        return 7;
+    }
+    if (mode("cleared")) memset(d, 0, 352);
     if (i < 0) return 0;
+    s_over = 0;
     s_listed++;
     stat_of(&k_files[i], d);
     strcpy((char *)(d + 22), k_files[i].name);
     if (mode("wild")) d[88] = 1;
+    if (mode("writes-on")) { d[86] = d[87] = 1; ((char *)(d + 22))[200] = 'x'; }
     return 1;
 }
 static long long size_of(int fd) { return fd == 20 ? 1000 : fd == 21 ? 0x800 : k_files[fd - 3].size; }
@@ -23470,6 +23512,7 @@ int main(int argc, char **argv) {
     s_mode = argc > 1 ? argv[1] : "";
     if (mode("no-disc") || mode("asleep")) s_ready = 0;
     const int ok = hle_run();
+    if (PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD) printf("filled %d after %d\n", s_filled, s_after);
     printf("end ok %d restart %d ready %d open %d files %d registered %d\n", ok, s_hle_restart_needed, s_ready, s_open,
            s_folder_made + s_file_made, s_registered);
     return 0;
@@ -23485,11 +23528,18 @@ int main(int argc, char **argv) {
     def setUpClass(cls) -> None:
         fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         probe = probe_source(fixture / "probe_hle_measure.c")
-        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n")
-        cls.section = probe[start:probe.index("#endif /* HLE_CASE_DISC_STAT */", start)]
+        start = probe.rindex(cls.START)
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_DISC_STAT || HLE_CASE_DISC_DREAD */", start)]
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
 
-    def _runs(self, *modes: str) -> dict[str, list[str]]:
+    def _code(self, case: int) -> str:
+        """The section as one of the two cases has it."""
+        def half(match: re.Match[str]) -> str:
+            return match.group(1 if case == 350 else 2)
+        return re.sub(r"^#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n(.*?)^#else /\* HLE_CASE_DISC_DREAD \*/\n(.*?)^#endif\n", half,
+                      self.section, flags=re.MULTILINE | re.DOTALL)
+
+    def _runs(self, *modes: str, case: int = 350) -> dict[str, list[str]]:
         compiler = shutil.which("gcc")
         if compiler is None:
             self.skipTest("TOOLCHAIN_MISSING: no gcc for the disc-stat probe")
@@ -23498,7 +23548,7 @@ int main(int argc, char **argv) {
         out = {}
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp) / "disc_stat"
-            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", f"-DPSP_ORACLE_CASE={case}", "-x", "c", "-", "-o", str(program)],
                            input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
             for mode in modes:
                 done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
@@ -23511,9 +23561,9 @@ int main(int argc, char **argv) {
         return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
 
     def test_every_path_writes_the_same_rows_in_the_parsers_order(self) -> None:
-        body = self.section.split("k_ds_rows[] = {", 1)[1].split("};", 1)[0]
-        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
-                         parse_golden.HLE_DISC_STAT_ROWS)
+        for case, wanted in ((350, parse_golden.HLE_DISC_STAT_ROWS), (353, parse_golden.HLE_DISC_DREAD_ROWS)):
+            body = self._code(case).split("k_ds_rows[] = {", 1)[1].split("};", 1)[0]
+            self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)), wanted)
         names = [name for name, _ in parse_golden.HLE_DISC_STAT_ROWS]
         for mode, lines in self._runs("good", "asleep", "no-disc", "no-font", "unlinked", "exists", "stuck").items():
             with self.subTest(mode=mode):
@@ -23535,27 +23585,60 @@ int main(int argc, char **argv) {
                     self.assertEqual(lines[-1], self.CLEAN_END.replace("ok 1", "ok 0"))
 
     def test_a_stat_row_holds_all_words_and_says_which_were_written(self) -> None:
-        runs = self._runs("good", "wild", "nine-hours-back")
+        runs = self._runs("good", "wild", "writes-on")
         rows = self._rows(runs["good"])
-        stat = ["216d", "20", "3e8", "0", "c07d8", "14001f", "10000", "0", *["cccccccc"] * 4, "c07d8", "14001f", "10000", "0",
-                "1f", *["cccccccc"] * 5]
-        self.assertEqual(rows["stat-sfo"], ["PASS", "0", *stat, "1f0ff", "3"])
-        self.assertEqual(rows["stat-no-sdk"], rows["stat-sfo"])
+        before, after = ["c07d8", "14001f", "10000", "0"], ["107d9", "50001", "10000", "0"]    # 20:00 and, nine hours on, 05:00
+        def stat(date: list[str], fill: str) -> list[str]:
+            return ["216d", "20", "3e8", "0", *date, *[fill] * 4, *date, "1f", *[fill] * 5, "1f0ff", "3"]
+        self.assertEqual(rows["nosdk-sfo"], ["PASS", "0", *stat(before, "cccccccc")])
+        self.assertEqual(rows["stat-sfo"], ["PASS", "0", *stat(after, "cccccccc")])
+        self.assertEqual(rows["nosdk-own"], rows["stat-own"])
         self.assertEqual(rows["stat-missing"], ["PASS", "80010002", *["cccccccc"] * 22, "0", "3"])
-        # The entry's name ended where strcpy ended it, its second pass agreed, and the last word wasn't written.
-        self.assertEqual(rows["dread-sfo"], ["PASS", "1", *stat, "1f0ff", "3"])
+        # An entry of zeros: a word that stayed 0 is told from one that the call wrote by the second listing.
+        self.assertEqual(rows["dread-sfo"], ["PASS", "1", *stat(after, "0")])
         self.assertEqual(rows["dread-dotdot"], ["PASS", self.NOT_MADE, *[self.NOT_MADE] * 24])
-        self.assertEqual(rows["lists"][2:14], ["1e", "0", "0", "0", "1", "0", "1e", "0", "0", "0", "0", "0"])
+        self.assertEqual(rows["lists"][2:14], ["1e", "0", "3", "0", "1", "0", "1e", "0", "2", "0", "0", "0"])
         wild = self._rows(runs["wild"])
         self.assertEqual((wild["stat-sfo"][-1], wild["dread-sfo"][-1]), ("2", "2"))
-        # The disc's own record, and the comparison: here ctime and mtime are its date and atime isn't.
+        self.assertEqual(self._rows(runs["writes-on"])["dread-sfo"][-1], "1f")
+        # The disc's own record.
         self.assertEqual(rows["raw-sfo"], ["PASS", "1", "1f", "3e8", "141f0c6c", "240100", "9"])
         self.assertEqual(rows["raw-umd-data"][-1], "e")
         self.assertEqual(rows["raw-root"][2:], ["16", "800", "3020169", "2240504", "1"])
         self.assertEqual(rows["raw-game-dot"][2:], [*rows["raw-game"][2:6], "1"])
-        self.assertEqual(rows["dates"], ["PASS", "1f", *["5", "5", "0", "0"] * 5])
-        back = self._rows(runs["nine-hours-back"])["dates"]
-        self.assertEqual(back[2:6], ["0", "0", "fffffde4", "fffffde4"])
+
+    def test_the_dates_tell_the_discs_time_zone_from_another_change(self) -> None:
+        runs = self._runs("good", "zone-ignored", "own-moves")
+        rows = {mode: self._rows(lines) for mode, lines in runs.items()}
+        # 0x21c is nine hours in minutes: the record's zone, and how far the date moved.
+        for mode, moved, own in (("good", "21c", "0"), ("zone-ignored", "0", "0"), ("own-moves", "21c", "21c")):
+            self.assertEqual(rows[mode]["dates"],
+                             ["PASS", "1f", *["21c", "0", moved, moved] * 4, "21c", self.NOT_MADE, moved, moved, own], mode)
+        self.assertEqual(rows["good"]["versions"][2:], ["0", "2000010", "c07d8", "14001f", "10000", "0", "2000011", "107d9", "50001", "10000"])
+        self.assertEqual(rows["good"]["sdk"], ["PASS", "0", "2000011", "0", "6060010"])
+
+    def test_the_risky_case_fills_the_entry_and_asks_after_the_disc_list_last(self) -> None:
+        runs = self._runs("good", "cleared", "wild", "stops", "no-disc", case=353)
+        names = [name for name, _ in parse_golden.HLE_DISC_DREAD_ROWS]
+        for mode in ("good", "cleared", "wild", "no-disc"):
+            self.assertEqual([line.split()[1] for line in runs[mode] if line.startswith("row ")], names, mode)
+        rows = self._rows(runs["good"])
+        self.assertEqual(rows["sdk"][2:], ["0", "0", "6060010"])
+        for name, entries in (("filled-font", "1"), ("filled-ms", "1"), ("filled-root", "3"), ("filled-game", "2")):
+            four = ["1e", entries, "0", "0"]
+            self.assertEqual(rows[name][2:], [*four, *four, "1f0ff", entries, "3"], name)
+            self.assertEqual(self._rows(runs["cleared"])[name][2:], [*four, *four, "3fffff", entries, "7"], name)
+            self.assertEqual(self._rows(runs["wild"])[name][-1], "2", name)
+        for name in ("end-ms", "end-font", "end-root"):
+            self.assertEqual(rows[name][2:], ["1e", "0", "7", "0"], name)
+        # 11 entries and ends with the filled one, three calls after an end; a clean end, and nothing was written.
+        self.assertEqual(runs["good"][-2:], ["filled 11 after 3", self.CLEAN_END])
+        self.assertFalse([line for line in runs["good"] if line.startswith(("write", "activate", "deactivate"))])
+        # The answer that is expected from a PSP: everything else has its row, and the last step names the call.
+        self.assertEqual([line.split()[1] for line in runs["stops"] if line.startswith("row ")], names[:-1])
+        self.assertEqual(runs["stops"][-4:-1], ["step end-root-again", "restart worker-timeout restart-needed ", "filled 11 after 3"])
+        self.assertTrue(runs["stops"][-1].startswith("end ok 0 restart 1 "))
+        self.assertEqual([name for name, row in self._rows(runs["no-disc"]).items() if row != ["SKIP"]], ["drive"])
 
     def test_paths_seeks_and_reads(self) -> None:
         lines = self._runs("good")["good"]
@@ -23613,32 +23696,45 @@ int main(int argc, char **argv) {
         # These come from calls whose step is further up: the same open file, one listing, one look at the disc's records.
         self.assertEqual(
             {name for before, name in zip(marks, marks[1:], strict=False) if before and name},
-            {"stat-no-sdk", "dread-umd-data", "dread-sysdir", "dread-game", "dread-dot", "dread-dotdot", "dread-font",
+            {"dread-umd-data", "dread-sysdir", "dread-game", "dread-dot", "dread-dotdot", "dread-font",
              "dread-own", "lists", "raw-umd-data", "raw-sysdir", "raw-game", "raw-root", "raw-game-dot", "dates",
              "seek-sfo-1", "seek32-sfo", "seek-umd-data-1", "seek32-umd-data",
              "off-times", "on-times-look", "on-times-cb", "on-times-timer"})
 
     def test_a_late_worker_keeps_the_program_loaded(self) -> None:
-        for step in ("drive", "list-root", "path-form-8", "chdir-3", "lbn", "off-0", "on-8"):
+        for step in ("drive", "versions", "sdk", "list-root", "path-form-8", "chdir-3", "lbn", "off-0", "on-8"):
             lines = self._runs(f"hang {step}")[f"hang {step}"]
             with self.subTest(step=step):
                 self.assertEqual(lines[-3:-1], [f"step {step}", "restart worker-timeout restart-needed "])
                 self.assertTrue(lines[-1].startswith("end ok 0 restart 1 "))
 
-    def test_what_the_program_can_call_and_how_long(self) -> None:
-        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-disc-stat)\n", 1)[1].split("\nendif\n", 1)[0]
-        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+    def test_what_each_program_can_call_and_how_long(self) -> None:
         nids = {name: nid.upper() for nid, name in re.findall(
             r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
             (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
-        for library, prefix in (("sceUmdUser", "sceUmd"), ("IoFileMgrForUser", "sceIo")):
-            code = re.sub(r"/\*.*?\*/", "", self.section, flags=re.DOTALL)
-            called = {"0x" + nids[name] for name in re.findall(rf"\b({prefix}\w+)\(", code)}
-            self.assertLessEqual(called, set(pins[library].split(",")), library)
-        for name in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):
-            self.assertNotIn(nids[name], pins["IoFileMgrForUser"], name)
-        limit = int(re.search(r"#define DS_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
-        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+        for case, name in ((350, self.CASE), (353, "hle-disc-dread")):
+            gate = self.makefile.rsplit(f"\nifeq ($(CASE),{name})\n", 1)[1].split("\nendif\n", 1)[0]
+            pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+            code = re.sub(r"/\*.*?\*/", "", self._code(case), flags=re.DOTALL)
+            files = {"0x" + nids[call] for call in re.findall(r"\b(sceIo\w+)\(", code)}
+            self.assertEqual({"0x" + nids[call] for call in re.findall(r"\b(sceUmd\w+)\(", code)},
+                             set(pins["sceUmdUser"].split(",")), name)
+            self.assertLessEqual(files, set(pins["IoFileMgrForUser"].split(",")), name)
+            self.assertEqual("0x7591C7DB" in pins["SysMemUserForUser"], case == 350)
+            for call in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):
+                self.assertNotIn(nids[call], pins["IoFileMgrForUser"], call)
+            if case == 353:
+                self.assertEqual(files, {"0x" + nids[call] for call in ("sceIoDopen", "sceIoDread", "sceIoDclose")})
+            limit = int(re.search(r"#define DS_LIMIT_US (\d+)u", code).group(1))  # type: ignore[union-attr]
+            self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[name] * 1_000_000, limit + 60_000_000)
+
+    def test_the_risky_case_is_marked_where_a_runner_reads(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        entry = next(test for test in json.loads((root / "tools/psp_oracle/manifest.json").read_text(encoding="utf-8"))["tests"]
+                     if test["id"] == "PSP-HLE-DISC-DREAD-001")
+        self.assertTrue(entry["risk"].startswith("MAY HANG"))
+        readme = (root / "tests/fixtures/psp_oracle/README.md").read_text(encoding="utf-8")
+        self.assertIn("MAY HANG", next(line for line in readme.splitlines() if line.startswith("| `hle-disc-dread` |")))
 
 
 class HleSoundCodecsProbeTests(unittest.TestCase):
