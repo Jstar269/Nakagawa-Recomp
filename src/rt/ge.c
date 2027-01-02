@@ -5460,25 +5460,22 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
 /* Antialiased lines (ANTIALIASENABLE, 0x25), measured on a PSP-3000 with system software 6.61
  * (PSP-GE-AALINE-001, #3325, issuecomment-7266785572). With the bit on, outside clear mode:
  *   - a line lights the same pixels as with it off;
- *   - a pixel's primary alpha is 128 - 256 * |d|, to within 1, where d is the minor-axis
- *     distance in pixels from the pixel's centre to the line (positive below or right of it).
+ *   - a pixel's primary alpha is 128 - 256 * |d|, where d is the minor-axis distance in pixels
+ *     from the pixel's centre to the line (positive below or right of it), itself a whole-number
+ *     plane (ge_line_aa_alpha in ge_shared.h: every one of 14,784 pixels, PSP-GE-LINE-001, #3284).
  *     It replaces the vertex alpha outright, before the texture function, so REPLACE RGB keeps
  *     it, MODULATE multiplies it by the texel's alpha and REPLACE RGBA overwrites it;
  *   - the vertex texture coordinates are ignored: the texel point is the pixel's integer drawing
- *     coordinate, moved one pixel across the line on the minor axis (+1 when the centre lies
- *     above or left of the line, -1 when below, right of or on it), scaled by size / 512 on each
- *     axis, in through and transform mode alike;
+ *     coordinate, moved one pixel across the line on the minor axis, which is x at 45 degrees (+1
+ *     when the centre lies above or left of the line, -1 when below or right of it; ge_line_aa_side
+ *     has a centre on the line), scaled by size / 512 on each axis, in through and transform mode alike;
  *   - the texture's own filter samples that point (nearest: one texel; bilinear: a texel
  *     boundary on a 512-texel axis, so the two texels either side).
- * d and its sign come from the vertices on the GE's 1/16-pixel grid in integer arithmetic
- * (ge_line_aa_dist), so a centre exactly on the line is exactly on it: in float32 some centres of a
- * long exact diagonal land a hair to either side and would move their texel the wrong way.
- * The rounding of the alpha's last unit, other slopes, lengths, texture sizes and wrap modes than
- * those drawn, clear mode, flat shading and mip levels are not measured; which pixels a segment
- * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). Rounding to the nearest unit is this file's
- * choice within the measured +-1, and so are leaving clear mode unantialiased (a clear-mode line writes
- * its vertices' alpha, #3249) and replacing the
- * alpha flat shading picks. So is how a line's vertices reach the 1/16 grid: every vertex, through
+ * Other texture sizes and wrap modes than those drawn, clear mode, flat shading, mip levels and a
+ * centre on a rising line that is drawn from right to left are not measured; which pixels a segment
+ * draws, and that a strip draws each segment on its own, are (ge_line_span, #3340). This file leaves
+ * clear mode unantialiased (a clear-mode line writes its vertices' alpha, #3249) and replaces the
+ * alpha flat shading picks. How a line's vertices reach the 1/16 grid is its choice too: every vertex, through
  * or transform mode, is rounded to the nearest 1/16 (ge_line_aa_grid). Every published vertex lies on
  * the grid, so the measurement cannot tell that rule from another, and it differs from the
  * corners of triangles and sprites, which are rounded down (ge_corner16, ge_shared.h). An immediate-mode line (VAP, ge_imm_draw) takes
@@ -5487,7 +5484,7 @@ static void raster_tri_and_wings(const Vtx *A, const Vtx *B, const Vtx *C, int p
  *
  * SR_GE_AA_LINE_MUTANT (ge-aa-line-mutants in mk/selftests.mk) breaks the rule one way per value,
  * each of which ge-cpu-profile-validate-selftest's antialiased-line cases must catch; 0, the
- * default, is the real code. 3, 4, 6, 7, 8 and 11 sit in ge_line_aa_texel and 14 in ge_line_before_end
+ * default, is the real code. 4 sits in ge_line_aa_side, 3, 6, 7, 8 and 11 in ge_line_aa_texel and 14 in ge_line_before_end
  * (ge_shared.h, where the Vulkan backend takes the rule too), 15 in draw_line_vtx. */
 #ifndef SR_GE_AA_LINE_MUTANT
 #define SR_GE_AA_LINE_MUTANT 0
@@ -5529,58 +5526,64 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
      * can be left out and a segment that leaves no diamond draws nothing (#3340). The minor
      * coordinate is the line's value at the centre of each major-axis pixel, truncated (ge_line_row). */
     const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
-    float a_major = xmajor ? A->x : A->y, d_major = xmajor ? dx : dy;
-    float a_minor = xmajor ? A->y : A->x;
-    const int dir = d_major < 0.0f ? -1 : 1;
+    const GeLine line = ge_line_start(A, B, xmajor);
 #if SR_GE_AA_LINE_MUTANT == 15
-    int p0 = (int)floorf(a_major), steps = (int)len;   /* (int)len pixels from the first vertex's */
+    int p0 = (int)floorf(xmajor ? A->x : A->y), steps = (int)len;   /* (int)len pixels from the first vertex's */
     if (steps < 1) steps = 1;
 #else
     int p0, steps;
     ge_line_span(A->x, A->y, B->x, B->y, xmajor, &p0, &steps);
 #endif
+    const int start = p0, end = p0 + (steps - 1) * line.dir;
     /* Only the pixels pixel_in_bounds can accept: a long line is never cut short (#5674). */
     {
         const int far = xmajor ? raster_columns() - 1 : 271;
         const int s1 = xmajor ? ge.scis_x1 : ge.scis_y1, s2 = xmajor ? ge.scis_x2 : ge.scis_y2;
-        ge_line_clip_span(dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &p0, &steps);
+        ge_line_clip_span(line.dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &p0, &steps);
     }
-    /* The antialiased line on the 1/16 grid (ge_line_aa_dist). */
-    const long long g_amaj = ge_line_aa_grid(a_major), g_amin = ge_line_aa_grid(a_minor);
-    const long long g_dmaj = ge_line_aa_grid(xmajor ? B->x : B->y) - g_amaj;
-    const long long g_dmin = ge_line_aa_grid(xmajor ? B->y : B->x) - g_amin;
+    /* What each pixel shows, in whole-number steps from the first vertex (ge_shared.h, GeLine). */
+    const GePlane cr = ge_line_plane(&line, A->r, B->r), cg = ge_line_plane(&line, A->g, B->g);
+    const GePlane cb = ge_line_plane(&line, A->b, B->b), ca = ge_line_plane(&line, A->a, B->a);
+    const GePlane depth = ge_line_plane(&line, ge_line_depth_end(A->z), ge_line_depth_end(B->z));
+    const GePlane cover = ge_line_plane(&line, 0, -16 * line.rise);
+    GePlane cfog = { 0 };
+    if (use_fog) cfog = ge_line_plane(&line, (int)(clampf01(A->fog) * 256.0f), (int)(clampf01(B->fog) * 256.0f));
+    const int uvq_on = textured && !aa && ge_uvq_measured(A, B, A, (float)ge.tex_w, (float)ge.tex_h);
+    GeUvq uvq;
+    if (uvq_on) uvq = ge_uvq(&line.grid, A, B, A);
+    /* The level of detail (PSP-GE-LINE-001): log16 of the larger step of u * q and v * q, less log16 of q at the reference
+     * pixel. Along a flat line that is the second of four, as in a triangle's span, or the nearest to it that the line
+     * draws in that row; on a steep line it is the pixel itself. */
+    const int mip = uvq_on && ge_tex_mip_active(&ge);
+    const int rho16 = mip ? ge_lod_log16(fmaxf(ge_line_change(&line, A->u, B->u), ge_line_change(&line, A->v, B->v))) : 0;
+    const float q_unit = mip ? ge_pow2(ge_exponent(fmaxf(A->rw, B->rw)) - 15) : 1.0f;
     for (int i=0; i<steps; i++) {
-        int p = p0 + i * dir;
-        float t = d_major != 0.0f ? ((float)p + 0.5f - a_major) / d_major : 0.0f;
-#if SR_GE_AA_LINE_MUTANT == 10
-        const float minor_at = a_minor + (xmajor ? dy : dx) * t;
-#endif
-        const int q = ge_line_row(A->x, A->y, B->x, B->y, xmajor, p);
-        t = clampf01(t);
+        const int p = p0 + i * line.dir, q = ge_line_row(A->x, A->y, B->x, B->y, xmajor, p);
+        const long long along = ge_line_along(&line, p);
+        const float t = ge_line_share(&line, along);
         int x = xmajor ? p : q, y = xmajor ? q : p;
         float u=0, fv=0;
         float rho2 = 0.0f, lq = 1.0f;
-        /* An antialiased line's coverage alpha and texel point (ge_line_aa_texel): the distance of
-         * the pixel's centre from the line along the minor axis, positive below or right of it. */
+        /* Which way an antialiased line's texel point moves (ge_line_aa_texel). */
 #if SR_GE_AA_LINE_MUTANT == 10
-        const float aa_dist = (float)q + 0.5f - minor_at;                 /* float32, not the grid */
-        (void)g_amaj; (void)g_amin; (void)g_dmaj; (void)g_dmin; (void)ge_line_aa_dist;
+        const float minor_at = xmajor ? A->y + dy * (((float)p + 0.5f - A->x) / dx) : A->x + dx * (((float)p + 0.5f - A->y) / dy);
+        const int side = (float)q + 0.5f < minor_at ? 1 : -1;             /* float32, not the grid */
 #elif SR_GE_AA_LINE_MUTANT == 12
-        const float aa_dist = (float)dir * ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q);   /* side flipped in reverse */
+        const int side = line.dir * ge_line_aa_side(&line, along, q);     /* side flipped in reverse */
 #else
-        const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
+        const int side = aa ? ge_line_aa_side(&line, along, q) : 0;
 #endif
         if (aa && textured) {
-            ge_line_aa_texel(x, y, xmajor, aa_dist, ge.tex_w, ge.tex_h, &u, &fv);
+            ge_line_aa_texel(x, y, xmajor, side, ge.tex_w, ge.tex_h, &u, &fv);
         } else if (textured) {
             float du_dt = B->u - A->u;
             float dv_dt = B->v - A->v;
             u  = A->u + du_dt*t;
             fv = A->v + dv_dt*t;
             if (persp) {
-                lq = A->rw + (B->rw - A->rw)*t;
                 const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
                 const float d = da + (db - da)*t;
+                lq = A->rw + (B->rw - A->rw)*t;
                 ge_tex_divide(A->proj, d, ge.tex_w, ge.tex_h, &u, &fv);
                 if (A->proj && !(d > 0.0f)) {
                     du_dt = dv_dt = 0.0f;
@@ -5591,39 +5594,50 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
             }
             float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
             rho2 = tex_footprint_rho2(du_dt * inv_len, dv_dt * inv_len, 0.0f, 0.0f);
+            if (uvq_on) ge_uvq_at(&uvq, along, 0, &u, &fv);
         }
-        const long long along = dir * (p * 16ll + 8 - g_amaj);
-        int r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)), g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
-        int b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)), a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
+        int auto16 = ge_lod_log16(sqrtf(rho2));
+        if (mip) {
+            int ref = p;
+            for (const int second = (p & ~3) + 1; xmajor && ref != second;) {
+                const int next = second > ref ? ref + 1 : ref - 1;
+                if ((next - start) * line.dir < 0 || (next - end) * line.dir > 0 || ge_line_row(A->x, A->y, B->x, B->y, xmajor, next) != q) break;
+                ref = next;
+            }
+            lq = (float)ge_plane_at(&uvq.q, ge_line_along(&line, ref), 0, GE_UVQ_STEP_BITS) * q_unit;
+            auto16 = rho16 - ge_lod_log16(lq);
+        }
+        int r = ge_colour_at(&cr, along, 0), g = ge_colour_at(&cg, along, 0);
+        int b = ge_colour_at(&cb, along, 0), a = ge_colour_at(&ca, along, 0);
 #if SR_GE_AA_LINE_MUTANT == 13
-        if (aa) a = ge_line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
+        if (aa) a = ge_line_aa_alpha(&line, &cover, along, q);         /* before flat shading picks the alpha */
 #endif
         if (!ge.shade_gouraud) { r=B->r; g=B->g; b=B->b; a=B->a; }
         const uint32_t hl = ge.shade_gouraud ? ge_highlight_lerp(A->highlight, B->highlight, t) : B->highlight;
 #if SR_GE_AA_LINE_MUTANT == 2
-        if (aa) (void)ge_line_aa_alpha(aa_dist);       /* the vertex alpha kept */
+        if (aa) (void)ge_line_aa_alpha(&line, &cover, along, q);       /* the vertex alpha kept */
 #elif SR_GE_AA_LINE_MUTANT != 9 && SR_GE_AA_LINE_MUTANT != 13
-        if (aa) a = ge_line_aa_alpha(aa_dist);
+        if (aa) a = ge_line_aa_alpha(&line, &cover, along, q);
 #endif
-        float lz = A->z+(B->z-A->z)*t;
+        const float lz = ge_line_depth(&depth, A->z, B->z, along);
         if (!zrange_ok(lz, persp)) { if (s_stat_on > 0) s_stat.zrange++; continue; }
         if (ge.clear) {
             clear_px(x, y, lz, r, g, b, a);
             continue;
         }
-        int fog = use_fog ? (int)(clampf01(A->fog+(B->fog-A->fog)*t)*256.0f) : 256;
+        int fog = use_fog ? ge_line_fog(&cfog, along) : 256;
         int sr,sg,sb,sa;
 #if SR_GE_AA_LINE_MUTANT == 5
         const uint32_t filter_kept = ge.tex_filter;
         if (aa) ge.tex_filter |= 0x101u;            /* bilinear forced */
-        const int shaded = shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa);
+        const int shaded = shade(u,fv,rho2,auto16,lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa);
         ge.tex_filter = filter_kept;
         if (!shaded) continue;
 #else
-        if (!shade(u,fv,rho2,ge_lod_log16(sqrtf(rho2)),lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa)) continue;
+        if (!shade(u,fv,rho2,auto16,lq,fog,r,g,b,a,hl,&sr,&sg,&sb,&sa)) continue;
 #endif
 #if SR_GE_AA_LINE_MUTANT == 9
-        if (aa) sa = ge_line_aa_alpha(aa_dist);        /* coverage after the texture function */
+        if (aa) sa = ge_line_aa_alpha(&line, &cover, along, q);        /* coverage after the texture function */
 #endif
         put_px_rgba_tested(x,y,clamp_z(lz),use_z,sr,sg,sb,sa);
     }

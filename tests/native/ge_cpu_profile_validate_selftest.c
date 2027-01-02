@@ -3790,6 +3790,185 @@ static void test_ge_interpolation_outside(void) {
     }
 }
 
+/* What a PSP shows along a line (PSP-GE-LINE-001, #3284; PSP-3000, system software 6.61, boots 684 and 686, the same in
+ * every word): the program's own lists, 7,392 pixels to a cell, in 12 directions, 5, 16, 33 and 200 pixels long, from either
+ * end, with the ends on pixel centres and a sixteenth of a pixel beside them. ge_line in ge_shared.h holds the rule.
+ *   z   depth, 1000 to 60000 in through mode;
+ *   tn  nearest, 45/64 of a texel to a pixel in u and 19/64 in v; to one texel to a pixel, u up and v down, so that
+ *       every centre lies between two texels; su, sv tn smooth; lv two mip levels;
+ *   co  smooth colour; fo fog; an, as antialiased on tn and su; ac an antialiased line's alpha.
+ * Each texel names its column and row; w1, w2 and w14 are transform mode with w 1, with w 2, and with w from 1 to 4. */
+enum { LINE_Z, LINE_TN, LINE_TO, LINE_SU, LINE_SV, LINE_LV, LINE_CO, LINE_FO, LINE_AN, LINE_AS, LINE_AC };
+enum { LINE_THRU, LINE_W1, LINE_W2, LINE_W14 };
+#define LINE_NONE 0xFFFFFFFFu
+static uint32_t s_line_head[3], s_line_px[3][201];
+
+/* One list: the lines of 5, 16 and 33 pixels (`k` 0 to 3) or the one of 200 (4, 5) in direction `d`. Bit 0 of k: the
+ * ends beside the centres; from k's 2, and for 5, from the other end. Fills s_line_px with a word for each place along
+ * the longer axis, the other axis on top and below it what the pixel shows, and s_line_head as the program did. */
+static void line_list(int what, int how, unsigned d, unsigned k) {
+    /* the other axis for each pixel of the longer one, in 1/512; directions 4 to 8 run along y */
+    static const int slope[12] = { 0, 137, 296, 512, 296, 137, 0, -137, -296, -512, -296, -137 };
+    static const unsigned lengths[3] = { 5, 16, 33 };
+    const unsigned lines = k < 4 ? 3 : 1, back = k < 4 ? k >> 1 : k & 1, tall = d >= 4 && d <= 8, smooth = what == LINE_SU || what == LINE_SV || what == LINE_AS;
+    const int depth = what == LINE_Z || what == LINE_AC, aa = what >= LINE_AN;
+    unsigned low[3], length[3];
+    ip_begin();
+    W(0x9E, 0x180000u); W(0x9F, 512u);
+    if (depth) {                                     /* an empty depth buffer, for the pixels with alpha 0 */
+        W(0xD3, 0x401u); ip_vert(0, 0, 0, 0, 0, 0); ip_vert(0, 0, 0, 256, 256, 0); ip_prim(6u, 0u);
+        W(0xD3, 0u); W(0x23, 1u); W(0xDE, 1u); W(0xE7, 0u);
+    }
+    const uint32_t tex = IP_TEX + (what == LINE_SV ? 0x4000u : what == LINE_LV ? 0x8000u : 0u), half = IP_TEX + 0xC000u;
+    W(0x50, what == LINE_CO);
+    W(0x1E, what != LINE_Z && what != LINE_CO && what != LINE_FO && what != LINE_AC);
+    W(0xC0, 0u); W(0xC2, what == LINE_LV ? 1u << 16 : 0u); W(0xC3, 3u); W(0xC6, smooth ? 0x101u : what == LINE_LV ? 6u : 0u);
+    W(0xA0, tex & 0xFFFFFFu); W(0xA8, (tex >> 8 & 0x0F0000u) | 64u); W(0xB8, 0x0606u);
+    W(0xA1, half & 0xFFFFFFu); W(0xA9, (half >> 8 & 0x0F0000u) | 32u); W(0xB9, 0x0505u);
+    W(0xC7, 0u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u); W(0x48, f24(1)); W(0x49, f24(1)); W(0x4A, 0u); W(0x4B, 0u);
+    if (how != LINE_THRU) {
+        const int wz = how >= LINE_W2, z = what == LINE_Z;
+        float proj[16] = { [0] = 1, [5] = 1 };
+        proj[wz ? 11 : 15] = 1;
+        if (z) { proj[10] = wz ? 1.25f : 1; proj[14] = wz ? -1.25f : 0; }
+        ip_transform();
+        wide_matrix(0x3E, proj, 16);
+        W(0x44, z ? f24(20000) : 0u);
+    }
+    if (what == LINE_FO) { W(0x1F, 1u); W(0xCF, 0xFF0000u); W(0xCD, how == LINE_W14 ? f24(-0.875f) : 0u); W(0xCE, f24(how == LINE_W14 ? 0.3f : 1)); }
+    W(0x25, aa);
+    if (what == LINE_AC) { W(0x21, 1u); W(0xDF, 0xA2u); W(0xE1, 0u); }      /* source times its alpha */
+    const uint32_t first = s_ip_n;
+    for (unsigned n = 0; n < lines; n++) {
+        const unsigned at = k < 4 ? 8 : 20, left = k < 4 ? 64 * n : 0;
+        const int size = abs(slope[d]), rise = ((int)(length[n] = k < 4 ? lengths[n] : 200) * size + 256) >> 9;
+        const float beside = k & 1 && k < 4 ? 0.0625f : k == 5 ? 0.0625f : 0;
+        const float ahead = (float)at + 0.5f + beside, from = (float)at + 0.5f - beside + (float)(slope[d] < 0 ? rise : 0);
+        low[n] = at + (tall ? 0 : left);
+        for (unsigned i = 0; i < 2; i++) {
+            const unsigned e = i ^ back;
+            const float len = (float)length[n], w = how == LINE_W14 && e ? 4 : how == LINE_W2 ? 2 : 1;
+            const float major = ahead + (e ? len : 0), minor = from + (float)(e ? slope[d] < 0 ? -rise : rise : 0);
+            const float x = (float)left + (tall ? minor : major), y = tall ? major : minor;
+            const float du = what == LINE_TO ? 1 : what == LINE_LV ? 1.25f : 0.703125f, dv = what == LINE_TO ? -1 : what == LINE_LV ? 0.75f : 0.296875f;
+            const float u = (what == LINE_TO ? 0 : 3.25f) + (e ? len * du : 0), v = (what == LINE_TO ? len : 5.5f) + (e ? len * dv : 0);
+            const uint32_t colour = what != LINE_CO ? 0xFFFFFFFFu : e ? 0xFF2800FFu : 0xFF14FF00u;
+            if (how == LINE_THRU) ip_vert(u, v, colour, x, y, what != LINE_Z ? 1 : e ? 60000 : 1000);
+            else ip_vert(u / 64, v / 64, colour, (x / 128 - 1) * w, (y / 128 - 1) * w, how != LINE_W1 ? w : e ? 0.95f : 0.05f);
+        }
+    }
+    ip_prim(1u, first);
+    ip_run();
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04100000u);
+    const uint16_t *z = depth ? ge_zbuf_ptr() : NULL;
+    unsigned drawn[3] = { 0 }, shared[3] = { 0 }, outside = 0;
+    memset(s_line_px, 0xFF, sizeof s_line_px);
+    for (unsigned y = 0; y < (k < 4 ? 64 : 256); y++)
+        for (unsigned x = 0; x < 256; x++) {
+            const uint32_t c = fb[y * 512 + x] & 0xFFFFFFu, stored = z ? z[y * 512 + x] : 0;
+            const unsigned n = k < 4 ? x >> 6 : 0, along = tall ? y : x;
+            if (!(c | stored)) continue;
+            if (n >= lines || along < low[n] || along - low[n] > length[n]) { outside++; continue; }
+            uint32_t *px = &s_line_px[n][along - low[n]];
+            drawn[n]++;
+            if (*px != LINE_NONE) { shared[n]++; continue; }
+            *px = (tall ? x : y) << 24 | (what == LINE_Z ? (c ? 0x10000u : 0) | stored : c);
+        }
+    for (unsigned n = 0; n < lines; n++)
+        s_line_head[n] = low[n] | drawn[n] << 8 | (shared[n] < 15 ? shared[n] : 15) << 16 | (outside < 15 ? outside : 15) << 20 | d << 24 | tall << 28;
+}
+
+static void test_ge_line_values(void) {
+    /* The checksums the PSP's program wrote after each cell. */
+    static const struct { const char *name; uint8_t what, how; uint32_t sum; } cells[] = {
+        { "z-thru", LINE_Z, LINE_THRU, 0xAFCC15FDu }, { "z-w1", LINE_Z, LINE_W1, 0xDF1F3727u },
+        { "z-w14", LINE_Z, LINE_W14, 0xB287331Fu }, { "z-w2", LINE_Z, LINE_W2, 0xB314D025u },
+        { "tn-thru", LINE_TN, LINE_THRU, 0xE26FBE71u }, { "tn-w1", LINE_TN, LINE_W1, 0xE26FBE71u },
+        { "tn-w14", LINE_TN, LINE_W14, 0x6FFA9A41u }, { "tn-w2", LINE_TN, LINE_W2, 0xE26FBE71u },
+        { "to-thru", LINE_TO, LINE_THRU, 0x2CBB9A05u }, { "to-w1", LINE_TO, LINE_W1, 0x2CBB9A05u },
+        { "to-w14", LINE_TO, LINE_W14, 0x1839BD75u },
+        { "su-thru", LINE_SU, LINE_THRU, 0xAC3A8986u }, { "su-w1", LINE_SU, LINE_W1, 0xAC3A8986u },
+        { "su-w14", LINE_SU, LINE_W14, 0xB1A516B6u },
+        { "sv-thru", LINE_SV, LINE_THRU, 0x97E68986u }, { "sv-w1", LINE_SV, LINE_W1, 0x97E68986u },
+        { "sv-w14", LINE_SV, LINE_W14, 0xC83416B6u },
+        { "lv-thru", LINE_LV, LINE_THRU, 0x85C58B11u }, { "lv-w1", LINE_LV, LINE_W1, 0x85C58B11u },
+        { "lv-w14", LINE_LV, LINE_W14, 0xB87CAF1Fu },
+        { "co-thru", LINE_CO, LINE_THRU, 0x7240E608u }, { "co-w1", LINE_CO, LINE_W1, 0x7240E608u },
+        { "co-w14", LINE_CO, LINE_W14, 0x7240E608u },
+        { "fo-w1", LINE_FO, LINE_W1, 0x1D710050u }, { "fo-w14", LINE_FO, LINE_W14, 0xFF301C19u },
+        { "an-thru", LINE_AN, LINE_THRU, 0x9D367095u }, { "an-w1", LINE_AN, LINE_W1, 0x9D367095u },
+        { "an-w14", LINE_AN, LINE_W14, 0x9D367095u }, { "as-thru", LINE_AS, LINE_THRU, 0x2B3092CAu },
+        { "ac-thru", LINE_AC, LINE_THRU, 0xAB16E473u }, { "ac-w14", LINE_AC, LINE_W14, 0xAB16E473u },
+    };
+    uint32_t *tex = (uint32_t *)SR_HOST(IP_TEX);
+    for (uint32_t i = 0; i < 4096u; i++) {
+        const uint32_t x = i & 63u, y = i >> 6, c = (4u * x + 1u) | (4u * y + 2u) << 8 | 0xFF000000u;
+        tex[i] = c | (x & 1u ? 0xFF0000u : 0u);
+        tex[4096u + i] = c | (y & 1u ? 0xFF0000u : 0u);
+        tex[8192u + i] = c;
+        if (i < 1024u) tex[12288u + i] = (8u * (i & 31u) + 1u) | (8u * (i >> 5) + 2u) << 8 | 0xFFFF0000u;
+    }
+
+    /* Some of the lines, in numbers computed from the rule: the red, green and blue of a pixel, or its depth. */
+    static const struct { const char *name; uint8_t what, d, k, n; uint32_t px[6]; } rows[] = {
+        /* u runs 0, 0, 1, 2, 3 and v 5, 4, 3, 2, 1: each step falls short of a texel, seen from the line's start */
+        { "a texel to a pixel, 5 long", LINE_TO, 0, 0, 0, { 0x1601, 0x1201, 0xFF0E05, 0x0A09, 0xFF060D, LINE_NONE } },
+        /* 16 is a power of two, so the steps are exact: u 0, 1, 2 and v 16, 15, 14 */
+        { "a texel to a pixel, 16 long", LINE_TO, 0, 0, 1, { 0x4201, 0xFF3E05, 0x3A09, 0xFF360D, 0x3211, 0xFF2E15 } },
+        /* at 45 degrees with the ends at (8.5625, 8.4375) and (13.5625, 13.4375): a sixteenth further along y, not x */
+        { "the colour at 45 degrees", LINE_CO, 3, 1, 0, { 0x14FB03, 0x18C836, 0x1C9569, 0x20629C, 0x242FCF, LINE_NONE } },
+        { "a depth of 12800", LINE_Z, 0, 0, 0, { 1000, 12799, 24599, 36399, 48199, LINE_NONE } },
+        /* antialiased from (72.5, 8.5) through the centres: one pixel to the left, (71, 8) and (72, 9), an eighth of it a texel */
+        { "an antialiased line at 45 degrees", LINE_AN, 3, 0, 1, { 0x0621, 0xFF0625, 0xFF0625, 0xFF0625, 0xFF0625, 0xFF0625 } },
+    };
+    for (unsigned i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+        char text[160];
+        int ok = 1;
+        line_list(rows[i].what, LINE_THRU, rows[i].d, rows[i].k);
+        for (unsigned p = 0; p < 6 && ok; p++) {
+            const uint32_t c = s_line_px[rows[i].n][p], got = c == LINE_NONE ? c : c & (rows[i].what == LINE_Z ? 0xFFFFu : 0xFFFFFFu);
+            ok = got == rows[i].px[p];
+            snprintf(text, sizeof text, "%s: pixel %u shows %06x, a PSP's %06x", rows[i].name, p, got, rows[i].px[p]);
+        }
+        expect(ok, "line_values", text);
+    }
+
+    /* Our choice, not measured: a centre a sixteenth before a vertex at the range's end keeps that depth and is drawn. */
+    ip_begin();
+    ip_transform();
+    W(0x44, f24(32767)); W(0x1E, 0u);
+    ip_vert(0, 0, 0xFFFFFFFFu, 8.5625f / 128 - 1, 8.5f / 128 - 1, 1);
+    ip_vert(0, 0, 0xFFFFFFFFu, 16.5625f / 128 - 1, 8.5f / 128 - 1, -1);
+    {
+        float proj[16] = { [0] = 1, [5] = 1, [10] = 1, [15] = 1 };
+        wide_matrix(0x3E, proj, 16);
+    }
+    ip_prim(1u, 0u);
+    ip_run();
+    expect(*(const uint32_t *)SR_HOST(0x04100000u + (8u * 512u + 8u) * 4u) != 0u, "line_values", "the first pixel left the depth range");
+
+    for (unsigned c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        uint32_t sum = 2166136261u;
+        for (unsigned d = 0; d < 12; d++)
+            for (unsigned k = 0; k < 6; k++) {
+                line_list(cells[c].what, cells[c].how, d, k);
+                static const unsigned length[3] = { 5, 16, 33 };
+                unsigned words = 0;
+                for (unsigned n = 0; n < (k < 4 ? 3u : 1u); n++) {
+                    const unsigned count = (k < 4 ? length[n] : 200u) + 1;
+                    sum = (sum ^ s_line_head[n]) * 16777619u;
+                    for (unsigned p = 0; p < count; p++) sum = (sum ^ s_line_px[n][p]) * 16777619u;
+                    words += 1 + count;
+                }
+                for (; words < (k < 4 ? 64u : 204u); words++) sum = (sum ^ LINE_NONE) * 16777619u;
+            }
+        char text[96];
+        snprintf(text, sizeof text, "%s: checksum %08" PRIx32 ", a PSP's %08" PRIx32, cells[c].name, sum, cells[c].sum);
+        expect(sum == cells[c].sum, "line_values", text);
+    }
+    memset(tex, 0, 13312u * 4u);
+}
+
 /* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
@@ -4498,7 +4677,7 @@ static void test_ge_corner_whole_pixels(void) {
  * measurements of PSP-GE-AALINE-001 (PSP-3000, system software 6.61; #3325, issuecomment-7266785572),
  * on that comment's lines and textures:
  *   alpha-*        a white untextured line read through the blend (source alpha, destination 0): each
- *                  pixel's coverage alpha 128 - 256 |d|, within 1 of the measured value; 80 along a line
+ *                  pixel's coverage alpha 128 - 256 |d|, the measured value; 80 along a line
  *                  0.1875 above the pixel centres; 128 on a 45-degree line through them; the same pixels
  *                  for vertex alpha 255, 64 and 0; no pixel outside the line;
  *   texel-*        the texel point: the pixel's integer coordinate moved one pixel across the line, +1
@@ -4509,7 +4688,7 @@ static void test_ge_corner_whole_pixels(void) {
  *                  texel's 255, MODULATE by an opaque white texel keeps it;
  *   self-texture   the game's state of #3325 on an 8888 target textured from itself (nearest, REPLACE
  *                  RGB, source-alpha blend, alpha test above 0): coverage * neighbour + (1 - coverage) *
- *                  own, truncated, within 2 for the alpha's measured +-1;
+ *                  own, truncated, within 2;
  *   off            with the bit off the vertex alpha and the vertex texture coordinate apply;
  *   *-reverse      the steep line drawn from its other end, at rows 7 to 16, which both draws light:
  *                  the measurement found a line drawn both ways gives the same alpha at the pixels
@@ -4520,8 +4699,10 @@ static void test_ge_corner_whole_pixels(void) {
  *                  512 and v = y * 64 / 512, truncated;
  *   texel-diagonal the on-the-line rule (-1) at every pixel of long exact 45-degree lines through pixel
  *                  centres, where float32 arithmetic puts some centres a hair to either side. The move
- *                  is along y because ge.c steps a 45-degree line along x; the published texel table
- *                  holds no 45-degree line, so that axis is this file's line rule, not a measurement.
+ *                  is along x: a 45-degree line runs along y (PSP-GE-LINE-001, #3284);
+ *   texel-on-rise  the same rule on flat lines: a centre on the line counts as right of it, which is above a
+ *                  line whose y grows with x (+1) and below one whose y shrinks (-1);
+ *   alpha-rounding a distance that is no whole 1/256: the line's step from its first vertex is rounded down.
  * alpha-flat-shading pins a choice of ge.c, not a PSP measurement (flat shading is unmeasured): the
  * coverage replaces the alpha flat shading picks (the second vertex's), as the published rule
  * replaces the vertex alpha outright.
@@ -4721,7 +4902,7 @@ static void aal_check_steep_alpha_msg(const char *scenario, int want_r, const ch
                 continue;
             }
             const int want = want_r >= 0 ? want_r : m->alpha;
-            if (r < want - (want_r >= 0 ? 0 : 1) || r > want + (want_r >= 0 ? 0 : 1)) {
+            if (r != want) {
                 fprintf(stderr, "%s: pixel (%d,%d) d=%+.3f alpha %d, measured %d\n", scenario, x, y,
                         (double)m->d, r, want);
                 expect(0, scenario, msg ? msg
@@ -4944,8 +5125,8 @@ static const LinePixCase k_line_pix[] = {
         Y8(5,41,42,43,44,45,45,44,43),{42,13,1},{41,14,1}}},
     {"strip14", 3, {{44.5, 14}, {40.5, 10}, {36.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
     {"strip15", 3, {{36.5, 14}, {40.5, 10}, {44.5, 14}}, 8, {X8(37,13,12,11,10,10,11,12,13)}},
-    /* Not measured: a 45-degree segment and a flatter one that meet on a pixel's left corner. Each is measured on
-     * its own (ln18's end and ln30's start leave that pixel out), so the strip has a gap at (44, 10). */
+    /* A 45-degree segment and a flatter one that meet on a pixel's left corner. Each leaves that pixel out (ln18's end and
+     * ln30's start), so the strip has a gap at (44, 10), on a PSP too (PSP-GE-LINE-001 cn-thru). */
     {"strip-turn", 3, {{48, 6.5}, {44, 10.5}, {36, 13}}, 12, {{48,6,1},{47,7,1},{46,8,1},{45,9,1},X8(36,12,12,12,11,11,11,10,10)}},
 #undef X8
 #undef Y8
@@ -6124,7 +6305,7 @@ static void test_ge_aa_lines(void) {
         const AalPx *m = &k_aal_steep[i];
         const int r = (int)(aal_px(m->x, m->y) & 0xFFu);
         if (m->y < 7 || m->y > 16) continue;
-        if (r < m->alpha - 1 || r > m->alpha + 1) {
+        if (r != m->alpha) {
             fprintf(stderr, "aa_line[alpha-reverse]: pixel (%d,%d) d=%+.3f alpha %d, measured %d\n", m->x, m->y,
                     (double)m->d, r, m->alpha);
             expect(0, "aa_line[alpha-reverse]", "a coverage alpha is not the measured one");
@@ -6168,7 +6349,7 @@ static void test_ge_aa_lines(void) {
     }
 
     /* long exact 45-degree lines through pixel centres, down-right and up-right: every pixel is on
-     * the line, so its texel is (x, y - 1) (see the header for the axis) */
+     * the line, so its texel is (x - 1, y) */
     static const float diag[2][4] = { {0.5f, 0.5f, 271.5f, 271.5f}, {0.5f, 270.5f, 270.5f, 0.5f} };
     for (int k = 0; k < 2; k++) {
         aal_fill(aal_black, 272);
@@ -6181,10 +6362,29 @@ static void test_ge_aa_lines(void) {
             int u, v;
             if (y < 1) continue;
             aal_coord_at(x, y, &u, &v);
-            if (u != x || v != y - 1) {
+            if (u != x - 1 || v != y) {
                 fprintf(stderr, "aa_line[texel-diagonal]: line %d pixel (%d,%d) read texel (%d,%d), want (%d,%d)\n", k,
-                        x, y, u, v, x, y - 1);
+                        x, y, u, v, x - 1, y);
                 expect(0, "aa_line[texel-diagonal]", "a texel is not the measured rule's");
+                break;
+            }
+        }
+    }
+
+    /* a slope of 1/2 through the centres of its even pixels, y shrinking and growing with x */
+    for (int rise = 0; rise < 2; rise++) {
+        aal_fill(aal_black, 272);
+        aal_begin(1);
+        aal_texture(AAL_COORD, 9u, 9u, 0u, 0x103u);
+        aal_line(0xFFFFFFFFu, 100.5f, rise ? 50.5f : 58.5f, 116.5f, rise ? 58.5f : 50.5f);
+        aal_end("aa_line[texel-on-rise]");
+        for (int i = 0; i < 16; i += 2) {
+            const int x = 100 + i, y = rise ? 50 + i / 2 : 58 - i / 2, want = rise ? y + 1 : y - 1;
+            int u, v;
+            aal_coord_at(x, y, &u, &v);
+            if (u != x || v != want) {
+                fprintf(stderr, "aa_line[texel-on-rise]: pixel (%d,%d) read texel (%d,%d), want (%d,%d)\n", x, y, u, v, x, want);
+                expect(0, "aa_line[texel-on-rise]", "a centre on a flat line is not right of it");
                 break;
             }
         }
@@ -6201,24 +6401,24 @@ static void test_ge_aa_lines(void) {
     aal_end("aa_line[alpha-flat-shading]");
     aal_check_steep_alpha_msg("aa_line[alpha-flat-shading]", -1, "a coverage alpha is not the rule's");
 
-    /* ge.c's own choices where the measurement is silent (see ge_line_aa_alpha,
-     * ge_line_aa_grid and ge_line_aa_dist in ge_shared.h), held so that a change to one is made on purpose, not by accident:
-     * none of these values is a PSP measurement. */
-    /* the alpha's last unit rounds to the nearest: (100, 50) to (103, 51) puts the centres of
-     * (100, 50) and (102, 50) a third of a pixel off the line, 128 - 256/3 = 42.67 -> 43 */
+    /* (100, 50) to (103, 51) puts the centres of (100, 50) and (102, 50) a third of a pixel off the line, 85.33 in 1/256. The
+     * line moves 85.32 a pixel: 85 above the first centre and, rounded down too, 86 below the third. */
     aal_fill(aal_black, 272);
     aal_begin(1);
     aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 50.0f, 103.0f, 51.0f);
-    aal_end("aa_line[choice-alpha-rounding]");
-    static const int third[3] = { 43, 128, 43 };
+    aal_end("aa_line[alpha-rounding]");
+    static const int third[3] = { 43, 128, 42 };
     for (int i = 0; i < 3; i++)
         if ((int)(aal_px(100 + i, 50) & 0xFFu) != third[i]) {
-            fprintf(stderr, "aa_line[choice-alpha-rounding]: pixel (%d,50) alpha %u, the rule's %d\n", 100 + i,
+            fprintf(stderr, "aa_line[alpha-rounding]: pixel (%d,50) alpha %u, the rule's %d\n", 100 + i,
                     aal_px(100 + i, 50) & 0xFFu, third[i]);
-            expect(0, "aa_line[choice-alpha-rounding]", "a coverage alpha is not rounded to the nearest unit");
+            expect(0, "aa_line[alpha-rounding]", "a coverage alpha is not the whole-number step's");
             break;
         }
+
+    /* ge.c's own choice where the measurement is silent (ge_line_aa_grid in ge_shared.h), held so that a change to it is
+     * made on purpose, not by accident. Not a PSP measurement. */
     /* a vertex off the 1/16 grid goes to the nearest 1/16: y = 12.34375 (197.5 / 16) is 12.375, so
      * row 12's centres lie 0.125 off the line, alpha 96 (the triangle snap or truncation: 80) */
     aal_fill(aal_black, 272);
@@ -10035,6 +10235,7 @@ int main(int argc, char **argv) {
     test_ge_reciprocal();
     test_ge_interpolation_psp();
     test_ge_interpolation_outside();
+    test_ge_line_values();
     test_ge_bilinear_psp();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();

@@ -2645,7 +2645,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     +x when it is longer in y or as long in both. That gives all 160 pictures and the 21 lines of earlier runs.
   - From (100.5, 100) to (140.5, 140) it draws (101, 100) to (140, 139), both ways round. In a strip no pixel is
     missing and none is drawn twice.
-  - Not drawn: a strip that joins a segment at 45 degrees to a flatter or steeper one.
+  - Not drawn here: a strip that joins a segment at 45 degrees to a flatter or steeper one. `ge-line-texels` drew them
+    later, and the rule holds.
 
   *Clear mode* (`cl-*`, #3249): a line, a point, a sprite and a triangle in 20 states all do the same.
   - No depth, stencil, alpha or colour test runs, and no stencil operation, blending, texture or logic operation.
@@ -3223,7 +3224,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     end when the third corner lies right of that edge, its right end when it lies left. Only `gt-0` has it on the left.
     From the leftmost corner 155 of its 1,375 pixels would be one step off.
   - *Lines,* `gl-*`. To the left, down, up and sloped, 741 of 745 pixels have the colour of the same step along the longer
-    axis. In each of the two steep ones red is one lower than that in 2 pixels.
+    axis. In each of the two steep ones red is one lower than that in 2 pixels. With 1/length cut to 16 bits, as
+    `ge-line-texels` showed later, all 745 agree.
   - *Textures in perspective,* `pw-*`, `pu-*`, `pa-1`, `pa-3`: 11 pictures, 45,056 pixels. The 15-bit values hold for a
     w that differs 1000 times, for a w of 1/64, for one w everywhere, and for coordinates below 0 and 100 repeats
     out. With the corners where the last point puts them, the rule misses 1,093 pixels with a 1/(1/w) of 16 bits and
@@ -3243,13 +3245,40 @@ One console is one data point; see §11. Nothing here closes issue #70
   cover all 32,768 mantissas and sample w from 2^-8 to 2^9. Software uses the same 128 pieces for corners,
   mapped depth and the reciprocal at a pixel. It cuts each viewport product to 16 significant bits.
   Texture steps round down to 1/1024 using 1/area cut to 16 significant bits. 17 and 18 fit too. Applying
-  the 16-bit cut to colour breaks `exact/planes` 14, so colour keeps exact division.
+  the 16-bit cut to a triangle's colour breaks `exact/planes` 14, so that keeps exact division. Along a line the cut holds
+  for colour too (`ge-line-texels`).
 
   `ge-cpu-profile-validate-selftest` matches the two PSP digests `persp0` and `persp1` and all 64 `pc` squares
   (odd w from 3 to 129). It matches the published model for `pw-16`, `pw-64`, `pw-1000`, `pw-floor`, `pw-near`,
   `pu-neg`, `pu-8`, `pu-100`, `pu-narrow`, `pa-1` and `pa-3`. Only the probe operator compared the model
   with those private pixels. At 1x, Vulkan takes the same table for textures in perspective. The optional vertex
   shader (`SR_GPU_TNL=1`) uses it for corners and mapped depth and cuts both products.
+
+- **PSP-3000 run of `ge-line-texels` (2027-01-01)**, `PSP-GE-LINE-001`: one PSP-3000, game context, case 344, two launches on
+  boots 684 and 686, the same in every word. The raw log stays private. It drew lines in 12 directions, 5, 16, 33 and 200 pixels
+  long, from both ends, with the ends on pixel centres and a sixteenth of a pixel beside them: 31 pictures of 7,392 pixels,
+  in through mode, with w 1, with w 2 and with w from 1 to 4.
+
+  What it establishes (#3284). All 229,152 pixels were compared with the rule (`GeLine` in `src/rt/ge_shared.h`) and agree.
+
+  - *What a pixel shows.* A value starts at the first vertex and takes one step for each pixel of the longer axis, to the
+    pixel's centre. The step is a triangle's: rounded down to 1/1024, after 1/length is cut to 16 bits. So a value that
+    should reach a whole number mostly falls just short of it: at one texel to a pixel the line shows the texel before.
+    Texel coordinates, smooth colour, depth and fog all go this way. Only texel coordinates are corrected for w. With depth
+    1000 to 60000 over 5 pixels the second pixel gets 12799, where the exact quotient gives 12800. An exact 1/length would
+    miss 3,252 pixels of the picture with one texel to a pixel.
+  - *A line at exactly 45 degrees runs along y*, for its values and for the move of an antialiased line's texel.
+  - *An antialiased line's alpha* is 128 less the distance from the line in 1/256 pixel, where the distance takes the same
+    rounded step. A centre exactly on the line counts as right of it.
+  - *The mip level* comes from the larger change of u times 1/w and v times 1/w per pixel, and from 1/w at the second of four
+    pixels in a row, as in a triangle. Where a line is steep, each pixel takes its own 1/w.
+  - *Strips.* A strip that joins a 45-degree segment to a flatter or steeper one draws each segment as if it stood alone, at
+    6,144 corners and in 96 pictures. Where both leave out the corner's pixel, the PSP shows the gap too.
+  - *Not measured:* lines longer than 200 pixels, ends off the 1/16 grid, a colour's alpha, a highlight, projected textures, flat shading or
+    mip levels with antialiasing, and a centre exactly on a flat antialiased line drawn from right to left.
+
+  `ge-cpu-profile-validate-selftest` draws the 31 pictures and compares the checksums the PSP wrote after each.
+  `gpu_coherence_selftest --case lines` holds the Vulkan renderer to the same arithmetic.
 
 - **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
   boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the

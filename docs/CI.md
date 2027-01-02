@@ -848,7 +848,8 @@ pixel's coordinate moved one pixel across the line (on both sides of it and on i
 256-texel-wide texture, the line drawn from either end, the texture function applied after the
 coverage, and the game's state on a target textured from itself. It also holds every pixel of long
 exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: flat shading keeps
-the coverage alpha. It checks which pixels lines and line strips draw against the
+the coverage alpha. It draws the 31 pictures of PSP-GE-LINE-001 (#3284), lines with a texture, smooth colour, fog, depth,
+mip levels or antialiasing, and requires the checksum a PSP wrote for each. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
 segments both leave is drawn twice. It also holds the 80 lines and strips of PSP-GE-EXACT-008 (#6057). A

@@ -519,20 +519,7 @@ static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
     return c < 0 ? 0 : c > 255 ? 255 : (int)c;
 }
 
-/* A colour `along` sixteenths of a pixel from the first end of a line `length` sixteenths long, both on its longer axis:
- * the same step. Measured with level lines that run right, and in PSP-GE-EXACT-007 with lines to the left, down, up and
- * sloped: 741 of those 745 pixels agree. In each of the two steep ones red is one lower in 2 pixels. */
-static inline int ge_line_colour(int from, int to, long long along, long long length) {
-    if (length <= 0 || along <= 0) return from;
-    if (along >= length) return to;
-    const long long n = (to - from) * (16ll << GE_STEP_BITS);
-    long long step = n / length;
-    step -= step * length > n;
-    const long long c = (from * (16ll << GE_STEP_BITS) + step * along) >> (GE_STEP_BITS + 4);
-    return c < 0 ? 0 : (int)c;
-}
-
-/* u/w, v/w and 1/w of a triangle, and the texel coordinates u and v they give at a pixel's centre. */
+/* u/w, v/w and 1/w of a triangle or a line, and the texel coordinates u and v they give at a pixel's centre. */
 #define GE_UVQ_STEP_BITS (GE_STEP_BITS + 1)
 typedef struct GeUvq { GePlane u, v, q; double su, sv; } GeUvq;
 static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c, int *e) {
@@ -803,11 +790,9 @@ static inline int ge_picture_triangle(const GeState *g, const GeVtx *a, const Ge
  * |X - (x + 0.5)| + |Y - (y + 0.5)| < 1/2 before its end: the exit point lies on the segment, past
  * its start and strictly before its end. Exact ties are broken as if both vertices sat an
  * infinitesimal step toward +y for a segment longer in x, +x otherwise (including 45 degrees).
- * Each segment of a strip stands alone (PSP-GE-EXACT-008, #6057).
- * NOT MEASURED: a strip that joins a 45-degree segment to a flatter or steeper one. Its two tie steps can both leave out the
- * corner's pixel, a gap (the selftest's strip-turn, and 5 corners of the 1000 strips of the Vulkan line-ties case). A
- * probe settles it with the strips (48, 6.5), (44, 10.5), (36, 13) and (3.5, 17.5), (14.5, 12), (18, 15.5), blended so
- * that a pixel drawn twice shows.
+ * Each segment of a strip stands alone (PSP-GE-EXACT-008, #6057). Where a 45-degree segment meets a flatter one, the two
+ * steps can both leave out the corner's pixel: a PSP leaves the same gap (PSP-GE-LINE-001, #3284: two such strips turned
+ * and mirrored, and 32 joins with the corner at each of 64 places in the pixel, each drawn three ways; no pixel differs).
  * PSP measurement (PSP-3000, system software 6.61; #3340, issuecomments 7290360090 and 7291340849):
  * the rule predicts every marked draw of the ge-aa-line probe (lines, strips, end pixels by direction
  * and end fraction, short and zero-length segments) and the e-line cells of PSP-GE-RASTER-001. The
@@ -848,9 +833,7 @@ static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t 
     const int64_t a = s * (am - (32 * p + 16)), b = s * (bm - (32 * p + 16));
     /* The minor coordinate at the centre, times L, from the nearer vertex (smaller products). */
     const int64_t fn = (a > -b) ? an * L - dn * a : bn * L - dn * b;
-    int64_t n = ge_line_floordiv(fn, 32 * L);
-    /* Only a rising minor coordinate at 45 degrees moves below an exact boundary under +x. */
-    if (dn == dm && fn == 32 * n * L) n--;
+    const int64_t n = ge_line_floordiv(fn, 32 * L);
     *E = fn - (32 * n + 16) * L;
     return n;
 }
@@ -861,8 +844,8 @@ static inline int64_t ge_line_minor(int64_t am, int64_t an, int64_t bm, int64_t 
  * minor offset from the diamond's centre is e(u) = e0 + (dn / L) u at major offset u from the
  * centre, and it leaves the diamond at u = min((R - e0) / (1 + dn / L), (R + e0) / (1 - dn / L)),
  * R = 1/2: so it draws p when it meets the diamond (|e0| < R), that exit lies past the start
- * (both terms above it) and before the end (either term below it). E is e0 * L. The step moves
- * E by L * eps, except at 45 degrees where it moves a and b by s * eps and E by -s * dn * eps. */
+ * (both terms above it) and before the end (either term below it). E is e0 * L. The step of a tie
+ * goes up the minor axis and raises E. */
 static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, int64_t p) {
     const int64_t dm = bm - am, dn = bn - an;
     const int64_t s = dm > 0 ? 1 : -1, L = dm > 0 ? dm : -dm, RL = 16 * L;
@@ -870,16 +853,15 @@ static inline int ge_line_draws(int64_t am, int64_t an, int64_t bm, int64_t bn, 
     const int64_t a = s * (am - cm), b = s * (bm - cm);
     int64_t E;
     ge_line_minor(am, an, bm, bn, p, &E);
-    const int64_t a1 = dn == L || dn == -L ? s : 0, E1 = a1 ? -s * dn : L;
-    if (!ge_line_lexpos(RL - E, -E1) || !ge_line_lexpos(RL + E, E1)) return 0;
+    if (!ge_line_lexpos(RL - E, -1) || !ge_line_lexpos(RL + E, 1)) return 0;
     int after_start = 1, before_end = 0;
     if (L + dn > 0) {
-        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -E1 - a1 * (L + dn));
-        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), a1 * (L + dn) + E1);
+        after_start &= ge_line_lexpos(RL - E - a * (L + dn), -1);
+        before_end |= ge_line_before_end(b * (L + dn) - (RL - E), 1);
     }
     if (L - dn > 0) {
-        after_start &= ge_line_lexpos(RL + E - a * (L - dn), E1 - a1 * (L - dn));
-        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), a1 * (L - dn) - E1);
+        after_start &= ge_line_lexpos(RL + E - a * (L - dn), 1);
+        before_end |= ge_line_before_end(b * (L - dn) - (RL + E), -1);
     }
     return after_start && before_end;
 }
@@ -895,10 +877,11 @@ static inline int ge_line_row(float ax, float ay, float bx, float by, int xmajor
     return (int)(pn + ge_line_minor(am - 32 * pm, an - 32 * pn, bm - 32 * pm, bn - 32 * pn, p - pm, &E));
 }
 
-/* On the 1/16 grid a 45-degree segment steps along x, including for antialiased texels. */
+/* Whether a segment steps along x. One at 45 degrees on the 1/16 grid steps along y: its values show it where an end lies
+ * beside a pixel's centre, and its antialiased texels move along x (PSP-GE-LINE-001). */
 static inline int ge_line_xmajor(float ax, float ay, float bx, float by) {
     const int64_t dx = ge_line_grid32(bx) - ge_line_grid32(ax), dy = ge_line_grid32(by) - ge_line_grid32(ay);
-    return (dx < 0 ? -dx : dx) >= (dy < 0 ? -dy : dy);
+    return (dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy);
 }
 
 /* The pixels the segment from (ax, ay) to (bx, by) draws along x (xmajor, from ge_line_xmajor) or
@@ -935,25 +918,101 @@ static inline void ge_line_clip_span(int dir, int lo, int hi, int *first, int *c
     *count = *count > 0 && n > 0 ? (int)n : 0;
 }
 
-/* ---- An antialiased line's coverage and texel point (PSP-GE-AALINE-001, #3325) ----
+/* ---- What a PSP shows along a line (PSP-GE-LINE-001, #3284; PSP-3000, system software 6.61) ----
+ * A line takes a triangle's whole-number steps (GePlane) along its longer axis. A value starts at the first vertex and
+ * takes one step for each pixel, to the pixel's centre. The first centre can lie a little before that vertex, and the value
+ * goes back as far. The step is rounded down, and 1/length is cut to 16 bits before it multiplies, so a value that should
+ * reach a whole number mostly falls just short of it: at one texel to a pixel, with the ends between two texels, the pixels
+ * show the texel before. So go the texel coordinates, colour, depth and fog (both cut to whole numbers at the vertices, fog
+ * in 1/256), an antialiased line's coverage, and the steps that pick a mip level. The recording has 12 directions, 5, 16, 33
+ * and 200 pixels, lines drawn from either end, ends on a pixel's centre and a sixteenth beside it, through and transform
+ * mode, and w from 1 to 4. All of its 229,152 pixels follow. Colour fits a finer 1/length too; depth and coverage do not.
+ * NOT MEASURED: longer lines, ends off the 1/16 grid, a colour's alpha, a highlight, and the texel coordinates that
+ * ge_uvq_measured refuses. The highlight and those coordinates keep the floating-point interpolation. */
+typedef struct GeLine {
+    GeTriGrid grid;            /* x runs along the line: 0 at the first vertex, the length at the second */
+    long long major, minor;    /* the first vertex, and how far the line goes on its shorter axis: sixteenths of a pixel */
+    long long rise;
+    int xmajor, dir;
+} GeLine;
+
+/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: ge.c's choice,
+ * which the measurement cannot distinguish (see the rule in ge.c), not the triangle snap's +0.375. */
+static inline long long ge_line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
+
+/* `xmajor` from ge_line_xmajor. */
+static inline GeLine ge_line_start(const GeVtx *a, const GeVtx *b, int xmajor) {
+    const long long major = ge_line_aa_grid(xmajor ? a->x : a->y), minor = ge_line_aa_grid(xmajor ? a->y : a->x);
+    const long long run = ge_line_aa_grid(xmajor ? b->x : b->y) - major, length = run < 0 ? -run : run;
+    return (GeLine){ { { 0, length, 0 }, { 0, 0, 1 }, length, length ? 1.0 / (double)length : 0.0, 0 },
+                     major, minor, ge_line_aa_grid(xmajor ? b->y : b->x) - minor, xmajor, run < 0 ? -1 : 1 };
+}
+
+/* How far the centre of major index `p` is from the first vertex, towards the second, in sixteenths of a pixel: the x of
+ * the line's planes, whose y is 0. */
+static inline long long ge_line_along(const GeLine *l, int p) { return l->dir * (16ll * p + 8 - l->major); }
+
+/* The same as a share of the line, for what is still interpolated in floating point. */
+static inline float ge_line_share(const GeLine *l, long long along) {
+    const double t = (double)along * l->grid.inv;
+    return t < 0.0 ? 0.0f : t > 1.0 ? 1.0f : (float)t;
+}
+
+static inline GePlane ge_line_plane(const GeLine *l, long long from, long long to) {
+    const long long one = 16ll << GE_STEP_BITS;
+    return (GePlane){ (uint64_t)(from * one), (uint64_t)ge_plane_step(&l->grid, (to - from) * one, 0), 0u };
+}
+
+/* How much u * q or v * q changes from one pixel to the next: the size of ge_uvq's step for it. */
+static inline float ge_line_change(const GeLine *l, float from, float to) {
+    int e;
+    const GePlane p = ge_uvq_plane(&l->grid, from, to, from, &e);
+    return fabsf((float)(long long)p.dx) * ge_pow2(e - 15 - GE_UVQ_STEP_BITS);
+}
+
+/* A depth, from ge_line_plane through the two vertices' whole ones. Only a centre before the first vertex could leave the
+ * depth range that both lie in; what a PSP does there is not measured, and we stop at the range's end. */
+static inline int ge_line_depth_end(float z) { return (int)fminf(fmaxf(z, -0x1p30f), 0x1p30f); }
+static inline float ge_line_depth(const GePlane *p, float from, float to, long long along) {
+    const float z = (float)ge_plane_at(p, along, 0, GE_STEP_BITS);
+    return fmaxf(fminf(0.0f, fminf(from, to)), fminf(fmaxf(65535.0f, fmaxf(from, to)), z));
+}
+
+/* A fog factor in 1/256, from ge_line_plane through the two vertices' whole ones. */
+static inline int ge_line_fog(const GePlane *p, long long along) {
+    const long long fog = ge_plane_at(p, along, 0, GE_STEP_BITS);
+    return fog < 0 ? 0 : fog > 256 ? 256 : (int)fog;
+}
+
+/* ---- An antialiased line's coverage and texel point (PSP-GE-AALINE-001, #3325, and PSP-GE-LINE-001) ----
  * The measured rule stands above ge.c line_aa_on; ge.c draw_line_vtx and the Vulkan backend's
  * hook_line take its arithmetic from here. */
 
-/* The coverage alpha of a pixel whose centre lies `dist` pixels from the line on the minor axis. */
-static inline int ge_line_aa_alpha(float dist) {
-    const int a = (int)floorf(128.0f - 256.0f * fabsf(dist) + 0.5f);
-    return a < 0 ? 0 : a > 128 ? 128 : a;
+/* The coverage alpha of the pixel (major index at `along`, minor index `q`): 128 less its centre's distance from the line on
+ * the shorter axis in 1/256 pixel. `cover` is how far the line has moved there: ge_line_plane from 0 to -16 * rise. */
+static inline int ge_line_aa_alpha(const GeLine *l, const GePlane *cover, long long along, int q) {
+    const long long d = (16ll * q + 8 - l->minor) * 16 + ge_plane_at(cover, along, 0, GE_STEP_BITS);
+    return d <= -128 || d >= 128 ? 0 : (int)(128 - (d < 0 ? -d : d));
 }
 
-/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples. */
-static inline void ge_line_aa_texel(int x, int y, int xmajor, float dist, int tex_w, int tex_h,
+/* Which way that pixel's texel point moves on the shorter axis: 1 where its centre lies above or left of the line, else -1.
+ * A centre on the line counts as right of it. Exact arithmetic: in float32 some centres of a long diagonal land beside it. */
+static inline int ge_line_aa_side(const GeLine *l, long long along, int q) {
+    const long long d = (16ll * q + 8 - l->minor) * l->grid.area2 - l->rise * along;
+    if (d == 0) {
+#if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 4
+        return 1;                               /* a centre on the line moved +1 */
+#endif
+        return l->xmajor && l->rise * l->dir > 0 ? 1 : -1;
+    }
+    return d < 0 ? 1 : -1;
+}
+
+/* The level-0 texel coordinate an antialiased line's pixel (x, y) samples, `step` from ge_line_aa_side. */
+static inline void ge_line_aa_texel(int x, int y, int xmajor, int step, int tex_w, int tex_h,
                                     float *u, float *v) {
 #if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 3
-    const int step = dist < 0.0f ? -1 : 1;      /* moved the other way */
-#elif defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 4
-    const int step = dist > 0.0f ? -1 : 1;      /* a centre on the line moved +1 */
-#else
-    const int step = dist < 0.0f ? 1 : -1;
+    step = -step;                               /* moved the other way */
 #endif
 #if defined(SR_GE_AA_LINE_MUTANT) && SR_GE_AA_LINE_MUTANT == 8
     if (xmajor) x += step; else y += step;      /* moved along the line */
@@ -974,22 +1033,6 @@ static inline void ge_line_aa_texel(int x, int y, int xmajor, float dist, int te
     *u = px * (float)tex_w / 512.0f;
     *v = py * (float)tex_h / 512.0f;
 #endif
-}
-
-/* A line coordinate on the GE's 1/16-pixel grid, rounded to the nearest 1/16: ge.c's choice,
- * which the measurement cannot distinguish (see the rule in ge.c), not the triangle snap's +0.375. */
-static inline long long ge_line_aa_grid(float v) { return (long long)floorf(v * 16.0f + 0.5f); }
-
-/* The minor-axis distance in pixels from the centre of pixel (major p, minor q) to the line through
- * (amaj, amin) with deltas (dmaj, dmin), all on the 1/16 grid: positive below or right of the line,
- * and exactly 0 on it. Positions are within ge.c's GE_RASTER_COORD_LIMIT (2^28 on the grid), so each
- * product stays inside 64 bits. */
-static inline float ge_line_aa_dist(long long amaj, long long amin, long long dmaj, long long dmin,
-                                    int p, int q) {
-    const long long cmaj = 16LL * p + 8, cmin = 16LL * q + 8;
-    if (dmaj == 0) return (float)(cmin - amin) / 16.0f;
-    const long long num = (cmin - amin) * dmaj - dmin * (cmaj - amaj);   /* 16 * dmaj * d */
-    return (float)((double)num / (16.0 * (double)dmaj));
 }
 
 typedef enum GeCpuPhase {

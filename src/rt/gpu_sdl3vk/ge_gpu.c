@@ -14382,12 +14382,11 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  * on one row or column with equal values shares one quad). The PSP steps the major axis one
  * pixel at a time over the pixels whose diamond the segment leaves (ge_line_span, fitted to the
  * measurements on #3340), and takes the minor coordinate at the centre of each major-axis pixel,
- * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog are interpolated at that centre with the
- * parameter clamped to the segment and truncated; a pixel outside the depth range is dropped.
+ * truncated (PSP-GE-RASTER-001 e-line0..3); colour, depth and fog take the whole-number steps measured along
+ * a line (ge_shared.h GeLine, PSP-GE-LINE-001); a pixel outside the depth range is dropped.
  * psp.frag then runs the same fragment stage as for any primitive.
  *
- * A textured line (#3284) samples each pixel at the texel coordinate ge.c gives it: interpolated at
- * the same clamped parameter and, in transform mode, divided by the interpolated rw. ge.c picks the
+ * A textured line (#3284) samples each pixel at the texel coordinate ge.c gives it, from the same steps. ge.c picks the
  * filter from the line's footprint (the coordinate's change per major-axis pixel; above one texel
  * squared it minifies), so the CPU makes the same pick per pixel. The quad carries the coordinate
  * ge.c's sample comes from, constant across it (point_texel_axis): the centre of texel floor(u)
@@ -14410,7 +14409,7 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
  *
  * A line whose state reads the destination opens a new batch when it lands on a
  * pixel an earlier line of its batch drew (dst_batch_place), as a point does. These claims are
- * parity with ge.c, not PSP measurements: the PSP's texture coordinate along a line is unmeasured. */
+ * parity with ge.c; what of it is measured on a PSP stands at GeLine. */
 
 /* SR_GPU_LINE_MUTANT (gpu-line-mutants in mk/selftests.mk) breaks the line path one way per value,
  * each of which the lines or fallback-reasons case must catch; 0, the default, is the real code. */
@@ -14445,28 +14444,21 @@ static int line_same(const LinePx *a, const LinePx *b) {
  * first and the last major-axis pixel can be left out, and a segment can draw no pixel. Of those only
  * the pixels inside the scissor and the target are kept (ge_line_clip_span, #5674), so there are at
  * most FB_W. */
-typedef struct LineDda { float len, a_major, d_major, a_minor, d_minor; int steps, xmajor, p0, dir; } LineDda;
+typedef struct LineDda { GeLine line; float len; int steps, p0; } LineDda;
 
 static void line_dda(const GeVtx *A, const GeVtx *B, LineDda *d) {
     const float dx = B->x - A->x, dy = B->y - A->y;
     d->len = fmaxf(fabsf(dx), fabsf(dy));
 #if SR_GPU_LINE_MUTANT == 4
-    d->xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : ge_line_xmajor(A->x, A->y, B->x, B->y);
+    const int xmajor = s_ge->tex_enable ? fabsf(dx) > fabsf(dy) * 1.5f : ge_line_xmajor(A->x, A->y, B->x, B->y);
 #else
-    d->xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
+    const int xmajor = ge_line_xmajor(A->x, A->y, B->x, B->y);
 #endif
-    d->a_major = d->xmajor ? A->x : A->y; d->d_major = d->xmajor ? dx : dy;
-    d->a_minor = d->xmajor ? A->y : A->x; d->d_minor = d->xmajor ? dy : dx;
-    d->dir = d->d_major < 0.0f ? -1 : 1;
-    ge_line_span(A->x, A->y, B->x, B->y, d->xmajor, &d->p0, &d->steps);
-    const int far = d->xmajor ? (int)FB_W - 1 : (int)FB_H - 1;
-    const int s1 = d->xmajor ? s_ge->scis_x1 : s_ge->scis_y1, s2 = d->xmajor ? s_ge->scis_x2 : s_ge->scis_y2;
-    ge_line_clip_span(d->dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &d->p0, &d->steps);
-}
-
-/* The unclamped parameter of the centre of major-axis pixel `p`. */
-static float line_param(const LineDda *d, int p) {
-    return d->d_major != 0.0f ? ((float)p + 0.5f - d->a_major) / d->d_major : 0.0f;
+    d->line = ge_line_start(A, B, xmajor);
+    ge_line_span(A->x, A->y, B->x, B->y, xmajor, &d->p0, &d->steps);
+    const int far = xmajor ? (int)FB_W - 1 : (int)FB_H - 1;
+    const int s1 = xmajor ? s_ge->scis_x1 : s_ge->scis_y1, s2 = xmajor ? s_ge->scis_x2 : s_ge->scis_y2;
+    ge_line_clip_span(d->line.dir, s1 > 0 ? s1 : 0, s2 < far ? s2 : far, &d->p0, &d->steps);
 }
 
 /* ---- smooth lines (the Ace line's lines=smooth, ENHANCEMENT_CONTRACT.md 10.29) ------------------
@@ -14854,27 +14846,29 @@ static int line_cells_join(LineSeg *s, Batch *b, const GeVtx *A, const GeVtx *B,
     return head != NULL;
 }
 
-/* ge.c draw_line_vtx's texel coordinate at clamped parameter `t`, and its footprint verdict
- * (tex_footprint_rho2 above 1: minified). */
-static int line_texel(const GeVtx *A, const GeVtx *B, int persp, float t, float len, float *pu, float *pv) {
+/* ge.c draw_line_vtx's texel coordinate `along` sixteenths of a pixel from the first vertex, and its footprint verdict
+ * (tex_footprint_rho2 above 1: minified). `uvq`: the line's measured steps, or NULL for a coordinate outside them. */
+static int line_texel(const GeVtx *A, const GeVtx *B, int persp, const LineDda *d, const GeUvq *uvq, long long along, float *pu, float *pv) {
+    const float t = ge_line_share(&d->line, along);
     float du_dt = B->u - A->u;
     float dv_dt = B->v - A->v;
     float u = A->u + du_dt * t;
     float v = A->v + dv_dt * t;
     if (persp) {
         const float da = A->proj ? A->rq : A->rw, db = A->proj ? B->rq : B->rw;
-        const float d = da + (db - da) * t;
-        ge_tex_divide(A->proj, d, s_ge->tex_w, s_ge->tex_h, &u, &v);
-        if (A->proj && !(d > 0.0f)) {
+        const float div = da + (db - da) * t;
+        ge_tex_divide(A->proj, div, s_ge->tex_w, s_ge->tex_h, &u, &v);
+        if (A->proj && !(div > 0.0f)) {
             du_dt = dv_dt = 0.0f;
-        } else if (d != 0.0f) {
-            du_dt = (du_dt - u * (db - da)) / d;
-            dv_dt = (dv_dt - v * (db - da)) / d;
+        } else if (div != 0.0f) {
+            du_dt = (du_dt - u * (db - da)) / div;
+            dv_dt = (dv_dt - v * (db - da)) / div;
         }
     }
-    const float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
+    const float inv_len = 1.0f / (d->len > 0.0f ? d->len : 1.0f);
     const float su = du_dt * inv_len, sv = dv_dt * inv_len;
     *pu = u; *pv = v;
+    if (uvq) ge_uvq_at(uvq, along, 0, pu, pv);
 #if SR_GPU_LINE_MUTANT == 5
     (void)su; (void)sv;
     return 0;
@@ -14946,13 +14940,15 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
     LineDda d;
     line_dda(A, B, &d);
+    const GeLine *const line = &d.line;
+    const int xmajor = line->xmajor;
     const int spill = spill_column();
     int forced = line_forced();
     if (forced < 0 && spill < FB_W && (A->x >= spill - 0.5f || B->x >= spill - 0.5f)) {
         for (int i = 0; i < d.steps; i++) {
-            const int p = d.p0 + i * d.dir;
-            const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
-            if (spill_pixel(d.xmajor ? p : q, d.xmajor ? q : p, spill)) {
+            const int p = d.p0 + i * line->dir;
+            const int q = ge_line_row(A->x, A->y, B->x, B->y, xmajor, p);
+            if (spill_pixel(xmajor ? p : q, xmajor ? q : p, spill)) {
                 forced = GEGPU_FALLBACK_WIDE_STRIDE;
                 break;
             }
@@ -14964,11 +14960,21 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     if (!state_get(persp, 1, NULL, &b)) return cpu_profile_hook_leave(target_failed_fallback());
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
 
-    if (textured && (b.tsrc || b.tsnap)) {   /* a render target bound directly: the rows between the ends */
-        float u, va, vb;
-        (void)line_texel(A, B, persp, 0.0f, d.len, &u, &va);
-        (void)line_texel(A, B, persp, 1.0f, d.len, &u, &vb);
-        const int spanned = tex_span_hook(persp, 1, fminf(va, vb), fmaxf(va, vb), &b);
+    const int aa = s_ge->line_aa && !s_ge->clear;
+    GeUvq steps_uvq;
+    const GeUvq *uvq = NULL;
+    if (textured && !aa && ge_uvq_measured(A, B, A, (float)s_ge->tex_w, (float)s_ge->tex_h)) {
+        steps_uvq = ge_uvq(&line->grid, A, B, A);
+        uvq = &steps_uvq;
+    }
+    if (textured && (b.tsrc || b.tsnap)) {   /* a render target bound directly: the rows between the ends and the pixels' centres */
+        const long long at[4] = { 0, line->grid.area2, ge_line_along(line, d.p0), ge_line_along(line, d.p0 + (d.steps - 1) * line->dir) };
+        float u, v, lo = INFINITY, hi = -INFINITY;
+        for (int i = 0; i < (d.steps > 0 ? 4 : 2); i++) {
+            (void)line_texel(A, B, persp, &d, uvq, at[i], &u, &v);
+            lo = fminf(lo, v); hi = fmaxf(hi, v);
+        }
+        const int spanned = tex_span_hook(persp, 1, lo, hi, &b);
         if (spanned >= 0) return cpu_profile_hook_leave(spanned);
     }
     if (textured) batch_exact_texel(&b);   /* after a rebind above, whose state has no such path */
@@ -14980,10 +14986,13 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     const int use_fog = persp && s_ge->fog_enable && !s_ge->clear;
     const int flat = !s_ge->shade_gouraud;
     const int min_lin = (int)(s_ge->tex_filter & 1u), mag_lin = (int)((s_ge->tex_filter >> 8) & 1u);
-    const int aa = s_ge->line_aa && !s_ge->clear;
-    const long long g_amaj = ge_line_aa_grid(d.a_major), g_amin = ge_line_aa_grid(d.a_minor);
-    const long long g_dmaj = ge_line_aa_grid(d.xmajor ? B->x : B->y) - g_amaj;
-    const long long g_dmin = ge_line_aa_grid(d.xmajor ? B->y : B->x) - g_amin;
+    /* ge.c draw_line_vtx's planes. */
+    const GePlane cr = ge_line_plane(line, A->r, B->r), cg = ge_line_plane(line, A->g, B->g);
+    const GePlane cb = ge_line_plane(line, A->b, B->b), ca = ge_line_plane(line, A->a, B->a);
+    const GePlane depth = ge_line_plane(line, ge_line_depth_end(A->z), ge_line_depth_end(B->z));
+    const GePlane cover = ge_line_plane(line, 0, -16 * line->rise);
+    GePlane cfog = { 0 };
+    if (use_fog) cfog = ge_line_plane(line, (int)(line_clamp01(A->fog) * 256.0f), (int)(line_clamp01(B->fog) * 256.0f));
 
     /* Every pixel first, so that a state reading the destination can place the line's batch by
      * the pixels it draws (dst_batch_place) before any of them is queued. */
@@ -14995,31 +15004,28 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     for (int i = 0; i < steps; i++) {
         LinePx *px = &s_px[n];
-        const int p = d.p0 + i * d.dir;
-        float t = line_param(&d, p);
-        const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
-        t = line_clamp01(t);
-        px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
-        const long long along = d.dir * (p * 16ll + 8 - g_amaj);
-        px->r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)); px->g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
-        px->b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)); px->a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
+        const int p = d.p0 + i * line->dir;
+        const int q = ge_line_row(A->x, A->y, B->x, B->y, xmajor, p);
+        px->x = xmajor ? p : q; px->y = xmajor ? q : p;
+        const long long along = ge_line_along(line, p);
+        px->r = ge_colour_at(&cr, along, 0); px->g = ge_colour_at(&cg, along, 0);
+        px->b = ge_colour_at(&cb, along, 0); px->a = ge_colour_at(&ca, along, 0);
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
-        const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
 #if SR_GPU_LINE_MUTANT != 13
-        if (aa) px->a = ge_line_aa_alpha(aa_dist);
+        if (aa) px->a = ge_line_aa_alpha(line, &cover, along, q);
 #endif
-        px->highlight = flat ? B->highlight : ge_highlight_lerp(A->highlight, B->highlight, t);
+        px->highlight = flat ? B->highlight : ge_highlight_lerp(A->highlight, B->highlight, ge_line_share(line, along));
 #if SR_GPU_LINE_MUTANT == 3
-        const float lz = A->z + (B->z - A->z) * (textured ? line_clamp01(t + 0.5f / d.len) : t);
+        const float lz = ge_line_depth(&depth, A->z, B->z, textured ? along + 8 : along);
 #else
-        const float lz = A->z + (B->z - A->z) * t;
+        const float lz = ge_line_depth(&depth, A->z, B->z, along);
 #endif
         /* ge.c zrange_ok: a transform-mode pixel outside [minz, maxz] is dropped. */
         if (persp && ((int)lz < (int)s_ge->minz || (int)lz > (int)s_ge->maxz)) continue;
         /* The depth ge.c stores (clamp_z) and its fog factor, which psp.frag truncates
          * back from the middle of the factor's 1/256 step. */
         px->z = lz < 0.0f ? 0.0f : lz > 65535.0f ? 65535.0f : (float)(uint16_t)lz;
-        const int fog = use_fog ? (int)(line_clamp01(A->fog + (B->fog - A->fog) * t) * 256.0f) : 256;
+        const int fog = use_fog ? ge_line_fog(&cfog, along) : 256;
         px->fog = ((float)fog + 0.5f) / 256.0f;
         px->u = px->v = 0.0f;
         if (textured) {
@@ -15030,12 +15036,13 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
 #else
             const int aa_texel = aa;
 #endif
-            if (aa_texel) ge_line_aa_texel(px->x, px->y, d.xmajor, aa_dist, s_ge->tex_w, s_ge->tex_h, &u, &v);
 #if SR_GPU_LINE_MUTANT == 2
-            else minified = line_texel(A, B, persp, line_clamp01(((float)p - d.a_major) / (d.d_major != 0.0f ? d.d_major : 1.0f)), d.len, &u, &v);
+            const long long at = along - 8 * line->dir;       /* the pixel's edge */
 #else
-            else minified = line_texel(A, B, persp, t, d.len, &u, &v);
+            const long long at = along;
 #endif
+            if (aa_texel) ge_line_aa_texel(px->x, px->y, xmajor, ge_line_aa_side(line, along, q), s_ge->tex_w, s_ge->tex_h, &u, &v);
+            else minified = line_texel(A, B, persp, &d, uvq, at, &u, &v);
 #if SR_GPU_LINE_MUTANT == 6
             (void)minified; (void)min_lin; (void)mag_lin;
             px->u = u; px->v = v;
@@ -15059,12 +15066,12 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     unsigned verts = 0;
     for (int i = 0; i < n;) {
         int len = 1;
-        while (i + len < n && s_minor[i + len] == s_minor[i] && s_major[i + len] == s_major[i] + len * d.dir &&
+        while (i + len < n && s_minor[i + len] == s_minor[i] && s_major[i + len] == s_major[i] + len * line->dir &&
                line_same(&s_px[i], &s_px[i + len]))
             len++;
         ensure_room(6);
         const uint32_t first = s_nverts;
-        line_put_run(&s_px[i], d.xmajor, len, d.dir);
+        line_put_run(&s_px[i], xmajor, len, line->dir);
         append(&b, first, 6);
         verts += 6u;
         i += len;
