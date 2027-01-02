@@ -91,9 +91,11 @@ static void double_block(uint8_t *b) {
 /* A place in the data that is hashed as zeros. */
 typedef struct { size_t at; } ZeroBlock;
 
-/* A mode's hash of `size` bytes, which are whole blocks and at least one: AES-CMAC under the mode's
- * slot, its mask, and with a game key once more through the slot. The 16 bytes at each of `zeros` count
- * as zero. */
+static size_t whole_blocks(size_t n) { return (n + BLOCK - 1u) / BLOCK * BLOCK; }
+
+/* A mode's hash of `size` bytes, at least one: AES-CMAC under the mode's slot, its mask, and with a game
+ * key once more through the slot. A last block that is not whole counts as filled with zeros. The 16
+ * bytes at each of `zeros` count as zero. */
 static int mode_hash(NkPspCtx *ctx, const ModeParameters *p, const uint8_t *game_key, const uint8_t *data,
                      size_t size, const ZeroBlock *zeros, size_t zero_count, uint8_t hash[16]) {
     uint8_t work[CHUNK], last_key[BLOCK] = {0}, chain[BLOCK] = {0};
@@ -108,11 +110,13 @@ static int mode_hash(NkPspCtx *ctx, const ModeParameters *p, const uint8_t *game
         for (size_t z = 0; z < zero_count; z++)
             for (size_t i = 0; i < BLOCK; i++)
                 if (zeros[z].at + i >= at && zeros[z].at + i < at + n) work[zeros[z].at + i - at] = 0u;
+        const size_t run = whole_blocks(n);
+        memset(work + n, 0, run - n);
         at += n;
-        if (end) xor_block(work + n - BLOCK, last_key);
+        if (end) xor_block(work + run - BLOCK, last_key);
         xor_block(work, chain);
-        rc = kirk_pass(ctx, 1, p->hash_slot, work, n);
-        memcpy(chain, work + n - BLOCK, BLOCK);
+        rc = kirk_pass(ctx, 1, p->hash_slot, work, run);
+        memcpy(chain, work + run - BLOCK, BLOCK);
         if (end) break;
     }
     if (rc == NK_PSP_OK) rc = xor_mask(ctx, chain, p->hash_mask);
@@ -134,12 +138,12 @@ static int same_hash(const uint8_t *a, const uint8_t *b) {
     return differ == 0u;
 }
 
-/* What a data file must be, for either call: its header, then whole blocks, and a key where one is due. */
+/* What a data file must be, for either call: its header, a size a PSP can load, and a key where one is due. */
 static int check_input(NkPspCtx *ctx, int mode, const uint8_t **game_key, const uint8_t *file, size_t file_size) {
     if (!mode_parameters(mode)) return unknown_mode(ctx);
     if (!file || file_size < NK_SAVECRYPT_HEADER)
         return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL, "this encrypted save file is shorter than its header");
-    if (file_size > NK_SAVECRYPT_FILE_MAX || file_size % BLOCK != 0u)
+    if (file_size > NK_SAVECRYPT_FILE_MAX)
         return nk_psp_fail(ctx, NK_PSP_ERR_FORMAT, NULL, "an encrypted save file cannot have this size");
     if (mode == 1) *game_key = NULL;
     else if (!*game_key)
@@ -172,13 +176,13 @@ int nk_savecrypt_decrypt(NkPspCtx *ctx, int mode, const uint8_t *game_key, const
     size_t done = 0;
     while (rc == NK_PSP_OK && done < size) {
         const size_t n = size - done < CHUNK ? size - done : CHUNK;
-        const size_t lead = done ? BLOCK : 0u;
-        for (size_t i = 0; i < lead + n; i += BLOCK) {
+        const size_t lead = done ? BLOCK : 0u, run = lead + whole_blocks(n);
+        for (size_t i = 0; i < run; i += BLOCK) {
             const uint32_t counter = (uint32_t)((done - lead + i) / BLOCK) + 1u;
             memcpy(stream + i, counters, 12u);
             for (unsigned k = 0; k < 4u; k++) stream[i + 12u + k] = (uint8_t)(counter >> (8u * k));
         }
-        rc = kirk_pass(ctx, 0, p->stream_slot, stream, lead + n);
+        rc = kirk_pass(ctx, 0, p->stream_slot, stream, run);
         for (size_t i = 0; rc == NK_PSP_OK && i < n; i++)
             out[done + i] = (uint8_t)(file[NK_SAVECRYPT_HEADER + done + i] ^ stream[lead + i]);
         if (rc == NK_PSP_OK) done += n;

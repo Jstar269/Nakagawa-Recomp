@@ -3745,8 +3745,9 @@ made from one ([presentation media](../AGENTS.md#5-private-and-public-boundaries
    could not be made for want of memory: the same chip then says "Out of graphics memory" once per run, and the run
    prints `RENDER_NOTICE: gpu_memory is shown over the picture until hidden` (#3783).
    The runtime also says some refusals the game is told about only by a PSP error (a refused save, a protected
-   disc file it could not read), and a kept copy of a save it deleted, in a short message in the game window's
-   top-right toast, for 3 s from its first shown picture (`gui_toast`, #4850, #4948, #4939, #5925, #6008). Each
+   disc file it could not read), a kept copy of a save it deleted, and an encrypted save that is now written without
+   encryption, in a short message in the game window's top-right toast, for 3 s from its first shown picture
+   (`gui_toast`, #4850, #4948, #4939, #5925, #6008, #2577). Each
    prints `TOAST: shown: <caption>: <text>`, or `TOAST: not shown (<reason>): <caption>: <text>` in a window that
    draws no in-game message (GDI, offscreen), cannot make the in-game UI or drew it in none of 600 presents. A
    message that a game's own dialog leaves no room waits until that dialog closes.

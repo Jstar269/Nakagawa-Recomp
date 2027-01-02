@@ -357,8 +357,9 @@ and again in the library after you quit. The game's **Saves** page then offers *
 aside** for that save until you close Nakagawa or play the game again without the problem. It moves the save's whole
 folder, unchanged, to `Kept copies/<DISC_ID>-aside-<date>/PSP/SAVEDATA/`, so the game can make a new save. For a game
 that still uses its own folder, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
-A save that another game uses too can't be set aside. An encrypted save, or one whose `PARAM.SFO` can't be read, is
-also left unchanged, but only a message in the game says so: the library and the **Saves** page don't show it.
+A save that another game uses too can't be set aside. An encrypted save that the game can't load, or a save whose
+`PARAM.SFO` can't be read, is also left unchanged, but only a message in the game says so: the library and the
+**Saves** page don't show it.
 
 **A save you were never shown.** A game's save list can show a save as "Unavailable" when it can't be read at that
 moment. If you save there anyway, Nakagawa keeps the old save beside the new one, in the same folder under
@@ -367,6 +368,16 @@ files with one number belong to one save. The first copy and the newest three st
 them is deleted, and the game window says so. To get a save back, close the game, back up the folder, and give the
 files of one number their old names. Backups and **Remove from library** treat the copies as part of the save
 ([#6008](https://github.com/Jstar269/nakagawa-recomp/issues/6008)).
+
+**An encrypted save.** A PSP encrypts a game's saves, and PPSSPP does too unless you turn that off. A game in Nakagawa
+can load such a save from `PSP/SAVEDATA` ([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)). Nakagawa
+checks the file against the hash in the save's `PARAM.SFO` and decrypts it with the key the game gives, in memory
+only. A file that was changed, or another game's save, is an error for the game, and nothing is changed. Nakagawa
+writes saves without encryption. So when the game first saves over an encrypted save, Nakagawa writes every file of
+that save again without encryption, and keeps the encrypted files as `.nakagawa-kept-replaced-<file>` copies, like the
+ones above. The game window says so. If one file of the save can't be read, nothing is written and the game gets an
+error. A game can't delete an encrypted save. The rules follow PPSSPP's source, and the tests use saves made for them:
+no save from a real PSP has been tried yet.
 
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
@@ -664,9 +675,12 @@ want, and delete the rest by hand:
 - **Steam:** the shortcut and pictures **Add to Steam** made, and the `shortcuts.vdf.nakagawa-backup-<time>` copies
   next to Steam's `shortcuts.vdf`. Remove the shortcut in Steam.
 
-**Saves and a real PSP.** Nakagawa can't read an encrypted PSP save yet
-([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)): **Add a save** refuses it and leaves your saves as
-they are. Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+**Saves and a real PSP.** Saves from a PSP are encrypted, and so are PPSSPP's by default. A game can load them
+([An encrypted save](#your-saves-the-shared-memory-stick)), but **Add a save** still refuses them and leaves your saves
+as they are ([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)). To use one, close the game and copy the
+save's whole folder into `PSP/SAVEDATA` in the `Memory Stick` folder yourself. If a folder of that name is there, move
+it somewhere else first.
+Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
 PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.

@@ -9,6 +9,7 @@ descriptor-relative open primitive directly.  Fixtures are synthetic and
 confined to a temporary directory; no title input or private asset is used.
 """
 
+import functools
 import os
 from pathlib import Path
 import shutil
@@ -217,6 +218,7 @@ static int (*g_pp_probe)(void);
 static uint32_t g_pp_reenter_result, g_pp_release_result, g_pp_running_release = 0xdeadbeefu;
 static int g_pp_deferred[3] = {-1, -1, -1};
 static jmp_buf g_pp_end;
+static void (*g_pp_before_end)(void);
 void sched_preempt_point(void) {
     atomic_store_explicit(&sr_preempt_due, g_pp_rearm, memory_order_relaxed);
     if (g_pp_calls++ == 0 && g_pp_probe) g_pp_first_probe = g_pp_probe();
@@ -230,6 +232,7 @@ void sched_preempt_point(void) {
         g_pp_deferred[2] = sr_savedata_stop_deferred(6000000u);
     }
     if (g_pp_act == PP_END_THREAD) {
+        if (g_pp_before_end) g_pp_before_end();
         g_pp_release_result = sr_savedata_release_thread(g_pp_uid);
         longjmp(g_pp_end, 1);
     }
@@ -1040,6 +1043,15 @@ static int pp_published(void) {   /* 1 when the data file already holds the seco
 }
 #endif
 
+#if defined(SR_CD_BACKEND_POSIX_AT)
+/* What a SAVE over an encrypted save holds while it is parked (#2577). */
+static void pp_holds_encrypted_save(void) {
+    s_sd_crypt.mode = 5;
+    s_sd_crypt.file = (uint8_t *)calloc(1, 16);
+    memset(s_sd_crypt.key, 0x5a, sizeof(s_sd_crypt.key));
+}
+#endif
+
 static void check_preempt_cases(const char *base) {
 #if defined(SR_CD_BACKEND_POSIX_AT)
     char root[512];
@@ -1145,6 +1157,7 @@ static void check_preempt_cases(const char *base) {
     g_pp_calls = 0;
     g_pp_act = PP_END_THREAD;
     g_pp_act_at = 4;
+    g_pp_before_end = pp_holds_encrypted_save;
     g_pp_rearm = 1;
     atomic_store_explicit(&sr_preempt_due, 1, memory_order_relaxed);
     if (!setjmp(g_pp_end)) {
@@ -1156,6 +1169,8 @@ static void check_preempt_cases(const char *base) {
     atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
     CHECK(g_pp_release_result == ERR_SAVE_ACCESS_ERROR_UNMEASURED,
           "releasing the ended thread's SAVE must report its access error (0x%08x)", g_pp_release_result);
+    CHECK(!s_sd_crypt.mode && !s_sd_crypt.file && !s_sd_crypt.key[0],
+          "the ended thread's SAVE must leave no encrypted save open, and no key");
     {
         char sdroot[600];
         snprintf(sdroot, sizeof(sdroot), "%s/PSP/SAVEDATA", root);
@@ -2768,6 +2783,28 @@ int main(int argc, char **argv) {
 """
 
 
+#: What savedata.c reads an encrypted save with (#2577): PGD_CRYPTO_SRCS and the reader under it.
+SAVECRYPT_SOURCES = tuple(
+    ROOT / "src" / "core" / (name + ".c")
+    for name in ("nk_psp_savecrypt", "nk_psp_crypto", "nk_psp_keystore", "nk_psp_builtin_keys", "nk_psp_aes",
+                 "nk_psp_sha1", "nk_psp_ec", "nk_psp_kirk", "nk_psp_amctrl", "nk_json"))
+
+
+@functools.lru_cache(maxsize=1)
+def _savecrypt_objects():
+    """SAVECRYPT_SOURCES as objects, compiled once: every harness here and each mutant links them."""
+    held = scratch_dir.TemporaryDirectory(prefix="savecrypt_objects_")
+    build = subprocess.run([CC, "-std=gnu11", "-O1", "-I", str(ROOT / "src" / "core"), "-c",
+                            *map(str, SAVECRYPT_SOURCES)], capture_output=True, text=True, cwd=held.name)
+    if build.returncode != 0:
+        raise AssertionError("the encrypted save reader failed to build:\n" + build.stderr[-5000:])
+    return held, tuple(str(Path(held.name) / (source.stem + ".o")) for source in SAVECRYPT_SOURCES)
+
+
+def savecrypt_objects():
+    return _savecrypt_objects()[1]
+
+
 def _build_windows(tmp, savedata_override=None):
     harness = Path(tmp) / "savedata_windows_selftest.c"
     harness.write_text(WINDOWS_HARNESS, encoding="utf-8", newline="\n")
@@ -2778,7 +2815,7 @@ def _build_windows(tmp, savedata_override=None):
     build = subprocess.run(
         [CC, "-std=c11", "-O1", "-I", str(tmp), "-I", str(rt), "-I", str(ROOT / "src" / "core"),
          "-o", str(exe), str(harness), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
-         str(rt / "debug.c"), str(rt / "watchpoints_file.c")],
+         *savecrypt_objects(), str(rt / "debug.c"), str(rt / "watchpoints_file.c")],
         capture_output=True, text=True)
     if build.returncode != 0:
         raise AssertionError("savedata Windows harness failed to build:\n" + build.stderr[-5000:])
@@ -2823,7 +2860,7 @@ def _build(tmp, savedata_override=None, seam_override=None, hooks=False,
         flags += ["-DSR_CD_FORCE_UNSUPPORTED_BACKEND", "-DSR_CD_ALLOW_UNSUPPORTED_HOST"]
     flags += ["-I", str(tmp), "-I", str(rt), "-I", str(ROOT / "src" / "core"),
               "-o", str(exe), str(harness), str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
-              str(rt / "debug.c"), str(rt / "watchpoints_file.c")]
+              *savecrypt_objects(), str(rt / "debug.c"), str(rt / "watchpoints_file.c")]
     build = subprocess.run(flags, capture_output=True, text=True)
     if build.returncode != 0:
         raise AssertionError("savedata security harness failed to build:\n" + build.stderr[-5000:])

@@ -65,6 +65,22 @@ PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), where the first and 
   `0e3a7086b21770e7c27435c7353302d3b465a7becbc6e762a165c13afe83e130`), KIRK-ENGINE, GPL-3.0-or-later: `kirk16_key`, as
   `kirk.cmd16.key`, and keyvault row 0x3A, as `kirk.keyvault.58`. The DRM BB MAC and cipher of type 2 use them with the
   user's own Fuse ID. The table holds no console value, and the KeyStore refuses a built-in `console.` entry.
+- Added 2027-01-01 ([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)), values and array names unchanged,
+  for reading the user's own encrypted saves only. Fifteen rows, exactly those `nk_psp_savecrypt.c` asks for, all from
+  PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`):
+  - `ext/libkirk/kirk_engine.c` (the same file and SHA-256 as the entry above), KIRK-ENGINE, GPL-3.0-or-later, nine rows
+    of `keyvault`: mode 1 uses 0x03 (hash), 0x04 (header) and 0x53 (data), as `kirk.keyvault.3/4/83`; mode 3 uses 0x0C,
+    0x0E and 0x57, as `kirk.keyvault.12/14/87`; mode 5 uses 0x10, 0x12 and 0x64, as `kirk.keyvault.16/18/100`;
+  - `Core/HLE/sceChnnlsv.cpp` (SHA-256 `e6b031934354c8f9cb83a0d7a09409fbf44c387d9aeee8d198ae7cabb4f735c2`, blob
+    `fb04d388d03278cb4c2248758dbcddf0f6dd00ab`), Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later: mode 3's masks
+    `hash198C` (hash), `key199C` and `key19AC` (header), as `savedata.mask_2/3/4`; mode 5's `hash19BC`, `key19CC` and
+    `key19DC`, as `savedata.mask_5/6/7`.
+
+  A script copied the values out of the two files. Every PSP has the same ones: none is bound to a console, and nothing
+  was added for the modes 2, 4 and 6, which are. Check: PPSSPP's own `EncryptData` and `UpdateHash`, built from that
+  revision outside this repository, encrypted made-up data under a made-up game key in all three modes, and the reader
+  gave every byte and hash back with these rows. One small answer per mode is in `tests/native/savecrypt_selftest.c`
+  (`test_builtin_rows`). That agrees with PPSSPP, not yet with a PSP.
 - Licence: the file is GPL-3.0-or-later, which both upstream licences permit; both copyright notices are kept in its
   header.
 - LOCAL DELTA: the values and array names are unchanged. The file is C data in one table; a tag that appears in both
@@ -100,7 +116,8 @@ PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), where the first and 
     comes from the file's own MAC_70: neither needs these values, and none was added for it.
   - every KIRK value no game recipe uses: curve 2, the signing key `kirk16_key`, and the keyvault rows no included
     recipe names (among them `0x4E`, the updater's, and `0x52`, the Media Engine image's). Since 2026-12-20,
-    `kirk16_key` and row 0x3A are carried for console-bound DRM BB (#5126, above).
+    `kirk16_key` and row 0x3A are carried for console-bound DRM BB (#5126, above), and since 2027-01-01 the nine rows of
+    the save modes (#2577, above).
 - Regenerating: the table is a mechanical extraction of the two pinned files under the rules above. A refresh pins a new
   revision here, records both SHA-256 values, and keeps the exclusions.
 
@@ -213,8 +230,8 @@ it; the phase-1 disc route then runs unchanged.
 ## Encrypted saves (`nk_psp_savecrypt.*`, `LOCAL DELTA`, [#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577))
 
 Reading a save that a PSP encrypted: the modes 1, 3 and 5 of a data file, its hash in PARAM.SFO's `SAVEDATA_FILE_LIST`
-and the hashes in `SAVEDATA_PARAMS`. `derived-translated`; nothing calls it yet, and the six mask entries it names have
-no built-in value.
+and the hashes in `SAVEDATA_PARAMS`. `derived-translated`. The runtime's save dialog reads with it
+(`src/rt/savedata.c`); its keys are the fifteen rows added on 2027-01-01 (above).
 
 - Upstream: Yakumo, `https://github.com/TeamGDB/Yakumo`, revision `0a506b81af44f4c70a3a197e81795891f5567968`,
   `profiles/mhp3rd/host/save_data/savedata_crypto.cpp` (SHA-256
@@ -231,11 +248,17 @@ no built-in value.
   the unit names KeyStore entries instead (`kirk.keyvault.N` and `savedata.mask_2` to `savedata.mask_7`, whose numbers
   are the upstream's).
 - LOCAL DELTA: C over this project's `kirk4` and `kirk7`; only the reading direction (`encrypt_data` and
-  `sign_param_sfo` are not ported); a file that is not a header and whole blocks, one over 64 MiB, and modes 3 and 5
+  `sign_param_sfo` are not ported); a file without a whole header, one over 64 MiB, and modes 3 and 5
   without a game key are refused; the key stream and the hash run in parts of 2 KiB; hashes are compared in full; a
   missing key fails by name; a PARAM.SFO that is not whole blocks is refused; and the unit wipes its own copies of what
   is derived from keys.
-- Evidence: Yakumo-derived, not PSP-measured. `tests/native/savecrypt_selftest.c` uses keys made up in the test;
+- LOCAL DELTA, 2027-01-01: a data file may end inside a block, as the ones PPSSPP writes do. The bytes that are there are
+  decrypted, and the hash counts the rest of the last block as zeros. From `EncryptData` and `DecryptData` in PPSSPP
+  `v2.0`'s `Core/Dialog/SavedataParam.cpp` (SHA-256 `f30e0fb0437e8fbe287f8f6c71c02dabe085d2a2f4f016863f9d4edb84d3ab03`,
+  blob `62a9099fc955b6bc2c1aa8190fcf09ec3f21c055`), Copyright (c) 2012- PPSSPP Project, GPL-2.0-or-later; no line was
+  copied.
+- Evidence: Yakumo-derived and PPSSPP-derived, not PSP-measured. Open until a PSP answers: which mode it picks for a save,
+  and a known answer, a save it wrote that this reader gives back. `tests/native/savecrypt_selftest.c` uses keys made up in the test;
   its encrypting side, which exists only there, follows the upstream's `encrypt_data` and `sign_param_sfo`.
 
 ## Restoration source

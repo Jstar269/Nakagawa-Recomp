@@ -499,9 +499,9 @@ class TestFormatPortabilityCheck(unittest.TestCase):
         self.assertEqual([call for call in calls if str(missing) in call], [], calls)
 
     def test_core_sources_are_the_documented_defaults_and_a_fresh_copy(self) -> None:
-        """The default set is the 33 portable core files, handed out as a copy the caller may edit."""
+        """The default set is the 34 portable core files, handed out as a copy the caller may edit."""
         sources = get_core_sources(REPO_ROOT)
-        self.assertEqual(len(sources), 33)
+        self.assertEqual(len(sources), 34)
         for expected in ("src/rt/recomp.c", "src/rt/cpu_lle.c", "src/rt/sr_coro.c", "src/rt/pgd.c"):
             self.assertIn(expected, sources)
         before = list(get_core_sources(REPO_ROOT))
@@ -530,7 +530,7 @@ class TestFormatPortabilityCheck(unittest.TestCase):
             self.assertIn("-I" + str(directory), command)
 
     def test_the_cli_checks_the_default_core_file_set(self) -> None:
-        """With no file arguments the CLI compiles all 33 default core files and says so."""
+        """With no file arguments the CLI compiles all 34 default core files and says so."""
         compiled: list[list[str]] = []
 
         def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
@@ -544,8 +544,8 @@ class TestFormatPortabilityCheck(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             rc = main(["--shim-dir", str(self.shim_dir)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(compiled), 33)
-        self.assertIn("33/33 files clean", output.getvalue())
+        self.assertEqual(len(compiled), 34)
+        self.assertIn("34/34 files clean", output.getvalue())
 
     def test_the_check_defines_the_flight_recorder_macro(self) -> None:
         """A core source that needs the flight recorder linked builds under the check."""

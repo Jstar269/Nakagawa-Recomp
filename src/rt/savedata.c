@@ -30,6 +30,8 @@
 #include "vfs_path.h"
 #include "dialog_ui.h"      /* SaveListEntry: the rows the in-window list shows (#3389) */
 #include "../core/nk_shared_helpers.h"
+#include "../core/nk_psp_keystore.h"
+#include "../core/nk_psp_savecrypt.h"
 #include "../ui/nk_ui_text.h"
 #include <dirent.h>
 #include <errno.h>
@@ -126,6 +128,7 @@ enum {
     SDP_msFree    = 0x5d0,
     SDP_msData    = 0x5d4,
     SDP_usedData  = 0x5d8,
+    SDP_key       = 0x5dc,  /* the game's 16 bytes for its encrypted saves; only in a 0x600 block */
     SDP_idList    = 0x5f4,
     SDP_fileList  = 0x5f8,
     SDP_sizeInfo  = 0x5fc,
@@ -138,11 +141,12 @@ enum {
  * family (13-21) is the no-dialog "secure" API many games use for the actual save IO after
  * presenting their own UI; PPSSPP routes them to the same Save/Load/Delete actions.
  *
- * LIMITATION (#1387): the *SECURE modes store and read the same unencrypted files as their
- * ordinary twins, and PARAM.SFO's SAVEDATA_PARAMS stays zero, which marks the save as not
- * encrypted. This project does not implement save encryption, so it does not use the game's
- * key at offset 0x5dc. If the save is encrypted, savedata_encrypted refuses the operation
- * and leaves the save unchanged.
+ * LIMITATION (#1387): a SAVE, the *SECURE modes included, writes unencrypted files, and PARAM.SFO's
+ * SAVEDATA_PARAMS stays zero, which marks the save as not encrypted. A save that a PSP or another
+ * program encrypted (modes 1, 3 and 5) is read with the game's key at offset 0x5dc (#2577, "an
+ * encrypted save" below); a SAVE over one writes the whole save unencrypted and keeps the encrypted
+ * files. DELETE and ERASE leave such a save as it is, and so does everything that meets another
+ * mode or a PARAM.SFO that cannot be read (savedata_encrypted).
  */
 enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LISTSAVE=5,
        SD_LISTDELETE=6, SD_LISTALLDELETE=7, SD_SIZES=8, SD_AUTODELETE=9, SD_DELETE=10,
@@ -873,7 +877,8 @@ static int is_system_file(const char *n);  /* below, with FILES */
 /* ---- the SAVE transaction (#1387) ---------------------------------------------------------
  *
  * One SAVE replaces up to six member files of one save directory -- the data file, PARAM.SFO
- * and the ICON0, ICON1, PIC1 and SND0 blobs -- and is all or nothing: a SAVE that fails leaves
+ * and the ICON0, ICON1, PIC1 and SND0 blobs; over an encrypted save also every other file of its
+ * list (#2577) -- and is all or nothing: a SAVE that fails leaves
  * every member as it was, and a process stopped at any instant leaves a directory the next
  * savedata operation puts back to either the whole previous save or the whole new one, never
  * a mix. The rule throughout: nothing is deleted or overwritten unless its content proves it
@@ -942,7 +947,10 @@ static int is_system_file(const char *n);  /* below, with FILES */
 #define SAVEDATA_JOURNAL_NAME SAVEDATA_RESERVED_PREFIX "journal"
 #define SAVEDATA_COMMIT_NAME  SAVEDATA_RESERVED_PREFIX "commit"
 #define SAVEDATA_LOCK_NAME    SAVEDATA_RESERVED_PREFIX "savedata-lock"
-#define SAVEDATA_STAGE_MAX 6u      /* data file, PARAM.SFO, ICON0, ICON1, PIC1, SND0 */
+#define SAVEDATA_SECURE_MAX 99u    /* entries of PARAM.SFO's SAVEDATA_FILE_LIST */
+/* The data file, PARAM.SFO, ICON0, ICON1, PIC1 and SND0; over an encrypted save every other file of
+ * its list too, which is then at most SAVEDATA_SECURE_MAX with the data file. */
+#define SAVEDATA_STAGE_MAX (SAVEDATA_SECURE_MAX + 5u)
 #define SAVEDATA_KEPT_MAX 1000u
 #define SAVEDATA_REPLACED_NEWEST 3u          /* the newest R numbers that stay, beside the lowest */
 #define SAVEDATA_REPLACED_NUMBER_MAX 999999u /* past it a copy goes to a K name */
@@ -1445,7 +1453,7 @@ static void sd_toast_trimmed(const char *dir);   /* below, with the other messag
 /* Delete the R copies between the lowest number and the newest SAVEDATA_REPLACED_NEWEST, and tell
  * the person. A copy the host does not delete stays for the next such save. */
 static void sd_trim_replaced(SavedataDir *d) {
-    char names[32][64];
+    char names[SAVEDATA_STAGE_MAX][64];       /* a whole copy fits, so none is cut in two */
     unsigned lowest, highest, n = 0, deleted = 0;
     SdHostDir dd;
     const char *entry;
@@ -1772,9 +1780,9 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
     } else if (jst == SD_REC_INVALID) {
         /* Renames start only after J is whole on disk, so a damaged J with no P means nothing
          * was moved: its stage files are uncommitted bytes. With a P, fail closed. */
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
-        if (n < 0 || n > 16 || has_prev) {
+        char names[SAVEDATA_STAGE_MAX][40];
+        int has_prev = 0, n = sd_scan(d, names, (int)SAVEDATA_STAGE_MAX, &has_prev);
+        if (n < 0 || n > (int)SAVEDATA_STAGE_MAX || has_prev) {
             fprintf(stderr, "savedata: %s has a damaged journal beside a previous copy; every file "
                     "is kept\n", d->dir);
             return SD_RECOVER_FAILED;
@@ -1790,9 +1798,9 @@ static int sd_recover_verdict(SavedataDir *d, int require_empty, int *unfinished
         result = SD_RECOVER_COMMITTED;
     }
     if (jst == SD_REC_ABSENT && cst == SD_REC_ABSENT) {
-        char names[16][40];
-        int has_prev = 0, n = sd_scan(d, names, 16, &has_prev);
-        if (n < 0 || n > 16) return SD_RECOVER_FAILED;
+        char names[SAVEDATA_STAGE_MAX][40];
+        int has_prev = 0, n = sd_scan(d, names, (int)SAVEDATA_STAGE_MAX, &has_prev);
+        if (n < 0 || n > (int)SAVEDATA_STAGE_MAX) return SD_RECOVER_FAILED;
         for (int i = 0; i < n; i++) {
             if (strncmp(names[i], SAVEDATA_PREV_PREFIX, sizeof(SAVEDATA_PREV_PREFIX) - 1u) != 0)
                 continue;
@@ -1869,34 +1877,50 @@ static const char *sd_leaf(const char *dir) {
  * The game only gets an error, which it may show as a broken save. So the person is also told,
  * in a short toast (gui_toast), by the save's folder name as the boot event names it: when
  * recovery first refuses a folder (sd_note_verdict), and the first time in the run a folder is
- * refused as an encrypted save or one whose PARAM.SFO cannot be read (savedata_encrypted). The
- * stderr lines keep the details. */
+ * refused for its encryption (savedata_encrypted, "an encrypted save"), once for each `format`, the
+ * sentence that names the folder. The stderr lines keep the details. */
 #define SD_TOAST_HEAD NK_UI_STR(RUNTIME_TOAST_SAVE_REFUSED)
-static char (*s_sd_toasted_encrypted)[NK_SAVEDATA_EVENT_NAME_MAX];
+typedef struct {
+    char leaf[NK_SAVEDATA_EVENT_NAME_MAX];
+    const char *format;
+} SdToasted;
+static SdToasted *s_sd_toasted_encrypted;
 static size_t s_sd_toasted_encrypted_count, s_sd_toasted_encrypted_cap;
 
-static void sd_toast_encrypted(const char *dir) {
+static void sd_toast_encrypted(const char *dir, const char *format) {
     const char *leaf = sd_leaf(dir);
     const size_t leaf_len = strlen(leaf);
     if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;   /* no save a game can ask for */
     for (size_t i = 0; i < s_sd_toasted_encrypted_count; i++)
-        if (strcmp(s_sd_toasted_encrypted[i], leaf) == 0) return;
+        if (strcmp(s_sd_toasted_encrypted[i].leaf, leaf) == 0 &&
+            strcmp(s_sd_toasted_encrypted[i].format, format) == 0) return;
     if (s_sd_toasted_encrypted_count == s_sd_toasted_encrypted_cap) {
         const size_t cap = s_sd_toasted_encrypted_cap ? s_sd_toasted_encrypted_cap * 2u : 8u;
         void *grown = cap > SIZE_MAX / sizeof(*s_sd_toasted_encrypted)
             ? NULL : realloc(s_sd_toasted_encrypted, cap * sizeof(*s_sd_toasted_encrypted));
         if (grown) {
-            s_sd_toasted_encrypted = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+            s_sd_toasted_encrypted = (SdToasted *)grown;
             s_sd_toasted_encrypted_cap = cap;
         }
     }
     /* With no memory left to remember it, the folder is said again at its next refusal. */
-    if (s_sd_toasted_encrypted_count < s_sd_toasted_encrypted_cap)
-        memcpy(s_sd_toasted_encrypted[s_sd_toasted_encrypted_count++], leaf, leaf_len + 1u);
-    char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
-    snprintf(text, sizeof text, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED),
-             leaf);
+    if (s_sd_toasted_encrypted_count < s_sd_toasted_encrypted_cap) {
+        SdToasted *said = &s_sd_toasted_encrypted[s_sd_toasted_encrypted_count++];
+        memcpy(said->leaf, leaf, leaf_len + 1u);
+        said->format = format;
+    }
+    char text[NK_SAVEDATA_EVENT_NAME_MAX + 160u];
+    snprintf(text, sizeof text, format, leaf);
     gui_toast(SD_TOAST_HEAD, text);
+}
+
+/* Said each time: a SAVE has just written an encrypted save as an unencrypted one (#2577). */
+static void sd_toast_converted(const char *dir) {
+    const char *leaf = sd_leaf(dir);
+    char text[NK_SAVEDATA_EVENT_NAME_MAX + 160u];
+    if (strlen(leaf) >= NK_SAVEDATA_EVENT_NAME_MAX) return;   /* no save a game can ask for */
+    snprintf(text, sizeof text, NK_UI_STR(RUNTIME_TOAST_SAVE_CONVERTED_FORMAT), leaf);
+    gui_toast(NK_UI_STR(RUNTIME_TOAST_SAVE_CONVERTED_HEAD), text);
 }
 
 /* Said each time, not once a run: a copy is never deleted without a word (sd_trim_replaced). */
@@ -2097,14 +2121,20 @@ static SfoEnt sfo_str_entry(const char *key, const char *val, uint32_t maxlen) {
  * stages it like every other member. */
 static uint8_t *sfo_build(const char *title, const char *saveTitle, const char *detail,
                           const char *saveDir, uint32_t parental, const char *fileName,
-                          uint32_t *size_out) {
-    static uint8_t params[128], filelist[3168];   /* zeroed secure blocks */
+                          char (*others)[14], unsigned other_count, uint32_t *size_out) {
+    static uint8_t params[128], filelist[SAVEDATA_SECURE_MAX * 32u];   /* zeroed secure blocks */
     /* FILE_LIST entry 0: {char name[13]; u8 hash[16]; u8 pad[3]} -- records the data file
-     * (hash left zero; we don't encrypt). */
+     * (hash left zero; we don't encrypt). `others` are the files an encrypted save had besides it. */
     memset(filelist, 0, sizeof(filelist));
+    unsigned listed = 0;
     if (fileName && fileName[0]) {
         size_t fl = strlen(fileName); if (fl > 12) fl = 12;
         memcpy(filelist, fileName, fl);
+        listed = 1;
+    }
+    for (unsigned i = 0; i < other_count && listed < SAVEDATA_SECURE_MAX; i++) {
+        if (fileName && sd_stricmp(others[i], fileName) == 0) continue;
+        memcpy(filelist + 32u * listed++, others[i], strlen(others[i]));
     }
     char cat[4] = "MS";
     uint32_t pl = parental;
@@ -2371,26 +2401,41 @@ static int sfo_find(const uint8_t *b, uint32_t n, const char *key, uint16_t *fmt
  * that differ only in letters, one marked encrypted is enough. Returns 0 when the mode is not known:
  * a PARAM.SFO is there but is damaged or truncated, which proves nothing about the data beside it;
  * -1 when the host could not list the directory, open or read the file, or allocate the memory for
- * it, which says nothing about the save at all (#4163). */
-static int savedata_crypt_mode(const char *dir, uint8_t *mode) {
+ * it, which says nothing about the save at all (#4163).
+ * With `sfo` it also hands back the file that marks the save encrypted (the caller frees it; NULL when
+ * the mode is 0), its size in *sfo_n and how many spellings of PARAM.SFO there are in *spellings. */
+static int savedata_crypt_sfo(const char *dir, uint8_t *mode, uint8_t **sfo, uint32_t *sfo_n,
+                              unsigned *spellings) {
     char **names = NULL;
     size_t count = 0;
     int known = 1;
     *mode = 0;
+    if (sfo) { *sfo = NULL; *spellings = 0; }
     if (!savedata_sorted_names(dir, &names, &count)) return -1;
-    for (size_t i = 0; i < count && !*mode; i++) {
+    for (size_t i = 0; i < count; i++) {
         uint32_t n = 0, len = 0;
         uint16_t fmt = 0;
         const uint8_t *val = NULL;
         uint8_t *b = NULL;
         if (sd_stricmp(names[i], "PARAM.SFO") != 0) continue;
+        if (sfo) ++*spellings;
+        if (*mode) continue;
         if (!sfo_read_as(dir, names[i], &b, &n)) known = -1;
         else if (!b && known > 0) known = 0;
         if (b && sfo_find(b, n, "SAVEDATA_PARAMS", &fmt, &val, &len) && len > 0) *mode = val[0];
+        if (*mode && sfo) {
+            *sfo = b;
+            *sfo_n = n;
+            continue;
+        }
         free(b);
     }
     free_names(names, count);
     return *mode ? 1 : known;
+}
+
+static int savedata_crypt_mode(const char *dir, uint8_t *mode) {
+    return savedata_crypt_sfo(dir, mode, NULL, NULL, NULL);
 }
 
 /* Whether the existing save directory `dir` holds the member `name`: 1 it does, 0 it does not, -1
@@ -2422,11 +2467,12 @@ static int savedata_member_state(const char *dir, const char *name) {
  * refusal. Returns SD_CRYPT_HOST_FAILURE when the host ran out of memory, or could not open or read
  * the file, before the question could be answered: the operation fails as the host's access error,
  * not as a damaged save, because a game told its save is damaged may offer to overwrite it (#4163,
- * #5893). */
-enum { SD_CRYPT_PLAIN = 0, SD_CRYPT_REFUSED = 1, SD_CRYPT_HOST_FAILURE = 2 };
-static int savedata_encrypted(const char *dir, const char *what) {
-    uint8_t mode = 0;
-    const int known = savedata_crypt_mode(dir, &mode);
+ * #5893). SD_CRYPT_READABLE is a save in a mode nk_psp_savecrypt.c reads, whose PARAM.SFO the caller
+ * gets (savedata_crypt_sfo). */
+enum { SD_CRYPT_PLAIN = 0, SD_CRYPT_REFUSED = 1, SD_CRYPT_HOST_FAILURE = 2, SD_CRYPT_READABLE = 3 };
+static int savedata_crypt_kind(const char *dir, const char *what, uint8_t *flag, uint8_t **sfo,
+                               uint32_t *sfo_n, unsigned *spellings) {
+    const int known = savedata_crypt_sfo(dir, flag, sfo, sfo_n, spellings);
     if (known < 0) {
         fprintf(stderr, "savedata: %s failed: the host could not read %s/PARAM.SFO; the "
                 "save is left exactly as it is\n", what, dir);
@@ -2435,15 +2481,360 @@ static int savedata_encrypted(const char *dir, const char *what) {
     if (!known) {
         fprintf(stderr, "savedata: %s refused: %s has a PARAM.SFO that cannot be read, so the save "
                 "may be encrypted; it is left exactly as it is\n", what, dir);
-        sd_toast_encrypted(dir);
+        sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED));
         return SD_CRYPT_REFUSED;
     }
-    if (!mode) return SD_CRYPT_PLAIN;
-    fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
-            "this project does not implement save encryption, so the save is "
-            "left unchanged\n", what, dir, (unsigned)mode);
-    sd_toast_encrypted(dir);
+    if (!*flag) return SD_CRYPT_PLAIN;
+    if (nk_savecrypt_mode(*flag)) return SD_CRYPT_READABLE;
+    fprintf(stderr, "savedata: %s refused: %s is an encrypted save in a mode this project does not "
+            "know (SAVEDATA_PARAMS mode 0x%02x); the save is left unchanged\n", what, dir, (unsigned)*flag);
+    free(*sfo);
+    *sfo = NULL;
+    sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED));
     return SD_CRYPT_REFUSED;
+}
+
+/* DELETE's and ERASE's question: an encrypted save is not deleted from, in any mode. */
+static int savedata_encrypted(const char *dir, const char *what) {
+    uint8_t flag = 0, *sfo = NULL;
+    uint32_t sfo_n = 0;
+    unsigned spellings = 0;
+    const int kind = savedata_crypt_kind(dir, what, &flag, &sfo, &sfo_n, &spellings);
+    if (kind != SD_CRYPT_READABLE) return kind;
+    free(sfo);
+    fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
+            "this project reads such a save but does not delete from it, so the save is left "
+            "unchanged\n", what, dir, (unsigned)flag);
+    sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED_KEPT));
+    return SD_CRYPT_REFUSED;
+}
+
+/* ---- an encrypted save (#2577) --------------------------------------------------------------------
+ * A PSP encrypts what a game saves, and so does PPSSPP unless it is set not to. PARAM.SFO says it
+ * twice: SAVEDATA_PARAMS's first byte names the mode, and SAVEDATA_FILE_LIST holds the name and the
+ * hash of each encrypted file. Modes 1, 3 and 5 are read here (nk_psp_savecrypt.h). Modes 3 and 5
+ * need the game's own key, which the game passes with each request (SDP_key).
+ *
+ * The hash comes first: a file is decrypted only when the list's hash fits its bytes under this
+ * game's key, and only then does the game get any of it. A changed or cut file, another game's save
+ * and a missing key all end as the PSP's own error for broken data, with nothing written.
+ *
+ * A file the list does not name is one the game saved without encryption: READDATA, the mode for
+ * those, reads it as it is, once PARAM.SFO's own hashes prove that the list is whole: a damaged list
+ * could have lost the name of an encrypted file. Any other read of it is refused as broken.
+ *
+ * UNMEASURED on a PSP, each following PPSSPP v2.0 (30ac244e064748164c2ea4a135a597761aa1ab63,
+ * Core/Dialog/SavedataParam.cpp) or, where named, a choice of this project:
+ *  - which mode a PSP picks when it writes, and a save a PSP wrote read back here (a known answer);
+ *  - dataSize after a LOAD: the file's size less its header, so with the zeros that fill its last
+ *    block. Where only those zeros do not fit the game's buffer they are left out (this project's
+ *    choice: a PSP must load what it saved, and the file does not say how long the data was);
+ *  - the error for a wrong or missing key. PPSSPP loads a file whose hash is wrong anyway: this does
+ *    not;
+ *  - whether a PSP checks PARAM.SFO's own hashes at a LOAD. For a listed file they are not checked
+ *    here: the list's hash is bound to the file and the key, so a changed list only makes it fail.
+ *    For a file the list does not name they are, in the order PPSSPP makes them;
+ *  - READDATA of a listed file: PPSSPP gives the game the encrypted bytes, this the decrypted data;
+ *  - FILES: the size of a listed file without its header (do_files). */
+typedef struct {
+    int mode;                /* 1, 3 or 5; 0 when no encrypted save is open */
+    uint8_t *sfo;            /* the PARAM.SFO that marks the save encrypted */
+    uint32_t sfo_n;
+    const uint8_t *list;     /* SAVEDATA_FILE_LIST in it, or NULL */
+    uint32_t entries;        /* its entries, used or not */
+    unsigned spellings;      /* files called PARAM.SFO in any mix of capital and small letters */
+    int has_key;
+    uint8_t key[16];
+    NkKeystore *keys;        /* the built-in rows */
+    uint8_t *file;           /* the last file save_crypt_read decrypted: its header, then its data */
+    /* For a SAVE over it (save_crypt_plan): the listed files it does not write, with their NUL. */
+    char others[SAVEDATA_SECURE_MAX][14];
+    unsigned other_count;
+} SaveCrypt;
+/* One, like the operation it belongs to (s_sd_flight): closed when the operation ends, so a guest
+ * thread that ends inside a SAVE leaves no key and no buffer behind. */
+static SaveCrypt s_sd_crypt;
+
+#define SAVE_LIST_ENTRY 32u      /* { char name[13]; u8 hash[16]; u8 pad[3] } */
+#define SAVE_LIST_NAME  13u
+
+static void save_crypt_close(void) {
+    free(s_sd_crypt.file);
+    free(s_sd_crypt.sfo);
+    nk_keystore_free(s_sd_crypt.keys);
+    nk_secure_zero(&s_sd_crypt, sizeof(s_sd_crypt));
+}
+
+/* Take over an encrypted save's PARAM.SFO (savedata_crypt_sfo's), with the list in it. */
+static void save_crypt_adopt(uint8_t flag, uint8_t *sfo, uint32_t sfo_n, unsigned spellings) {
+    SaveCrypt *c = &s_sd_crypt;
+    uint32_t len = 0;
+    uint16_t fmt = 0;
+    const uint8_t *list = NULL;
+    c->mode = nk_savecrypt_mode(flag);
+    c->sfo = sfo;
+    c->sfo_n = sfo_n;
+    c->spellings = spellings;
+    if (sfo_find(sfo, sfo_n, "SAVEDATA_FILE_LIST", &fmt, &list, &len) && len >= SAVE_LIST_ENTRY) {
+        c->list = list;
+        c->entries = len / SAVE_LIST_ENTRY < SAVEDATA_SECURE_MAX ? len / SAVE_LIST_ENTRY : SAVEDATA_SECURE_MAX;
+    }
+}
+
+/* What kind of save `dir` holds for an operation that reads or replaces its files (savedata_crypt_kind),
+ * with s_sd_crypt open when it is SD_CRYPT_READABLE. `size` is the request block's: only the newest
+ * form has a place for the key. */
+static int save_crypt_open(const char *dir, const char *what, uint32_t param, uint32_t size) {
+    SaveCrypt *c = &s_sd_crypt;
+    uint8_t flag = 0, *sfo = NULL;
+    uint32_t sfo_n = 0;
+    unsigned spellings = 0;
+    save_crypt_close();
+    const int kind = savedata_crypt_kind(dir, what, &flag, &sfo, &sfo_n, &spellings);
+    if (kind != SD_CRYPT_READABLE) return kind;
+    save_crypt_adopt(flag, sfo, sfo_n, spellings);
+    c->keys = nk_keystore_create();
+    if (!c->keys || nk_keystore_load_builtin(c->keys, NULL, 0) != NK_PSP_OK) {
+        fprintf(stderr, "savedata: %s failed: the host has no memory to read the encrypted save %s; the "
+                "save is left exactly as it is\n", what, dir);
+        save_crypt_close();
+        return SD_CRYPT_HOST_FAILURE;
+    }
+    if (size >= SDP_key + sizeof(c->key)) {
+        for (uint32_t i = 0; i < sizeof(c->key); i++) c->key[i] = MEM_R8(param + SDP_key + i);
+        c->has_key = 1;
+    }
+    return SD_CRYPT_READABLE;
+}
+
+/* The name of a list entry, "" for an unused one. */
+static void save_list_entry_name(const uint8_t *entry, char out[14]) {
+    memcpy(out, entry, SAVE_LIST_NAME);
+    out[SAVE_LIST_NAME] = '\0';
+}
+
+/* The open save's first list entry for `name`, in any mix of capital and small letters; NULL when
+ * the list does not name it. */
+static const uint8_t *save_crypt_entry(const char *name) {
+    for (uint32_t i = 0; i < s_sd_crypt.entries; i++) {
+        const uint8_t *entry = s_sd_crypt.list + i * SAVE_LIST_ENTRY;
+        char listed[14];
+        save_list_entry_name(entry, listed);
+        if (listed[0] && sd_stricmp(listed, name) == 0) return entry;
+    }
+    return NULL;
+}
+
+/* Whether the open save's list is proven whole, by the hashes PARAM.SFO keeps of itself: then a file it
+ * does not name was saved without encryption. */
+static int save_crypt_list_whole(void) {
+    const SaveCrypt *c = &s_sd_crypt;
+    const uint8_t *params = NULL;
+    uint32_t len = 0;
+    uint16_t fmt = 0;
+    NkPspCtx ctx;
+    nk_psp_ctx_init(&ctx, c->keys);
+    return c->list && sfo_find(c->sfo, c->sfo_n, "SAVEDATA_PARAMS", &fmt, &params, &len) &&
+           nk_savecrypt_check_sfo(&ctx, c->sfo, c->sfo_n, (size_t)(params - c->sfo)) == NK_PSP_OK;
+}
+
+/* save_crypt_read's results. */
+enum { CRYPT_READ_OK, CRYPT_READ_NOT_FOUND, CRYPT_READ_HOST_FAILURE, CRYPT_READ_TOO_LARGE, CRYPT_READ_BROKEN };
+
+/* Read `name`, a file of the open save with the list entry `entry`, check its hash and decrypt it.
+ * `most` bounds the data, without the file's header. On CRYPT_READ_OK *data and *size are the
+ * decrypted bytes, which live in s_sd_crypt.file until the next call; otherwise nothing decrypted is
+ * left anywhere. Every refusal is logged. */
+static int save_crypt_read(const char *dir, const char *name, const uint8_t *entry, uint32_t most,
+                           const char *what, const uint8_t **data, uint32_t *size) {
+    SaveCrypt *c = &s_sd_crypt;
+    uint32_t n = 0;
+    size_t written = 0;
+    *data = NULL;
+    *size = 0;
+    free(c->file);
+    c->file = NULL;
+    /* The data's last block is filled up in the file, and the header stands before it. */
+    uint64_t cap = ((uint64_t)most + 15u) / 16u * 16u + NK_SAVECRYPT_HEADER;
+    if (cap > NK_SAVECRYPT_FILE_MAX) cap = NK_SAVECRYPT_FILE_MAX;
+    const int got = host_read_whole(dir, name, NULL, (uint32_t)cap, &c->file, &n);
+    if (got == HOST_READ_NOT_FOUND) return CRYPT_READ_NOT_FOUND;
+    if (got == HOST_READ_NO_ACCESS || got == HOST_READ_NO_MEMORY) {
+        fprintf(stderr, "savedata: %s failed: %s/%s is there, but the host cannot %s it; the save is left "
+                "exactly as it is\n", what, dir, name, got == HOST_READ_NO_MEMORY ? "find the memory for" : "read");
+        return CRYPT_READ_HOST_FAILURE;
+    }
+    if (got == HOST_READ_TOO_LARGE) {
+        fprintf(stderr, "savedata: %s refused: the encrypted file %s/%s has %u bytes, more than the %u this "
+                "request can take; the save is left unchanged\n", what, dir, name, (unsigned)n, (unsigned)cap);
+        return CRYPT_READ_TOO_LARGE;
+    }
+    NkPspCtx ctx;
+    nk_psp_ctx_init(&ctx, c->keys);
+    const uint8_t *key = c->has_key ? c->key : NULL, *hash = entry + SAVE_LIST_NAME;
+    int rc = got != HOST_READ_OK ? nk_psp_fail(&ctx, NK_PSP_ERR_INPUT, NULL, "it could not be read in full")
+           : nk_savecrypt_check_file(&ctx, c->mode, key, c->file, n, hash);
+    if (rc == NK_PSP_OK)
+        rc = nk_savecrypt_decrypt(&ctx, c->mode, key, c->file, n, c->file + NK_SAVECRYPT_HEADER,
+                                  n - NK_SAVECRYPT_HEADER, &written);
+    if (rc == NK_PSP_OK) {
+        *data = c->file + NK_SAVECRYPT_HEADER;
+        *size = (uint32_t)written;
+        return CRYPT_READ_OK;
+    }
+    free(c->file);
+    c->file = NULL;
+    fprintf(stderr, "savedata: %s refused: the encrypted file %s/%s cannot be used: %s; the save is left "
+            "unchanged\n", what, dir, name, ctx.message);
+    /* A missing row is a build without its keys, never a broken save. */
+    return rc == NK_PSP_ERR_MISSING_KEY || rc == NK_PSP_ERR_INTERNAL ? CRYPT_READ_HOST_FAILURE
+                                                                     : CRYPT_READ_BROKEN;
+}
+
+/* How many of the `size` bytes a game gets in a buffer of `cap`: all of them, or `cap` when what does
+ * not fit is only zeros that can have filled up the last block of an encrypted file; 0xffffffff when
+ * the data does not fit. */
+#define SAVE_DOES_NOT_FIT UINT32_MAX
+static uint32_t save_data_fit(const uint8_t *data, uint32_t size, uint32_t cap) {
+    if (size <= cap) return size;
+    if (size % 16u != 0u || size - cap >= 16u) return SAVE_DOES_NOT_FIT;
+    for (uint32_t i = cap; i < size; i++)
+        if (data[i]) return SAVE_DOES_NOT_FIT;
+    return cap;
+}
+
+/* A file that a SAVE over an encrypted save decrypted can still end in the zeros that filled its last
+ * block, as far past the game's buffer as save_data_fit allows: then the game gets its `cap` bytes, as it
+ * did while the file was encrypted. Any other file that is too large stays HOST_READ_TOO_LARGE. */
+static int load_padded(const char *dir, const char *name, uint32_t buf, uint32_t cap, uint32_t *size) {
+    uint8_t *whole = NULL;
+    uint32_t n = 0;
+    int got = host_read_whole(dir, name, NULL, *size, &whole, &n);
+    if (got == HOST_READ_NO_MEMORY || got == HOST_READ_NO_ACCESS) return HOST_READ_NO_ACCESS;
+    if (got == HOST_READ_OK && save_data_fit(whole, n, cap) == cap) {
+        sr_guest_vram_write_prepare_bytes(buf, cap);
+        memcpy(SR_HOST(buf), whole, cap);
+        sr_guest_vram_write_commit_bytes(buf, cap);
+        *size = cap;
+    } else {
+        got = HOST_READ_TOO_LARGE;
+    }
+    free(whole);
+    return got;
+}
+
+/* The data file `name` of the open save (save_crypt_open) for a LOAD into `cap` bytes. Returns 0 or the
+ * LOAD's error. On 0, *raw is 1 when the ordinary read answers, because the game saved that file
+ * without encryption; otherwise *data holds the game's *size bytes, or is NULL when there is no such
+ * file. `readdata`: the request is READDATA. */
+static uint32_t load_encrypted(const char *dir, const char *name, uint32_t cap, int rw, int readdata,
+                               int *raw, const uint8_t **data, uint32_t *size) {
+    const uint32_t broken = rw ? ERR_RW_DATA_BROKEN : ERR_LOAD_DATA_BROKEN;
+    const uint8_t *entry = save_crypt_entry(name);
+    *raw = 0;
+    *data = NULL;
+    *size = 0;
+    if (!entry) {
+        if (savedata_member_state(dir, name) == 0) return 0;
+        *raw = readdata && save_crypt_list_whole();
+        if (*raw) return 0;
+        fprintf(stderr, "savedata: LOAD refused: %s is an encrypted save, and its PARAM.SFO %s %s; the save is "
+                "left unchanged\n", dir, readdata ? "is damaged and does not list" : "does not list", name);
+        sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED_BROKEN));
+        return broken;
+    }
+    switch (save_crypt_read(dir, name, entry, cap, "LOAD", data, size)) {
+        case CRYPT_READ_OK: break;
+        case CRYPT_READ_NOT_FOUND: return 0;
+        case CRYPT_READ_HOST_FAILURE: return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+        case CRYPT_READ_TOO_LARGE: return broken;
+        default:
+            sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED_BROKEN));
+            return broken;
+    }
+    const uint32_t fit = save_data_fit(*data, *size, cap);
+    if (fit == SAVE_DOES_NOT_FIT) {
+        fprintf(stderr, "savedata: LOAD %s/%s refused: %u bytes exceed the game's %" PRIu32 "-byte buffer\n",
+                dir, name, (unsigned)*size, cap);
+        return broken;
+    }
+    *size = fit;
+    return 0;
+}
+
+/* Whether `dir` holds a file that is neither a system file nor in the open save's list; -1 when it cannot
+ * be listed. */
+static int save_crypt_unlisted(const char *dir) {
+    char **names = NULL;
+    size_t count = 0;
+    int found = 0;
+    if (!savedata_sorted_names(dir, &names, &count)) return -1;
+    for (size_t i = 0; i < count; i++)
+        if (!is_system_file(names[i]) && !save_crypt_entry(names[i])) found = 1;
+    free_names(names, count);
+    return found;
+}
+
+/* A SAVE over the open save writes the whole save unencrypted: its PARAM.SFO says for every file at once
+ * whether the save is encrypted, so a listed file left as it is would reach the game as ciphertext. This
+ * lists in s_sd_crypt.others the files the SAVE has to decrypt and write besides its own; `written` is the
+ * data file it writes ("" for none) and `listed` the one it lists. 0, with the reason logged and nothing
+ * changed, when the save cannot be written whole: then the SAVE is refused. */
+static int save_crypt_plan(SavedataDir *d, const char *written, const char *listed) {
+    SaveCrypt *c = &s_sd_crypt;
+    const char *why = NULL;
+    char name[14] = "";
+    unsigned names = listed[0] ? 1u : 0u;
+    const int unlisted = save_crypt_unlisted(d->dir);
+    SdContent held;
+    /* The SAVE replaces one PARAM.SFO: another beside it would still mark the save encrypted. */
+    if (c->spellings != 1u || !sd_content(d, "PARAM.SFO", &held) || !held.present)
+        why = "its PARAM.SFO is there twice, or not in capital letters";
+    else if (!c->list)
+        why = "its PARAM.SFO has no list of its files";
+    else if (unlisted < 0)
+        why = "its files cannot be listed";
+    else if (unlisted && !save_crypt_list_whole())
+        why = "it has a file its list does not name, and its PARAM.SFO is damaged";
+    c->other_count = 0;
+    for (uint32_t i = 0; !why && i < c->entries; i++) {
+        const uint8_t *entry = c->list + i * SAVE_LIST_ENTRY;
+        save_list_entry_name(entry, name);
+        if (!name[0]) continue;
+        const int valid = path_sanitize(name) && !is_system_file(name) && !savedata_is_reserved_name(name);
+        const int there = valid ? savedata_member_state(d->dir, name) : 0;
+        if (!valid) {
+            why = "its list names a file that no game can save";
+        } else if (save_crypt_entry(name) != entry) {
+            why = "its list names a file twice";
+        } else if (there < 0) {
+            why = "a file of its list cannot be read, or is not spelled as in the list";
+        } else if (!there) {
+            fprintf(stderr, "savedata: SAVE %s: its list names %s, which is not there; the file is no "
+                    "longer listed\n", d->dir, name);
+        } else if (sd_stricmp(name, written) != 0) {
+            memcpy(c->others[c->other_count++], name, sizeof(name));
+            if (sd_stricmp(name, listed) != 0) names++;
+        }
+        if (!why) name[0] = '\0';
+    }
+    if (!why && names > SAVEDATA_SECURE_MAX) why = "its list has no room for one more file";
+    if (!why) return 1;
+    fprintf(stderr, "savedata: SAVE refused: %s is an encrypted save that cannot be written again without "
+            "encryption: %s%s%s%s; the save is left unchanged\n", d->dir, why, name[0] ? " (" : "", name,
+            name[0] ? ")" : "");
+    sd_toast_encrypted(d->dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED_KEPT));
+    return 0;
+}
+
+/* The decrypted bytes of save_crypt_plan's file `name`, for its stage; they stay until the next call. */
+static int save_crypt_member(const char *dir, const char *name, const uint8_t **data, uint32_t *size) {
+    const uint8_t *entry = save_crypt_entry(name);
+    const int got = entry ? save_crypt_read(dir, name, entry, NK_SAVECRYPT_FILE_MAX - NK_SAVECRYPT_HEADER, "SAVE",
+                                            data, size) : CRYPT_READ_BROKEN;
+    if (got == CRYPT_READ_BROKEN || got == CRYPT_READ_TOO_LARGE)
+        sd_toast_encrypted(dir, NK_UI_STR(RUNTIME_TOAST_SAVE_ENCRYPTED_KEPT));
+    return got == CRYPT_READ_OK;
 }
 
 /* Hands a PARAM.SFO sfo_read returned (b, n bytes; NULL when the save has no usable one) back to
@@ -2513,6 +2904,7 @@ static struct {
     int active;            /* sr_savedata_execute_sized is running */
     uint32_t owner;        /* its guest thread (sched_current_uid) */
     uint32_t mode;         /* its savedata mode, for the result of an abandoned operation */
+    uint32_t size;         /* its parameter block's size, which says whether the block has a key */
     int lock;              /* its savedata_lock result */
     int parked;            /* the owner gave the CPU away at a SAVE point and has not resumed */
     SavedataDir *dir;      /* while parked: the SAVE's open directory */
@@ -2561,6 +2953,7 @@ uint32_t sr_savedata_release_thread(uint32_t thread_uid) {
     const uint32_t result = savedata_access_error(s_sd_flight.mode);
     if (s_sd_flight.dir) sd_dir_close(s_sd_flight.dir);
     free(s_sd_flight.sfo);
+    save_crypt_close();
     savedata_unlock(s_sd_flight.lock);
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));
     return result;
@@ -2638,10 +3031,15 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         sd_dir_close(&d);
         return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     }
-    if (savedata_encrypted(dir, "SAVE")) {
+    /* Over an encrypted save this SAVE writes every file of it, unencrypted, and keeps the encrypted
+     * ones under R names: they may be the only copy of a save the player brought from a PSP. */
+    const int crypt = save_crypt_open(dir, "SAVE", param, s_sd_flight.size);
+    if (crypt != SD_CRYPT_PLAIN &&
+        (crypt != SD_CRYPT_READABLE || !save_crypt_plan(&d, dataBuf && dataSize ? fileName : "", fileName))) {
         sd_dir_close(&d);
         return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     }
+    if (crypt == SD_CRYPT_READABLE) keep_previous = 1;
 
     SaveMember mem[SAVEDATA_STAGE_MAX];
     unsigned n = 0;
@@ -2651,7 +3049,7 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     rd_cstr(param + SDP_sfoDetail, detail, sizeof(detail));
     snprintf(saveDir, sizeof(saveDir), "%s%s", game, save);
     uint8_t *sfo = sfo_build(title, saveTitle, detail, saveDir, MEM_R8(param + SDP_sfoParental),
-                             fileName, &sfo_size);
+                             fileName, s_sd_crypt.others, s_sd_crypt.other_count, &sfo_size);
     if (!sfo) {
         sd_dir_close(&d);
         return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
@@ -2670,6 +3068,11 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     save_blob(mem, &n, "ICON1.PMF", param + SDP_icon1);
     save_blob(mem, &n, "PIC1.PNG", param + SDP_pic1);
     save_blob(mem, &n, "SND0.AT3", param + SDP_snd0);
+    for (unsigned i = 0; i < s_sd_crypt.other_count; i++, n++) {
+        mem[n].name = s_sd_crypt.others[i];
+        mem[n].data = NULL;                     /* decrypted when it is staged */
+        mem[n].size = 0;
+    }
 
     SdRecord rec;
     memset(&rec, 0, sizeof(rec));
@@ -2681,8 +3084,10 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     /* 2. Stage every member. */
     for (unsigned i = 0; ok && i < n; i++) {
         savedata_preempt_point(&d, sfo);
-        ok = stage_name(sn, sizeof(sn), i) &&
+        ok = (mem[i].data || save_crypt_member(dir, mem[i].name, &mem[i].data, &mem[i].size)) &&
+             stage_name(sn, sizeof(sn), i) &&
              sd_write_new(&d, sn, mem[i].data, mem[i].size, when, &nospace);
+        if (!ok) break;
         rec.s[i].new_size = mem[i].size;
         rec.s[i].new_hash = sd_fnv1a64(SD_FNV_OFFSET, mem[i].data, mem[i].size);
     }
@@ -2723,6 +3128,11 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
         if (!committed)
             fprintf(stderr, "savedata: SAVE %s: the commit was reported as failed but took effect\n", dir);
         if (sdlog()) fprintf(stderr, "savedata: SAVE %s/%s (%" PRIu32 " bytes)\n", dir, fileName, dataSize);
+        if (crypt == SD_CRYPT_READABLE) {
+            fprintf(stderr, "savedata: SAVE %s: the encrypted save is now written without encryption, %u other "
+                    "file(s) of it included; its encrypted files are kept\n", dir, s_sd_crypt.other_count);
+            sd_toast_converted(dir);
+        }
         return 0;
     }
     if (!existed) {
@@ -2848,12 +3258,20 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
     }
     /* An unfinished SAVE is settled before anything is read: no read ever sees half of one. */
     if (!savedata_recover(dir)) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
+    int raw = 1;                    /* the file's own bytes are the game's data */
+    const uint8_t *opened = NULL;   /* otherwise: an encrypted file's data, NULL when it is missing */
+    uint32_t opened_size = 0;
     if (fileName[0]) {
         /* A host that is out of memory, or cannot open the file, is an access error, never a
          * damaged save (#4163, #5893). */
-        const int crypt = savedata_encrypted(dir, "LOAD");
+        const int crypt = save_crypt_open(dir, "LOAD", param, s_sd_flight.size);
         if (crypt == SD_CRYPT_HOST_FAILURE) return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
-        if (crypt != SD_CRYPT_PLAIN) return ERR_LOAD_DATA_BROKEN_UNMEASURED;
+        if (crypt == SD_CRYPT_REFUSED) return ERR_LOAD_DATA_BROKEN_UNMEASURED;
+        if (crypt == SD_CRYPT_READABLE && dataBuf) {
+            const uint32_t refused = load_encrypted(dir, fileName, cap, rw, s_sd_flight.mode == SD_READDATA,
+                                                    &raw, &opened, &opened_size);
+            if (refused) return refused;
+        }
     }
     /* No PARAM.SFO: a damaged save, whether or not the data file is there (PSP, loadbroken),
      * and dataSize is left as the game wrote it (PSP-HLE-SAVEDATA-NODATA-001, CAPTURED on a
@@ -2885,6 +3303,14 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
             got = host_read_exact(dir, fileName, NULL, 0u, &rd);
             if (got == HOST_READ_TOO_LARGE) got = HOST_READ_OK;
             rd = 0;
+        } else if (!raw) {
+            got = opened ? HOST_READ_OK : HOST_READ_NOT_FOUND;
+            rd = opened_size;
+            if (opened) {
+                sr_guest_vram_write_prepare_bytes(dataBuf, rd);
+                memcpy(SR_HOST(dataBuf), opened, rd);
+                sr_guest_vram_write_commit_bytes(dataBuf, rd);
+            }
         } else {
             /* Issue #1387: one open measures and reads the file, so data that does not fit the
              * guest buffer is refused, not cut to the buffer size and reported as a success,
@@ -2893,6 +3319,7 @@ static uint32_t do_load(uint32_t param, const char *game, const char *save, int 
             sr_guest_vram_write_prepare_bytes(dataBuf, cap);
             got = host_read_exact(dir, fileName, (uint8_t *)SR_HOST(dataBuf), cap, &rd);
             sr_guest_vram_write_commit_bytes(dataBuf, got == HOST_READ_OK ? rd : 0u);
+            if (got == HOST_READ_TOO_LARGE && rd - cap < NK_SAVECRYPT_BLOCK) got = load_padded(dir, fileName, dataBuf, cap, &rd);
         }
         if (got != HOST_READ_OK) {
             free(sfo);
@@ -3215,6 +3642,15 @@ static uint32_t do_files(uint32_t param, uint32_t size, const char *game, const 
         free_names(names, name_count);
         return ERR_LOAD_ACCESS_ERROR_UNMEASURED;
     }
+    /* A listed file of an encrypted save is given without its header, as the size a LOAD returns:
+     * PPSSPP's rule for its secure list, UNMEASURED on a PSP ("an encrypted save"). Where the host
+     * cannot read PARAM.SFO every file keeps the size it has on disk. */
+    uint8_t flag = 0, *sfo = NULL;
+    uint32_t sfo_n = 0;
+    unsigned spellings = 0;
+    save_crypt_close();
+    if (savedata_crypt_sfo(dir, &flag, &sfo, &sfo_n, &spellings) > 0 && flag)
+        save_crypt_adopt(flag, sfo, sfo_n, spellings);
     uint32_t nSec = 0, nNorm = 0, nSys = 0, found = 0;
     for (size_t i = 0; rows && i < name_count; i++) {
         const char *name = names[i];
@@ -3223,7 +3659,8 @@ static uint32_t do_files(uint32_t param, uint32_t size, const char *game, const 
         if (name[0] == '.' || !path_sanitize(name)) continue;
         if (!host_file_stat(dir, name, &fsize, &mtime)) continue;
         rows[found].name = name;
-        rows[found].size = fsize;
+        rows[found].size = s_sd_crypt.mode && fsize >= NK_SAVECRYPT_HEADER && !is_system_file(name) &&
+                           save_crypt_entry(name) ? fsize - NK_SAVECRYPT_HEADER : fsize;
         rows[found].mtime = mtime;
         rows[found].sys = is_system_file(name);
         if (rows[found].sys) nSys++;
@@ -4082,6 +4519,7 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
     s_sd_flight.active = 1;
     s_sd_flight.owner = sched_current_uid();
     s_sd_flight.mode = mode;
+    s_sd_flight.size = size;
     s_sd_flight.lock = lock;
     uint32_t r = 0;
     if (chosen) {
@@ -4101,6 +4539,7 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
     if (sdlog()) nk_guest_log("savedata: mode=%" PRIu32 " game='%s' save='%s'\n", mode, game, save);
     if (!r) r = choice.cancel ? SAVEDATA_DIALOG_RESULT_CANCEL
                               : savedata_dispatch(param, size, mode, game, save, &choice);
+    save_crypt_close();
     memset(&s_sd_flight, 0, sizeof(s_sd_flight));
     savedata_unlock(lock);
     return r;

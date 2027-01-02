@@ -48,7 +48,9 @@ Nakagawa has since substantially extended and modified that codebase. This repos
   [`src/core/nk_psp_builtin_keys.c`](src/core/PROVENANCE.md) are taken from PPSSPP at
   `b4386554795949491a26e51b7d74082bb9b2470f` (`Core/ELF/PrxDecrypter.cpp`, GPL-2.0-or-later, and
   `ext/libkirk/kirk_engine.c`, KIRK-ENGINE by Draan, GPL-3.0-or-later), with no key for the kernel, VSH,
-  updater, Media Engine or system-menu tags on Nakagawa's refusal list.
+  updater, Media Engine or system-menu tags on Nakagawa's refusal list. The save-data keys in the same file come from
+  PPSSPP v2.0 (`30ac244e064748164c2ea4a135a597761aa1ab63`: `ext/libkirk/kirk_engine.c` and, GPL-2.0-or-later,
+  `Core/HLE/sceChnnlsv.cpp`).
 - **PPSSPP updater font reader — PPSSPP Project and Draan** — the Experimental
   [fonts-only reader and its two tables](src/core/PROVENANCE.md) adapt PPSSPP revision
   `22ceb12c0afa96a801a48feb4f9f69bcbb986d19`. The record and package formats follow

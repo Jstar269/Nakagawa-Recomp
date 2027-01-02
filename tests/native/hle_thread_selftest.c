@@ -76,6 +76,7 @@ static int run_end_mmcss_revert(void *handle, unsigned long *error);
 #include "iso.h"
 #include "title_config.h"
 #include "nid_names.h"
+#include "nk_psp_aes.h"
 #include "nk_psp_amctrl.h"
 #include "nk_psp_keystore.h"
 #include "nk_psp_kirk.h"
@@ -32297,8 +32298,8 @@ static uint32_t sdt_refused_load(const char *folder, const char *reason, int *sa
     return result;
 }
 
-/* #1387: the secure modes store unencrypted files, and a save a PSP encrypted is refused,
- * never handed back as ciphertext, replaced or deleted. */
+/* #1387: a save in an encryption mode nobody knows (0x61 here) is refused, never handed back as
+ * ciphertext, replaced or deleted. */
 static void test_savedata_encrypted_save_refused(void) {
     static const char root[] = HLE_BUILD_ROOT "/hle_savedata_secure";
     char *old = sdt_root_begin(root);
@@ -32306,7 +32307,7 @@ static void test_savedata_encrypted_save_refused(void) {
     sr_hle_init();
     sr_hle_test_register_iofilemgr();
     const unsigned toasts = s_test_toasts;
-    expect(sdt_plant_sfo(root, "NKSECURESLOT", 0x41u) &&
+    expect(sdt_plant_sfo(root, "NKSECURESLOT", 0x61u) &&
                sdt_plant(root, "NKSECURESLOT", "DATA.BIN", "CIPHER") &&
                sdt_plant_sfo(root, "NKPLAINSLOT", 0u) && sdt_plant(root, "NKPLAINSLOT", "DATA.BIN", "PLAIN"),
            "an encrypted and an unencrypted save can be planted");
@@ -32321,14 +32322,13 @@ static void test_savedata_encrypted_save_refused(void) {
                    MEM_R32(SDT_PARAM + 0x7cu) == 0x1234u,
                "a load of an encrypted save is refused with LOAD_DATA_BROKEN and writes nothing");
     }
-    /* The log's reason says what this project does not do. MUTANT: the sentence before #4474,
-     * which said who holds the keys. */
+    /* The log names the mode. */
     int said = 0;
     sdt_param(2u /* LOAD */, "NKSECURE", "SLOT", "DATA.BIN");
-    expect(sdt_refused_load(dir, " is an encrypted save (SAVEDATA_PARAMS mode 0x41); this project does "
-                                 "not implement save encryption, so the save is left unchanged",
+    expect(sdt_refused_load(dir, " is an encrypted save in a mode this project does not know "
+                                 "(SAVEDATA_PARAMS mode 0x61); the save is left unchanged",
                             &said) == 0x80110306u && said,
-           "a refused load of an encrypted save logs its mode and that save encryption is not implemented");
+           "a refused load of an encrypted save logs its mode and that it is not known");
     expect(sdt_read(path, text, sizeof(text)) && !strcmp(text, "CIPHER"),
            "the refused loads leave the encrypted save as it is");
     sdt_param(3u /* SAVE */, "NKSECURE", "SLOT", "DATA.BIN");
@@ -32353,7 +32353,7 @@ static void test_savedata_encrypted_save_refused(void) {
      * MUTANT: savedata_encrypted does not call sd_toast_encrypted -- no toast.
      * MUTANT: sd_toast_encrypted remembers no folder -- one toast per refusal (six). */
     expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Save refused") == 0 &&
-               strstr(s_test_toast_text, "NKSECURESLOT is a PSP save") != NULL &&
+               strstr(s_test_toast_text, "NKSECURESLOT is a PSP save Nakagawa can't read.") != NULL &&
                strstr(s_test_toast_text, "left unchanged") != NULL &&
                strstr(s_test_toast_text, "hle_savedata_secure") == NULL,
            "an encrypted save's refusals are said once in the game, by its folder name");
@@ -32960,6 +32960,774 @@ static uint32_t sdt_load_as(const char *game, const char *save) {
 
 /* The same LOAD of NKFAULTSLOT. */
 static uint32_t sdt_fault_load(void) { return sdt_load_as("NKFAULT", "SLOT"); }
+
+/* ---- encrypted saves (#2577) -------------------------------------------------------------------
+ * No save here is from a PSP or a game: each is encrypted by the code below when the test runs, under a
+ * game key made up here and the built-in rows. The encrypting side is this test's own, from single AES
+ * blocks and AES_CMAC; tests/native/savecrypt_selftest.c has the steps and where they come from. */
+enum { SDE_BUF = 0x09020000u, SDE_PRESET = 0x1234u, SDE_LIST_AT = 88u, SDE_PARAMS_AT = SDE_LIST_AT + 99u * 32u,
+       SDE_SFO_SIZE = SDE_PARAMS_AT + 128u + 8u /* whole blocks */ };
+typedef struct { uint8_t flag; int hash_slot, hash_mask, header_slot, mask_in, mask_out, stream_slot; } SdeMode;
+static const SdeMode k_sde_modes[3] = {
+    { 0x01u, 0x03, 0, 0x04, 0, 0, 0x53 }, { 0x21u, 0x0c, 2, 0x0e, 4, 3, 0x57 }, { 0x41u, 0x10, 5, 0x12, 7, 6, 0x64 },
+};
+static const char k_sde_key[17] = "a made-up key 02", k_sde_other_key[17] = "a made-up key 03";
+typedef struct { const char *name; const char *data; size_t size; } SdeFile;
+static NkKeystore *s_sde_keys;
+
+static void sde_xor(uint8_t *to, const uint8_t *with) { for (int i = 0; i < 16; i++) to[i] ^= with[i]; }
+static void sde_mask(uint8_t *to, int mask) {
+    char name[32];
+    const uint8_t *value = NULL;
+    size_t size = 0;
+    if (!mask) return;
+    snprintf(name, sizeof(name), "savedata.mask_%d", mask);
+    if (nk_keystore_get(s_sde_keys, name, &value, &size) == 0 && size == 16u) sde_xor(to, value);
+    else expect(0, name);
+}
+static void sde_schedule(AES_ctx *aes, int slot) {
+    char name[32];
+    const uint8_t *value = NULL;
+    size_t size = 0;
+    snprintf(name, sizeof(name), "kirk.keyvault.%d", slot);
+    if (nk_keystore_get(s_sde_keys, name, &value, &size) == 0 && size == 16u) AES_set_key(aes, value, 128);
+    else expect(0, name);
+}
+
+/* The mode's hash of whole blocks, with a game key or NULL. */
+static void sde_hash(const SdeMode *m, const uint8_t *game_key, const uint8_t *data, size_t size, uint8_t hash[16]) {
+    uint8_t *copy = (uint8_t *)malloc(size), block[16];
+    AES_ctx aes;
+    if (!copy) abort();
+    memcpy(copy, data, size);
+    sde_schedule(&aes, m->hash_slot);
+    AES_CMAC(&aes, copy, (int)size, block);
+    free(copy);
+    sde_mask(block, m->hash_mask);
+    memcpy(hash, block, 16u);
+    if (!game_key) return;
+    sde_xor(block, game_key);
+    AES_encrypt(&aes, block, hash);
+}
+
+/* `size` bytes of `data` as an encrypted file, and the hash the list keeps for it. padded: filled with
+ * zeros to whole blocks, as a PSP is said to write it; otherwise it ends where the data does, as PPSSPP's
+ * does. Returns the file's size; `file` has room for size + 48. */
+static size_t sde_encrypt(const SdeMode *m, const char *key, const char *data, size_t size, int padded,
+                          uint8_t *file, uint8_t hash[16]) {
+    const size_t full = (size + 15u) / 16u * 16u;
+    const uint8_t *game_key = m->flag == 0x01u ? NULL : (const uint8_t *)key;
+    uint8_t prefix[16] = "drawn bytes.", before[16] = { 0 }, block[16];
+    AES_ctx aes;
+    memcpy(block, prefix, 16u);
+    sde_mask(block, m->mask_out);
+    sde_schedule(&aes, m->header_slot);
+    AES_encrypt(&aes, block, file);
+    sde_mask(file, m->mask_in);
+    if (game_key) sde_xor(file, game_key);
+    memset(file + 16, 0, full + 16u);
+    memcpy(file + 16, data, size);
+    sde_schedule(&aes, m->stream_slot);
+    for (size_t at = 0; at < full; at += 16u) {
+        uint8_t counter[16];
+        const uint32_t n = (uint32_t)(at / 16u) + 1u;
+        memcpy(counter, prefix, 12u);
+        for (int k = 0; k < 4; k++) counter[12 + k] = (uint8_t)(n >> (8 * k));
+        AES_decrypt(&aes, counter, block);
+        sde_xor(block, before);
+        memcpy(before, counter, 16u);
+        sde_xor(file + 16 + at, block);
+    }
+    if (!padded) memset(file + 16 + size, 0, full - size);
+    sde_hash(m, game_key, file, full + 16u, hash);
+    return 16u + (padded ? full : size);
+}
+
+/* A PARAM.SFO with the list and the mode: SAVEDATA_FILE_LIST at SDE_LIST_AT, SAVEDATA_PARAMS after it. */
+static void sde_sfo(uint8_t out[SDE_SFO_SIZE], uint8_t flag) {
+    static const char keys[] = "SAVEDATA_FILE_LIST\0SAVEDATA_PARAMS";
+    memset(out, 0, SDE_SFO_SIZE);
+    memcpy(out, "\0PSF\x01\x01", 6u);
+    out[8] = 52; out[12] = SDE_LIST_AT; out[16] = 2;
+    out[22] = 0x04;
+    out[24] = out[28] = (uint8_t)(99u * 32u); out[25] = out[29] = (uint8_t)((99u * 32u) >> 8);
+    out[36] = 19; out[38] = 0x04; out[40] = out[44] = 128;
+    out[48] = (uint8_t)(99u * 32u); out[49] = (uint8_t)((99u * 32u) >> 8);
+    memcpy(out + 52, keys, sizeof(keys));
+    out[SDE_PARAMS_AT] = flag;
+}
+
+/* The hashes PARAM.SFO keeps of itself: the mode's, and mode 1's over the result. */
+static void sde_sign(uint8_t sfo[SDE_SFO_SIZE], const SdeMode *m) {
+    uint8_t *const mode_1 = sfo + SDE_PARAMS_AT + 0x10, *const own = sfo + SDE_PARAMS_AT + 0x70;
+    memset(mode_1, 0, 16u);
+    memset(own, 0, 16u);
+    if (m->flag != 0x01u) sde_hash(m, NULL, sfo, SDE_SFO_SIZE, own);
+    sde_hash(&k_sde_modes[0], NULL, sfo, SDE_SFO_SIZE, mode_1);
+}
+
+static void sde_path(char *out, size_t cap, const char *root, const char *save, const char *file) {
+    snprintf(out, cap, "%s/PSP/SAVEDATA/NKCRYPT%s%s%s", root, save, file ? "/" : "", file ? file : "");
+}
+
+/* The save NKCRYPT<save> anew, its `n` files encrypted in this mode and listed. */
+static int sde_plant(const char *root, const char *save, const SdeMode *m, const SdeFile *files, unsigned n,
+                     int padded) {
+    char path[700];
+    uint8_t sfo[SDE_SFO_SIZE];
+    int ok = 1;
+    sde_path(path, sizeof(path), root, save, NULL);
+    nk_platform_remove_tree(path, NULL);
+    nk_platform_mkdir_p(path);
+    sde_sfo(sfo, m->flag);
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t *file = (uint8_t *)malloc(files[i].size + 48u), *entry = sfo + SDE_LIST_AT + 32u * i;
+        if (!file) abort();
+        memcpy(entry, files[i].name, strlen(files[i].name));
+        const size_t size = sde_encrypt(m, k_sde_key, files[i].data, files[i].size, padded, file, entry + 13);
+        sde_path(path, sizeof(path), root, save, files[i].name);
+        ok = sdt_write(path, file, size) && ok;
+        free(file);
+    }
+    sde_sign(sfo, m);
+    sde_path(path, sizeof(path), root, save, "PARAM.SFO");
+    return sdt_write(path, sfo, sizeof(sfo)) && ok;
+}
+
+/* A whole file; the caller frees it. */
+static uint8_t *sde_slurp(const char *path, size_t *size) {
+    FILE *f = fopen(path, "rb");
+    uint8_t *b = NULL;
+    *size = 0;
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        const long n = ftell(f);
+        if (n >= 0 && fseek(f, 0, SEEK_SET) == 0 && (b = (uint8_t *)malloc((size_t)n + 1u)) != NULL)
+            *size = fread(b, 1, (size_t)n, f);
+    }
+    fclose(f);
+    return b;
+}
+static int sde_file_is(const char *root, const char *save, const char *file, const void *data, size_t size) {
+    char path[700];
+    size_t n = 0;
+    sde_path(path, sizeof(path), root, save, file);
+    uint8_t *b = sde_slurp(path, &n);
+    const int same = b && n == size && !memcmp(b, data, size);
+    free(b);
+    return same;
+}
+/* Changes one byte of a file of the save, `at` from its start, or cuts the file to `at` bytes. */
+static int sde_damage(const char *root, const char *save, const char *file, size_t at, int cut) {
+    char path[700];
+    size_t n = 0;
+    sde_path(path, sizeof(path), root, save, file);
+    uint8_t *b = sde_slurp(path, &n);
+    int ok = b && at < n;
+    if (ok && !cut) b[at] ^= 0x20u;
+    ok = ok && sdt_write(path, b, cut ? at : n);
+    free(b);
+    return ok;
+}
+/* Every name and byte in the save's folder as one number, whatever order the host lists them in. */
+static uint64_t sde_folder(const char *root, const char *save) {
+    char dir[600], path[900];
+    uint64_t sum = 0;
+    sde_path(dir, sizeof(dir), root, save, NULL);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        uint64_t h = 0xcbf29ce484222325ull;
+        size_t n = 0;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        for (const char *p = de->d_name; *p; p++) h = (h ^ (uint8_t)*p) * 0x100000001b3ull;
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        uint8_t *b = sde_slurp(path, &n);
+        for (size_t i = 0; b && i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        free(b);
+        sum += h * (2u * n + 1u);
+    }
+    closedir(d);
+    return sum;
+}
+
+/* One request for NKCRYPT<save>/<file> with this buffer size and key; the buffer and 32 bytes behind it are
+ * preset to 0xee, and dataSize to SDE_PRESET. */
+static uint32_t sde_request(uint32_t mode, const char *save, const char *file, uint32_t cap, const char *key) {
+    sdt_param(mode, "NKCRYPT", save, file);
+    memset(SR_HOST_LINEAR(SDE_BUF), 0xee, cap + 32u);
+    MEM_W32(SDT_PARAM + 0x74u, SDE_BUF);
+    MEM_W32(SDT_PARAM + 0x78u, cap);
+    MEM_W32(SDT_PARAM + 0x7cu, SDE_PRESET);
+    if (key) fd_guest_copy(SDT_PARAM + 0x5dcu, key, 16u);
+    return sr_savedata_execute(SDT_PARAM);
+}
+/* The last request handed back exactly `size` bytes: `data`, then zeros. */
+static int sde_got(const char *data, size_t data_size, size_t size) {
+    const uint8_t *b = (const uint8_t *)SR_HOST_LINEAR(SDE_BUF);
+    if (MEM_R32(SDT_PARAM + 0x7cu) != size || memcmp(b, data, data_size < size ? data_size : size) != 0) return 0;
+    for (size_t i = data_size; i < size; i++) if (b[i]) return 0;
+    for (size_t i = size; i < size + 32u; i++) if (b[i] != 0xeeu) return 0;
+    return 1;
+}
+/* The last request wrote neither into the buffer of `cap` bytes nor to dataSize. */
+static int sde_got_nothing(uint32_t cap) {
+    const uint8_t *b = (const uint8_t *)SR_HOST_LINEAR(SDE_BUF);
+    for (uint32_t i = 0; i < cap + 32u; i++) if (b[i] != 0xeeu) return 0;
+    return MEM_R32(SDT_PARAM + 0x7cu) == SDE_PRESET;
+}
+/* LOAD, READDATASECURE and READDATA of DATA.BIN all say that the save is broken, each in its own code, hand
+ * nothing back and change no file. */
+static int sde_all_broken(const char *root, const char *save, const char *key) {
+    static const uint32_t modes[3][2] = { { 2u, 0x80110306u }, { 15u, 0x80110326u }, { 16u, 0x80110326u } };
+    const uint64_t before = sde_folder(root, save);
+    int ok = 1;
+    for (int i = 0; i < 3; i++)
+        ok = sde_request(modes[i][0], save, "DATA.BIN", 0x400u, key) == modes[i][1] && sde_got_nothing(0x400u) && ok;
+    return ok && before && sde_folder(root, save) == before;
+}
+
+static char *sde_begin(const char *root) {
+    char *old = sdt_root_begin(root);
+    sr_hle_init();
+    sr_hle_test_register_iofilemgr();
+    s_sde_keys = nk_keystore_create();
+    expect(s_sde_keys && nk_keystore_load_builtin(s_sde_keys, NULL, 0) == NK_PSP_OK, "the built-in rows load");
+    return old;
+}
+static void sde_end(const char *root, char *old) {
+    nk_keystore_free(s_sde_keys);
+    s_sde_keys = NULL;
+    sdt_root_end(root, old);
+}
+
+/* The files of a save: 100, 32 and 1 bytes, so two that end inside a block. */
+static const char k_sde_data[101] =
+    "DATA.BIN's text, a hundred bytes: it ends inside a block, so its last block has to be filled up. 9 8";
+static const SdeFile k_sde_files[3] = {
+    { "DATA.BIN", k_sde_data, 100u }, { "SYSTEM.DAT", "thirty-two bytes, two blocks....", 32u }, { "C", "!", 1u } };
+
+/* #2577: LOAD and the other operations that read hand back the data of a save encrypted in mode 1, 3 or 5,
+ * and a save that cannot be proven whole under this game's key is broken, with nothing handed back.
+ * MUTANTS, each caught here: the hash is not checked; it is checked after the data went out; the mode is
+ * always 5; the key is read four bytes early; a file without a hash passes; READDATA hands a listed file
+ * out as it is; a file the list does not name loads; zeros that do not fit are an error. */
+static void test_savedata_encrypted_loads(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_encrypted_loads";
+    enum { BIG = 70001 };
+    char what[200], path[700];
+    char *old = sde_begin(root);
+    char *big = (char *)malloc(BIG);
+    if (!big) abort();
+    for (size_t i = 0; i < BIG; i++) big[i] = (char)(1u + (i * 7u + i / 251u) % 255u);
+    for (int m = 0; m < 3; m++) {
+        static const size_t sizes[] = { 0u, 1u, 15u, 16u, 17u, 2047u, 2048u, 2065u, BIG };
+        int good = 1;
+        for (size_t s = 0; s < 2u * sizeof(sizes) / sizeof(sizes[0]); s++) {
+            const size_t size = sizes[s / 2u], stored = s % 2u ? (size + 15u) / 16u * 16u : size;
+            const SdeFile one = { "DATA.BIN", big, size };
+            const int ok = sde_plant(root, "SIZES", &k_sde_modes[m], &one, 1u, (int)(s % 2u)) &&
+                           sde_request(2u, "SIZES", "DATA.BIN", 0x20000u, k_sde_key) == 0u &&
+                           sde_got(big, size, stored);
+            if (!ok) printf("  mode %d, %u bytes%s\n", 2 * m + 1, (unsigned)size, s % 2u ? ", filled up" : "");
+            good = good && ok;
+        }
+        snprintf(what, sizeof(what), "a save in mode %d loads in every size, as PPSSPP writes it and filled up",
+                 2 * m + 1);
+        expect(good, what);
+
+        /* Every operation that reads, and every file of a save with three. */
+        static const uint32_t reads[] = { 0u /* AUTOLOAD */, 2u /* LOAD */, 4u /* LISTLOAD */, 15u, 16u };
+        int all = sde_plant(root, "THREE", &k_sde_modes[m], k_sde_files, 3u, 0);
+        const uint64_t before = sde_folder(root, "THREE");
+        for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++)
+            for (int f = 0; f < 3; f++)
+                all = sde_request(reads[i], "THREE", k_sde_files[f].name, 0x400u, k_sde_key) == 0u &&
+                      sde_got(k_sde_files[f].data, k_sde_files[f].size, k_sde_files[f].size) && all;
+        snprintf(what, sizeof(what), "each of the three files of a save in mode %d loads, by every operation that "
+                 "reads", 2 * m + 1);
+        expect(all, what);
+        expect(sde_folder(root, "THREE") == before, "and reading changes no file");
+
+        /* Another key: modes 3 and 5 need the game's own; mode 1 has none. */
+        const unsigned toasts = s_test_toasts;
+        snprintf(what, sizeof(what), m ? "a save in mode %d is broken under another game's key"
+                                       : "a save in mode %d needs no key, so any key loads it", 2 * m + 1);
+        expect(m ? sde_all_broken(root, "THREE", k_sde_other_key) && sde_all_broken(root, "THREE", NULL)
+                 : sde_request(2u, "THREE", "DATA.BIN", 0x400u, k_sde_other_key) == 0u &&
+                       sde_got(k_sde_data, 100u, 100u), what);
+        if (m == 1)
+            expect(s_test_toasts == toasts + 1u && !strcmp(s_test_toast_head, "Save refused") &&
+                       !strcmp(s_test_toast_text, "NKCRYPTTHREE can't be read. It was changed, or it's another "
+                                                  "game's save. It was left as it is."),
+                   "and the person is told once, by the save's folder name");
+        /* The two older forms of the request end before the key: what stands there is not read. */
+        static const uint32_t forms[] = { 0x5c8u, 0x5dcu };
+        int without = 1;
+        for (int i = 0; i < 2; i++) {
+            sdt_param(2u, "NKCRYPT", "THREE", "DATA.BIN");
+            MEM_W32(SDT_PARAM, forms[i]);
+            fd_guest_copy(SDT_PARAM + 0x5dcu, k_sde_key, 16u);
+            memset(SR_HOST_LINEAR(SDT_BUF), 0xee, 0x100u);
+            const uint32_t r = sr_savedata_execute_sized(SDT_PARAM, forms[i]);
+            without = without && (m ? r == 0x80110306u && MEM_R8(SDT_BUF) == 0xeeu
+                                    : r == 0u && !memcmp(SR_HOST_LINEAR(SDT_BUF), k_sde_data, 100u));
+        }
+        snprintf(what, sizeof(what), "a request without a place for a key %s a save in mode %d",
+                 m ? "cannot load" : "loads", 2 * m + 1);
+        expect(without, what);
+
+        /* A changed or cut file. */
+        static const size_t places[] = { 0u, 15u, 16u, 60u, 115u }, cuts[] = { 0u, 1u, 15u, 16u, 100u, 115u };
+        int noticed = 1;
+        for (size_t i = 0; i < sizeof(places) / sizeof(places[0]); i++)
+            noticed = sde_plant(root, "HURT", &k_sde_modes[m], k_sde_files, 3u, 0) &&
+                      sde_damage(root, "HURT", "DATA.BIN", places[i], 0) &&
+                      sde_all_broken(root, "HURT", k_sde_key) && noticed;
+        snprintf(what, sizeof(what), "one changed byte anywhere in a file of mode %d is broken data", 2 * m + 1);
+        expect(noticed, what);
+        for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++)
+            noticed = sde_plant(root, "HURT", &k_sde_modes[m], k_sde_files, 3u, 0) &&
+                      sde_damage(root, "HURT", "DATA.BIN", cuts[i], 1) &&
+                      sde_all_broken(root, "HURT", k_sde_key) && noticed;
+        snprintf(what, sizeof(what), "a cut file of mode %d is broken data", 2 * m + 1);
+        expect(noticed, what);
+        expect(sde_request(2u, "HURT", "SYSTEM.DAT", 0x400u, k_sde_key) == 0u &&
+                   sde_got(k_sde_files[1].data, 32u, 32u), "and the save's other files still load");
+    }
+
+    /* The list. A file without a hash, and no list at all: nothing proves the data, in any operation. */
+    expect(sde_plant(root, "LIST", &k_sde_modes[2], k_sde_files, 3u, 0), "a save can be planted");
+    uint8_t sfo[SDE_SFO_SIZE], changed[SDE_SFO_SIZE];
+    size_t sfo_size = 0;
+    sde_path(path, sizeof(path), root, "LIST", "PARAM.SFO");
+    uint8_t *read = sde_slurp(path, &sfo_size);
+    expect(read && sfo_size == sizeof(sfo), "its PARAM.SFO can be read");
+    if (read && sfo_size == sizeof(sfo)) memcpy(sfo, read, sizeof(sfo));
+    else memset(sfo, 0, sizeof(sfo));
+    free(read);
+    memcpy(changed, sfo, sizeof(sfo));
+    memset(changed + SDE_LIST_AT + 13u, 0, 16u);
+    expect(sdt_write(path, changed, sizeof(changed)) && sde_all_broken(root, "LIST", k_sde_key),
+           "a listed file without a hash is broken data");
+    memcpy(changed, sfo, sizeof(sfo));
+    changed[24] = 16u; changed[25] = 0u;
+    expect(sdt_write(path, changed, sizeof(changed)) && sde_all_broken(root, "LIST", k_sde_key),
+           "without a whole list every file is broken data");
+    memcpy(changed, sfo, sizeof(sfo));
+    memcpy(changed + 52, "SAVEDATA_FILE_LISX", 18u);
+    expect(sdt_write(path, changed, sizeof(changed)) && sde_all_broken(root, "LIST", k_sde_key),
+           "and so it is with no list");
+    /* The name in another mix of letters is the same file; one that fills its 13 bytes ends there. */
+    memcpy(changed, sfo, sizeof(sfo));
+    memcpy(changed + SDE_LIST_AT, "data.bin", 8u);
+    memcpy(changed + SDE_LIST_AT + 32u, "THIRTEENCHARS", 13u);
+    expect(sdt_write(path, changed, sizeof(changed)) &&
+               sde_request(2u, "LIST", "DATA.BIN", 0x400u, k_sde_key) == 0u && sde_got(k_sde_data, 100u, 100u),
+           "a list that names the file in small letters is its list, whatever stands beside it");
+    /* A file the game saved without encryption: READDATA reads it, and nothing else hands it out. */
+    expect(sdt_write(path, sfo, sizeof(sfo)) && sdt_plant(root, "NKCRYPTLIST", "OPEN.TXT", "written openly"),
+           "a file the list does not name can be planted");
+    expect(sde_request(16u /* READDATA */, "LIST", "OPEN.TXT", 0x400u, k_sde_key) == 0u &&
+               sde_got("written openly", 14u, 14u), "READDATA reads a file the list does not name as it is");
+    expect(sde_request(2u, "LIST", "OPEN.TXT", 0x400u, k_sde_key) == 0x80110306u && sde_got_nothing(0x400u) &&
+               sde_request(15u, "LIST", "OPEN.TXT", 0x400u, k_sde_key) == 0x80110326u && sde_got_nothing(0x400u),
+           "a LOAD or READDATASECURE of it is refused, because nothing says what it holds");
+    /* A list that lost DATA.BIN's name would make ciphertext pass for a file like that. */
+    memcpy(changed, sfo, sizeof(sfo));
+    memset(changed + SDE_LIST_AT, 0, 32u);
+    expect(sdt_write(path, changed, sizeof(changed)) && sde_all_broken(root, "LIST", k_sde_key) &&
+               sde_request(16u /* READDATA */, "LIST", "OPEN.TXT", 0x400u, k_sde_key) == 0x80110326u &&
+               sde_got_nothing(0x400u) && sdt_write(path, sfo, sizeof(sfo)),
+           "READDATA takes no file for an open one when PARAM.SFO was changed");
+    /* A file that is not there, listed or not, is missing, not broken. */
+    sde_path(path, sizeof(path), root, "LIST", "SYSTEM.DAT");
+    expect(remove(path) == 0 && sde_request(2u, "LIST", "SYSTEM.DAT", 0x400u, k_sde_key) == 0x80110309u &&
+               sde_request(15u, "LIST", "SYSTEM.DAT", 0x400u, k_sde_key) == 0x80110329u &&
+               sde_request(2u, "LIST", "NOWHERE", 0x400u, k_sde_key) == 0x80110309u,
+           "a file that is not there is reported as missing");
+
+    /* The buffer. What only fills up the last block may be left out; data never is. */
+    expect(sde_plant(root, "ROOM", &k_sde_modes[2], k_sde_files, 3u, 1) &&
+               sde_request(2u, "ROOM", "DATA.BIN", 112u, k_sde_key) == 0u && sde_got(k_sde_data, 100u, 112u) &&
+               sde_request(2u, "ROOM", "DATA.BIN", 111u, k_sde_key) == 0u && sde_got(k_sde_data, 100u, 111u) &&
+               sde_request(2u, "ROOM", "DATA.BIN", 100u, k_sde_key) == 0u && sde_got(k_sde_data, 100u, 100u),
+           "a file filled up to whole blocks loads into a buffer that holds its data");
+    expect(sde_request(2u, "ROOM", "DATA.BIN", 99u, k_sde_key) == 0x80110306u && sde_got_nothing(99u) &&
+               sde_request(2u, "ROOM", "DATA.BIN", 16u, k_sde_key) == 0x80110306u && sde_got_nothing(16u),
+           "one byte of data too much for the buffer is refused, and nothing is cut off");
+    expect(sde_plant(root, "ROOM", &k_sde_modes[2], k_sde_files, 3u, 0) &&
+               sde_request(2u, "ROOM", "DATA.BIN", 99u, k_sde_key) == 0x80110306u && sde_got_nothing(99u),
+           "and the same for a file that ends where its data does");
+
+    /* Huge files are refused by their size, before the host is asked for that much memory. */
+    static const long huge[] = { 0x400l + 17l, 0x100000l, 0x4000001l };
+    int refused = 1;
+    for (size_t i = 0; i < sizeof(huge) / sizeof(huge[0]); i++) {
+        sde_path(path, sizeof(path), root, "ROOM", "DATA.BIN");
+        FILE *f = fopen(path, "r+b");
+        refused = f && fseek(f, huge[i] - 1l, SEEK_SET) == 0 && fputc('x', f) == 'x' && refused;
+        if (f) fclose(f);
+        refused = sde_request(2u, "ROOM", "DATA.BIN", 0x400u, k_sde_key) == 0x80110306u && sde_got_nothing(0x400u) &&
+                  sr_savedata_test_alloc_last() == SDE_SFO_SIZE && refused;
+    }
+    expect(refused, "a file larger than the buffer, up to one no PSP could load, is refused without reading it");
+
+    /* No memory on the host says nothing about the save. */
+    expect(sde_plant(root, "MEMORY", &k_sde_modes[1], k_sde_files, 3u, 0), "a save can be planted");
+    sr_savedata_test_alloc_limit(100u);
+    const uint32_t no_sfo = sde_request(2u, "MEMORY", "DATA.BIN", 0x400u, k_sde_key);
+    int nothing = sde_got_nothing(0x400u);
+    sr_savedata_test_alloc_limit(SDE_SFO_SIZE - 1u);
+    const uint32_t no_sfo_either = sde_request(15u, "MEMORY", "DATA.BIN", 0x400u, k_sde_key);
+    nothing = sde_got_nothing(0x400u) && nothing;
+    sr_savedata_test_alloc_limit(SIZE_MAX);
+    expect(no_sfo == 0x80110305u && no_sfo_either == 0x80110321u && nothing,
+           "a host without the memory for a save's PARAM.SFO fails the LOAD as its own error, not a broken save");
+    const SdeFile larger = { "DATA.BIN", big, 9000u };
+    const int planted = sde_plant(root, "MEMORY", &k_sde_modes[1], &larger, 1u, 0);
+    sr_savedata_test_alloc_limit(SDE_SFO_SIZE);
+    const uint32_t no_file = sde_request(2u, "MEMORY", "DATA.BIN", 0x4000u, k_sde_key);
+    nothing = sde_got_nothing(0x4000u);
+    sr_savedata_test_alloc_limit(SIZE_MAX);
+    expect(planted && no_file == 0x80110305u && nothing && s_test_toasts > 0,
+           "and so it does without the memory for the encrypted file");
+
+    /* FILES gives a listed file the size a LOAD returns, and any other file its own. */
+    expect(sde_plant(root, "FILES", &k_sde_modes[0], k_sde_files, 1u, 0) &&
+               sdt_plant(root, "NKCRYPTFILES", "OPEN.TXT", "written openly"), "a save for FILES can be planted");
+    sdt_param(12u /* FILES */, "NKCRYPT", "FILES", "");
+    memset(SR_HOST_LINEAR(SDT_FILES), 0, 80u * 8u);
+    memset(SR_HOST_LINEAR(SDT_FILELIST), 0, 36u);
+    for (uint32_t i = 0; i < 3u; i++) MEM_W32(SDT_FILELIST + 4u * i, 2u);
+    MEM_W32(SDT_FILELIST + 24u, SDT_FILES);
+    MEM_W32(SDT_FILELIST + 28u, SDT_FILES + 80u * 2u);
+    MEM_W32(SDT_FILELIST + 32u, SDT_FILES + 80u * 4u);
+    MEM_W32(SDT_PARAM + 0x5f8u, SDT_FILELIST);
+    expect(sr_savedata_execute(SDT_PARAM) == 0u && MEM_R32(SDT_FILES + 8u) == 100u &&
+               MEM_R32(SDT_FILES + 88u) == 14u && MEM_R32(SDT_FILES + 80u * 2u + 8u) == 100u &&
+               MEM_R32(SDT_FILES + 80u * 4u + 8u) == SDE_SFO_SIZE,
+           "FILES gives an encrypted file without its header, and any other file as it is");
+
+    /* DELETE and ERASE still leave an encrypted save alone. */
+    const uint64_t whole = sde_folder(root, "FILES");
+    expect(sde_request(10u /* DELETE */, "FILES", "", 0x400u, k_sde_key) == 0x80110345u &&
+               sde_request(20u /* ERASE */, "FILES", "DATA.BIN", 0x400u, k_sde_key) == 0x80110321u &&
+               sde_folder(root, "FILES") == whole, "a DELETE or an ERASE in an encrypted save changes nothing");
+
+    /* A save that is not encrypted: the same bytes as before, with a key in the request or none. */
+    sde_sfo(sfo, 0u);
+    memcpy(sfo + SDE_LIST_AT, "DATA.BIN", 8u);
+    expect(sdt_plant(root, "NKCRYPTPLAIN", "DATA.BIN", "plain as ever"), "a plain save can be planted");
+    sde_path(path, sizeof(path), root, "PLAIN", "PARAM.SFO");
+    int same = sdt_write(path, sfo, sizeof(sfo));
+    const uint64_t plain = sde_folder(root, "PLAIN");
+    for (size_t i = 0; i < 5u; i++) {
+        static const uint32_t reads[] = { 0u, 2u, 4u, 15u, 16u };
+        same = sde_request(reads[i], "PLAIN", "DATA.BIN", 0x400u, i % 2u ? k_sde_key : NULL) == 0u &&
+               sde_got("plain as ever", 13u, 13u) && same;
+    }
+    expect(same && sde_folder(root, "PLAIN") == plain, "a save that is not encrypted loads and stays byte for byte");
+    free(big);
+    sde_end(root, old);
+}
+
+/* NKCRYPT<save> holds these files unencrypted, and a PARAM.SFO that says so and lists just them, without a
+ * hash. `first`, the file the SAVE wrote, holds `text`. */
+static int sde_is_plain(const char *root, const char *save, const char *first, const char *text,
+                        const SdeFile *files, unsigned n, int padded) {
+    char path[700];
+    size_t size = 0;
+    unsigned listed = 0, found = 0, others = 0;
+    sde_path(path, sizeof(path), root, save, "PARAM.SFO");
+    uint8_t *sfo = sde_slurp(path, &size);
+    const uint8_t *params = NULL, *list = NULL;
+    /* sfo_build's layout: the keys in order, the list and the parameters fifth and sixth. */
+    if (sfo && size > 20u + 8u * 16u) {
+        uint32_t data = 0, at = 0;
+        memcpy(&data, sfo + 12, 4u);
+        memcpy(&at, sfo + 20 + 16 * 4 + 12, 4u);
+        if (data + at + 99u * 32u <= size) list = sfo + data + at;
+        memcpy(&at, sfo + 20 + 16 * 5 + 12, 4u);
+        if (data + at + 128u <= size) params = sfo + data + at;
+    }
+    int ok = list && params && (!first[0] || !strcmp((const char *)list, first));
+    for (unsigned i = 0; ok && i < 128u; i++) ok = params[i] == 0u;
+    for (unsigned i = 0; ok && i < 99u; i++) {
+        const uint8_t *entry = list + 32u * i;
+        listed += entry[0] != 0u;
+        for (unsigned k = 13u; k < 32u; k++) ok = ok && entry[k] == 0u;
+        for (unsigned f = 0; f < n; f++)
+            found += strlen(files[f].name) < 13u && !strcmp((const char *)entry, files[f].name);
+    }
+    for (unsigned f = 0; ok && f < n; f++) {
+        char bytes[256] = { 0 };
+        if (!strcmp(files[f].name, first)) continue;
+        others++;
+        if (files[f].size + 16u > sizeof(bytes)) abort();
+        memcpy(bytes, files[f].data, files[f].size);
+        ok = sde_file_is(root, save, files[f].name, bytes, padded ? (files[f].size + 15u) / 16u * 16u : files[f].size);
+    }
+    if (ok && text) ok = sde_file_is(root, save, first, text, strlen(text));
+    ok = ok && listed == others + (first[0] ? 1u : 0u) && found >= others;
+    free(sfo);
+    return ok;
+}
+static int s_sde_pictures;   /* the SAVE also brings its two icons, its picture and its sound */
+static uint32_t sde_save(const char *save, const char *file, const char *text, const char *key) {
+    sdt_param(3u /* SAVE */, "NKCRYPT", save, file);
+    for (uint32_t fd = 0x584u; s_sde_pictures && fd <= 0x5b4u; fd += 0x10u) {
+        fd_guest_copy(SDT_BLOBS, "picture", 7u);
+        MEM_W32(SDT_PARAM + fd, SDT_BLOBS);
+        MEM_W32(SDT_PARAM + fd + 4u, 0x100u);
+        MEM_W32(SDT_PARAM + fd + 8u, 7u);
+    }
+    fd_guest_copy(SDE_BUF, text, (uint32_t)strlen(text));
+    MEM_W32(SDT_PARAM + 0x74u, SDE_BUF);
+    MEM_W32(SDT_PARAM + 0x78u, 0x400u);
+    MEM_W32(SDT_PARAM + 0x7cu, (uint32_t)strlen(text));
+    if (key) fd_guest_copy(SDT_PARAM + 0x5dcu, key, 16u);
+    return sr_savedata_execute(SDT_PARAM);
+}
+/* The save's encrypted files, as they were, are in its folder as kept copies with this number ("" or ".2"). */
+static int sde_copies_are(const char *root, const char *save, const char *number, uint8_t *const was[],
+                          const size_t size[], const char *const names[], unsigned n) {
+    int ok = 1;
+    for (unsigned i = 0; i < n; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), ".nakagawa-kept-replaced%s-%s", number, names[i]);
+        ok = sde_file_is(root, save, name, was[i], size[i]) && ok;
+    }
+    return ok;
+}
+
+/* #2577: a SAVE over an encrypted save writes the whole save without encryption, so its PARAM.SFO is true of
+ * every file, and keeps the encrypted files. It happens whole or not at all, whatever step the host stops.
+ * MUTANTS, each caught here: only the file the game saves is written; the copies are not kept; the new
+ * PARAM.SFO keeps the old mode; it lists the written file alone; a file that fails its hash is written as it
+ * is; recovery scans 16 names; a file the damaged list lost counts as an open one. */
+static void test_savedata_encrypted_save_over(void) {
+    static const char root[] = HLE_BUILD_ROOT "/hle_savedata_encrypted_over";
+    static const char *const names[] = { "DATA.BIN", "SYSTEM.DAT", "C", "PARAM.SFO" };
+    char what[240], path[700], dir[700];
+    char *old = sde_begin(root);
+    uint8_t *was[4] = { NULL, NULL, NULL, NULL };
+    size_t size[4] = { 0, 0, 0, 0 };
+    for (int m = 0; m < 3; m++) {
+        for (int padded = 0; padded < 2; padded++) {
+            int ok = sde_plant(root, "OVER", &k_sde_modes[m], k_sde_files, 3u, padded) &&
+                     sdt_plant(root, "NKCRYPTOVER", "OPEN.TXT", "written openly");
+            for (int i = 0; i < 4; i++) {
+                sde_path(path, sizeof(path), root, "OVER", names[i]);
+                free(was[i]);
+                was[i] = sde_slurp(path, &size[i]);
+            }
+            const unsigned toasts = s_test_toasts;
+            ok = ok && sde_save("OVER", "DATA.BIN", "the new data", k_sde_key) == 0u;
+            snprintf(what, sizeof(what), "a SAVE over a save in mode %d writes each of its files without encryption "
+                     "and a PARAM.SFO that says so", 2 * m + 1);
+            expect(ok && sde_is_plain(root, "OVER", "DATA.BIN", "the new data", k_sde_files, 3u, padded), what);
+            expect(sde_copies_are(root, "OVER", "", was, size, names, 4u), "and its encrypted files are kept");
+            expect(sde_file_is(root, "OVER", "OPEN.TXT", "written openly", 14u),
+                   "a file that was not encrypted stays as it is");
+            expect(s_test_toasts == toasts + 1u && !strcmp(s_test_toast_head, "Save no longer encrypted") &&
+                       !strcmp(s_test_toast_text, "NKCRYPTOVER was an encrypted PSP save. Nakagawa saved it without "
+                                                  "encryption and kept the old files."),
+                   "and the person is told");
+            int loads = sde_request(2u, "OVER", "DATA.BIN", 0x400u, k_sde_key) == 0u && sde_got("the new data", 12u, 12u);
+            for (int f = 1; f < 3; f++)     /* into a buffer that has no room for what fills up a block */
+                loads = sde_request(2u, "OVER", k_sde_files[f].name, (uint32_t)k_sde_files[f].size, k_sde_key) == 0u &&
+                        sde_got(k_sde_files[f].data, k_sde_files[f].size, k_sde_files[f].size) && loads;
+            expect(loads, "the save loads again, each of its files, into buffers of their own sizes");
+            const unsigned said = s_test_toasts;
+            sde_path(dir, sizeof(dir), root, "OVER", NULL);
+            expect(sde_save("OVER", "DATA.BIN", "newer data", k_sde_key) == 0u && s_test_toasts == said &&
+                       sdt_replaced_set(dir, "DATA.BIN") == 0x2u && sdt_live_bookkeeping(dir) == 0 &&
+                       sde_request(2u, "OVER", "DATA.BIN", 0x400u, NULL) == 0u && sde_got("newer data", 10u, 10u),
+                   "the next SAVE is an ordinary one: no copy and no message");
+        }
+    }
+
+    /* A file the save did not have, and a SAVE without data: every old file is still written. */
+    expect(sde_plant(root, "NEWFILE", &k_sde_modes[2], k_sde_files, 3u, 0) &&
+               sde_save("NEWFILE", "NEW.BIN", "a fourth file", k_sde_key) == 0u &&
+               sde_is_plain(root, "NEWFILE", "NEW.BIN", "a fourth file", k_sde_files, 3u, 0),
+           "a SAVE of a new file into an encrypted save keeps the others");
+    expect(sde_plant(root, "NODATA", &k_sde_modes[2], k_sde_files, 3u, 0) &&
+               sde_save("NODATA", "DATA.BIN", "", k_sde_key) == 0u &&
+               sde_file_is(root, "NODATA", "DATA.BIN", k_sde_data, 100u) &&
+               sde_request(2u, "NODATA", "DATA.BIN", 0x400u, NULL) == 0u && sde_got(k_sde_data, 100u, 100u) &&
+               sde_request(2u, "NODATA", "C", 0x400u, NULL) == 0u && sde_got("!", 1u, 1u),
+           "a SAVE without data into an encrypted save writes the files it has");
+    /* The file that is replaced needs no proof: a SAVE mends it. */
+    expect(sde_plant(root, "MEND", &k_sde_modes[2], k_sde_files, 1u, 0) &&
+               sde_damage(root, "MEND", "DATA.BIN", 40u, 0) &&
+               sde_save("MEND", "DATA.BIN", "mended", k_sde_other_key) == 0u &&
+               sde_is_plain(root, "MEND", "DATA.BIN", "mended", k_sde_files, 1u, 0),
+           "a SAVE over a save's only file replaces it, damaged or not");
+    /* A listed file the player deleted is gone from the list too. */
+    sde_path(path, sizeof(path), root, "GONE", "C");
+    expect(sde_plant(root, "GONE", &k_sde_modes[2], k_sde_files, 3u, 0) && remove(path) == 0 &&
+               sde_save("GONE", "DATA.BIN", "new", k_sde_key) == 0u &&
+               sde_is_plain(root, "GONE", "DATA.BIN", "new", k_sde_files, 2u, 0),
+           "a listed file that is not there is no longer listed");
+
+    /* Whatever keeps a file of the save from being written again refuses the SAVE, and nothing changes. */
+    enum { KEY, CHANGED, NO_HASH, NO_LIST, TWICE, SYSTEM, RESERVED, LOST, TWO_SFO, NO_KEY_FIELD, UNKNOWN, REASONS };
+    static const char *const reasons[REASONS] = { "another game's key", "a changed file", "a file without a hash",
+        "no list", "a file listed twice", "a system file in the list", "a name in the list no game can save",
+        "an encrypted file whose name is not in the list", "a second PARAM.SFO", "a request without a key",
+        "an unknown mode" };
+    for (int i = 0; i < REASONS; i++) {
+        uint8_t sfo[SDE_SFO_SIZE];
+        size_t n = 0;
+        int ok = sde_plant(root, "KEEP", &k_sde_modes[2], k_sde_files, 3u, 0);
+        sde_path(path, sizeof(path), root, "KEEP", "PARAM.SFO");
+        uint8_t *b = sde_slurp(path, &n);
+        if (b && n == sizeof(sfo)) memcpy(sfo, b, n);
+        else { ok = 0; memset(sfo, 0, sizeof(sfo)); }
+        free(b);
+        uint8_t *second = sfo + SDE_LIST_AT + 32u;
+        if (i == CHANGED) ok = sde_damage(root, "KEEP", "SYSTEM.DAT", 20u, 0) && ok;
+        if (i == NO_HASH) memset(second + 13, 0, 16u);
+        if (i == NO_LIST) sfo[52] = 'X';
+        if (i == TWICE) memcpy(sfo + SDE_LIST_AT + 96u, second, 32u);
+        if (i == SYSTEM) memcpy(sfo + SDE_LIST_AT + 96u, "ICON0.PNG", 9u);
+        if (i == RESERVED) {
+            /* C's file and hash under one of this runtime's own names, so that only the name is wrong. */
+            uint8_t c[64];
+            const size_t c_size = sde_encrypt(&k_sde_modes[2], k_sde_key, "!", 1u, 0, c, sfo + SDE_LIST_AT + 109u);
+            memcpy(sfo + SDE_LIST_AT + 96u, ".nakagawa-abc", 13u);
+            sde_path(path, sizeof(path), root, "KEEP", ".nakagawa-abc");
+            ok = sdt_write(path, c, c_size) && ok;
+            sde_path(path, sizeof(path), root, "KEEP", "PARAM.SFO");
+        }
+        if (i == LOST) memset(second, 0, 32u);
+        if (i == UNKNOWN) sfo[SDE_PARAMS_AT] = 0x61u;
+        ok = sdt_write(path, sfo, sizeof(sfo)) && ok;
+        sde_path(path, sizeof(path), root, "KEEP", "param.sfo");
+        if (i == TWO_SFO) ok = (nk_platform_file_exists(path) || sdt_write(path, sfo, sizeof(sfo))) && ok;
+        const uint64_t before = sde_folder(root, "KEEP");
+        uint32_t r;
+        sde_path(dir, sizeof(dir), root, "KEEP", NULL);
+        if (i == NO_KEY_FIELD) {
+            sdt_param(3u, "NKCRYPT", "KEEP", "DATA.BIN");
+            MEM_W32(SDT_PARAM, 0x5dcu);
+            fd_guest_copy(SDT_PARAM + 0x5dcu, k_sde_key, 16u);      /* behind the block: not its key */
+            fd_guest_copy(SDT_BUF, "lost", 4u);
+            MEM_W32(SDT_PARAM + 0x7cu, 4u);
+            r = sr_savedata_execute_sized(SDT_PARAM, 0x5dcu);
+        } else {
+            r = sde_save("KEEP", "DATA.BIN", "lost", i == KEY ? k_sde_other_key : k_sde_key);
+        }
+        snprintf(what, sizeof(what), "a SAVE is refused over an encrypted save with %s, and changes nothing", reasons[i]);
+#ifdef _WIN32
+        if (i == TWO_SFO) continue;    /* this host has one file for both names */
+#endif
+        expect(ok && r == 0x80110385u && sde_folder(root, "KEEP") == before, what);
+    }
+
+    /* The host stops the SAVE at step k, or at k and from there on, or does k and reports a failure. */
+    static const int modes[] = { SDT_FAULT_ONCE, SDT_FAULT_FROM, SDT_FAULT_EFFECT };
+    sde_path(dir, sizeof(dir), root, "STOP", NULL);
+    expect(sde_plant(root, "STOP", &k_sde_modes[2], k_sde_files, 3u, 0), "a save to stop over can be planted");
+    for (int i = 0; i < 4; i++) {
+        sde_path(path, sizeof(path), root, "STOP", names[i]);
+        free(was[i]);
+        was[i] = sde_slurp(path, &size[i]);
+    }
+    const uint64_t encrypted = sde_folder(root, "STOP");
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);           /* count the steps, fail none */
+    expect(sde_save("STOP", "DATA.BIN", "the new data", k_sde_key) == 0u, "a SAVE over it succeeds");
+    const int total = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    int ran = 0, whole = 0, went_in = 0;
+    for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+        for (int k = 1; k <= total; k++) {
+            int ok = sde_plant(root, "STOP", &k_sde_modes[2], k_sde_files, 3u, 0);
+            sr_savedata_test_fault(modes[m], k);
+            const uint32_t r = sde_save("STOP", "DATA.BIN", "the new data", k_sde_key);
+            sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+            /* The game's next call settles what the stopped SAVE left. */
+            ok = sde_request(2u, "STOP", "DATA.BIN", 0x400u, k_sde_key) == 0u && ok;
+            const int is_new = sde_got("the new data", 12u, 12u), is_old = sde_got(k_sde_data, 100u, 100u);
+            ok = ok && sdt_live_bookkeeping(dir) == 0 && (r != 0u || is_new) &&
+                 (is_new ? sde_is_plain(root, "STOP", "DATA.BIN", "the new data", k_sde_files, 3u, 0) &&
+                               (sde_copies_are(root, "STOP", "", was, size, names, 4u) || modes[m] != SDT_FAULT_FROM)
+                         : is_old && sde_folder(root, "STOP") == encrypted);
+            if (is_new) {                                       /* each old file is there under some name */
+                for (int i = 0; i < 4; i++) ok = ok && sdt_kept_copies(dir, names[i]) == 1;
+            }
+            if (!ok) printf("  fault %d at step %d of %d: result 0x%08x, %s\n", modes[m], k, total, (unsigned)r,
+                            is_new ? "the new save" : is_old ? "the old save" : "neither save");
+            ran++;
+            whole += ok;
+            went_in += is_new;
+        }
+    }
+    expect(total > 20 && ran == 3 * total && whole == ran && went_in > 3 && went_in < ran,
+           "a host that stops the SAVE at any step leaves the encrypted save whole, or the new one and its copies");
+
+    /* A full list: 99 files and all four pictures and sounds, 104 members in one SAVE. A stop leaves more
+     * staged files than an ordinary SAVE ever does, and recovery must take them all back. */
+    static char many_names[99][14];
+    SdeFile many[99];
+    for (unsigned i = 0; i < 99u; i++) {
+        snprintf(many_names[i], sizeof(many_names[i]), "FILE%02u.BIN", i);
+        many[i].name = many_names[i];
+        many[i].data = k_sde_data + i % 50u;
+        many[i].size = 1u + i % 40u;
+    }
+    expect(sde_plant(root, "MANY", &k_sde_modes[1], many, 99u, 0), "a save with 99 files can be planted");
+    const uint64_t ninety_nine = sde_folder(root, "MANY");
+    expect(sde_save("MANY", "ONEMORE.BIN", "no room", k_sde_key) == 0x80110385u && sde_folder(root, "MANY") == ninety_nine,
+           "one more file than the list holds is refused, and changes nothing");
+    sde_path(dir, sizeof(dir), root, "MANY", NULL);
+    s_sde_pictures = 1;
+    sr_savedata_test_fault(SDT_FAULT_ONCE, 1 << 30);           /* count the steps, fail none */
+    expect(sde_save("MANY", "FILE00.BIN", "the new data", k_sde_key) == 0u &&
+               sde_is_plain(root, "MANY", "FILE00.BIN", "the new data", many, 99u, 0) &&
+               sdt_kept_copies(dir, "FILE98.BIN") == 1 && sdt_live_bookkeeping(dir) == 0 &&
+               sde_file_is(root, "MANY", "SND0.AT3", "picture", 7u),
+           "a SAVE over a save with 99 files writes them all");
+    const int steps = sr_savedata_test_fault_ops();
+    sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+    int back = 1, crowded = 0, forward = 0;
+    for (int i = 1; i <= 12; i++) {
+        int ok = sde_plant(root, "MANY", &k_sde_modes[1], many, 99u, 0);
+        sr_savedata_test_fault(SDT_FAULT_FROM, steps * i / 12);
+        const uint32_t r = sde_save("MANY", "FILE00.BIN", "the new data", k_sde_key);
+        sr_savedata_test_fault(SDT_FAULT_OFF, 0);
+        const int left = sdt_live_bookkeeping(dir);
+        ok = ok && sde_request(2u, "MANY", "FILE98.BIN", 0x400u, k_sde_key) == 0u &&
+             sde_got(many[98].data, many[98].size, many[98].size) && sdt_live_bookkeeping(dir) == 0 &&
+             (r ? sde_folder(root, "MANY") == ninety_nine
+                : sde_is_plain(root, "MANY", "FILE00.BIN", "the new data", many, 99u, 0));
+        if (!ok) printf("  stopped at step %d of %d: result 0x%08x, %d files left over\n", steps * i / 12, steps,
+                        (unsigned)r, left);
+        crowded += r != 0u && left > 16;
+        forward += r == 0u;
+        back = back && ok;
+    }
+    s_sde_pictures = 0;
+    expect(back && crowded > 1 && forward > 1, "a SAVE of 104 files that stops anywhere is taken back or finished whole");
+    /* With four such copies there already, the one that has to go goes with all its files. */
+    int copies = sde_plant(root, "MANY", &k_sde_modes[1], many, 99u, 0), together = 1;
+    for (unsigned number = 1; number <= 4u; number++) {
+        for (unsigned i = 0; i < 99u; i++) {
+            char kept[64], of[8] = "";
+            if (number > 1u) snprintf(of, sizeof(of), ".%u", number);
+            snprintf(kept, sizeof(kept), ".nakagawa-kept-replaced%s-%s", of, many[i].name);
+            copies = sdt_plant(root, "NKCRYPTMANY", kept, "an older save") && copies;
+        }
+    }
+    copies = sde_save("MANY", "FILE00.BIN", "the new data", k_sde_key) == 0u && copies;
+    for (unsigned i = 0; i < 99u; i++) together = together && sdt_replaced_set(dir, many[i].name) == 0x3au;
+    expect(copies && together, "the kept copy that is deleted for a fifth one goes whole");
+    for (int i = 0; i < 4; i++) free(was[i]);
+    sde_end(root, old);
+}
 
 /* #3745: a SAVE counts against the card as sceIoWrite does. With an eight-cluster card (the test
  * seam) that another file fills to one free cluster, a six-member SAVE needs more: it fails with
@@ -116277,6 +117045,8 @@ static int hle_selftest_main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--savedata-encrypted") == 0) {
         test_savedata_encrypted_save_refused();
+        test_savedata_encrypted_loads();
+        test_savedata_encrypted_save_over();
         fprintf(stderr, "savedata-encrypted: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -116810,6 +117580,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_savedata_listing_times();
     test_savedata_listing_time_extremes();
     test_savedata_encrypted_save_refused();
+    test_savedata_encrypted_loads();
+    test_savedata_encrypted_save_over();
     test_savedata_host_out_of_memory_reading_sfo();
     test_savedata_erase_without_a_name();
     test_savedata_empty_stick_and_broken_saves();

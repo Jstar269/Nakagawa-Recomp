@@ -11,10 +11,10 @@ import unittest
 
 try:
     import scratch_dir
-    from test_savedata_security import MUTANT_TIMEOUT, _mutant_outcome
+    from test_savedata_security import MUTANT_TIMEOUT, _mutant_outcome, savecrypt_objects
 except ModuleNotFoundError:
     from tools import scratch_dir
-    from tools.test_savedata_security import MUTANT_TIMEOUT, _mutant_outcome
+    from tools.test_savedata_security import MUTANT_TIMEOUT, _mutant_outcome, savecrypt_objects
 
 ROOT = Path(__file__).resolve().parent.parent
 SAVEDATA_C = ROOT / "src" / "rt" / "savedata.c"
@@ -603,7 +603,7 @@ def _build(tmp, savedata_override=None):
         [CC, "-std=c11", "-O1"] + _POSIX_PROFILE + [
             "-I", tmp, "-I", rt, "-I", str(ROOT / "src" / "core"),
             "-o", exe, harness, str(ROOT / "src" / "core" / "nk_shared_helpers.c"),
-            os.path.join(rt, "debug.c"), os.path.join(rt, "watchpoints_file.c")],
+            *savecrypt_objects(), os.path.join(rt, "debug.c"), os.path.join(rt, "watchpoints_file.c")],
         capture_output=True, text=True,
     )
     if build.returncode != 0:

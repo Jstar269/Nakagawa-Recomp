@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 /*
- * savecrypt_selftest.c - what reading a save that a PSP encrypted stands on (#2577, stage 2).
+ * savecrypt_selftest.c - what reading a save that a PSP encrypted stands on (#2577, stages 2 and 3).
  *
  * First the ground: AES, CBC and CMAC against their published vectors, and the KIRK passes 4 and 7.
  * Then the three save modes, on keys made up here: no PSP key is in this file, and no save from a
@@ -10,7 +10,8 @@
  * sign_param_sfo of the source that nk_psp_savecrypt.h names (Yakumo, MIT, Copyright (c) 2026 PSPRecomp
  * contributors, Copyright (c) 2026 Yakumo contributors; the licence text is in nk_psp_savecrypt.c), but
  * is made from single AES blocks and AES_CMAC instead of the unit's own passes, so that the two check
- * each other's steps. Whether that source agrees with a PSP is a measurement still to come (stage 3).
+ * each other's steps. test_builtin_rows alone uses the built-in keys, on a known answer that PPSSPP's
+ * code made. Whether any of this agrees with a PSP is a measurement still to come.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -233,6 +234,14 @@ static int all_bytes(const uint8_t *p, size_t size, uint8_t value) {
     return 1;
 }
 
+/* The size PPSSPP gives the same file: it ends where the data does, and the hash counts the rest of the
+ * last block as zeros. Cuts make_file's result and returns the file's size. */
+static size_t cut_file(uint8_t *file, size_t data_size) {
+    const size_t size = 16u + data_size, full = 16u + (data_size + 15u) / 16u * 16u;
+    memset(file + size, 0, full - size);
+    return size;
+}
+
 /* A round trip per mode, in every size around a block and around a part of the stream.
  * MUTANT: the counter starts at 0; MUTANT: a part of the stream starts without the block before it. */
 static void test_round_trips(void) {
@@ -271,6 +280,31 @@ static void test_round_trips(void) {
         CHECK(tight, "round trip: nothing is written past the data");
         CHECK(hashes, "round trip: the file's hash is right, and one changed bit of it is not");
         CHECK(in_place, "round trip: a file can be decrypted where it is");
+    }
+    /* The same as PPSSPP writes them: a file that ends inside a block.
+     * MUTANT: the hash takes what stands behind the file for zeros (the 0xa5 here);
+     * MUTANT: a size that is no whole blocks is refused, as before #2577's stage 4. */
+    for (int m = 0; m < 3; m++) {
+        const uint8_t *with = m ? key : NULL;
+        int good = 1, tight = 1, hashes = 1;
+        for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+            size_t written = 99u;
+            nk_psp_ctx_init(&ctx, ks);
+            const size_t full = make_file(&MODES[m], with, data, sizes[s], 80u + (uint32_t)s, file);
+            const size_t size = cut_file(file, sizes[s]);
+            make_hash(&MODES[m], with, file, full, hash);
+            memset(file + size, 0xa5, full - size);
+            hashes &= nk_savecrypt_check_file(&ctx, MODES[m].mode, with, file, size, hash) == NK_PSP_OK;
+            hash[s % 16u] ^= 1u;
+            hashes &= nk_savecrypt_check_file(&ctx, MODES[m].mode, with, file, size, hash) == NK_PSP_ERR_INTEGRITY;
+            memset(out, 0xa5, sizes[s] + 32u);
+            good &= nk_savecrypt_decrypt(&ctx, MODES[m].mode, with, file, size, out, sizes[s], &written) == NK_PSP_OK &&
+                    written == sizes[s] && memcmp(out, data, sizes[s]) == 0;
+            tight &= all_bytes(out + sizes[s], 32u, 0xa5);
+        }
+        CHECK(good, "PPSSPP's sizes: each mode gives exactly the data back");
+        CHECK(tight, "PPSSPP's sizes: nothing is written past the data");
+        CHECK(hashes, "PPSSPP's sizes: the hash counts the missing end of the last block as zeros");
     }
     /* A changed file and a wrong key show in the hash. Mode 1 has no game key: one given is not used. */
     for (int m = 0; m < 3; m++) {
@@ -316,17 +350,17 @@ static void test_hostile_files(void) {
         memset(file, 0x5a, size ? size : 1u);
         for (int m = 0; m < 3; m++) {
             size_t written = 99u;
-            const int whole = size >= 16u && size % 16u == 0u;
+            const int whole = size >= 16u;
             memset(out, 0xa5, sizeof(out));
             const int rc = nk_savecrypt_decrypt(&ctx, MODES[m].mode, key, file, size, out, sizeof(out), &written);
             refused &= whole ? rc == NK_PSP_OK && written == size - 16u : rc != NK_PSP_OK && written == 0u;
             quiet &= all_bytes(out + (whole ? size - 16u : 0u), sizeof(out) - (whole ? size - 16u : 0u), 0xa5);
             const int hashed = nk_savecrypt_check_file(&ctx, MODES[m].mode, key, file, size, hash);
-            refused &= hashed == (whole ? NK_PSP_ERR_INTEGRITY : size < 16u ? NK_PSP_ERR_INPUT : NK_PSP_ERR_FORMAT);
+            refused &= hashed == (whole ? NK_PSP_ERR_INTEGRITY : NK_PSP_ERR_INPUT);
         }
         free(file);
     }
-    CHECK(refused, "hostile: only a header and whole blocks after it are taken");
+    CHECK(refused, "hostile: a file without a whole header is refused, and any other size is read");
     CHECK(quiet, "hostile: a refused file writes nothing");
     uint8_t file[48];
     size_t written = 99u;
@@ -341,8 +375,9 @@ static void test_hostile_files(void) {
     CHECK(nk_savecrypt_decrypt(&ctx, 5, key, NULL, 48u, out, 128u, &written) == NK_PSP_ERR_INPUT &&
               nk_savecrypt_decrypt(&ctx, 5, key, file, SIZE_MAX, out, 128u, &written) == NK_PSP_ERR_FORMAT &&
               nk_savecrypt_decrypt(&ctx, 5, key, file, SIZE_MAX - 15u, out, SIZE_MAX, &written) == NK_PSP_ERR_FORMAT &&
-              nk_savecrypt_decrypt(&ctx, 5, key, file, (size_t)NK_SAVECRYPT_FILE_MAX + 16u, out, SIZE_MAX, &written) ==
-                  NK_PSP_ERR_FORMAT,
+              nk_savecrypt_decrypt(&ctx, 5, key, file, (size_t)NK_SAVECRYPT_FILE_MAX + 1u, out, SIZE_MAX, &written) ==
+                  NK_PSP_ERR_FORMAT &&
+              nk_savecrypt_check_file(&ctx, 5, key, file, (size_t)NK_SAVECRYPT_FILE_MAX + 1u, hash) == NK_PSP_ERR_FORMAT,
           "hostile: no file, and sizes no file has");
     int modes = 1;
     for (int mode = -2; mode < 9; mode++)
@@ -388,6 +423,46 @@ static void test_missing_keys(void) {
                       all_bytes(out, sizeof(out), 0xa5), name);
             nk_keystore_free(ks);
         }
+}
+
+/* The built-in key rows (nk_psp_builtin_keys.c): data and a game key made up here, encrypted by PPSSPP's
+ * own code (v2.0, 30ac244e064748164c2ea4a135a597761aa1ab63: EncryptData over sceChnnlsv.cpp and
+ * ext/libkirk), which was built outside this repository for it. A known answer for the rows, which every
+ * other test here replaces: a wrong byte in one, or two of them exchanged, shows only here. It is
+ * emulator-derived: no PSP made these bytes, and a known answer from a PSP is still open (#2577).
+ * MUTANT: savedata.mask_3 and savedata.mask_4 exchanged. */
+static void test_builtin_rows(void) {
+    static const char text[] = "made up for the test", made_up_game[] = "a made-up key 01";
+    static const struct { int mode; uint8_t file[36]; Block hash; } answers[3] = {
+        {1, {0x77, 0x7e, 0xd9, 0xa9, 0x8b, 0x3b, 0x4b, 0x78, 0x37, 0xb8, 0x02, 0xbb, 0x89, 0x4b, 0x1e, 0x31,
+             0x48, 0xd4, 0x60, 0x02, 0x88, 0xe7, 0xde, 0x5f, 0xf3, 0xfa, 0xe7, 0xde, 0xcd, 0x83, 0x63, 0xb2,
+             0x5d, 0x9a, 0x2f, 0xc8},
+         {0xb7, 0x04, 0x44, 0xda, 0xc7, 0x08, 0x1b, 0x50, 0x77, 0x13, 0x31, 0xf2, 0x6a, 0x17, 0x2b, 0x0d}},
+        {3, {0x8a, 0x71, 0x25, 0x51, 0x19, 0xbe, 0xd1, 0x5a, 0xc6, 0xcf, 0x96, 0xa6, 0x7d, 0xe8, 0xd8, 0x50,
+             0xfb, 0x6b, 0x28, 0x67, 0xda, 0x5d, 0xb8, 0xb8, 0xdd, 0x41, 0x2e, 0x25, 0x0f, 0x71, 0x1b, 0x9d,
+             0xa1, 0xd0, 0x09, 0x31},
+         {0x50, 0x38, 0xf8, 0xac, 0x2c, 0x1c, 0x6d, 0xc9, 0x5f, 0xc4, 0x9d, 0x38, 0xc2, 0xb6, 0x02, 0xa5}},
+        {5, {0x81, 0x7b, 0xb5, 0x91, 0x46, 0x62, 0xaf, 0x25, 0x79, 0xe4, 0x82, 0x03, 0x66, 0xea, 0xd9, 0x26,
+             0x87, 0xdf, 0x3c, 0x49, 0xc9, 0x73, 0xd4, 0xa8, 0x08, 0x85, 0x3c, 0x7a, 0xa9, 0x01, 0x57, 0xd2,
+             0x98, 0xa1, 0x93, 0xda},
+         {0xee, 0x37, 0xed, 0xcf, 0x77, 0x5c, 0x94, 0x71, 0x5c, 0xad, 0x66, 0x37, 0xc3, 0xb6, 0x44, 0xaf}},
+    };
+    char err[160] = "";
+    NkKeystore *ks = nk_keystore_create();
+    CHECK(ks && nk_keystore_load_builtin(ks, err, sizeof(err)) == NK_PSP_OK, err);
+    for (int m = 0; ks && m < 3; m++) {
+        NkPspCtx ctx;
+        uint8_t out[20] = {0};
+        size_t written = 0;
+        nk_psp_ctx_init(&ctx, ks);
+        CHECK(nk_savecrypt_check_file(&ctx, answers[m].mode, (const uint8_t *)made_up_game, answers[m].file, 36u,
+                                      answers[m].hash) == NK_PSP_OK,
+              "built-in rows: the hash PPSSPP's code made is right, in each mode");
+        CHECK(nk_savecrypt_decrypt(&ctx, answers[m].mode, (const uint8_t *)made_up_game, answers[m].file, 36u, out,
+                                   sizeof(out), &written) == NK_PSP_OK && written == 20u && memcmp(out, text, 20u) == 0,
+              "built-in rows: what PPSSPP's code encrypted reads as the data, in each mode");
+    }
+    nk_keystore_free(ks);
 }
 
 /* PARAM.SFO's own hashes, with SAVEDATA_PARAMS first, in the middle, at an odd place, with a hash
@@ -484,6 +559,7 @@ int main(void) {
     test_round_trips();
     test_hostile_files();
     test_missing_keys();
+    test_builtin_rows();
     test_sfo();
     printf("savecrypt-selftest: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;
