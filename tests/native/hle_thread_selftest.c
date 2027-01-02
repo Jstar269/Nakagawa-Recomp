@@ -13302,9 +13302,21 @@ static void test_ms0_reads_show_other_writes(void) {
     expect(names_fd_call(NAMES_READ, a, NAMES_DATA, 1u) == 1u && names_rename(path, "ms0:/READS2.BIN") == 0u,
            "the file gets another name while a handle is open");
     const uint32_t b = names_call(NAMES_OPEN, "ms0:/READS2.BIN", 3u, 0u);
+    const uint32_t c = names_call(NAMES_OPEN, "ms0:/READS2.BIN", 1u, 0u);
+    expect(names_fd_call(NAMES_READ, c, NAMES_DATA, 1u) == 1u, "a third handle reads the file too");
     fd_guest_copy(NAMES_DATA, "BBBBBBBB", 8u);
     expect(names_fd_call(NAMES_WRITE, b, NAMES_DATA, 8u) == 8u && names_fd_call(NAMES_READ, a, NAMES_DATA, 8u) == 7u &&
                !memcmp(SR_HOST_LINEAR(NAMES_DATA), "BBBBBBB", 7u), "#6451 a write under the new name shows too");
+    memset(SR_HOST_LINEAR(NAMES_DATA), 0, 8u);
+    expect(names_fd_call(NAMES_READ, c, NAMES_DATA, 8u) == 7u && !memcmp(SR_HOST_LINEAR(NAMES_DATA), "BBBBBBB", 7u) &&
+               names_fd_call(NAMES_CLOSE, c, 0u, 0u) == 0u, "#6451 and in every handle that reads the file");
+    /* sceNpDrmEdataSetupKey looks at the file's first bytes on its own path: it passes over a plain file and not
+     * over one that the other handle has just made a protected one. */
+    expect(names_fd_call(NID_NPDRM_EDATA_SETUP_KEY, a, 0u, 0u) == 0u, "#6451 a plain file needs no key");
+    fd_guest_copy(NAMES_DATA, "\0PSPEDAT", 8u);
+    expect(names_fd_call(RULES_SEEK32, b, 0u, 0u) == 0u && names_fd_call(NAMES_WRITE, b, NAMES_DATA, 8u) == 8u &&
+               names_fd_call(NID_NPDRM_EDATA_SETUP_KEY, a, 0u, 0u) != 0u,
+           "#6451 the protected file's reader sees them as well");
     expect(names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u &&
                names_call(NAMES_REMOVE, "ms0:/READS2.BIN", 0u, 0u) == 0u, "the renamed file goes");
 }

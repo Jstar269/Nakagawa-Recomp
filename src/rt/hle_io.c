@@ -499,6 +499,7 @@ uint32_t h_IoWrite(CpuState *s) {
 int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len) {
     Fd *f = (Fd *)source;
     if (!f || !dst || len > (uint32_t)INT32_MAX) return -1;
+    if (f->reread) return sr_stream_read_past_buffer(f->host, offset, dst, len);
     if (f->host) {
         if (io_host_seek(f->host, offset) != 0) return -1;
         clearerr(f->host);
