@@ -1110,7 +1110,7 @@ For the 60 Hz timing package and the Ace cull hook, the player checks
 `<data>/enhancements/<disc_id>-60hz.json` (or `-cull.json`) first and, only
 when that file does not exist, the shipped
 `assets/enhancements/<disc_id>-...json` (`player_read_title_package_file`,
-`src/player/player_state.c:3389-3415`; `docs/ENHANCEMENT_CONTRACT.md:237`,
+`src/player/player_state.c:3483-3509`; `docs/ENHANCEMENT_CONTRACT.md:237`,
 `:379-380`). The disc ID is lowercase in both names. `build-package
 --experimental-60hz` and `--ace-cull` use the same order
 (`tools/nk_cli.py:2836-2846`, `:2926-2936`). A user file that exists always

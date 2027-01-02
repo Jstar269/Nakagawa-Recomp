@@ -2110,8 +2110,6 @@ static const char *const k_part_gamma_words[] = {
 static const int k_part_glow_values[] = {25, 50, 75, 100, 0};
 static const char *const k_part_glow_labels[] = {"25%", "50%", "75%", "100%", "Off"};
 static const char *const k_part_glow_words[] = {"25", "50", "75", "100", "0"};
-#define PART_VALUES(name) (int)(sizeof(k_part_##name##_values) / sizeof(k_part_##name##_values[0])), \
-    k_part_##name##_values, k_part_##name##_labels, k_part_##name##_words
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -2261,17 +2259,16 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* Host presentation only (contract 10.30, #2580): how the window shows the picture's colors;
        the game, captures and recordings keep the game's own. Neutral by default and in every preset. */
     {"brightness", NK_UI_STR(ADAPTER_BRIGHTNESS), NK_UI_STR(ADAPTER_BRIGHTNESS_DESCRIPTION),
-     PART_VALUES(light), 0, false},
+     21, k_part_light_values, k_part_light_labels, k_part_light_words, 0, false},
     {"contrast", NK_UI_STR(ADAPTER_CONTRAST), NK_UI_STR(ADAPTER_CONTRAST_DESCRIPTION),
-     PART_VALUES(light), 0, false},
+     21, k_part_light_values, k_part_light_labels, k_part_light_words, 0, false},
     {"saturation", NK_UI_STR(ADAPTER_SATURATION), NK_UI_STR(ADAPTER_SATURATION_DESCRIPTION),
-     PART_VALUES(saturation), 0, false},
+     21, k_part_saturation_values, k_part_saturation_labels, k_part_saturation_words, 0, false},
     {"gamma", NK_UI_STR(ADAPTER_GAMMA), NK_UI_STR(ADAPTER_GAMMA_DESCRIPTION),
-     PART_VALUES(gamma), 0, false},
+     16, k_part_gamma_values, k_part_gamma_labels, k_part_gamma_words, 0, false},
     {"glow", NK_UI_STR(ADAPTER_GLOW), NK_UI_STR(ADAPTER_GLOW_DESCRIPTION),
-     PART_VALUES(glow), 0, false},
+     5, k_part_glow_values, k_part_glow_labels, k_part_glow_words, 0, false},
 };
-#undef PART_VALUES
 
 bool player_part_is_picture(int part) {
     return part >= PLAYER_PART_BRIGHTNESS && part <= PLAYER_PART_GLOW;
