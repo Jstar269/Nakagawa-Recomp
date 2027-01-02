@@ -96,6 +96,7 @@ int sr_resume_build;
 /* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
 SrAotReturnBoundary *sr_aot_return_boundary_top;
 void (*sr_interp_linked_call)(CpuState *s);
+SrInlineCalls sr_inline_calls;
 
 void sr_tail_fatal(const char *what, uint32_t target) {
     fprintf(stderr, "TAIL_TRANSFER_FAULT: %s target=0x%08" PRIx32 "\n", what, target);
@@ -211,6 +212,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             return;
         }
         const SrTailTransfer next = sr_tail_transfer;
+        sr_note_stack_handoff(s, next.has_restore == SR_TAIL_OWES);
         memset(&sr_tail_transfer, 0, sizeof sr_tail_transfer);
         if (next.state != s) sr_tail_fatal("tail-transfer-foreign-state", next.target);
         if (next.has_restore & SR_TAIL_RELEASES) sr_tail_chain_release(&chain, next.release_sp);
@@ -242,6 +244,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
         }
         sr_tail_after_body(s, &chain);
     }
+    sr_note_stack_return(s);
     /* The native pieces of a frame handed on live were entered below the outermost body's
      * entry SP and returned there; the restore gives that frame back. A chain that ends
      * above it left through a longjmp or an unwind, or freed a frame that a body owing no
@@ -465,7 +468,12 @@ int sr_exec_span_owns_static_fetch(uint32_t pc) {
  * contract src/rt/dispatch_table.h uses for its own lock-free readers; binding
  * and unbinding themselves happen one at a time from the module loader. */
 
-static const SrModuleCode **s_module_codes;
+typedef struct SrModuleRegistration {
+    const SrModuleCode *code;
+    const struct SrModuleBinding *overlap;
+} SrModuleRegistration;
+
+static SrModuleRegistration *s_module_codes;
 static size_t s_module_code_count;
 static size_t s_module_code_capacity;
 
@@ -502,8 +510,8 @@ void sr_module_code_register(const SrModuleCode *code) {
         }
     }
     for (size_t i = 0; i < s_module_code_count; i++) {
-        if (s_module_codes[i] == code) return;
-        if (module_name_equal(s_module_codes[i]->name, code->name)) {
+        if (s_module_codes[i].code == code) return;
+        if (module_name_equal(s_module_codes[i].code->name, code->name)) {
             fprintf(stderr, "sr_module_code_register: two translated modules are named %s\n",
                     code->name);
             abort();
@@ -511,7 +519,7 @@ void sr_module_code_register(const SrModuleCode *code) {
     }
     if (s_module_code_count == s_module_code_capacity) {
         size_t next = s_module_code_capacity ? s_module_code_capacity * 2u : 8u;
-        const SrModuleCode **grown = realloc((void *)s_module_codes, next * sizeof(*grown));
+        SrModuleRegistration *grown = realloc(s_module_codes, next * sizeof(*grown));
         if (!grown) {
             fprintf(stderr, "sr_module_code_register: out of memory\n");
             abort();
@@ -519,13 +527,13 @@ void sr_module_code_register(const SrModuleCode *code) {
         s_module_codes = grown;
         s_module_code_capacity = next;
     }
-    s_module_codes[s_module_code_count++] = code;
+    s_module_codes[s_module_code_count++] = (SrModuleRegistration){code, NULL};
 }
 
 const SrModuleCode *sr_module_code_find(const char *name) {
     if (!name) return NULL;
     for (size_t i = 0; i < s_module_code_count; i++) {
-        if (module_name_equal(s_module_codes[i]->name, name)) return s_module_codes[i];
+        if (module_name_equal(s_module_codes[i].code->name, name)) return s_module_codes[i].code;
     }
     return NULL;
 }
@@ -533,7 +541,7 @@ const SrModuleCode *sr_module_code_find(const char *name) {
 unsigned sr_module_code_count(void) { return (unsigned)s_module_code_count; }
 
 const SrModuleCode *sr_module_code_at(unsigned index) {
-    return index < s_module_code_count ? s_module_codes[index] : NULL;
+    return index < s_module_code_count ? s_module_codes[index].code : NULL;
 }
 
 #define MODULE_FNV1A64_BASIS 0xcbf29ce484222325ull
@@ -603,8 +611,48 @@ static uint32_t module_live_word(uint32_t address) {
     return sr_r32(address);
 }
 
-SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
-                                       SrModuleBindDetail *detail) {
+static void unbind_overlay(const SrModuleCode *code) {
+    sr_module_code_unbind(code);
+    fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
+            code->name, code->link_low, code->link_high);
+    NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
+}
+
+/* Captures have fixed addresses. Their spans and entries are in address order.
+ * A zero-word stop stub supplies no entry. */
+static int capture_covers(const SrModuleCode *next, const SrModuleCode *old) {
+    uint32_t i = 0;
+    for (uint32_t j = 0; j < old->nspans; j++) {
+        uint32_t pc = old->spans[j].start;
+        while (pc < old->spans[j].end) {
+            while (i < next->nspans && next->spans[i].end <= pc) i++;
+            if (i == next->nspans || next->spans[i].start > pc) return 0;
+            pc = next->spans[i].end;
+        }
+    }
+    i = 0;
+    for (uint32_t j = 0; j < old->nfuncs; j++) {
+        if (!old->funcs[j].nwords) continue;
+        uint32_t entry = old->funcs[j].offset;
+        while (i < next->nfuncs && next->funcs[i].offset < entry) i++;
+        if (i == next->nfuncs || next->funcs[i].offset != entry || !next->funcs[i].nwords) return 0;
+    }
+    return 1;
+}
+
+static int captures_disjoint(const SrModuleCode *a, const SrModuleCode *b) {
+    uint32_t i = 0, j = 0;
+    while (i < a->nspans && j < b->nspans) {
+        if (a->spans[i].end <= b->spans[j].start) i++;
+        else if (b->spans[j].end <= a->spans[i].start) j++;
+        else return 0;
+    }
+    return 1;
+}
+
+static SrModuleBindResult module_bind(const SrModuleCode *code, uint32_t base,
+                                      SrModuleBindDetail *detail, uint32_t *changed,
+                                      const SrModuleBinding **overlap) {
     SrModuleBindDetail scratch;
     if (!detail) detail = &scratch;
     memset(detail, 0, sizeof(*detail));
@@ -625,6 +673,8 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
         detail->address = (uint32_t)start;
         return SR_MODULE_BIND_IMAGE_UNREADABLE;
     }
+    const SrModuleCode *replace[SR_MODULE_CODE_MAX_BOUND];
+    unsigned count = 0;
     int free_slot = -1;
     for (unsigned i = 0; i < SR_MODULE_CODE_MAX_BOUND; i++) {
         if (!atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire)) {
@@ -633,11 +683,27 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
         }
         const SrModuleBinding *other = &s_module_bindings[i];
         if (start < other->end && other->start < end) {
+            if (code->is_capture && other->code->is_capture) {
+                if (captures_disjoint(code, other->code)) continue;
+                if (changed && capture_covers(other->code, code)) return SR_MODULE_BIND_ALREADY_BOUND;
+                if (changed && capture_covers(code, other->code)) {
+                    replace[count++] = other->code;
+                    if (free_slot < 0) free_slot = (int)i;
+                    continue;
+                }
+            }
             detail->address = other->start;
+            if (overlap) *overlap = other;
             return SR_MODULE_BIND_OVERLAP;
         }
     }
     if (free_slot < 0) return SR_MODULE_BIND_TABLE_FULL;
+
+    /* All checks passed, including conflicts beyond the captures we replace. */
+    for (unsigned i = 0; i < count; i++) {
+        unbind_overlay(replace[i]);
+        (*changed)++;
+    }
 
     /* The base variable of a module that has had two images is the running thread's: a body
      * names its image as it is entered, never the bind. */
@@ -677,12 +743,28 @@ SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
     return SR_MODULE_BIND_OK;
 }
 
+SrModuleBindResult sr_module_code_bind(const SrModuleCode *code, uint32_t base,
+                                       SrModuleBindDetail *detail) {
+    return module_bind(code, base, detail, NULL, NULL);
+}
+
 static void module_unbind_slot(int slot) {
     SrModuleBinding binding = s_module_bindings[slot];
     atomic_store_explicit(&s_module_binding_live[slot], 0u, memory_order_release);
     atomic_fetch_sub_explicit(&s_module_bound_count, 1u, memory_order_release);
     sr_code_tables_changed();
-    sr_stale_forget_range(binding.start, binding.end - binding.start);
+    /* A new image in this slot starts a new conflict, even at the same address. */
+    for (size_t i = 0; i < s_module_code_count; i++) {
+        if (s_module_codes[i].overlap == &s_module_bindings[slot]) s_module_codes[i].overlap = NULL;
+    }
+    if (binding.code->is_capture) {
+        for (uint32_t i = 0; i < binding.code->nspans; i++) {
+            const SrModuleSpan *span = &binding.code->spans[i];
+            sr_stale_forget_range(span->start, span->end - span->start);
+        }
+    } else {
+        sr_stale_forget_range(binding.start, binding.end - binding.start);
+    }
     memset(&s_module_bindings[slot], 0, sizeof(s_module_bindings[slot]));
 }
 
@@ -708,14 +790,19 @@ int sr_module_code_is_bound(const SrModuleCode *code, uint32_t *base_out) {
     return 1;
 }
 
+static int module_span_owns(const SrModuleCode *code, uint32_t link_pc);
+
 static const SrModuleBinding *module_binding_for(uint32_t pc) {
+    const SrModuleBinding *gap = NULL;
     if (atomic_load_explicit(&s_module_bound_count, memory_order_acquire) == 0u) return NULL;
     for (unsigned i = 0; i < SR_MODULE_CODE_MAX_BOUND; i++) {
         if (!atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire)) continue;
         const SrModuleBinding *binding = &s_module_bindings[i];
-        if (pc >= binding->start && pc < binding->end) return binding;
+        if (pc < binding->start || pc >= binding->end) continue;
+        if (!binding->code->is_capture || module_span_owns(binding->code, pc)) return binding;
+        gap = binding;
     }
-    return NULL;
+    return gap;  /* Still a named miss when no other capture owns this word. */
 }
 
 SrModuleEntry sr_module_enter_shared(uint32_t target) {
@@ -810,22 +897,24 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
     uint32_t changed = 0;
     /* Unbind first, so the overlay now in memory can take the range the old one held. */
     for (size_t i = 0; i < s_module_code_count; i++) {
-        const SrModuleCode *code = s_module_codes[i];
+        const SrModuleCode *code = s_module_codes[i].code;
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
         if (module_binding_slot(code) >= 0 && !overlay_resident(code)) {
-            sr_module_code_unbind(code);
-            fprintf(stderr, "CODE_OVERLAY_UNBOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
-                    code->name, code->link_low, code->link_high);
-            NK_PORT_EVENT(NK_PORT_CODE_UNBOUND, code->link_low, code->link_high - code->link_low, code->name);
+            unbind_overlay(code);
             changed++;
         }
     }
     for (size_t i = 0; i < s_module_code_count; i++) {
-        const SrModuleCode *code = s_module_codes[i];
+        SrModuleRegistration *entry = &s_module_codes[i];
+        const SrModuleCode *code = entry->code;
         if (!code->overlay_check_len || code->link_high <= lo || code->link_low >= hi) continue;
+        const SrModuleBinding *previous = entry->overlap;
+        entry->overlap = NULL;
         if (module_binding_slot(code) >= 0 || !overlay_resident(code)) continue;
         SrModuleBindDetail detail;
-        SrModuleBindResult result = sr_module_code_bind(code, 0u, &detail);
+        SrModuleBindResult result = module_bind(code, 0u, &detail, &changed, &entry->overlap);
+        if (result == SR_MODULE_BIND_OVERLAP && entry->overlap == previous) continue;
+        if (result == SR_MODULE_BIND_ALREADY_BOUND) continue;
         if (result == SR_MODULE_BIND_OK) {
             fprintf(stderr, "CODE_OVERLAY_BOUND: %s [0x%08" PRIx32 ",0x%08" PRIx32 ")\n",
                     code->name, code->link_low, code->link_high);
@@ -842,8 +931,7 @@ uint32_t sr_module_code_sync_overlays(uint32_t lo, uint32_t hi) {
 
 int sr_module_code_capture_covers(uint32_t pc) {
     const SrModuleBinding *binding = module_binding_for(pc);
-    return binding != NULL && binding->code->name != NULL &&
-           strncmp(binding->code->name, "code_capture_", 13u) == 0;
+    return binding != NULL && binding->code->is_capture;
 }
 
 int sr_module_code_fetch_authority(uint32_t pc) {
@@ -982,7 +1070,7 @@ void sr_module_code_reset(void) {
     memset(s_module_shared, 0, sizeof(s_module_shared));
     sr_module_shared_count = 0;
     sr_code_tables_changed();
-    free((void *)s_module_codes);
+    free(s_module_codes);
     s_module_codes = NULL;
     s_module_code_count = 0;
     s_module_code_capacity = 0;
@@ -1976,21 +2064,6 @@ typedef struct SrLoadedWords {
     uint32_t value[32];
 } SrLoadedWords;
 
-/* The register `opcode` copies into `*dest` (addu or or with $zero, addiu or addi), or 0. */
-static uint32_t copy_source(uint32_t opcode, uint32_t *dest) {
-    const uint32_t op = opcode >> 26, fn = opcode & 0x3Fu;
-    const uint32_t rs = (opcode >> 21) & 31u, rt = (opcode >> 16) & 31u, rd = (opcode >> 11) & 31u;
-    if (op == 0x08u || op == 0x09u) {
-        *dest = rt;
-        return rs;
-    }
-    if (op == 0u && (fn == 0x21u || fn == 0x25u) && (rs == 0u || rt == 0u)) {
-        *dest = rd;
-        return rs | rt;
-    }
-    return 0u;
-}
-
 /* The GPRs `opcode` writes, as a mask, read as generated code's walk reads them
  * (_gpr_writes in tools/analyze.py, and _frame_step's answer for an encoding it does not
  * classify): mfv and mfvc write rt, the other VFPU encodings no GPR, and any other encoding the
@@ -2038,7 +2111,7 @@ static uint32_t gpr_writes_mask(uint32_t opcode) {
 static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
     if ((opcode >> 26) == 0x23u && ((opcode >> 16) & 31u) == 29u) return 1;
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     return dest == 29u && source != 0u && source != 29u && (words->mask >> source & 1u) != 0u;
 }
 
@@ -2047,7 +2120,7 @@ static int loads_sp(uint32_t opcode, const SrLoadedWords *words) {
 static int copies_loaded_word(const CpuState *s, uint32_t opcode, const SrLoadedWords *words,
                               const uint32_t *frame_sp, int loaded_sp, uint32_t release_sp) {
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     if (source == 29u)
         return loaded_sp && frame_sp != NULL && sr_sp_may_be_away(*frame_sp, s->r[29], release_sp);
     return source != 0u && (words->mask >> source & 1u) != 0u;
@@ -2066,7 +2139,7 @@ static void note_loaded_words(SrLoadedWords *words, const CpuState *s, uint32_t 
             words->mask &= ~(1u << r);
     }
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     if ((opcode >> 26) == 0x23u) {
         dest = (opcode >> 16) & 31u;
     } else if (source == 0u || !source_was_loaded) {
@@ -2109,7 +2182,7 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
         return 1;
     }
     uint32_t dest = 0u;
-    const uint32_t source = copy_source(opcode, &dest);
+    const uint32_t source = sr_copy_source(opcode, &dest);
     const int moves = dest == 29u && source != 0u && source != 29u;
     *from = s->r[moves ? source : 29u];
     return moves || ((opcode >> 26) == 0x23u && rt == 29u);
@@ -2124,14 +2197,18 @@ static int sets_sp(const CpuState *s, uint32_t opcode, SrRegisterSpWrite write, 
  * releases nothing, but the run is away until it comes back. */
 static void note_sp_load(const CpuState *s, uint32_t opcode, int loads, uint32_t before,
                          const uint32_t *frame_sp, int *loaded_sp, uint32_t *release_sp,
-                         uint32_t *left_sp) {
-    /* Most instructions name another register where every write of $sp above names it. */
-    if ((((opcode >> 26) == 0u ? opcode >> 11 : opcode >> 16) & 31u) != 29u) return;
-    const uint32_t after = s->r[29];
+                         uint32_t *left_sp, int tracked, int *set_sp) {
+    /* Any other instruction leaves $sp alone, or moves it by a constant or to align it. loads_sp() and
+     * sets_sp() name only writes that sr_replaces_sp() counts. */
     const SrRegisterSpWrite write = register_sp_write(opcode);
+    const int replaced = sr_replaces_sp(opcode);
+    if (!replaced && write == SR_SP_WRITE_NONE) return;
+    const uint32_t after = s->r[29];
     const int replaces = loads || write == SR_SP_WRITE_REPLACE;
     uint32_t from = 0u;
-    const int sets = frame_sp != NULL && sets_sp(s, opcode, write, &from);
+    const int sets = sets_sp(s, opcode, write, &from) && frame_sp;
+    if (replaced) *set_sp = 1;
+    if (tracked && frame_sp && replaced) sr_note_stack_set(s, before);
     if (sets) {
         uint32_t verdict = SR_TAIL_OWES;
         if (*loaded_sp) verdict = SR_TAIL_RELEASES;
@@ -2177,11 +2254,11 @@ static void note_step_return(int tail_step, int loaded_sp, uint32_t release_sp) 
  * flow, which the interpreter follows: a callee that points $ra at a trampoline, or the
  * return of a call the interpreter ran inline. */
 static int interp_returns_past_its_call(CpuState *s, const SrGuestInterpCallBoundary *boundary,
-                                        uint32_t target, uint32_t sp, int left_frame) {
+                                        uint32_t target, uint32_t sp, int left_frame, int set_sp) {
     if (boundary != NULL && target == boundary->resume_pc) return 0;
     return sr_aot_return_boundary_encloses_resume(s, target, sp) ||
-           (left_frame && sr_aot_return_boundary_in_interrupted_code(
-                              s, boundary != NULL ? boundary->entry_sp : UINT32_MAX, sp));
+           ((left_frame || set_sp) && sr_aot_return_boundary_in_interrupted_code(
+                              s, boundary != NULL ? boundary->entry_sp : UINT32_MAX, sp, left_frame));
 }
 
 /* SR_DISPLOG, read once: the interpreter is entered on every interpreted dispatch, so it
@@ -2192,20 +2269,68 @@ static int guest_interp_displog(void) {
     return s_displog;
 }
 
-static SrGuestInterpResult sr_guest_interp_run_internal(
+/* Keep inline return addresses for module unload, separate from native
+ * continuations. Nested runs share storage but cannot retire a caller's links. */
+/* Each interpreter run indexes its own links by PC. Positions are one based
+ * so the index survives realloc and an empty bucket is zero. */
+#define INLINE_BUCKET(pc) (((pc) >> 2) & 31u)
+static void inline_call(uint32_t pc, uint32_t sp, size_t *heads) {
+    SrInlineCalls *calls = &sr_inline_calls;
+    if (calls->count == calls->capacity) {
+        size_t capacity = calls->capacity ? calls->capacity * 2u : 16u;
+        void *links = capacity > calls->capacity && capacity <= SIZE_MAX / sizeof(*calls->links)
+            ? realloc(calls->links, capacity * sizeof(*calls->links)) : NULL;
+        if (!links) sr_tail_fatal("inline-return-tracking-unavailable", pc);
+        calls->links = links;
+        calls->capacity = capacity;
+    }
+    calls->links[calls->count].pc = pc;
+    calls->links[calls->count].sp = sp;
+    calls->links[calls->count].previous = heads[INLINE_BUCKET(pc)];
+    heads[INLINE_BUCKET(pc)] = ++calls->count;
+}
+
+/* Execution is at `pc` by a jump or by running on. An inline call of this run that returns to `pc`
+ * on this $sp has ended, and so have those made under it. A computed jump also ends one whose
+ * callee came back on another stack. So does any other jump to the newest call's link that had
+ * that call's $sp until its delay slot changed it (`slot_sp`): an older call at another depth is
+ * no evidence of a return. */
+static int end_inline_call(uint32_t pc, uint32_t sp, size_t *heads, int computed, const uint32_t *slot_sp) {
+    SrInlineCalls *calls = &sr_inline_calls;
+    size_t ends = 0u;
+    for (size_t i = heads[INLINE_BUCKET(pc)]; i; i = calls->links[i - 1u].previous) {
+        if (calls->links[i - 1u].pc != pc) continue;
+        if (calls->links[i - 1u].sp == sp) {
+            ends = i;
+            break;
+        }
+        if (!ends && (computed || (slot_sp && i == calls->count && calls->links[i - 1u].sp == *slot_sp))) ends = i;
+    }
+    if (!ends) return 0;
+    const int matched = calls->links[ends - 1u].sp == sp;
+    while (calls->count >= ends) {
+        const size_t i = --calls->count;
+        heads[INLINE_BUCKET(calls->links[i].pc)] = calls->links[i].previous;
+    }
+    return matched;
+}
+
+static SrGuestInterpResult interp_loop(
     CpuState *s,
     uint32_t entry,
     const SrGuestInterpCallBoundary *boundary,
     int tail_step,
     SrGuestInterpFault *fault) {
     uint32_t pc = entry;
+    size_t heads[32] = {0};
+    int arrived_by_jump = 0;
     unsigned long long instruction_count = 0u;
     uint32_t previous = 0u, old_fcc = 0u, old_cc = 0u;
     unsigned mtvc_age = 0u;
     const int log_dispatch = guest_interp_displog();
     /* Whether this run has loaded $sp out of the stack its frame allocated (#1935), and has not
      * come back to it. */
-    int loaded_sp = 0;
+    int loaded_sp = 0, set_sp = 0;
     uint32_t release_sp = 0u;
     uint32_t left_sp = 0u;   /* where $sp was when it left, 0 in its frame (note_sp_load) */
     SrLoadedWords loaded_words;
@@ -2214,6 +2339,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
     const uint32_t tail_entry_sp = s->r[29];
     const uint32_t *frame_sp = boundary != NULL ? &boundary->entry_sp
                                : tail_step ? &tail_entry_sp : NULL;
+    const int tracked = boundary ? boundary->site_boundary : tail_step;
     /* Whether `pc` was reached by a computed transfer (jr/jalr), not a static one or by
      * running on: a TAIL step's record keeps the target's body only for the latter. */
     int reached_by_computed = 0;
@@ -2282,6 +2408,9 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             set_fault(fault, pc, 0u, pc, 0);
             return SR_GUEST_INTERP_MISALIGNED_PC;
         }
+        if (!arrived_by_jump && heads[INLINE_BUCKET(pc)])
+            end_inline_call(pc, s->r[29], heads, 0, NULL);
+        arrived_by_jump = 0;
 
         /* Safe-point poll (spec 3.5): before each instruction, never between
          * a branch and its delay slot (the slot below runs without polling).
@@ -2352,6 +2481,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                              s->r[29] != boundary->entry_sp;
             const uint32_t entry_sp = owes ? boundary->entry_sp : 0u;
             sr_tail_transfer.released = 0u;
+            if (tracked) sr_note_stack_handoff(s, owes);
             const int returned_elsewhere = dispatch_call_continue(s, pc, boundary);
             const int released = sr_tail_transfer.released != 0u &&
                                   sr_tail_transfer.release_sp >= entry_sp;
@@ -2435,6 +2565,8 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 return SR_GUEST_INTERP_FETCH_BOUNDARY;
             }
 
+            if (!transfer.computed && transfer.link_register == 31 && transfer.target == pc + 8u)
+                sr_note_pc_read(s, pc + 8u);
             if (transfer.likely && !transfer.taken) {
                 /* A not-taken branch-likely nullifies pc+4 completely: do not
                  * fetch it, trace it, or apply any store/register/FPU effect. */
@@ -2490,7 +2622,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
             SrGuestInterpResult delay_result = execute_noncontrol(
                 s, s->vfpuCtrl[3], pc + 4u, delay_opcode, &delay_store_address, &delay_store_size, fault);
             note_sp_load(s, delay_opcode, delay_loads_sp, delay_sp, frame_sp,
-                         &loaded_sp, &release_sp, &left_sp);
+                         &loaded_sp, &release_sp, &left_sp, tracked, &set_sp);
             note_loaded_words(&loaded_words, s, delay_opcode, delay_source_loaded);
             s->in_delay_slot = 0u;
             s->next_pc = saved_next_pc;
@@ -2514,7 +2646,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * the callee returned and silently drop the rest of the interpreted
              * caller. An unlinked transfer keeps the TAIL handoff. So does a JAL or
              * linking REGIMM branch to its own link address. It just reads the PC, here as
-             * in generated code; a body there that returns to the link isn't run again (#6332). */
+             * in generated code. A native return to that link must still be checked (#6332). */
             const int link_pc_read = !transfer.computed && transfer.target == pc + 8u;
             const int linked_call = transfer.taken && transfer.link_register >= 0 && !link_pc_read;
             if (linked_call && sr_lookup(transfer.target) &&
@@ -2555,7 +2687,13 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
                 s->pc = pc;
                 continue;
             }
-            /* Inline calls have no return record. The slot has set the callee's $sp. */
+            int inline_return = 0;
+            arrived_by_jump = transfer.taken;
+            if (linked_call) {
+                inline_call(pc + 8u, s->r[29], heads);
+            } else if (transfer.taken) {
+                inline_return = end_inline_call(transfer.target, s->r[29], heads, transfer.computed, &delay_sp);
+            }
             if (linked_call && sr_interp_linked_call) sr_interp_linked_call(s);
             /* `jr $ra` past this run's call (#2016). Running on from the target would run the
              * continuation of a native caller that is still on the host stack and will run it
@@ -2566,7 +2704,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
              * its own continuation. Under any other call boundary that caller is this run's
              * own, so it is the named mismatch stop a native callee of that call gets. */
             if ((opcode >> 21) == 31u && (opcode & 0x3fu) == 0x08u &&
-                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29], loaded_sp)) {
+                interp_returns_past_its_call(s, boundary, transfer.target, s->r[29], loaded_sp, set_sp && !inline_return)) {
                 if (log_dispatch) {
                     fprintf(stderr,
                             "GUEST_INTERP_RETURN_ELSEWHERE pc=0x%08" PRIx32 " target=0x%08" PRIx32
@@ -2612,7 +2750,7 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         SrGuestInterpResult result = execute_noncontrol(
             s, visible_cc, pc, opcode, &store_address, &store_size, fault);
         note_sp_load(s, opcode, step_loads_sp, sp_before, frame_sp,
-                     &loaded_sp, &release_sp, &left_sp);
+                     &loaded_sp, &release_sp, &left_sp, tracked, &set_sp);
         note_loaded_words(&loaded_words, s, opcode, step_source_loaded);
         if (result != SR_GUEST_INTERP_AOT_HANDOFF) {
             if (result == SR_GUEST_INTERP_EXCEPTION ||
@@ -2630,6 +2768,15 @@ static SrGuestInterpResult sr_guest_interp_run_internal(
         reached_by_return = 0;
         s->pc = pc;
     }
+}
+
+static SrGuestInterpResult sr_guest_interp_run_internal(
+    CpuState *s, uint32_t entry, const SrGuestInterpCallBoundary *boundary,
+    int tail_step, SrGuestInterpFault *fault) {
+    const size_t base = sr_inline_calls.count;
+    SrGuestInterpResult result = interp_loop(s, entry, boundary, tail_step, fault);
+    sr_inline_calls.count = base;
+    return result;
 }
 
 SrGuestInterpResult sr_guest_interp_run(

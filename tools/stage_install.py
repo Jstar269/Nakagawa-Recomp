@@ -1409,7 +1409,7 @@ _ORIGINAL_BLOCK = ORIGINAL_RUN_BYTES // 2
 #: of every block in it.
 ORIGINAL_LONG_RUN_BYTES = 1024
 _ORIGINAL_LONG_WINDOW = ORIGINAL_LONG_RUN_BYTES // 2
-#: What such a stretch must still need after deflate, its plain parts (``_is_plain``) left out.
+#: What such a stretch must still need after deflate, its plain parts (``_is_regular``) left out.
 _ORIGINAL_LONG_DEFLATED = 128
 #: Pictures and maps of flat areas are plain nearly everywhere, and what they say is where each area
 #: ends. Wider windows beside a block join such data across its flat parts. What no other rule reports
@@ -1500,11 +1500,60 @@ def _deflate_tables() -> dict[str, bytes]:
     }
 
 
+def _aes_tables() -> dict[str, bytes]:
+    """The tables of AES's public C implementation (rijndael-alg-fst.c, kept in OpenBSD's rijndael.c), as a
+    little-endian machine holds them, computed from FIPS 197."""
+
+    def times(left: int, right: int) -> int:  # section 4.2, multiplication of two bytes
+        product = 0
+        for _bit in range(8):
+            product ^= left if right & 1 else 0
+            left = left << 1 ^ (0x11B if left & 0x80 else 0)
+            right >>= 1
+        return product
+    powers = [1]  # of 3, which reaches every byte but 0
+    while len(powers) < 255:
+        powers.append(times(powers[-1], 3))
+    inverses = [0] + [powers[-powers.index(value) % 255] for value in range(1, 256)]
+    box = []  # section 5.1.1: each bit of the inverse and the four after it, and 0x63
+    for inverse in inverses:
+        turned = inverse * 0x101
+        box.append((turned ^ turned >> 4 ^ turned >> 5 ^ turned >> 6 ^ turned >> 7) & 0xFF ^ 0x63)
+    inverse_box = [box.index(value) for value in range(256)]
+    tables = {}
+    for name, substitute, factors in (("Te", box, (2, 1, 1, 3)), ("Td", inverse_box, (14, 9, 13, 11))):
+        columns = [bytes(times(value, factor) for factor in factors) for value in substitute]
+        for turn in range(4):
+            tables[f"AES {name}{turn} (FIPS 197; rijndael-alg-fst.c)"] = b"".join(
+                (column[4 - turn:] + column[:4 - turn])[::-1] for column in columns)
+        tables[f"AES {name}4 (FIPS 197; rijndael-alg-fst.c)"] = b"".join(bytes([value] * 4) for value in substitute)
+    return tables
+
+
+def _library_texts() -> dict[str, bytes]:
+    """Groups a linker may keep in whole or in part, with four-byte alignment."""
+
+    def laid_out(*texts: str) -> bytes:  # each with its zero byte, the next one at a multiple of four
+        return b"".join(text.encode("ascii") + bytes(4 - len(text) % 4) for text in texts)
+    traits = "std::char_traits<char>"
+    return {
+        "messages of the C++ runtime's last handler (GNU libstdc++, vterminate.cc)":
+            laid_out("terminate called recursively\n", "terminate called after throwing an instance of '"),
+        "short names and full names of the standard strings and streams (GNU libiberty, cp-demangle.c)":
+            laid_out("std::string", f"std::basic_string<char, {traits}, std::allocator<char> >",
+                     *(text for name in ("istream", "ostream", "iostream")
+                       for text in (f"std::{name}", f"std::basic_{name}<char, {traits} >"))),
+        "messages of inflate for a damaged block (zlib, inflate.c)":
+            laid_out("invalid block type", "invalid stored block lengths", "too many length or distance symbols",
+                     "invalid code lengths set", "invalid bit length repeat"),
+    }
+
+
 def _public_tables() -> dict[str, bytes]:
     """The reviewed exceptions of the original bytes scan, by their public source.
 
     C runtimes and common libraries carry these tables, so a game and this package can both hold one.
-    Each is computed from its definition or written as numbers, never copied from a game. Add one only
+    Each is computed from its definition or written from that source, never copied from a game. Add one only
     when the scan has reported it and a public source defines every byte of it.
     """
     crc = list(range(256))
@@ -1531,6 +1580,9 @@ def _public_tables() -> dict[str, bytes]:
     return {
         "powers of ten, 1e0 to 1e22 (David M. Gay's dtoa.c, tens)":
             struct.pack("<23d", *(float(10 ** power) for power in range(23))),
+        "powers of ten in newlib's order (mprec.c, __mprec_tinytens, __mprec_bigtens and __mprec_tens)":
+            struct.pack("<35d", *(float(f"1e{power}") for power in (
+                -16, -32, -64, -128, -256, 16, 32, 64, 128, 256, *range(25)))),
         "the three constants of dtoa's first estimate, after 1.5 (David M. Gay's dtoa.c)":
             struct.pack("<4d", 1.5, 0.289529654602168, 0.1760912590558, 0.301029995663981),
         **{f"CRC-32, reflected polynomial 0xEDB88320 (ISO 3309, RFC 1952 section 8), {count} zero byte(s) after each":
@@ -1548,12 +1600,15 @@ def _public_tables() -> dict[str, bytes]:
         "zigzag order of an 8 by 8 block (ITU-T T.81 figure A.6)": bytes(zigzag),
         "places of an 8 by 8 block in the zigzag order (ITU-T T.81 figure A.6)": bytes(places),
         **_deflate_tables(),
+        **_aes_tables(),
         "MD5 T[1] to T[64] (RFC 1321 section 3.4)":
             struct.pack("<64I", *(int(abs(math.sin(n)) * 2 ** 32) for n in range(1, 65))),
         "2/pi in 24-bit digits (Sun fdlibm e_rem_pio2.c, two_over_pi)":
             struct.pack("<66I", *(two_over_pi >> (1600 - 24 * n) & 0xFFFFFF for n in range(1, 67))),
         "multiples of pi/2 as rounded floats (fdlibm's float port ef_rem_pio2.c, npio2_hw)":
             struct.pack("<32I", *(bits & 0xFFFFFF00 for bits in floats)),
+        "2/pi in 8-bit digits (fdlibm's float port ef_rem_pio2.c, two_over_pi)":
+            struct.pack("<198I", *(two_over_pi >> (1600 - 8 * n) & 0xFF for n in range(1, 199))),
         "multiples of pi/2, the high words of doubles (Sun fdlibm e_rem_pio2.c, npio2_hw)":
             struct.pack("<32I", *doubles[1::2]),
         "pi/2 in 24-bit pieces (Sun fdlibm k_rem_pio2.c, PIo2)":
@@ -1561,15 +1616,31 @@ def _public_tables() -> dict[str, bytes]:
         "pio2_1, pio2_1t, pio2_2, pio2_2t, invpio2, half, pio2_3 and pio2_3t (Sun fdlibm e_rem_pio2.c)":
             struct.pack("<8Q", 0x3FF921FB54400000, 0x3DD0B4611A626331, 0x3DD0B4611A600000, 0x3BA3198A2E037073,
                         0x3FE45F306DC9C883, 0x3FE0000000000000, 0x3BA3198A2E000000, 0x397B839A252049C1),
-        "ivln2, two53, L6 and L5 (Sun fdlibm e_pow.c)":
-            struct.pack("<4Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65),
+        "ivln2, two53, L6 to L1, 3, cp_h, cp and cp_l (Sun fdlibm e_pow.c)":
+            struct.pack("<12Q", 0x3FF71547652B82FE, 0x4340000000000000, 0x3FCA7E284A454EEF, 0x3FCD864A93C9DB65,
+                        0x3FD17460A91D4101, 0x3FD55555518F264D, 0x3FDB6DB6DB6FABFF, 0x3FE3333333333303,
+                        0x4008000000000000, 0x3FEEC709E0000000, 0x3FEEC709DC3A03FD, 0xBE3E2FE0145B01F5),
         "section names of a PSP module (PSPSDK's linkfile.prx)":
             b"".join(b"." + name.encode("ascii") + b"\0" for name in sections),
+        "AES round constants (FIPS 197 section 5.2, rijndael-alg-fst.c, rcon)":
+            struct.pack("<10I", *(x << 24 for x in (1, 2, 4, 8, 16, 32, 64, 128, 0x1B, 0x36))),
+        **_library_texts(),
     }
 
 
 @functools.cache
+def _public_values() -> re.Pattern[bytes]:
+    """Match complete tables and independently linked, zero-padded strings."""
+    groups = _library_texts()
+    values = [table for name, table in _public_tables().items() if name not in groups]
+    for group in groups.values():
+        values.extend(re.findall(rb"[^\0]+\0+", group))
+    return re.compile(b"|".join(map(re.escape, sorted(values, key=len, reverse=True))))
+
+
+@functools.cache
 def _public_blocks() -> frozenset[bytes]:
+    """Every 32 bytes in a row of the public tables. The scan looks for them even when they look like filler."""
     return frozenset(table[at:at + _ORIGINAL_BLOCK] for table in _public_tables().values()
                      for at in range(len(table) - _ORIGINAL_BLOCK + 1))
 
@@ -1603,28 +1674,44 @@ def _is_regular(block: bytes) -> bool:
             or _has_constant_step(block))
 
 
-def _is_plain(block: bytes) -> bool:
-    """Whether 32 bytes say nothing even in a long stretch: they are regular or a piece of a public
-    table. Few byte values alone are not plain."""
-    return _is_regular(block) or block in _public_blocks()
+def _skip_block(block: bytes) -> bool:
+    # In particular the first blocks of dtoa's powers of ten can look like padding.
+    return _is_filler(block) and block not in _public_blocks()
 
 
 def _is_common(block: bytes) -> bool:
-    """Whether 32 bytes of a shared run say nothing about where it came from: filler, 24 or more zero
-    bytes, whole 16-, 32- or 64-bit numbers with one constant step, or a piece of a public table."""
-    return (_is_filler(block) or block.count(0) >= 24 or block in _public_blocks()
-            or _has_constant_step(block))
+    return _is_filler(block) or block.count(0) >= 24 or _has_constant_step(block)
+
+
+def _own_bytes(run: bytes) -> bytes:
+    """What a shared run holds beside public data, joined: neither part of a whole public value nor of 32
+    bytes in a row from a public table. A linker keeps any part of a group of texts, and two files often
+    share a few bytes of padding beside a table. Flat and stepped blocks stay, for the rules about those."""
+    public = bytearray(len(run))
+    for match in _public_values().finditer(run):
+        public[match.start():match.end()] = b"\1" * (match.end() - match.start())
+    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
+        block = run[at:at + _ORIGINAL_BLOCK]
+        if block in _public_blocks() and not _is_regular(block):
+            public[at:at + _ORIGINAL_BLOCK] = b"\1" * _ORIGINAL_BLOCK
+    return bytes(itertools.compress(run, (not known for known in public)))
 
 
 def _holds_original_run(run: bytes) -> bool:
-    """Whether ``ORIGINAL_RUN_BYTES`` in a row are left in ``run`` outside its common stretches."""
+    """Whether a shared run is a piece of an original: ``ORIGINAL_RUN_BYTES`` in a row outside its common
+    stretches. Beside public data half as many are enough, with the pieces on both sides of it joined, so
+    that a table or a text between two pieces hides neither."""
+    if len(run) < ORIGINAL_RUN_BYTES:
+        return False
+    own = _own_bytes(run)
+    limit = ORIGINAL_RUN_BYTES if len(own) == len(run) else _ORIGINAL_BLOCK
     start = 0
-    for at in range(len(run) - _ORIGINAL_BLOCK + 1):
-        if at - start >= ORIGINAL_RUN_BYTES:
+    for at in range(len(own) - _ORIGINAL_BLOCK + 1):
+        if at - start >= limit:
             return True  # no later stretch reaches back to the bytes before ``at``
-        if _is_common(run[at:at + _ORIGINAL_BLOCK]):
+        if _is_common(own[at:at + _ORIGINAL_BLOCK]):
             start = at + _ORIGINAL_BLOCK
-    return len(run) - start >= ORIGINAL_RUN_BYTES
+    return len(own) - start >= limit
 
 
 def _long_run_outline(run: bytes) -> bytes | None:
@@ -1632,19 +1719,16 @@ def _long_run_outline(run: bytes) -> bytes | None:
     it outside its plain parts still needs ``_ORIGINAL_LONG_DEFLATED`` bytes after deflate.
 
     Otherwise its outline, for ``_say_enough_together``: that rest, and of every regular part the first 16
-    bytes and the length. A whole ramp is one short entry there, a flat picture one for each edge. A piece of
-    a public table that is not regular is none, or a file with many tables would say enough.
+    bytes and the length. A whole ramp is one short entry there, a flat picture one for each edge.
     """
     rest, outline = bytearray(), bytearray()
     kept, enough = 0, 4096  # everything before ``kept`` is in ``rest`` or plain
     first = last = -_ORIGINAL_BLOCK  # where the first and the latest block of the current regular part begin
     for at in range(len(run) - _ORIGINAL_BLOCK + 1):
-        if _is_plain(run[at:at + _ORIGINAL_BLOCK]):
+        if _is_regular(run[at:at + _ORIGINAL_BLOCK]):
             rest += run[kept:at]
             outline += run[kept:at]
             kept = at + _ORIGINAL_BLOCK
-            if not _is_regular(run[at:kept]):
-                continue
             if at - last > 8:  # a number ramp is regular only where a whole number begins
                 outline += (last - first).to_bytes(4, "little") + run[at:at + _ORIGINAL_BLOCK // 2]
                 first = at
@@ -1883,7 +1967,7 @@ def _windows(data: bytes | mmap.mmap, at: int,
             if not known(key):
                 break
             yield start, length, key
-    if not _is_filler(data[at:at + _ORIGINAL_BLOCK]):
+    if not _skip_block(data[at:at + _ORIGINAL_BLOCK]):
         for start in range(max(0, at - _ORIGINAL_BLOCK), min(at, len(data) - ORIGINAL_RUN_BYTES) + 1):
             window = data[start:start + ORIGINAL_RUN_BYTES]
             if known(window):
@@ -1897,7 +1981,7 @@ def _flat_edges(data: bytes, plain: set[bytes]) -> Iterator[int]:
     half = _ORIGINAL_BLOCK // 2
     for place, (left, right) in enumerate(itertools.pairwise(parts)):
         if (left != right or left[:half] != left[half:]) and left in plain and right in plain:
-            if not _is_plain(left[half:] + right[:half]):
+            if not _is_regular(left[half:] + right[:half]):
                 yield place * _ORIGINAL_BLOCK + half
 
 
@@ -1907,9 +1991,9 @@ def _original_runs(batch: list[tuple[str, bytes]],
     blocks: set[bytes] = set()
     for _name, data in batch:
         blocks.update(struct.unpack_from(f"{_ORIGINAL_BLOCK}s" * (len(data) // _ORIGINAL_BLOCK), data))
-    plain = {block for block in blocks if _is_filler(block) and _is_plain(block)}
-    few = {block for block in blocks if _is_filler(block) and block not in plain}
-    blocks = {block for block in blocks if not _is_filler(block)}
+    plain = {block for block in blocks if _skip_block(block) and _is_regular(block)}
+    few = {block for block in blocks if _skip_block(block) and block not in plain}
+    blocks = {block for block in blocks if not _skip_block(block)}
     # A block of few byte values is in every picture and table. It counts only with a long window beside it.
     beside = {hash(data[start:start + _ORIGINAL_LONG_WINDOW]) for _name, data in batch
               for at in range(0, len(data) - _ORIGINAL_BLOCK + 1, _ORIGINAL_BLOCK)
@@ -1994,8 +2078,8 @@ def _group_runs(group: list[tuple[str, bytes, int]],
             content = data[run.offset:run.offset + run.length]
             if _holds_original_run(content):
                 runs.append(run)
-            elif run.length >= _ORIGINAL_LONG_WINDOW:
-                outline = _long_run_outline(content)
+            elif len(own := _own_bytes(content)) >= _ORIGINAL_LONG_WINDOW:
+                outline = _long_run_outline(own)
                 if outline is None:
                     runs.append(run)
                 else:
@@ -2009,8 +2093,8 @@ def scan_original_bytes(package: Path, originals: list[tuple[int, Path]]) -> int
     """Refuse ``package`` when a file in it holds a run of an original's bytes; return the files scanned.
 
     ``originals`` comes from ``original_input_files``. Every shared run of ``ORIGINAL_RUN_BYTES`` or more
-    is found wherever it starts; it counts when that many bytes in a row are left outside its common
-    stretches (``_is_common``: filler, constant steps and the public tables of ``_public_tables``). A
+    counts when that many bytes in a row are left outside filler and constant steps (``_is_common``).
+    Beside public data (``_public_tables``) 32 bytes are enough (``_holds_original_run``). A
     long shared stretch also counts as a whole, however few byte values it has (``_long_run_outline``),
     and simple stretches of one file count together (``_say_enough_together``). A file is compared as the
     package stores it: what a compressed or encrypted file inside the package holds is not seen. The two

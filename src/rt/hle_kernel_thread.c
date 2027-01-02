@@ -165,8 +165,8 @@ static uint32_t h_ExitDeleteThread(CpuState *s) {
  * to PSP-WAIT-KINDS-001 (PSP-3000 median, 10 and 500 us at 222 and 333 MHz).
  * These are fitted cycle counts. PSP-THREAD-COSTS-001 corroborates the shape
  * only (CAPTURED). Other inputs are extrapolations, including 1 and 2 us,
- * for which the PSP sometimes returned immediately. Only the two plain
- * syscalls below use the fit. Runtime delays keep their own deadlines. */
+ * for which the PSP sometimes returned immediately. Runtime delays keep
+ * their own deadlines. */
 #define WAIT_TIMING_FLOOR_US 200u
 #define WAIT_TIMING_DELAY_SETTLE 1200u     /* CPU cycles */
 #define WAIT_TIMING_DELAY_BACK 5600u
@@ -179,7 +179,7 @@ int wait_timing_on(void) {
         const char *on = getenv("SR_WAIT_TIMING");
         s_wait_timing = on && strcmp(on, "1") == 0;
         if (s_wait_timing)
-            fprintf(stderr, "WAIT_TIMING: on, fitted DelayThread and WaitSema deadlines "
+            fprintf(stderr, "WAIT_TIMING: on, fitted delays and timeouts "
                             "(PSP-WAIT-KINDS-001), CPU clock %u MHz\n",
                     (unsigned)sr_power_cpu_clock_mhz());
     }
@@ -203,11 +203,24 @@ static uint64_t wait_timing_us(uint64_t usec, uint32_t settle, uint32_t back) {
     return (floor_cycles + back + mhz / 2u) / mhz;
 }
 uint64_t wait_timing_delay_us(uint64_t usec) {
+    static int log = -1;
+    if (usec && hle_env_switch(&log, "SR_DELAYLOG"))
+        fprintf(stderr, "GUEST_DELAY requested_us=%llu\n", (unsigned long long)usec);
     return wait_timing_us(usec, WAIT_TIMING_DELAY_SETTLE, WAIT_TIMING_DELAY_BACK);
 }
 uint64_t wait_timing_timeout_us(uint64_t usec) {
     return wait_timing_us(usec, WAIT_TIMING_TIMEOUT_SETTLE, WAIT_TIMING_TIMEOUT_BACK);
 }
+
+/* The other three timed waits in PSP-WAIT-KINDS-001. Fit the return
+ * cost at 500 us and the remaining cost at 10 us. A block takes 32 bits. */
+static uint32_t wait_limit_us(uint32_t usec, uint32_t settle, uint32_t back) {
+    const uint64_t length = wait_timing_us(usec, settle, back);
+    return length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
+}
+uint32_t wait_timing_event_us(uint32_t usec) { return wait_limit_us(usec, 500u, 8400u); }
+uint32_t wait_timing_mbx_us(uint32_t usec) { return wait_limit_us(usec, 1300u, 8400u); }
+uint32_t wait_timing_join_us(uint32_t usec) { return wait_limit_us(usec, 1300u, 7500u); }
 
 /* The delay of DelayThread and DelaySysClockThread: 0 when it runs its course, or the result a
  * sceKernelReleaseWaitThread ended it with (sched_release_thread_delay). */
@@ -270,7 +283,7 @@ static uint32_t h_DelayThreadCBForUsec(uint64_t usec) {
         return 0;
     }
     sched_vtime_refresh();
-    return delay_thread_cb_until(sched_vtime_deadline_after(usec), 0);
+    return delay_thread_cb_until(sched_vtime_deadline_after(wait_timing_delay_us(usec)), 0);
 }
 uint32_t hle_delay_cb_restored(void) { return delay_thread_cb_until(0u, 1); }
 static uint32_t h_DelayThreadCB(CpuState *s) {
@@ -297,7 +310,7 @@ static uint32_t h_DelaySysClockThread(CpuState *s) {
     uint64_t usec;
     uint32_t result = h_ReadSysClockDelay(A0, &usec);
     if (result != 0u) return result;
-    return delay_thread_for_usec(usec);
+    return delay_thread_for_usec(wait_timing_delay_us(usec));
 }
 
 static uint32_t h_DelaySysClockThreadCB(CpuState *s) {
@@ -518,7 +531,7 @@ static uint32_t h_ExtendThreadStack(CpuState *s) {
     s->r[29] = stack;
     s->r[31] = SR_HOST_RETURN_PC;
     s->pc = func;
-    if (hle_dispatch_guest_scoped(s, func, "sceKernelExtendThreadStack function", &fatal_target)) {
+    if (hle_dispatch_guest_scoped(s, func, caller_sp, "sceKernelExtendThreadStack function", &fatal_target)) {
         s->flow_kind = SR_FLOW_FATAL;
         s->flow_target = fatal_target;
     }

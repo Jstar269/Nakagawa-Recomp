@@ -562,8 +562,18 @@ static int iso_find(NkPspCtx *ctx, const NkPsarSource *iso, u32 dir_lba, u32 dir
     return iso_bad(ctx, want_dir ? "the PSP_GAME folder is missing" : "PSP_GAME/PARAM.SFO is missing");
 }
 
+/* Four letters and five digits. */
+static int disc_id_valid(const char *id)
+{
+    int i;
+
+    for (i = 0; i < 9; i++)
+        if (i < 4 ? id[i] < 'A' || id[i] > 'Z' : id[i] < '0' || id[i] > '9') return 0;
+    return id[9] == '\0';
+}
+
 int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
-                          const char *expected_disc_id)
+                          const char *expected_disc_id, int *disc_id_mismatch)
 {
     u8 pvd[NK_NPUMDIMG_SECTOR];
     u32 root_lba, root_size, game_lba, game_size, sfo_lba, sfo_size;
@@ -571,6 +581,7 @@ int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
     u8 *sfo;
     int rc;
 
+    if (disc_id_mismatch != NULL) *disc_id_mismatch = 0;
     if (ctx == NULL || iso == NULL || iso->read_at == NULL || expected_disc_id == NULL)
         return NK_PSP_ERR_INTERNAL;
     if (iso->size < (uint64_t)ISO_PVD_OFFSET + NK_NPUMDIMG_SECTOR)
@@ -600,7 +611,10 @@ int nk_npumdimg_check_iso(NkPspCtx *ctx, const NkPsarSource *iso,
         return iso_bad(ctx, "its PARAM.SFO has no DISC_ID");
     }
     free(sfo);
+    if (disc_id[0] == '\0') return iso_bad(ctx, "its PARAM.SFO has an empty DISC_ID");
+    if (!disc_id_valid(disc_id)) return iso_bad(ctx, "its PARAM.SFO has an invalid DISC_ID");
     if (strcmp(disc_id, expected_disc_id) != 0) {
+        if (disc_id_mismatch != NULL) *disc_id_mismatch = 1;
         return nk_psp_fail(ctx, NK_PSP_ERR_INTEGRITY, NULL,
                            "the converted disc image says it is %.15s, but the "
                            "package says %.15s", disc_id, expected_disc_id);
@@ -724,7 +738,7 @@ int nk_pbp_identify_file(NkPspCtx *ctx, const char *pbp_path, NkPbpInfo *out)
 }
 
 int nk_npumdimg_check_iso_file(NkPspCtx *ctx, const char *iso_path,
-                               const char *expected_disc_id)
+                               const char *expected_disc_id, int *disc_id_mismatch)
 {
     FILE *f = NULL;
     NkPsarSource src;
@@ -732,7 +746,7 @@ int nk_npumdimg_check_iso_file(NkPspCtx *ctx, const char *iso_path,
     if (ctx == NULL || iso_path == NULL) return NK_PSP_ERR_INTERNAL;
     rc = open_source(ctx, iso_path, &f, &src);
     if (rc != NK_PSP_OK) return rc;
-    rc = nk_npumdimg_check_iso(ctx, &src, expected_disc_id);
+    rc = nk_npumdimg_check_iso(ctx, &src, expected_disc_id, disc_id_mismatch);
     fclose(f);
     return rc;
 }
@@ -818,7 +832,7 @@ int nk_npumdimg_convert_file(NkPspCtx *ctx, const char *pbp_path,
     }
     out = NULL;
 
-    rc = nk_npumdimg_check_iso_file(ctx, temp, pbp->disc_id);
+    rc = nk_npumdimg_check_iso_file(ctx, temp, pbp->disc_id, &pbp->disc_id_mismatch);
     if (rc != NK_PSP_OK) goto done;
     if ((callbacks != NULL && callbacks->replace != NULL ? callbacks->replace : npumdimg_replace)(
             temp, iso_path) != 0) {

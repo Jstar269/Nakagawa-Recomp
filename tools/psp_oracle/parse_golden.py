@@ -5425,6 +5425,19 @@ _register_campaign_probe(
 )
 
 
+# ge-tall (311). Each draw reports the six list words, then checksums, row maps or samples.
+GE_TALL_LIMITS = ((271, 271), (272, 272), (300, 300), (479, 479), (511, 511), (1023, 1023), (479, 271), (271, 479))
+_register_campaign_probe(
+    "ge-tall", "PSP-GE-TALL-001",
+    tuple(row for layout in ("565-480", "565-512", "8888-480", "8888-512") for row in (
+        *((f"{layout}-{kind}-{r}-{s}", 26) for kind in ("sprite", "tri", "line", "points") for r, s in GE_TALL_LIMITS),
+        (f"{layout}-clear", 57),
+        *([("shrink", 39)] if layout == "8888-512" else []),
+        (f"{layout}-gequal", 50),
+    )) + (("vram-restore", 2),),
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

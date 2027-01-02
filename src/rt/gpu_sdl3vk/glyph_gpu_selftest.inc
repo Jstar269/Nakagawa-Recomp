@@ -4,7 +4,7 @@
  * glyph_gpu_selftest.inc - sharp game text on ge_gpu.c's production path (glyph_gpu.inc, #2110;
  * included by ge_gpu.c in the SR_GPU_GLYPH_SELFTEST build, which is also the texture scaling
  * selftest build, so it shares that file's helpers; mk/selftests.mk gpu-glyph-selftest).
- * Synthetic pages only. The cells, at render scale 2 to 4 (the renderer's range, MAX_SCALE):
+ * Synthetic pages only. The cells, at render scales 2, 3, 4 and 8 (the renderer's highest, MAX_SCALE):
  *   sharp      a 1:1 sprite over a glyph cell of an anti-aliased page draws the rebuilt tile: every
  *              device pixel's coverage is the tile's alpha (nk_glyph_rebuild) and the cell beside it does not
  *              change them; without the feature the same draw is not the tile (not vacuous); a
@@ -19,6 +19,8 @@
  *   abutting-edge updating only the shared edge of the second cell rebuilds just that tile and leaves
  *              the first sprite byte-identical in a warm cache;
  *   gradient   fade bars of one colour (shallow, steep, four texels, two) and a box shadow draw without a reversal along their rows and columns;
+ *   budget     a page whose image doesn't fit the budget: the game's own letter is drawn until its text changes, and a
+ *              page that has its image stays sharp beside it;
  *   cap        more new rectangles in one present than NK_GLYPH_PER_PRESENT: exactly that many are
  *              rebuilt, the rest draw as before and are rebuilt by the next present;
  *   pool       the texture descriptor pool has a set for every image an entry can hold;
@@ -33,6 +35,8 @@
 #define GST_H      16
 #define GST_CW     12
 #define GST_CH     14
+/* The texels of a cell's tile at the highest factor. */
+#define GST_TILE_PX (GST_CW * NK_GLYPH_MAX_FACTOR * GST_CH * NK_GLYPH_MAX_FACTOR)
 /* The target keeps no alpha (the stencil takes that byte), so a draw shows its coverage by blending: white ink
  * with its texture alpha over a black target (source alpha, one minus source alpha), and the red channel is the
  * coverage. */
@@ -154,7 +158,7 @@ static int gst_fail(const char *cell, const char *fmt, ...) {
 }
 
 static int gst_cell_sharp(void) {
-    static uint32_t page[GST_W * GST_H], tile[GST_CW * 6 * GST_CH * 6], tile_b[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], tile[GST_TILE_PX], tile_b[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -179,7 +183,7 @@ static int gst_cell_sharp(void) {
     const int off_b = gst_off_tile(dev, 100, 20, GST_CW, GST_CH, tile_b);
     const uint64_t bound = s_cnt_gl_bound - bound0, built = s_cnt_gl_built - built0;
     /* glyph A from its top right corner: u down the sprite, v from right to left (ge_sprite_turned) */
-    static uint32_t tile_t[GST_CW * 6 * GST_CH * 6];
+    static uint32_t tile_t[GST_TILE_PX];
     for (int ky = 0; ky < GST_CW * s_scale; ky++)
         for (int kx = 0; kx < GST_CH * s_scale; kx++)
             tile_t[ky * GST_CH * s_scale + kx] = tile[(GST_CH * s_scale - 1 - kx) * GST_CW * s_scale + ky];
@@ -333,7 +337,7 @@ static int gst_cell_color_test(void) {
 }
 
 static int gst_cell_rewrite(void) {
-    static uint32_t page[GST_W * GST_H], want0[GST_CW * 6 * GST_CH * 6], want1[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], want0[GST_TILE_PX], want1[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -349,7 +353,7 @@ static int gst_cell_rewrite(void) {
     ok = ok && gst_cell(0, 100.0f, 20.0f) && gst_cell(16, 140.0f, 20.0f);
     uint32_t *dev = ok ? gst_device() : NULL;
     if (!dev) return gst_fail("rewrite", "draw or readback failed");
-    static uint32_t want_b[GST_CW * 6 * GST_CH * 6];
+    static uint32_t want_b[GST_TILE_PX];
     (void)nk_glyph_rebuild(page, GST_W, GST_H, 16, 0, GST_CW, GST_CH, s_scale, want_b);
     const int new_off = gst_off_tile(dev, 100, 20, GST_CW, GST_CH, want1);
     const int old_match = gst_off_tile(dev, 100, 20, GST_CW, GST_CH, want0) == 0;
@@ -372,8 +376,8 @@ static int gst_cell_rewrite(void) {
  * of B, the column that 1x linear sampling could accidentally borrow for A. */
 static int gst_cell_abutting_edge(void) {
     enum { AX = 32, BX = AX + GST_CW, Y = 32, B = GST_CW, EDGE_FIRST = 3, EDGE_LAST = 11 };
-    static uint32_t page[GST_W * GST_H], tile_a[GST_CW * 6 * GST_CH * 6],
-                    tile_b[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], tile_a[GST_TILE_PX],
+                    tile_b[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     for (int y = 0; y < GST_CH; ++y) {
@@ -449,7 +453,7 @@ static int gst_cell_abutting_edge(void) {
  * edge samples half a texel outside it: no tile fits, and it stays the game's own picture. */
 static int gst_cell_between(void) {
     enum { X = 10, Y = 20, X2 = 60 };
-    static uint32_t page[GST_W * GST_H], tile[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], tile[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     for (int y = 0; y < GST_CH; y++) {   /* glyph B in the cell right after A's, with ink in its first column */
@@ -500,7 +504,7 @@ static int gst_cell_between(void) {
  * cell held the other glyph marks its tile stale, and once the page holds the first glyph again the draw must bind
  * a tile of those texels, never stay on the game's own picture for the rest of the entry's life. */
 static int gst_cell_rewrite_back(void) {
-    static uint32_t page[GST_W * GST_H], want0[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], want0[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -538,7 +542,7 @@ static int gst_cell_rewrite_back(void) {
  * each 8 are not read): the cache sees the same hash and finds the rewrite through its shadow copy, and the glyph
  * code must find it too and draw the new tile. */
 static int gst_cell_rewrite_gap(void) {
-    static uint32_t page[GST_W * GST_H], other[GST_W * GST_H], want0[GST_CW * 6 * GST_CH * 6], want1[GST_CW * 6 * GST_CH * 6];
+    static uint32_t page[GST_W * GST_H], other[GST_W * GST_H], want0[GST_TILE_PX], want1[GST_TILE_PX];
     gst_reset();
     gst_page(page, 0, 1, 0x00FFFFFFu);
     gst_put(GST_PAGE, page);
@@ -642,18 +646,24 @@ static int gst_cell_gradient(void) {
         int ok = gst_sprite(20.0f, 20.0f, (float)w, 8.0f, 0.0f, 0.0f, (float)w, 8.0f);
         uint32_t *dev = ok ? gst_device() : NULL;
         if (!dev) return gst_fail("gradient", "%s fade bar: draw or readback failed", bars[b].what);
-        int flips = 0, last = 0;
+        /* The rebuilt curve dips by one 8-bit step below the bar's first texel, which only the samples of
+         * 7x and up show; a rib is deeper or comes back at every texel. */
+        const int dip = s > 6;
+        int flips = 0, last = 0, back = 0, top = 0;
         for (int x = 1; x < w * s; x++) {
             const size_t row = ((size_t)20 * s + (size_t)(4 * s)) * SCL_W + (size_t)20 * s;
             const int d = GST_ALPHA(dev[row + (size_t)x]) - GST_ALPHA(dev[row + (size_t)x - 1]);
             const int sgn = d > 0 ? 1 : (d < 0 ? -1 : 0);
+            if (GST_ALPHA(dev[row + (size_t)x - 1]) > top) top = GST_ALPHA(dev[row + (size_t)x - 1]);
+            if (top - GST_ALPHA(dev[row + (size_t)x]) > back) back = top - GST_ALPHA(dev[row + (size_t)x]);
             if (!sgn) continue;
             if (last && sgn != last) flips++;
             last = sgn;
         }
         free(dev);
-        if (flips)
-            return gst_fail("gradient", "%s fade bar: %d reversals along a row of a bar that only rises", bars[b].what, flips);
+        if (flips > dip || back > dip)
+            return gst_fail("gradient", "%s fade bar: %d reversals, the deepest of %d steps, along a row of a bar that only "
+                            "rises", bars[b].what, flips, back);
     }
     /* and a box shadow, a ramp two texels wide with corners: no row or column of the draw runs back */
     {
@@ -680,6 +690,44 @@ static int gst_cell_gradient(void) {
             return gst_fail("gradient", "box shadow: a row or column runs back by %d of 255", rb);
     }
     printf("gpu glyph selftest: PASS %-12s scale %d: fade bars and a box shadow of one colour draw without a ribbed row or column\n", "gradient", s);
+    return 1;
+}
+
+static int gst_cell_budget(void) {
+    static uint32_t page[GST_W * GST_H];
+    enum { PAGE_B = GST_PAGE + 0x10000 };
+    gst_reset();
+    gst_page(page, 0, 1, 0x00FFFFFFu);
+    gst_put(GST_PAGE, page);
+    gst_put(PAGE_B, page);
+    gst_state(GST_PAGE, GST_W, GST_H);
+    if (!gst_cell(0, 20.0f, 20.0f)) return gst_fail("budget", "draw failed");
+    const uint64_t room = nk_tex_scale_config()->budget_bytes - nk_tex_scale_budget_used();
+    if (!nk_tex_scale_budget_take(room)) return gst_fail("budget", "cannot fill the budget");
+    const uint64_t refused = s_cnt_gl_budget, bound = s_cnt_gl_bound;
+    int ok = 1;
+    for (int i = 0; ok && i < 3; i++) {
+        gst_state(PAGE_B, GST_W, GST_H);
+        ok = gst_cell(0, 60.0f, 20.0f);
+        gst_state(GST_PAGE, GST_W, GST_H);
+        ok = ok && gst_cell(0, 20.0f, 20.0f);
+        s_cnt_present_cpu++;
+    }
+    const uint64_t beside = s_cnt_gl_bound - bound, refusals = s_cnt_gl_budget - refused;
+    nk_tex_scale_budget_give(room);
+    /* With room again the same text stays as it was drawn. New text in its place is sharp. */
+    gst_state(PAGE_B, GST_W, GST_H);
+    ok = ok && gst_cell(0, 60.0f, 20.0f);
+    const uint64_t same = s_cnt_gl_bound - bound - beside;
+    gst_page(page, 1, 0, 0x00FFFFFFu);
+    gst_put(PAGE_B, page);
+    ok = ok && gst_cell(0, 60.0f, 20.0f);
+    const uint64_t changed = s_cnt_gl_bound - bound - beside - same;
+    if (!ok || beside != 3 || refusals != 1 || same || changed != 1)
+        return gst_fail("budget", "%llu sharp draws beside the page that didn't fit, %llu refusals, then %llu and %llu sharp draws "
+                        "with the same and with new text (want 3, 1, 0 and 1)", (unsigned long long)beside,
+                        (unsigned long long)refusals, (unsigned long long)same, (unsigned long long)changed);
+    printf("gpu glyph selftest: PASS %-12s a page that doesn't fit keeps the game's own text until it changes, at %dx\n", "budget", s_scale);
     return 1;
 }
 
@@ -816,9 +864,14 @@ int gegpu_glyph_selftest(void) {
         if (s_glyphs_asked) return gst_fail("setup", "glyphs=on but the feature is off at render scale %d", s_scale);
         return gst_cell_sharp();
     }
+    /* The cells need the same budget whatever this run was given; gst_cell_budget is the one that runs out. */
+    const NkTexScaleConfig given = *nk_tex_scale_config();
+    NkTexScaleConfig roomy = given;
+    roomy.budget_bytes = (uint64_t)256 << 20;
+    nk_tex_scale_configure(&roomy);
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
              gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_between() && gst_cell_gradient() &&
-             gst_cell_cap() && gst_cell_live_scale();
+             gst_cell_cap() && gst_cell_budget() && gst_cell_live_scale();
     if (ok) {
         /* No guest byte moved: the page and the CLUT are what the CPU left. */
         static uint32_t page[GST_W * GST_H];
@@ -830,13 +883,12 @@ int gegpu_glyph_selftest(void) {
         memcpy(clut, s_ge->clutram, sizeof(clut));
         const size_t vram = 0x00200000u, fb0 = XST_BASE & 0x001FFFFFu, fb1 = fb0 + XST_STRIDE * FB_H * 4u;
         uint8_t *before = (uint8_t *)malloc(vram);
-        if (!before) return 0;
-        memcpy(before, SR_HOST(0x04000000u), vram);
-        ok = gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f);
+        if (before) memcpy(before, SR_HOST(0x04000000u), vram);
+        ok = before ? gst_cell(0, 20.0f, 20.0f) && gst_cell(16, 60.0f, 20.0f) : gst_fail("guest-bytes", "no memory for a copy of VRAM");
         (void)hook_vram_read(XST_TEX, 4096u);
         const uint8_t *now = (const uint8_t *)SR_HOST(0x04000000u);
         size_t bad = vram;
-        for (size_t b = 0; b < vram; b++)
+        for (size_t b = 0; ok && b < vram; b++)
             if ((b < fb0 || b >= fb1) && now[b] != before[b]) { bad = b; break; }
         free(before);
         if (ok && (bad != vram || memcmp(page, SR_HOST(GST_PAGE), sizeof(page)) != 0 ||
@@ -846,5 +898,6 @@ int gegpu_glyph_selftest(void) {
             printf("gpu glyph selftest: PASS %-12s the page, the CLUT and VRAM outside the frame are unchanged\n", "guest-bytes");
     }
     gst_reset();
+    nk_tex_scale_configure(&given);
     return ok;
 }

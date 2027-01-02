@@ -206,10 +206,15 @@ becomes non-runnable loses the CPU at the next boundary [C5], [C7]. An
 expired timed wait promotes its thread into strict-priority contention
 rather than granting the CPU directly [C5]. Retail firmware's allocator
 mutations assume interrupt suspension also suppresses preemption on the
-single CPU [C1]. The timeslice quantum itself is a project decision
-(internal pacing, not PSP truth); what is normative is fairness (no ready
-thread starves while a lower-or-equal peer spins) and the inert-when-off
-rule from §1 [C1], [C5].
+single CPU [C1]. The timeslice sets how often the scheduler checks for events.
+The runtime does not rotate equals on a timer. A thread that spins waiting
+for a peer of equal priority can therefore hang. A stronger ready thread
+runs at the next eligible check [C1], [C5].
+When dispatch is suspended, each explicit rotation moves the current head
+to the back, including a runner whose place a handler already reserved.
+Two rotations take M A B to A B M and then B M A. These deferred orders
+are project policy tested with synthetic threads. The PSP records above
+cover the ordinary queue orders.
 
 ### 3.3 UIDs
 
@@ -605,7 +610,7 @@ rationale, per the reading rule in §0.
 | `sched_host_pump_leave` | §3.4 | Closes a pump. When the outermost pump returns, a device the hold stopped is restarted (a failed restart is tried once more at the next pump and reported each time), and a held pump outside a player pause is taken out of the guest timeline from the pump's entry to its return as a pause is: guest time, display counts, waits and timers stand where they stood, nothing is owed for the interval, and it counts as one ended pause. As a pause does, it resets the speed readout's window, and a fast-forward end inside the hold records its previous-speed cutoff at the guest time the hold began, so the first normal-speed VBLANK after it counts at the normal speed. A pump with no hold report stays guest time, except ten seconds or more on the paced clock, which count as a sleep of the PC (`sched_pause_total_ns`). A leave without an enter is reported and measures nothing. Project decision (public issue #4335): the guest's threads are fibers of the pumping thread, so none ran during the hold. |
 | `sr_sched_pause_host` | §3.4 | Host callback table for audio set-aside, the presenter seam, and the audio stop and restart around a window hold (`audio_hold`, `audio_release`), the pictures shown and sound rate for screen pacing (`take_shown`, `audio_rate`), the menu over a running game (`game_goes_on`, `menu_open`, `menu_frame`), and whether an online session is open (`online_session`). NULL is valid in tests and headless runs; this table cannot execute guest code. Project decision, as summarized by public issues #1171, #4335, #5853 and #5865. |
 | `sched_thread_set_gp` | §3.1 | Sets the thread's initial `$gp`, which the scheduler installs before the guest entry runs and again when a dormant thread starts. Used for runtime-placed module entry points. Project decision; the register value comes from the loaded image. |
-| `sched_module_range_busy` | §3.1 | Reports whether a READY or RUNNING thread (except `ignored_uid`) has a continuation PC, its return address or the return address of a recorded live call further out inside `[start, end)`. A call the interpreter makes inline has no record. WAIT threads do not keep a module image alive: PSP-3000 issue #1106 measured that module-owned waiters may remain blocked after unload. Project decision: refusing an executing continuation is a named synthetic safety rule, not measured PSP error behavior. |
+| `sched_module_range_busy` | §3.1 | Reports whether a READY or RUNNING thread (except `ignored_uid`) has a continuation PC, its return address or the return address of a live call further out inside `[start, end)`. This includes calls the interpreter makes inline. WAIT threads do not keep a module image alive: PSP-3000 issue #1106 measured that module-owned waiters may remain blocked after unload. Project decision: refusing an executing continuation is a named synthetic safety rule, not measured PSP error behavior. |
 | `sched_set_thread_exit_hook` | §3.1 | Installs the scheduler-owned callback invoked after a thread object is removed. It is used to finish deferred self-stop/unload cleanup after the caller can no longer execute in its module image. Project decision; the callback does not run guest code. |
 | `sched_set_wait_expired_hook` | §3.2 | Installs the HLE step called with the object's uid when a timed object wait expires, before any thread runs. A semaphore or message pipe then serves the threads queued behind the expired one (#5642, #5647). It readies threads and never switches or runs guest code. NULL: not called. Project decision. |
 | `sched_set_watchdog_describers` | §3.1 | Installs the HLE callbacks the watchdog's thread dump uses to name what a stalled thread waits on: a describer for the kernel object behind an object wait (returns 0 when no object has the uid) and a NID namer. NULL leaves the dump with the scheduler's own fields. Diagnostics only; neither callback changes scheduling or runs guest code. Project decision. |

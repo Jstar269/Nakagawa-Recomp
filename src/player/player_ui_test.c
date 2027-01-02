@@ -265,6 +265,15 @@ static SDL_AtomicInt s_ui_test_disc_check_frames;
 static SDL_AtomicInt s_ui_test_disc_check_unseen;
 static SDL_AtomicInt s_ui_test_removal_released;
 static SDL_AtomicInt s_ui_test_build_disc_released;
+static SDL_AtomicInt s_ui_test_hold_released;
+
+/* Whether the script still holds what started at `start`. */
+static bool player_ui_test_hold_waits(uint64_t start) {
+    if (SDL_GetAtomicInt(&s_ui_test_hold_released)) return false;
+    if (SDL_GetTicks() - start < 20000u) return true;
+    fprintf(stderr, "[PLAYER_UI_TEST] a hold ended after 20 s without RELEASE_HOLD\n");
+    return false;
+}
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -634,6 +643,11 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC;
         return 1;
     }
+    if (strcmp(token, "RELEASE_HOLD") == 0) {   /* player_ui_test_hold_worker */
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_RELEASE_HOLD;
+        return 1;
+    }
     /* WAIT_MS=<ms>: at least that long, and until the launcher's own work has caught up
        (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is for a step
        that must come while such work runs, or before something that time ends. */
@@ -726,6 +740,17 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             timeout > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_COVER_ART;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* WAIT_SAVES_COPY=<timeout ms>: until a copy of saves stands at its first block, where
+       NK_UI_TEST_SAVES_HOLD_MS holds it. A slow disk took over 300 ms to get there. */
+    if (strncmp(token, "WAIT_SAVES_COPY=", 16) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 16, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_SAVES_COPY;
         event->user.timestamp = timeout;
         return 1;
     }
@@ -2765,6 +2790,27 @@ void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
     t->player_count_runs = player_count_runs;
 }
 
+/* NK_UI_TEST_CLOCK_STEP_MS=<n>: the launcher's own clock moves n ms with each frame instead of
+   with the computer's time, so keys that arrive one a frame are always n ms apart. 0 without it. */
+static uint64_t player_ui_test_clock_step_ms(const PlayerUiTest *t) {
+    const char *text = t->mode ? getenv("NK_UI_TEST_CLOCK_STEP_MS") : NULL;
+    uint64_t step_ms = 0;
+    return text && player_ui_test_parse_positive_u64(text, &step_ms) ? step_ms : 0u;
+}
+
+/* The Controls page's waits run on that clock too: one for a button ends after 5 s of it. */
+uint32_t player_ui_test_frame_delta(const PlayerUiTest *t, uint32_t delta_ms) {
+    const uint64_t step_ms = player_ui_test_clock_step_ms(t);
+    return step_ms ? (uint32_t)step_ms : delta_ms;
+}
+
+/* How many frames move that clock on by a WAIT_MS. What is held meanwhile, a key or a stick, then
+   repeats at least as often as on a fast computer. */
+static int player_ui_test_clock_frames(const PlayerUiTest *t, uint32_t wait_ms) {
+    const uint64_t step_ms = player_ui_test_clock_step_ms(t);
+    return step_ms ? (int)((wait_ms + step_ms - 1u) / step_ms) : 0;
+}
+
 /* How much longer than its time a WAIT_MS lets late work take before the run fails. A test of the
    limit sets NK_UI_TEST_WAIT_LATE_LIMIT_MS. */
 static uint64_t player_ui_test_late_limit_ms(void) {
@@ -2802,7 +2848,9 @@ static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerA
     if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
         (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
-    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui)) late |= PLAYER_UI_TEST_LATE_SAVES;
+    if (player_ui_nk_saves_job_runs(g_ui_test_next_ui) ||
+        player_ui_nk_test_saves_late(g_ui_test_next_ui, SDL_GetAtomicInt(&s_ui_test_hold_released) != 0))
+        late |= PLAYER_UI_TEST_LATE_SAVES;
     if (player_app_removal_running(app)) late |= PLAYER_UI_TEST_LATE_REMOVAL;
     if (app->build_disc_worker && !player_ui_test_build_disc_held()) late |= PLAYER_UI_TEST_LATE_DISC_READER;
     return late;
@@ -2906,9 +2954,23 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             printf("[PLAYER_UI_TEST] wait_view actual=%s result=PASS\n",
                    player_ui_test_view_name(app->active_view));
             t->waiting_for_view = false;
+        } else if (app->active_view == VIEW_PREREQ_PROGRESS &&
+                   app->prerequisites.total_received_bytes != t->wait_view_received) {
+            /* How long the tools take depends on the computer: a busy one unpacked for over a minute. So the
+               time counts from their last byte, and a launcher that stands still is still found. A fall is
+               another unpacking, which starts at 0. */
+            if (app->prerequisites.total_received_bytes > t->wait_view_received)
+                t->wait_deadline = ui_test_now + t->wait_view_ms;
+            t->wait_view_received = app->prerequisites.total_received_bytes;
+            ui_test_block_script = true;
         } else if (ui_test_now >= t->wait_deadline) {
             fprintf(stderr, "[PLAYER_UI_TEST] wait_view result=FAIL actual=%s\n",
                     player_ui_test_view_name(app->active_view));
+            if (app->active_view == VIEW_PREREQ_PROGRESS)
+                fprintf(stderr, "[PLAYER_UI_TEST] wait_view received=%llu of %llu, none for %llu ms\n",
+                        (unsigned long long)app->prerequisites.total_received_bytes,
+                        (unsigned long long)app->prerequisites.total_bytes,
+                        (unsigned long long)t->wait_view_ms);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -3021,6 +3083,20 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
                     "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
                     app->disc_check.count, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_saves_copy) {
+        if (player_ui_nk_test_saves_held(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_saves_copy result=PASS frame=%d\n", t->frame);
+            t->waiting_for_saves_copy = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_saves_copy result=FAIL running=%d frame=%d\n",
+                    player_ui_nk_saves_job_runs(g_ui_test_next_ui) ? 1 : 0, t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -3141,10 +3217,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         if (late) t->wait_late_frame = t->frame;
         /* The result can come at the start of this frame, before its picture is drawn, so the wait
            ends with the next one. */
-        if (ui_test_now >= t->wait_deadline &&
+        if (ui_test_now >= t->wait_deadline && t->frame >= t->wait_clock_frame &&
             (t->wait_late_frame < 0 || t->frame > t->wait_late_frame + 1)) {
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
+            if (!t->waiting_for_time_only) t->wait_time_frame = t->frame;
         } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
             fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s%s%s%s frame=%d\n",
                     late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
@@ -3173,6 +3250,12 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
          scripted_event.type == SDL_EVENT_MOUSE_BUTTON_DOWN)) {
         t->event_cursor = step_start;   /* the same step again after the next frame */
         s_ui_test_hold_key = false;
+        return;
+    }
+    /* A pad button held for a WAIT_MS is let go one frame after it. The launcher looks how long a button
+       is down before it draws, so the frame in which the time ends may not have seen it yet. */
+    if (next_event > 0 && scripted_event.type == SDL_EVENT_GAMEPAD_BUTTON_UP && t->wait_time_frame == t->frame) {
+        t->event_cursor = step_start;
         return;
     }
     if (next_event > 0) {
@@ -3488,6 +3571,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
             t->waiting_for_time_only = scripted_event.user.timestamp != 0;
+            t->wait_clock_frame = t->waiting_for_time_only ? 0
+                : t->frame + player_ui_test_clock_frames(t, scripted_event.user.windowID);
             t->wait_late_frame = -1;
             t->wait_deadline_seen = false;
             t->wait_build_check_round = 0u;
@@ -3515,6 +3600,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC) {
             SDL_SetAtomicInt(&s_ui_test_build_disc_released, 1);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_RELEASE_HOLD) {
+            SDL_SetAtomicInt(&s_ui_test_hold_released, 1);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK) {
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -3524,6 +3612,10 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_cover_art = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_SAVES_COPY) {
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_saves_copy = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK) {
             t->wait_layout_frame = t->frame;
@@ -3549,7 +3641,9 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_VIEW) {
             t->wait_view_mask = player_ui_test_get_views(&scripted_event);
-            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->wait_view_ms = scripted_event.user.timestamp;
+            t->wait_view_received = 0;
+            t->wait_deadline = ui_test_now + t->wait_view_ms;
             t->waiting_for_view = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS) {
@@ -3800,12 +3894,9 @@ static void player_ui_test_report_list_order(const PlayerApp *app) {
     printf("\n");
 }
 
-/* NK_UI_TEST_CLOCK_STEP_MS=<n>: the launcher's own clock moves n ms with each frame instead of
-   with the computer's time, so keys that arrive one a frame are always n ms apart. */
 static void player_ui_test_step_clock(const PlayerUiTest *t) {
-    const char *text = t->mode ? getenv("NK_UI_TEST_CLOCK_STEP_MS") : NULL;
-    uint64_t step_ms = 0;
-    if (text && g_ui_test_next_ui && player_ui_test_parse_positive_u64(text, &step_ms)) {
+    const uint64_t step_ms = player_ui_test_clock_step_ms(t);
+    if (step_ms && g_ui_test_next_ui) {
         /* The launcher's own object; only this file sees it as const. */
         player_ui_nk_hold_clock((PlayerUiNk *)g_ui_test_next_ui,
                                 (double)((uint64_t)t->frame + 1u) * (double)step_ms / 1000.0);
@@ -4064,8 +4155,27 @@ bool player_ui_test_drop_worker_event(void) {
     return s_ui_test_drop_worker_event;
 }
 
+/* Holds a worker of the Saves page for as many ms as the variable says. "until-release", or any word that
+   ends so, holds it until the script's RELEASE_HOLD: the frames that a test wants to see meanwhile then come
+   on a slow computer too. `cancel` ends both. A launcher that does the work on the thread that draws never
+   gets to that step: the hold then ends by itself, and the test finds no such frame. */
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel);
+void player_ui_test_hold_worker(const char *name, SDL_AtomicInt *cancel) {
+    const char *hold = getenv(name);
+    if (hold == NULL) return;
+    const bool scripted = strstr(hold, "until-release") != NULL;
+    const uint64_t start = SDL_GetTicks(), hold_ms = strtoul(hold, NULL, 10);
+    while (!SDL_GetAtomicInt(cancel) &&
+           (scripted ? player_ui_test_hold_waits(start) : SDL_GetTicks() - start < hold_ms)) SDL_Delay(1u);
+}
+
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     const char *delay_text = getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS");
+    if (delay_text && strcmp(delay_text, "until-release") == 0) {
+        const uint64_t start = SDL_GetTicks();
+        while (!closing(NULL) && player_ui_test_hold_waits(start)) SDL_Delay(1u);
+        return;
+    }
     if (delay_text && delay_text[0]) {
         char *end = NULL;
         unsigned long delay = strtoul(delay_text, &end, 10);
@@ -4723,7 +4833,16 @@ static bool player_update_test_open(void *context, const char *url, const char *
         /* A check GitHub answers late (#5839). */
         uint64_t check_ms = 0;
         const char *check_text = getenv("NK_UI_TEST_UPDATE_CHECK_DELAY_MS");
-        if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
+        if (check_text && strcmp(check_text, "until-release") == 0) {
+            const uint64_t start = SDL_GetTicks();
+            PackageHttpCancel *cancel = options ? options->cancel : NULL;
+            PackageHttpCallSlot slot = {&check_ms, player_update_test_stall_close, false};
+            while (player_ui_test_hold_waits(start)) {
+                if (!package_http_call_begin(cancel, &slot)) return false;
+                SDL_Delay(1u);
+                if (!package_http_call_end(cancel, &slot)) return false;
+            }
+        } else if (check_text && player_ui_test_parse_positive_u64(check_text, &check_ms) &&
             check_ms <= 60000u) SDL_Delay((Uint32)check_ms);
     } else {
         const char *delay_text = getenv("NK_UI_TEST_UPDATE_REQUEST_DELAY_MS");

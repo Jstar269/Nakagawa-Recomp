@@ -1,0 +1,41 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Star Wars Battlefront: Elite Squadron",
+  "wikidata": "Q54870",
+  "system": "PSP",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "serial": "ULUS10390"
+  },
+  "project": "Nakagawa Recomp",
+  "status": "in-progress",
+  "targets": [
+    "Windows"
+  ],
+  "toolchain": "Nakagawa",
+  "approach": "Static recompiler for PSP games in general: on a PC, add a disc image you own and it builds that game. The code becomes C ahead of time, with a native runtime and a Vulkan player.",
+  "maintainers": [
+    {
+      "name": "Jstar269",
+      "link": "https://github.com/Jstar269"
+    }
+  ],
+  "links": [
+    {
+      "label": "Compatibility",
+      "url": "https://github.com/Jstar269/nakagawa-recomp/blob/main/docs/COMPATIBILITY.md"
+    }
+  ],
+  "help": [
+    "Testing battles other than the Bespin ground battle",
+    "PSP hardware measurements"
+  ],
+  "tags": [
+    "psp",
+    "static-recompilation",
+    "vulkan",
+    "sdl3"
+  ],
+  "notes": "Experimental. In one Windows 11 test on December 4, 2026, the Bespin ground battle played through at about 20 frames per second. This result does not establish how other missions or the Internet multiplayer menu behave on the current build. Bring your own copy of the game: no game data is included and nothing is downloaded."
+}

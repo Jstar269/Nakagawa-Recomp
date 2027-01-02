@@ -149,6 +149,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_EXACT_PRIMS 290
 #define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_REGION 304
+#define GE_CASE_TALL 311
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -159,7 +160,8 @@ PSP_HEAP_SIZE_KB(64);
 /* The two cases that run in the menu too: rows of the menu's second frame buffer, drawn until two draws agree. */
 #define GQ_MENU (PSP_ORACLE_CASE == GE_CASE_EXACT_PRIMS || PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS)
 /* The cases that share the exact cases' lists and draw pictures of their own. */
-#define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS)
+#define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
+                PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -259,6 +261,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-region"
 #define HLE_TEST_ID "PSP-GE-REGION-001"
 #define HLE_LOG "host0:/ge_region_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TALL
+#define HLE_CAMPAIGN_ID "ge-tall"
+#define HLE_TEST_ID "PSP-GE-TALL-001"
+#define HLE_LOG "host0:/ge_tall_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 #define HLE_CAMPAIGN_ID "ge-exact-blend"
 #define HLE_TEST_ID "PSP-GE-EXACT-001"
@@ -372,7 +378,7 @@ int module_stop(SceSize args, void *argp)
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
-    PSP_ORACLE_CASE == GE_CASE_REGION || \
+    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8501,6 +8507,7 @@ static int hle_run(void)
  *                           reaches through the VRAM views (see its section). It also runs in the menu.
  *   ge-region (304)         PSP-GE-REGION-001: where a drawing region that does not start at 0 puts its pixels (see its
  *                           section). It writes all of VRAM.
+ *   ge-tall (311)           PSP-GE-TALL-001: rows below the screen. See its section for the VRAM layout and deadline.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8511,11 +8518,15 @@ static int hle_run(void)
  *
  * Every list is queued with a GE context, its step line is written before it, the wait polls the list's own state for
  * at most half a second, and after a list that did not end the GE is reset once and every later cell is skipped
- * (one record `skipped`, result: why; also after four minutes, 0xfffffffe). The case draws only when no framebuffer is scanned out (gs_scanout_refusal,
- * the game context) and writes only VRAM 0x100000 to 0x17ffff and its own RAM. No SIGNAL, no flash, no stored settings. */
+ * (one record `skipped`, result: why, 0xfffffffe for the time limit). Except for the cases with their own layouts
+ * above, draws require no scanout and use VRAM 0x100000 to 0x17ffff. No SIGNAL, no flash, no stored settings. */
 
 #define GQ_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST)
+#if PSP_ORACLE_CASE == GE_CASE_TALL
+#define GQ_RUN_US 45000000u        /* leave time for the last list and restore */
+#else
 #define GQ_RUN_US 240000000u       /* no new cell after this long */
+#endif
 #define GQ_FB 0x00100000u
 #define GQ_N 256u
 #define GQ_TEXW 512u
@@ -8527,7 +8538,7 @@ static int hle_run(void)
 #define GQ_TEX_WORDS (GQ_TEXW * GQ_N)
 #endif
 #define GQ_LIST_WORDS 4096u
-#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION
+#if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL
 #define GQ_VTX_WORDS 24576u         /* 8192 points of three floats */
 #else
 #define GQ_VTX_WORDS 8192u
@@ -10354,6 +10365,225 @@ static int rg_run(void)
 }
 #endif /* GE_CASE_REGION */
 
+#if PSP_ORACLE_CASE == GE_CASE_TALL
+/* ---- Rows below the screen (PSP-GE-TALL-001, #6253, PLANNED) ----
+ * PSP-GE-REGION-001 supplies the list setup, PSP-GE-DEPTHMAP-001 the CPU depth views. No scanout in either
+ * display slot. Offsets from 0x04000000, ends excluded, all inside the 2 MiB saved before the first draw:
+ *   0x004000..0x07c000   depth, at most 512 x 480 x 2. Both depth views permute bytes within 16 KiB blocks.
+ *   0x07c000..0x0bbc00   small 5650 picture, 480 x 272 x 2.
+ *   0x0c0000..0x1ec800   tall picture, at most 512 x 601 x 4. Its first 0x100000 bytes hold the 512x512 texture.
+ * No draw crosses the VRAM end. The largest register value is a clip end, never a vertex.
+ *
+ * After the six list words, a checksum (xor each raw pixel into 2166136261, multiply by 16777619 each time)
+ * and a map of rows with any colour, row 0 in bit 0. Clear adds the depth checksum, rows with any depth and
+ * rows with a mismatch at y * zbw + x. GEQUAL and shrink have their own layouts below. PASS means the list
+ * finished. The pixels are observations. */
+#define TALL_Z 0x004000u
+#define TALL_SMALL 0x07c000u
+#define TALL_FB 0x0c0000u
+#define TALL_ROWS 601u
+
+static uint32_t s_tall_save[0x200000u / 4u];
+static PspGeContext s_tall_context __attribute__((aligned(64)));
+
+static int tall_idle(void)
+{
+    for (int slot = PSP_DISPLAY_SETBUF_IMMEDIATE; slot <= PSP_DISPLAY_SETBUF_NEXTFRAME; slot++) {
+        void *top = NULL;
+        int width, format;
+        if (sceDisplayGetFrameBuf(&top, &width, &format, slot) < 0 || top != NULL) return 0;
+    }
+    return sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+static int tall_submit(const char *name)
+{
+    __asm__ volatile("sync" ::: "memory");
+    if (gq_late() || s_hle_stop_requested || !tall_idle()) return 0;
+    if (!gq_submit(name) || s_gq_pending || s_gq_out[4] == GQ_WAIT_REJECTED) {
+        hle_record(name, s_gq_pending ? "TIMEOUT" : gq_status(), 0, s_gq_out, 6);
+        return 0;
+    }
+    memset(s_gq_row, 0, sizeof(s_gq_row));
+    memcpy(s_gq_row, s_gq_out, 6u * sizeof(uint32_t));
+    return 1;
+}
+
+/* Through vertices use pixels. The transformed triangle has a 480-row viewport and ends just past 601 so row 600 covers a pixel centre. */
+static void tall_shape(uint32_t prim, uint32_t width)
+{
+    const float w = (float)width;
+    const uint32_t white = 0xffffffffu;
+    if (prim == 3u) {
+        gq_transform(0);
+        gq_wf(0x42u, w / 2); gq_wf(0x43u, 240.0f);
+        gq_w(0x4cu, (2048u - width / 2u) << 4); gq_w(0x4du, (2048u - 240u) << 4);
+        gq_vert(0, 0, white, -1, -1, 0);
+        gq_vert(0, 0, white, 1, -1, 0);
+        gq_vert(0, 0, white, -1, 601.375f / 240.0f - 1, 0);
+    } else if (prim == 0u) {
+        for (uint32_t y = 0; y < TALL_ROWS; y++) gq_vert(0, 0, white, 16, (float)y, 0);
+    } else {
+        gq_vert(0, 0, white, prim == 1u ? 16 : 0, 0, 0);
+        gq_vert(0, 0, white, prim == 1u ? 16 : w, TALL_ROWS, 0);
+    }
+    gq_prim(prim, 0);
+}
+
+/* Each half of each row has a distinct colour and depth, even after reducing the colour to 5650. */
+static void tall_clear(uint32_t width)
+{
+    gq_w(0xd3u, 0x501u);
+    for (uint32_t y = 0; y < 480u; y++) {
+        for (uint32_t side = 0; side < 2u; side++) {
+            const uint32_t col = gq_rgba(y << 3, y >> 5 << 2, side ? 240u : 80u, 255u);
+            const float x = (float)(side * width / 2u), z = (float)(1u + y + side * 512u);
+            gq_vert(0, 0, col, x, (float)y, z);
+            gq_vert(0, 0, col, x + width / 2u, (float)y + 1, z);
+        }
+    }
+    gq_prim(6u, 0);
+    gq_w(0xd3u, 0u);
+}
+
+enum { TALL_CLEAR = 8, TALL_GEQUAL };
+
+/* GEQUAL replaces the row map with a depth checksum then three samples per row, colour low and depth high.
+ * At x = 0, 1, 2 the old depth is below, equal to and above the incoming 0x4000. */
+static int tall_draw(const char *name, uint32_t psm, uint32_t width, uint32_t region, uint32_t scissor, uint32_t kind)
+{
+    if (gq_late() || !tall_idle()) return 0;
+    const int clear = kind == TALL_CLEAR, test = kind == TALL_GEQUAL;
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(TALL_FB);
+    volatile uint16_t *const z = (volatile uint16_t *)(uintptr_t)GQ_VRAM(TALL_Z + (psm ? 0x600000u : 0x200000u));
+    const uint32_t rows = clear || test ? 480u : TALL_ROWS;
+    for (uint32_t i = 0; i < width * rows / (psm ? 1u : 2u); i++) fb[i] = 0;
+    if (clear || test) {
+        for (uint32_t i = 0; i < width * rows; i++) z[i] = test ? (uint16_t)(0x3fffu + (i & 3u)) : 0;
+    }
+    gq_begin(psm, 3u, 64u, 6u, 0u, 11u, 0u);
+    gq_w(0x1eu, 0);
+    gq_w(0x9cu, TALL_FB); gq_w(0x9du, width);
+    gq_w(0x9eu, TALL_Z); gq_w(0x9fu, width);
+    gq_w(0x16u, (width - 1u) | region << 10); gq_w(0xd5u, (width - 1u) | scissor << 10);
+    if (clear) {
+        tall_clear(width);
+    } else if (test) {
+        gq_w(0x23u, 1u); gq_w(0xdeu, 7u); gq_w(0xe7u, 0u);
+        gq_vert(0, 0, 0xffffffffu, 0, 0, 16384);
+        gq_vert(0, 0, 0xffffffffu, (float)width, 480, 16384);
+        gq_prim(6u, 0);
+    } else {
+        tall_shape(kind, width);
+    }
+    if (!tall_submit(name)) return 0;
+    uint32_t *const out = s_gq_row;
+    uint32_t colour = 2166136261u, depth = 2166136261u, sample = 8u;
+    for (uint32_t y = 0; y < rows; y++) {
+        uint32_t any = 0, any_z = 0, wrong = 0;
+        for (uint32_t x = 0; x < width; x++) {
+            const uint32_t i = y * width + x;
+            const uint32_t p = psm ? fb[i] : ((volatile uint16_t *)fb)[i];
+            colour = (colour ^ p) * 16777619u;
+            any |= p;
+            if (!clear && !test) continue;
+            const uint32_t d = z[i];
+            depth = (depth ^ d) * 16777619u;
+            any_z |= d;
+            wrong |= d != 1u + y + (x < width / 2u ? 0u : 512u);
+            if (test && x < 3u && ((y >= 270u && y <= 273u) || y >= 470u))
+                out[sample++] = (p & 0xffffu) | d << 16;
+        }
+        const uint32_t bit = 1u << (y & 31u);
+        if (!test && any) out[7u + y / 32u] |= bit;
+        if (clear && any_z) out[27u + y / 32u] |= bit;
+        if (clear && wrong) out[42u + y / 32u] |= bit;
+    }
+    out[6] = colour;
+    if (clear) out[26] = depth;
+    if (test) out[7] = depth;
+    hle_record(name, "PASS", width, out, test ? sample : clear ? 57u : 26u);
+    return 1;
+}
+
+/* Use the last clear as a 512x512 texture. Hash all 480x272 pixels and sample x = 120, 360 in 16 rows. */
+static int tall_shrink(void)
+{
+    static const uint16_t rows[] = {0, 1, 32, 64, 96, 128, 152, 153, 154, 155, 192, 229, 230, 231, 270, 271};
+    if (gq_late() || !tall_idle()) return 0;
+    volatile uint16_t *const fb = (volatile uint16_t *)(uintptr_t)GQ_VRAM(TALL_SMALL);
+    for (uint32_t i = 0; i < 480u * 272u; i++) fb[i] = 0;
+    gq_begin(0u, 3u, 512u, 9u, 0u, 11u, 0u);
+    gq_w(0x9cu, TALL_SMALL); gq_w(0x9du, 480u);
+    gq_w(0x9eu, TALL_Z); gq_w(0x9fu, 480u);
+    gq_w(0x16u, 479u | 271u << 10); gq_w(0xd5u, 479u | 271u << 10);
+    gq_w(0xa0u, TALL_FB); gq_w(0xa8u, 0x040000u | 512u); gq_w(0xb8u, 0x0909u);
+    gq_w(0xcbu, 0);
+    gq_vert(0, 0, 0xffffffffu, 0, 0, 0);
+    gq_vert(512, 480, 0xffffffffu, 480, 272, 0);
+    gq_prim(6u, 0);
+    if (!tall_submit("shrink")) return 0;
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < 480u * 272u; i++) hash = (hash ^ fb[i]) * 16777619u;
+    s_gq_row[6] = hash;
+    for (uint32_t i = 0; i < 32u; i++) s_gq_row[7u + i] = fb[480u * rows[i / 2u] + 120u + 240u * (i & 1u)];
+    hle_record("shrink", "PASS", 0, s_gq_row, 39);
+    return 1;
+}
+
+static int tall_cells(void)
+{
+    static const uint16_t ends[][2] = {
+        {271, 271}, {272, 272}, {300, 300}, {479, 479}, {511, 511}, {1023, 1023}, {479, 271}, {271, 479},
+    };
+    static const struct { const char *name; uint32_t prim; } shapes[] = {
+        {"sprite", 6}, {"tri", 3}, {"line", 1}, {"points", 0},
+    };
+    static char name[40];
+    for (unsigned int psm = 0; psm <= 3; psm += 3) {
+        for (unsigned int w = 480; w <= 512; w += 32) {
+            const char *fmt = psm ? "8888" : "565";
+            for (uint32_t k = 0; k < 4u; k++) {
+                for (uint32_t i = 0; i < 8u; i++) {
+                    const unsigned int r = ends[i][0], s = ends[i][1];
+                    snprintf(name, sizeof(name), "%s-%u-%s-%u-%u", fmt, w, shapes[k].name, r, s);
+                    if (!tall_draw(name, psm, w, r, s, shapes[k].prim)) return 0;
+                }
+            }
+            snprintf(name, sizeof(name), "%s-%u-clear", fmt, w);
+            if (!tall_draw(name, psm, w, 479, 479, TALL_CLEAR)) return 0;
+            if (psm == 3 && w == 512 && !tall_shrink()) return 0;
+            snprintf(name, sizeof(name), "%s-%u-gequal", fmt, w);
+            if (!tall_draw(name, psm, w, 479, 479, TALL_GEQUAL)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int tall_run(void)
+{
+    hle_step("vram-save");
+    if (!tall_idle() || sceGeEdramGetSize() != sizeof(s_tall_save) ||
+        (uintptr_t)sceGeEdramGetAddr() != 0x04000000u || sceGeSaveContext(&s_tall_context) != 0) return 0;
+    volatile uint32_t *const vram = (volatile uint32_t *)(uintptr_t)GQ_VRAM(0u);
+    const uint32_t words = sizeof(s_tall_save) / 4u;
+    sceKernelDcacheWritebackAll();
+    for (uint32_t i = 0; i < words; i++) s_tall_save[i] = vram[i];
+    const int ok = tall_cells();
+    uint32_t restore[2] = {UINT32_MAX, UINT32_MAX};
+    if (tall_idle()) {
+        for (uint32_t i = 0; i < words; i++) vram[i] = s_tall_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        restore[0] = 0;
+        for (uint32_t i = 0; i < words; i++) restore[0] += vram[i] != s_tall_save[i];
+        restore[1] = (uint32_t)sceGeRestoreContext(&s_tall_context);
+    }
+    s_gq_pending = restore[0] != 0 || restore[1] != 0;
+    hle_record("vram-restore", s_gq_pending ? "FAIL" : "PASS", words, restore, 2);
+    return ok && !s_gq_pending;
+}
+#endif /* GE_CASE_TALL */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -10385,6 +10615,8 @@ static int gq_run(void)
     return gp_run();
 #elif PSP_ORACLE_CASE == GE_CASE_REGION
     return rg_run();
+#elif PSP_ORACLE_CASE == GE_CASE_TALL
+    return tall_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
