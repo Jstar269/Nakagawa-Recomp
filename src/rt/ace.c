@@ -2447,6 +2447,8 @@ int ace_smooth_aside_notice(void) {
     return 1;
 }
 
+int ace_smooth_makes(void) { return g_ace_on && s_eff.smooth != ACE_SMOOTH_OFF && s_step.now; }
+
 void ace_step_stats(AceStepStats *out) {
     if (!out) return;
     *out = s_step_stats;

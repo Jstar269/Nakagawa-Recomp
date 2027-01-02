@@ -4339,12 +4339,14 @@ static void cell_step_run(void) {
     step_feed(&f, 3600u, 1, FEED_ALL, 2000000u);
     ace_step_stats(&st);
     CHECK(!st.aside && !st.steps[ACE_STEP_SLOW] && !st.steps[ACE_STEP_DEAR] && !ace_smooth_aside_notice() &&
-              f.betweens > 1700u, "a device that keeps up: %u in-betweens", f.betweens);
+              ace_smooth_makes() && f.betweens > 1700u, "a device that keeps up: %u in-betweens", f.betweens);
     /* Late real frames: aside, no in-between left, every real frame shown at its own flip, none
      * lost on the way, the readout's OFF, and one message for the run. */
     step_feed(&f, 150u, 1, FEED_LATE, 2000000u);
     ace_step_stats(&st);
     CHECK(st.aside && st.steps[ACE_STEP_SLOW] == 1u, "late frames did not step aside");
+    /* What the presenter asks the system for is then a run's without smooth motion (sdl3vk.c). */
+    CHECK(!ace_smooth_makes(), "aside, the display is still asked for the in-betweens' rate");
     CHECK(ace_smooth_aside_notice() == 1 && ace_smooth_aside_notice() == 0, "the player is told once");
     step_feed(&f, 240u, 1, FEED_LATE, 0u);
     ace_pace_stats(&ps);
@@ -4361,8 +4363,8 @@ static void cell_step_run(void) {
     step_feed(&f, 600u, 1, FEED_ALL, 2000000u);
     ace_step_stats(&st);
     ace_pace_stats(&ps);
-    CHECK(!st.aside && ps.kind[ACE_PRESENT_BETWEEN] > between + 100u && st.aside_ns > 9900000000ull &&
-              st.aside_ns < 10200000000ull && ps.superseded == 0u, "the try after the pause: aside %d, %llu ms",
+    CHECK(!st.aside && ace_smooth_makes() && ps.kind[ACE_PRESENT_BETWEEN] > between + 100u &&
+              st.aside_ns > 9900000000ull && st.aside_ns < 10200000000ull && ps.superseded == 0u, "the try after the pause: aside %d, %llu ms",
           st.aside, (unsigned long long)(st.aside_ns / 1000000ull));
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"unpaired\": 1") &&
               strstr(json, "\"gpu_ms\": {\"count\": ") && strstr(json, "\"mean\": 2.00, \"max\": 2.00}") &&
@@ -4447,6 +4449,7 @@ static void cell_step_run(void) {
     step_feed(&f, 600u, 1, FEED_LATE, 9000000u);
     ace_step_stats(&st);
     CHECK(!st.aside && f.betweens == 0u && f.reals == 300u, "smooth motion off was judged");
+    CHECK(!ace_smooth_makes(), "smooth motion off makes in-betweens");
 }
 
 /* ---- late pad sampling: the hold plan (contract 11.3.9) ------------------------------------ */

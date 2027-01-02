@@ -1492,10 +1492,10 @@ system answered once per change (the `nakagawa-title` lines of the capture above
   120 Hz panel is not held to a 60 Hz override for a window that asked for nothing: 59.94 Hz, or
   29.97, 19.98 or 14.985 Hz when Ace's detector reads the title's rate as 30, 20 or 15 Hz
   (a title with Ace off reads as none, so it asks 59.94; a 30 Hz title with smooth motion on asks
-  59.94 too, as it shows an in-between on every other VBLANK). It is sent again when the window's
-  surface is replaced. The log line says the system accepted or refused the request; it does not
-  say the display switched. `adb shell dumpsys display` and `dumpsys SurfaceFlinger` show the mode
-  and the frame rate the system chose.
+  59.94 too while it shows an in-between on every other VBLANK, and 29.97 once it has stepped aside).
+  It is sent again when the window's surface is replaced. The log line says the system accepted or
+  refused the request; it does not say the display switched. `adb shell dumpsys display` and
+  `dumpsys SurfaceFlinger` show the mode and the frame rate the system chose.
 - **A performance hint for the game thread.** An `APerformanceHint` session (Android 13) with the
   frame period as its target, reported the thread's CPU time per picture, so the system can place
   the thread on a larger core and raise its clock when a picture runs long. The period is

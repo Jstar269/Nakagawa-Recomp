@@ -6502,12 +6502,12 @@ static int64_t android_thread_cpu_ns(void) {
 }
 
 /* The rate the screen shows pictures at: the detector's class, with smooth motion's in-betweens
- * counted (ace_display_rate_hz). */
+ * counted while it makes them (ace_display_rate_hz, ace_smooth_makes). */
 static float android_title_rate_hz(void) {
     const AceConfig *cfg = ace_effective();
     /* ANativeWindow_setFrameRate: zero clears the fixed-rate request. */
     if (cfg && cfg->smooth == ACE_SMOOTH_MATCH) return 0.0f;
-    return ace_display_rate_hz(ace_rate_stable(), cfg && cfg->smooth != ACE_SMOOTH_OFF);
+    return ace_display_rate_hz(ace_rate_stable(), ace_smooth_makes());
 }
 
 static void android_send_frame_rate(void) {
@@ -6563,10 +6563,9 @@ static void android_hint_open(int64_t target_ns) {
 }
 
 static void android_hint_frame(void) {
-    const AceConfig *cfg = ace_effective();
     AceWorkLimit *limit = &s_adr.hint_limit;
     if (s_adr.hint_tried && (!s_adr.hint_session || gettid() != s_adr.hint_tid)) return;
-    const int64_t work_ns = ace_work_limit_present(limit, ace_title_rate(), cfg && cfg->smooth != ACE_SMOOTH_OFF,
+    const int64_t work_ns = ace_work_limit_present(limit, ace_title_rate(), ace_smooth_makes(),
                                                    ace_title_pictures(), SDL_GetTicksNS(),
                                                    android_thread_cpu_ns());
     if (!s_adr.hint_tried) android_hint_open(limit->ns);

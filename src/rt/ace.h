@@ -941,6 +941,9 @@ void ace_smooth_note_cost(uint64_t gpu_ns);
 void ace_smooth_note_present_time(uint64_t host_ns);
 /* 1 once in a run, after smooth motion first stepped aside: the player is told then. */
 int ace_smooth_aside_notice(void);
+/* 1 while smooth motion is on and has not stepped aside. Aside, the screen gets the frames a run
+ * without it shows, so what the presenter asks the system for has to be that run's too. */
+int ace_smooth_makes(void);
 /* After every flip's present: whether the window can show nothing now (sdl3vk_present_unseen).
  * While it can't, a frame that is not shown is no evidence about the device, so nothing is judged
  * and no try is made. */

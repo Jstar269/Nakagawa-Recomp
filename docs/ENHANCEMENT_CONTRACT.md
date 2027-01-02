@@ -1659,6 +1659,8 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
     next try comes after 640 seconds. Measured on a Retroid Pocket Duo (Adreno 722) in a *Hot Shots Tennis* match: 47
     to 54 ms each at 1x and 60 to 73 ms at 2x. The first frame of a try has no partner, so it is shown
     as it is and counted in `presents.unpaired`.
+  - While it has stepped aside, Android is asked for the same frame rate and the same work limit as without smooth
+    motion (`ace_smooth_makes`).
   - The player is told once a run, in the toast. The log has an `ACE_SMOOTH:` line for each step and each try.
 - **Only consecutive frames.** An in-between is made of a frame and the one flipped just before it. When that one
   never reached a present (the presenter's slot rule dropped its flip on a busy PC, or the present failed; one

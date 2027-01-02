@@ -2069,13 +2069,14 @@ class AndroidAppContractTests(unittest.TestCase):
         rate = re.search(r"^static float android_title_rate_hz\(void\) \{\n(.*?)^\}$", source, re.S | re.M)
         assert hint is not None and rate is not None
         self.assertIn("AceWorkLimit *limit = &s_adr.hint_limit;", hint.group(1))
-        self.assertRegex(hint.group(1), r"work_ns = ace_work_limit_present\(limit, ace_title_rate\(\), [^;]*"
+        # #5721: aside, smooth motion shows no in-betweens, and both requests are those without it.
+        self.assertRegex(hint.group(1), r"work_ns = ace_work_limit_present\(limit, ace_title_rate\(\), ace_smooth_makes\(\),\s*"
                                         r"ace_title_pictures\(\), SDL_GetTicksNS\(\),\s*android_thread_cpu_ns\(\)\);")
         self.assertIn("s_adr.hint_update(s_adr.hint_session, limit->ns)", hint.group(1))
         self.assertIn("if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);", hint.group(1))
         # Android NDK ANativeWindow_setFrameRate: zero lets the display choose its rate.
         self.assertIn("cfg->smooth == ACE_SMOOTH_MATCH) return 0.0f;", rate.group(1))
-        self.assertIn("ace_display_rate_hz(ace_rate_stable(),", rate.group(1))
+        self.assertIn("ace_display_rate_hz(ace_rate_stable(), ace_smooth_makes())", rate.group(1))
 
     def test_the_surface_is_made_from_a_window_with_our_own_reference(self) -> None:
         """#5435: SDL can release its window while SDL_Vulkan_CreateSurface reads it, so on Android
