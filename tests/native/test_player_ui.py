@@ -17072,6 +17072,31 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(frames[-1]["view"], "library")
                     self.assertFalse((run["library"] or {}).get("games"))
 
+    def test_found_games_keep_their_ticks_when_the_list_scrolls_past_the_focus(self) -> None:
+        """#6221: in a long list, the wheel takes the focused game out of the part that is drawn. Enter
+        then changes one game near the screen. It pressed "Clear all", which had taken the focus."""
+        layout = "WAIT_LAID_OUT=15000"
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            folder = Path(tmp)
+            for i in range(120):
+                create_test_iso_with_executables(
+                    folder / f"TEST8{i:04d}.iso", build_plain_mips_elf(), disc_id=f"TEST8{i:04d}",
+                    title=f"Folder game {i}")
+            row = 0x62100000
+            run = self.update_question_run(
+                layout, "KEY_RETURN", f"PICK_FILE={folder}", "WAIT_VIEW=inspecting,30000", layout, "WAIT_MS=300",
+                f"MOUSE_ON={row + 16 * 4}", "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=150",
+                *(("MOUSE_WHEEL=-3", "WAIT_MS=120") * 14), "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+                extra_args=("--empty",), settings={"welcome_done": False})[0]
+            frames = [frame for frame in run["frames"] if frame["view"] == "inspecting"]
+            ticks = [key for key, _ in itertools.groupby(frame["review_selected"] for frame in frames)]
+            self.assertEqual(ticks[-3:], ["120", "119", "118"])
+            focus = [key for key, _ in itertools.groupby(int(frame["next_focus"]) for frame in frames)]
+            clicked = focus.index(row + 16 * 4)
+            self.assertGreater(len(focus), clicked + 1, "the focus follows the list")
+            for key in focus[clicked:]:
+                self.assertIn(key - row, range(0, 16 * 120, 16), [hex(one) for one in focus])
+
     def test_welcome_touch_opens_a_playable_demo_or_looks_around(self) -> None:
         """#6187: tap the real buttons with and without the two bundled packages."""
         with tempfile.TemporaryDirectory(dir=ROOT) as tmp:

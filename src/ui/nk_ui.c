@@ -182,6 +182,7 @@ struct NkUi {
     NkUiId focused;
     NkUiId focus_request;
     bool focus_pending;
+    bool focus_still; /* nk_ui_focus_scrolled asked */
     /* The primary pointer button, and the control it went down on: a click
        activates a control only when its press and its release both land on it. */
     bool pointer_down;
@@ -3256,6 +3257,7 @@ static bool nk_ui_paint_scrollbar(void *user, NkUiId id, NkUiRect viewport, floa
 /* Gives control id the focus and scrolls it into view: at once, or at the release while a
    control is held down (nk_ui_focus_hold). False when this frame has not declared id yet. */
 static bool nk_ui_focus_give(NkUi *ui, NkUiId id) {
+    if (ui->focus_still) return nk_ui_focus_set_still(ui->focus_graph, id);
     return ui->pointer_press_id != 0u ? nk_ui_focus_hold(ui->focus_graph, id)
                                       : nk_ui_focus_set(ui->focus_graph, id);
 }
@@ -3338,7 +3340,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
         } else if (nk_ui_focus_give(ui, ui->focus_request)) {
             ui->focused = ui->focus_request;
         }
-        ui->focus_pending = false;
+        ui->focus_pending = ui->focus_still = false;
         ui->focus_request = 0u;
     }
     nk_ui_focus_end_frame(ui->focus_graph);
@@ -3498,8 +3500,17 @@ void nk_ui_focus_on_page(NkUi *ui, NkUiId id) {
     nk_ui_focus(ui, id);
 }
 
+void nk_ui_focus_scrolled(NkUi *ui, NkUiId id) {
+    if (ui != NULL && id != 0u) {
+        nk_ui_bind_activations(ui, ui->event_count, id);
+        ui->focused = ui->focus_request = id;
+        ui->focus_pending = ui->focus_still = true;
+    }
+}
+
 void nk_ui_focus(NkUi *ui, NkUiId id) {
     if (ui != NULL) {
+        ui->focus_still = false;
         ui->focused = id;
         ui->focus_request = id;
         ui->focus_pending = true;

@@ -788,6 +788,9 @@ void nk_ui_focus(NkUi *ui, NkUiId id);
 /* nk_ui_focus on the page that is already shown: a press that still waits stays with the control
    that had the focus. A page that opens uses nk_ui_focus, so the press is the new page's. */
 void nk_ui_focus_on_page(NkUi *ui, NkUiId id);
+/* nk_ui_focus_on_page for a list that draws only the rows near the screen: the player scrolled it
+   away from the row that had the focus, and a row on the screen takes it. Nothing scrolls to it. */
+void nk_ui_focus_scrolled(NkUi *ui, NkUiId id);
 /* Gives the presses that wait for control from[i] to control to[i], or drops them when that is 0:
    the rows of a list moved, and a press is meant for what its row showed when it was made. Called
    before the focus moves. */

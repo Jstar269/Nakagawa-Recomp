@@ -33127,6 +33127,215 @@ static void test_collection_list(void) {
     nk_ui_destroy(ui);
 }
 
+/* The focus stays on a row near the screen when the list scrolls away from it, and on its own row
+   when the window or the text size changes. It used to go to "Clear all" at the top. */
+static bool collection_focus_near(NkUi *ui, size_t count, float height) {
+    NkUiRect body, row;
+    const size_t at = (nk_ui_focused(ui) - COLLECTION_ROW(0)) / 16u;
+    return nk_ui_focused(ui) >= COLLECTION_ROW(0) && at < count &&
+           nk_ui_element_rect(ui, COLLECTION_ROW(at), &row) &&
+           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &body) &&
+           row.y + row.h > body.y - height && row.y < body.y + 2 * height;
+}
+
+static bool collection_row_whole(NkUi *ui, size_t at) {
+    NkUiRect body, row;
+    return nk_ui_element_rect(ui, COLLECTION_ROW(at), &row) &&
+           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &body) &&
+           row.y >= body.y - .5f && row.y + row.h <= body.y + body.h + .5f;
+}
+
+static void test_collection_focus(void) {
+    enum { COUNT = 500 };
+    static const int sizes[][2] = {{3840, 2160}, {1280, 800}, {960, 544}, {412, 915}};
+    static PlayerUiCollectionRow games[COUNT], files[COUNT];
+    static char names[COUNT][24], paths[COUNT][160];
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    char message[160];
+    for (size_t i = 0; i < COUNT; ++i) {
+        (void)snprintf(names[i], sizeof(names[i]), "Game %03u", (unsigned)i);
+        (void)snprintf(paths[i], sizeof(paths[i]), i % 3 ? "Games/Disc %03u.iso" :
+                       "Games/A long folder name/Another long folder name/One more long folder name/And the last one/Disc %03u.iso",
+                       (unsigned)i);
+        games[i] = (PlayerUiCollectionRow){.title = names[i], .file = "Sample.iso", .ticked = true, .index = 1000 + i};
+        files[i] = (PlayerUiCollectionRow){.file = paths[i], .reason = NK_UI_STR(COLLECTION_UNREAD), .index = i};
+    }
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int details = 0; details < 2; ++details) {
+            PlayerUiCollectionModel model = {.line = "Found 500 games.", .button = "Add 500 games", .selected = true,
+                .has_details = true, .details = details, .width = sizes[s][0], .height = sizes[s][1],
+                .count = COUNT, .rows = details ? files : games};
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create a context for the list's focus");
+            if (!ui) return;
+            set_test_viewport(ui, sizes[s][0], sizes[s][1]);
+            nk_ui_focus(ui, PLAYER_UI_ID_DISC_PRIMARY);
+            collection_list_frames(ui, &model, 3, NULL);
+            /* A click on the fifth row ticks that game, in whichever column it stands. */
+            NkUiRect row;
+            PlayerUiAction picked = {0};
+            CHECK(nk_ui_element_rect(ui, COLLECTION_ROW(4), &row), "the fifth row is drawn");
+            push_pointer_to(ui, row.x + row.w / 2, row.y + row.h / 2, true);
+            collection_list_frames(ui, &model, 1, &picked);
+            push_pointer_to(ui, row.x + row.w / 2, row.y + row.h / 2, false);
+            collection_list_frames(ui, &model, 2, &picked);
+            CHECK(details || nk_ui_focused(ui) == COLLECTION_ROW(4), "a click gives its row the focus");
+            if (details) nk_ui_focus(ui, COLLECTION_ROW(4)); /* a row to read takes it from a key */
+            CHECK(details ? picked.kind == PLAYER_UI_ACTION_NONE
+                          : picked.choice_index == PLAYER_UI_COLLECTION_TICK && picked.title_index == 1004,
+                  "a click ticks the game under the pointer");
+            /* The wheel, the pad's right stick and a finger, to the end and back. */
+            for (int how = 0; how < 6; ++how) {
+                const bool stick = how / 2 == 1, finger = how / 2 == 2, down = how % 2 == 0;
+                NkUiScrollState scroll = {0}, before = {0};
+                (void)nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &before);
+                if (stick) {
+                    NkUiEvent push = {.type = NK_UI_EV_SCROLL, .y = down ? 1.0f : -1.0f};
+                    nk_ui_push_event(ui, &push);
+                }
+                int frames = 0;
+                static double now = 1;
+                for (; frames < 6000; ++frames) {
+                    if (finger) {
+                        /* Six frames of a drag over most of the page, and its release. */
+                        const float part = .3f + .08f * (float)(frames % 6);
+                        push_layout_pointer(ui, sizes[s][0] * .5f, sizes[s][1] * (down ? 1 - part : part),
+                                            frames % 6 < 5, true, false);
+                    } else if (!stick) {
+                        NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
+                                           .dir = down ? NK_UI_DIR_DOWN : NK_UI_DIR_UP, .down = true};
+                        for (int notch = 0; notch < 3; ++notch) nk_ui_push_event(ui, &wheel);
+                    }
+                    nk_ui_begin(ui, now += .05);
+                    (void)player_ui_screen_collection(ui, &model);
+                    CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the scrolled list");
+                    (void)nk_ui_scroll_state(ui, NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u), &scroll);
+                    (void)snprintf(message, sizeof(message), "%d x %d, details %d, way %d, frame %d: focus %08x",
+                                   sizes[s][0], sizes[s][1], details, how, frames, (unsigned)nk_ui_focused(ui));
+                    CHECK(collection_focus_near(ui, COUNT, model.height), message);
+                    (void)snprintf(message, sizeof(message), "%d x %d, details %d, way %d, frame %d: %.0f after %.0f",
+                                   sizes[s][0], sizes[s][1], details, how, frames, scroll.offset, before.offset);
+                    /* Rows first measured above the screen may move it by a little. */
+                    CHECK(down ? scroll.offset >= before.offset - 40 : scroll.offset <= before.offset + 40, message);
+                    before = scroll;
+                    if (down ? scroll.offset >= scroll.max_offset - 1 && collection_row_whole(ui, COUNT - 1)
+                             : scroll.offset < 1) break;
+                }
+                CHECK(frames < 6000, "the list scrolls to its end");
+                if (stick) {
+                    NkUiEvent push = {.type = NK_UI_EV_SCROLL};
+                    nk_ui_push_event(ui, &push);
+                }
+                if (finger) push_layout_pointer(ui, sizes[s][0] * .5f, sizes[s][1] * .5f, false, true, false);
+                /* A drag glides on after its release, also against the end of the list. */
+                for (int rest = finger ? 200 : 2; rest; --rest) {
+                    nk_ui_begin(ui, now += .05);
+                    (void)player_ui_screen_collection(ui, &model);
+                    (void)end_frame(ui);
+                }
+                CHECK(!nk_ui_scroll_in_motion(ui), "the list comes to rest");
+            }
+            /* From the last row, one in the middle and the first: each other window and text size. */
+            static const size_t stops[] = {COUNT - 1, COUNT / 2, 3};
+            for (size_t k = 0; k < 3; ++k) {
+                for (size_t other = 0; other < 2 * sizeof(sizes) / sizeof(sizes[0]); ++other) {
+                    const int *size = sizes[other / 2];
+                    nk_ui_focus(ui, COLLECTION_ROW(stops[k]));
+                    if (!k) {
+                        NkUiEvent end = {.type = NK_UI_EV_EDGE, .dir = NK_UI_DIR_DOWN, .down = true};
+                        nk_ui_push_event(ui, &end);
+                    }
+                    collection_list_frames(ui, &model, 4, NULL);
+                    for (int back = 0; back < 2; ++back) {
+                        NkUiViewport window = {back ? sizes[s][0] : size[0], back ? sizes[s][1] : size[1], 1.0f, 100,
+                                               !back && other % 2 ? 150 : 100, 0.0f, 0.0f};
+                        nk_ui_set_viewport(ui, &window);
+                        model.width = window.pixel_w;
+                        model.height = window.pixel_h;
+                        collection_list_frames(ui, &model, 5, NULL);
+                        (void)snprintf(message, sizeof(message), "%d x %d to %d x %d at %d %%, details %d: row %u became %08x",
+                                       sizes[s][0], sizes[s][1], window.pixel_w, window.pixel_h, window.text_size_pct,
+                                       details, (unsigned)stops[k], (unsigned)nk_ui_focused(ui));
+                        CHECK(nk_ui_focused(ui) == COLLECTION_ROW(stops[k]) && collection_row_whole(ui, stops[k]), message);
+                        NkUiRect above = {0};
+                        for (size_t i = 0; details && i < COUNT; ++i) {
+                            if (!nk_ui_element_rect(ui, COLLECTION_ROW(i), &row)) continue;
+                            if (above.h > 0) CHECK(row.y >= above.y + above.h, "no row covers the one before it");
+                            above = row;
+                        }
+                    }
+                }
+            }
+            /* Page Up near the top is the first row; a list that got shorter keeps the focus on a row. */
+            NkUiEvent page = {.type = NK_UI_EV_PAGE, .dir = NK_UI_DIR_LEFT, .down = true};
+            nk_ui_focus(ui, COLLECTION_ROW(1));
+            collection_list_frames(ui, &model, 2, NULL);
+            nk_ui_push_event(ui, &page);
+            collection_list_frames(ui, &model, 3, NULL);
+            CHECK(nk_ui_focused(ui) == COLLECTION_ROW(0), "Page Up near the top goes to the first row");
+            nk_ui_focus(ui, COLLECTION_ROW(3));
+            collection_list_frames(ui, &model, 2, NULL);
+            model.count = 2;
+            collection_list_frames(ui, &model, 3, NULL);
+            CHECK(nk_ui_focused(ui) == COLLECTION_ROW(1), "the last row has the focus when its own is gone");
+            nk_ui_destroy(ui);
+        }
+    }
+}
+
+/* Down from the Steam artwork key never lands on the button that removes it, and the question about
+   old saves has a way out that takes its first focus. */
+static void test_no_focus_on_removal(void) {
+    static const int sizes[][3] = {{1280, 800, 100}, {1280, 800, 200}, {960, 544, 100}, {960, 544, 150},
+                                   {412, 915, 100}, {1920, 1080, 100}};
+    static const struct { FlowCase which; NkUiId down; } keys[] = {
+        {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_TURN_OFF},
+        {FLOW_SETTINGS_STEAM_ART_KEY, PLAYER_UI_ID_STEAM_ART_NOT_NOW},
+        {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_NOT_NOW}
+    };
+    const int saved = g_flow_text_size_pct;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        g_flow_text_size_pct = sizes[s][2];
+        for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); ++k) {
+            NkUi *ui = NULL;
+            char message[120];
+            (void)flow_case_layout(keys[k].which, sizes[s][0], sizes[s][1], &ui);
+            if (!ui) continue;
+            nk_ui_focus(ui, PLAYER_UI_ID_STEAM_ART_KEY);
+            NkUiEvent down = {.type = NK_UI_EV_NAV, .dir = NK_UI_DIR_DOWN};
+            nk_ui_push_event(ui, &down);
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, keys[k].which);
+            (void)end_frame(ui);
+            (void)snprintf(message, sizeof(message), "Down from the artwork key at %d x %d, %d %%: %08x", sizes[s][0],
+                           sizes[s][1], sizes[s][2], (unsigned)nk_ui_focused(ui));
+            CHECK(nk_ui_focused(ui) == keys[k].down, message);
+            nk_ui_destroy(ui);
+        }
+        NkUi *ui = NULL;
+        NkUiAccessItem item;
+        NkUiId cancel = 0;
+        char words[1024];
+        (void)flow_case_layout(FLOW_SETTINGS_SAVE_ASK, sizes[s][0], sizes[s][1], &ui);
+        if (!ui) continue;
+        for (size_t i = 0; nk_ui_access_item(ui, i, &item); ++i) {
+            if (item.role == NK_UI_ACCESS_BUTTON && nk_ui_access_words(ui, i, words, sizeof(words)) &&
+                strcmp(words, NK_UI_STR(SETTINGS_CANCEL)) == 0) cancel = item.id;
+        }
+        CHECK(cancel != 0 && nk_ui_focused(ui) == cancel, "the question about old saves opens on Cancel");
+        NkUiEvent activate = {.type = NK_UI_EV_ACTIVATE, .down = true};
+        nk_ui_push_event(ui, &activate);
+        nk_ui_begin(ui, 0.0);
+        const PlayerUiAction answer = draw_flow_case(ui, FLOW_SETTINGS_SAVE_ASK);
+        (void)end_frame(ui);
+        CHECK(answer.kind == PLAYER_UI_ACTION_SETTINGS && (PlayerUiSettingsOp)answer.primary == PLAYER_UI_SETTINGS_BACK,
+              "Cancel leaves the question");
+        nk_ui_destroy(ui);
+    }
+    g_flow_text_size_pct = saved;
+}
+
 /* A larger window shows larger icons, with few games and with many, whatever the display's scale. */
 static void test_library_icons_grow(void) {
     static const size_t counts[] = {1, 4, 8, 9, 14, 30, 200};
@@ -33171,6 +33380,101 @@ static void test_library_icons_grow(void) {
                       card.y >= body.y, "the whole library is on the page");
             }
             nk_ui_destroy(ui);
+        }
+    }
+}
+
+/* Scrolling past the focused game never pulls the library back to it. The focus follows to a game
+   near the screen, and keeps its game when the window changes. */
+static void test_library_scrolls_past_focus(void) {
+    enum { GAMES = 300 };
+    static const int sizes[][2] = {{3840, 2160}, {1280, 800}, {960, 544}, {412, 915}};
+    static PlayerUiTitle games[GAMES];
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x000020u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    for (size_t i = 0; i < GAMES; ++i) games[i] = k_titles[0];
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        for (int how = 0; how < 3; ++how) {
+            NkUi *ui = screen_ui_create(&config);
+            CHECK(ui != NULL, "create a context for the scrolled library");
+            if (!ui) return;
+            set_test_viewport(ui, sizes[s][0], sizes[s][1]);
+            NkUiScrollState scroll = {0}, before = {0};
+            NkUiRect box, card;
+            char message[160];
+            double now = 1;
+            int frames = 0;
+            nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(1));
+            for (; frames < 4000; ++frames) {
+                if (frames == 3 && how == 1) {
+                    NkUiEvent push = {.type = NK_UI_EV_SCROLL, .y = 1};
+                    nk_ui_push_event(ui, &push);
+                }
+                if (frames > 3 && how == 0) {
+                    NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
+                                       .dir = NK_UI_DIR_DOWN, .down = true};
+                    nk_ui_push_event(ui, &wheel);
+                }
+                if (frames > 3 && how == 2)
+                    push_layout_pointer(ui, sizes[s][0] * .5f, sizes[s][1] * (.7f - .08f * (float)(frames % 6)),
+                                        frames % 6 < 5, true, false);
+                nk_ui_begin(ui, now += .016);
+                PlayerUiLibraryModel model = {.titles = games, .title_count = GAMES,
+                    .logical_width = sizes[s][0], .logical_height = sizes[s][1]};
+                player_ui_library_window(ui, &model, false);
+                (void)player_ui_screen_library(ui, &model);
+                CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the scrolled library");
+                if (frames < 3) continue;
+                (void)nk_ui_scroll_state(ui, body, &scroll);
+                (void)snprintf(message, sizeof(message), "%d x %d, way %d, frame %d: %.0f after %.0f", sizes[s][0],
+                               sizes[s][1], how, frames, scroll.offset, before.offset);
+                CHECK(scroll.offset >= before.offset - 1, message);
+                (void)snprintf(message, sizeof(message), "%d x %d, way %d, frame %d: focus %08x", sizes[s][0],
+                               sizes[s][1], how, frames, (unsigned)nk_ui_focused(ui));
+                CHECK(nk_ui_focused(ui) - PLAYER_UI_ID_LIBRARY_ITEM(0) < GAMES &&
+                      nk_ui_element_rect(ui, nk_ui_focused(ui), &card) && nk_ui_element_rect(ui, body, &box) &&
+                      card.y + card.h > box.y - box.h && card.y < box.y + 2 * box.h, message);
+                before = scroll;
+                if (scroll.max_offset > 0 && scroll.offset >= scroll.max_offset - 1) break;
+            }
+            CHECK(frames < 4000, "the library scrolls to its end");
+            nk_ui_destroy(ui);
+        }
+        /* Another window or text size. */
+        for (size_t other = 0; other < 2 * sizeof(sizes) / sizeof(sizes[0]); ++other) {
+            static const size_t stops[] = {0, 130, GAMES - 1};
+            for (size_t k = 0; k < 3; ++k) {
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "create a context for the library's window");
+                if (!ui) return;
+                for (int frame = 0; frame < 16; ++frame) {
+                    const int *size = frame / 8 ? sizes[other / 2] : sizes[s];
+                    NkUiViewport window = {size[0], size[1], 1.0f, 100, frame / 8 && other % 2 ? 150 : 100, 0.0f, 0.0f};
+                    nk_ui_set_viewport(ui, &window);
+                    PlayerUiLibraryModel model = {.titles = games, .title_count = GAMES,
+                        .logical_width = size[0], .logical_height = size[1]};
+                    nk_ui_begin(ui, 0.0);
+                    player_ui_library_window(ui, &model, false);
+                    if (!frame) {
+                        model.page_index = stops[k] / model.page_size;
+                        nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(stops[k]));
+                        player_ui_library_window(ui, &model, true);
+                    }
+                    (void)player_ui_screen_library(ui, &model);
+                    CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the library in its window");
+                    if (frame % 8 != 7) continue;
+                    NkUiRect box, card = {0};
+                    char message[160];
+                    (void)snprintf(message, sizeof(message), "%d x %d to %d x %d at %d %%: game %u became %08x",
+                                   sizes[s][0], sizes[s][1], size[0], size[1], window.text_size_pct, (unsigned)stops[k],
+                                   (unsigned)nk_ui_focused(ui));
+                    CHECK(nk_ui_focused(ui) == PLAYER_UI_ID_LIBRARY_ITEM(stops[k]) &&
+                          nk_ui_element_rect(ui, nk_ui_focused(ui), &card) && nk_ui_element_rect(ui, body, &box) &&
+                          card.y + card.h > box.y && card.y < box.y + box.h, message);
+                }
+                nk_ui_destroy(ui);
+            }
         }
     }
 }
@@ -33308,7 +33612,10 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--collection") == 0) {
         test_collection_screen();
         test_collection_list();
+        test_collection_focus();
+        test_no_focus_on_removal();
         test_library_icons_grow();
+        test_library_scrolls_past_focus();
         test_one_back_on_each_page();
         test_game_page_hints();
         test_small_buttons_on_touch();
@@ -33566,7 +33873,10 @@ int main(int argc, char **argv) {
     test_library_sort_button();
     test_collection_screen();
     test_collection_list();
+    test_collection_focus();
+    test_no_focus_on_removal();
     test_library_icons_grow();
+    test_library_scrolls_past_focus();
     test_one_back_on_each_page();
     test_game_page_hints();
     test_small_buttons_on_touch();

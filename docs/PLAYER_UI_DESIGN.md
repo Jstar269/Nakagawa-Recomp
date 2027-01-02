@@ -308,6 +308,9 @@ for what is left of the display's frame (`nk_ui_frame_wait_s`; 60 Hz where the r
 once everything has settled (`player_ui_nk_wait_ms`). A wheel over anything else is
 the screen's own: the library turns its page with it. Only the lines a long list shows are laid out, with spacers
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
+The library and the list of games to add draw only the rows near the screen. Scrolled further than that, by stick,
+wheel or finger, the focus goes to the game in the middle of the screen (`nk_ui_focus_scrolled`) and nothing scrolls
+back. Another window or text size keeps the focus on its game and scrolls to it.
 
 The library pages instead of scrolling. Its pager is the controller's way through a large library (a trigger is a page,
 and a page's cards are the D-pad's whole field), and only the page shown reads its disc icons and checks its packages,
@@ -357,7 +360,7 @@ not from constants. At a larger text size:
 - the setting rows on Accessibility, the online options, Updates and build tools put each sentence under its
   button, at the full width, when beside it a sentence would be cut, and there it wraps whole;
 - the Library's narrowest card grows with the text, so fewer columns fit and a page holds fewer cards
-  (`player_ui_library_page_size_at`), and its heading row leaves the LIBRARY heading out when the row's controls
+  (`player_ui_library_window`), and its heading row leaves the LIBRARY heading out when the row's controls
   would not fit beside it (the tab names the page);
 - the prompt bar's hint ends in an ellipsis in the room the prompts leave;
 - a page body (Library, title page, Settings, About) or a flow card taller than the room between the bars scrolls
@@ -747,7 +750,7 @@ another game is being removed.
 A cancelled build that has not ended yet does not take it away: REMOVE on its card, both resets on the Factory reset
 card, DELETE EVERYTHING on its second question and CLEAR SHARED LIBRARY CACHE are off until it has ended, and the card
 says what they wait for (#5921).
-Prompt bar: MOVE, SELECT, BACK.
+Prompt bar: MOVE, SELECT, OPTIONS, BACK; on the page's own panels MOVE, SELECT, BACK.
 
 ### Stop game (built)
 

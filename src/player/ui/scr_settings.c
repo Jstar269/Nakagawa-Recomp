@@ -3902,14 +3902,15 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         }
         nk_ui_end_container(ui); /* consent_text */
         {
-            /* How to get a key is said until there is one; its room then goes to what is sent. Once
-               it is on, Down is Turn off, not Remove key under the row's middle. */
+            /* How to get a key is said until there is one; its room then goes to what is sent.
+               Down is Turn off or Not now, never Remove key, which can stand under the row's middle. */
             const WizardRow key_row = {NK_UI_STR(SETTINGS_STEAM_ART_KEY),
                                        has_key ? stars : NK_UI_STR(SETTINGS_ENTER),
                                        has_key ? "" : NK_UI_STR(SETTINGS_STEAM_ART_KEY_HINT)};
             if (scr_wizard_value(ui, PLAYER_UI_ID_STEAM_ART_KEY, SET_ID_TEXT + 0xBC8u, key_row.name,
                                  key_row.value, key_row.sentence, false, inner,
-                                 model->steam_art ? PLAYER_UI_ID_STEAM_ART_TURN_OFF : 0u)) {
+                                 model->steam_art ? PLAYER_UI_ID_STEAM_ART_TURN_OFF
+                                                  : PLAYER_UI_ID_STEAM_ART_NOT_NOW)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY);
             }
         }

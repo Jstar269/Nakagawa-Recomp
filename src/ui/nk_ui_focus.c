@@ -1375,6 +1375,15 @@ bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id) {
     return nk_ui_focus_take(graph, id, NK_UI_FOCUS_SHOW_CONTEXT);
 }
 
+bool nk_ui_focus_set_still(NkUiFocusGraph *graph, NkUiId id) {
+    if (!nk_ui_focus_set(graph, id)) {
+        return false;
+    }
+    graph->scroll_count = 0u;
+    graph->reveal_frames = 0;
+    return true;
+}
+
 bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id) {
     if (!nk_ui_focus_accepts_pointer(graph, id)) {
         return false;

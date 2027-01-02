@@ -404,11 +404,33 @@ static float collection_top(const CollectionTops *tops, const CollectionGrid *g,
     return tops ? tops->row[line].top : line * g->height;
 }
 
+/* The row with the focus, or SIZE_MAX. */
+static size_t collection_focused(const NkUi *ui) {
+    const NkUiId focus = nk_ui_focused(ui);
+    return focus >= DISC_ID_COLLECTION_ROWS ? (focus - DISC_ID_COLLECTION_ROWS) / 16u : SIZE_MAX;
+}
+
+/* The lines on the screen at `offset`, and half a screen more on either side, so that a fast scroll
+   and a held key meet rows. */
+static void collection_range(const PlayerUiCollectionModel *m, const CollectionGrid *g, const CollectionTops *tops,
+                             size_t total, float offset, float above, size_t *from, size_t *to) {
+    const float top = offset - above - m->height / 2, bottom = offset + 1.5f * m->height;
+    *from = 0;
+    if (tops) {
+        while (*from + 1 < total && tops->row[*from + 1].top <= top) ++*from;
+        for (*to = *from + 1; *to < total && tops->row[*to].top < bottom;) ++*to;
+        return;
+    }
+    if (top > 0) *from = (size_t)(top / g->height);
+    if (*from >= total) *from = total - 1;
+    *to = (size_t)(bottom / g->height) + 1;
+    if (*to > total) *to = total;
+}
+
 /* Page Down and the pad's triggers go through the list a screen at a time, and past its end to the
    button under it. Home and End go to its first and its last row. Returns the row to go to. */
 static size_t collection_turn(NkUi *ui, const PlayerUiCollectionModel *m, const CollectionGrid *g, float shown) {
-    const NkUiId focus = nk_ui_focused(ui);
-    size_t at = focus >= DISC_ID_COLLECTION_ROWS ? (focus - DISC_ID_COLLECTION_ROWS) / 16u : SIZE_MAX;
+    size_t at = collection_focused(ui);
     const size_t page = (size_t)fmaxf(1, floorf(shown / g->height)) * g->columns;
     size_t to = SIZE_MAX;
     NkUiNavDir dir = NK_UI_DIR_NONE;
@@ -456,20 +478,35 @@ void player_ui_collection_window(NkUi *ui, PlayerUiCollectionModel *m) {
         nk_ui_scroll_to(ui, DISC_ID_COLLECTION + 128, scroll.offset);
         nk_ui_focus(ui, COLLECTION_ROW_ID(turned));
     }
-    /* Half a screen more on either side, so that a fast scroll and a held key meet rows. */
-    const float top = scroll.offset - above - m->height / 2, bottom = scroll.offset + 1.5f * m->height;
     const size_t total = (m->count + g.columns - 1) / g.columns;
-    size_t from = 0, to;
+    size_t from, to, at = collection_focused(ui);
+    collection_range(m, &g, tops, total, scroll.offset, above, &from, &to);
+    if (at != SIZE_MAX) {
+        /* A row with the focus is always drawn. */
+        const bool gone = at >= m->count;
+        if (gone) at = m->count - 1;
+        const size_t line = at / g.columns;
+        const bool out = line < from || line >= to;
+        if (out && !gone && nk_ui_scrolled_by_player(ui, DISC_ID_COLLECTION + 128)) {
+            /* The player scrolled away from it: a row in the middle of the screen takes the focus. */
+            const float middle = scroll.offset - above + scroll.viewport / 2;
+            size_t mid = from;
+            while (mid + 1 < to && collection_top(tops, &g, mid + 1) <= middle) ++mid;
+            mid = mid * g.columns + at % g.columns;
+            nk_ui_focus_scrolled(ui, COLLECTION_ROW_ID(mid < m->count ? mid : m->count - 1));
+        } else if (out || gone) {
+            /* Another window or text size, or a shorter list: the list goes to it. */
+            if (out) {
+                scroll.offset = above + collection_top(tops, &g, line);
+                nk_ui_scroll_to(ui, DISC_ID_COLLECTION + 128, scroll.offset);
+                collection_range(m, &g, tops, total, scroll.offset, above, &from, &to);
+            }
+            nk_ui_focus_on_page(ui, COLLECTION_ROW_ID(at));
+        }
+    }
     if (tops) {
-        while (from + 1 < total && tops->row[from + 1].top <= top) ++from;
-        for (to = from + 1; to < total && tops->row[to].top < bottom;) ++to;
         tops->first = from;
         tops->drawn = to - from;
-    } else {
-        from = top > 0 ? (size_t)(top / g.height) : 0;
-        if (from >= total) from = total - 1;
-        to = (size_t)(bottom / g.height) + 1;
-        if (to > total) to = total;
     }
     m->first = from * g.columns;
     m->visible = (to < total ? to * g.columns : m->count) - m->first;
