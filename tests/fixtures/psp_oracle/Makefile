@@ -766,6 +766,10 @@ CASE_ID = 351
 # and what the movie calls cost (probe_hle_measure.c, PSP-HLE-MPEG-SIZES-001).
 else ifeq ($(CASE),hle-mpeg-sizes)
 CASE_ID = 352
+# 353: #1386, #3511, #6398: the savedata utility's answers to bad sizes, empty names and damaged files, GETSIZE for a save that
+# exists, LIST's patterns, and how long each step lasts (probe_hle_measure.c, PSP-HLE-SAVEDATA-CODES-001).
+else ifeq ($(CASE),hle-savedata-codes)
+CASE_ID = 353
 else ifeq ($(CASE),hle-mpeg-atrac)
 CASE_ID = 310
 else ifeq ($(CASE),hle-printf)
@@ -1065,6 +1069,9 @@ TARGET = $(BUILD_DIR)/hle_sound_codecs
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-sizes)
 TARGET = $(BUILD_DIR)/hle_mpeg_sizes
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-savedata-codes)
+TARGET = $(BUILD_DIR)/hle_savedata_codes
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
@@ -1823,6 +1830,18 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceUmdUser --forbid-library sceAudio --forbid-library sceDisplay
+endif
+# hle-savedata-codes (353): the four savedata calls and no other dialog, the file calls by name (no rename, no change of
+# attributes, no device command), the two clock getters and the SDK version pair. The linker's own -lpsputility at the end
+# gives the savedata stubs: a second one here splits them from the libc glue's sceUtility stub.
+ifeq ($(CASE),hle-savedata-codes)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
+USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x06A70004,0x109F50BC,0x1117C65F,0x27EB27B8,0x42EC03AC,0x55F4717D,0x6A638D83,0x810C4BC3,0xACE946E8,0xB29DDF9C,0xE3EB004C,0xEB092469,0xF27A9C51
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D61D02,0x9D9A5BA1,0xA291F107,0xFC114573,0x358CA1BB
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceUmdUser --forbid-library sceAudio
 endif
 # hle-mpeg-lifecycle, hle-psmf-player, hle-mpeg-ycbcr, hle-mpeg-csc16: each media library pinned to the calls its case makes (its own
 # weak import blocks); no registry and no UMD call.

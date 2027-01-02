@@ -4191,7 +4191,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262, 263, 301, 304, 305, 311}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
-                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351, 352}
+                         | {230, 231, 232, 233, 234, 236, 291, 348, 349, 350, 351, 352, 353}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
                          | {227}
@@ -8490,6 +8490,9 @@ class HleMeasureProbeTests(unittest.TestCase):
          "HLE_CASE_SOUND_CODECS", "PSP-HLE-SOUND-CODECS-001"),
         ("hle-mpeg-sizes", 352, "hle_mpeg_sizes", None,
          "HLE_CASE_MPEG_SIZES", "PSP-HLE-MPEG-SIZES-001"),
+        # #1386, #3511, #6398: HleSavedataCodesProbeTests checks its rows.
+        ("hle-savedata-codes", 353, "hle_savedata_codes", None,
+         "HLE_CASE_SAVEDATA_CODES", "PSP-HLE-SAVEDATA-CODES-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -8815,6 +8818,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoReadAsync", "sceIoCloseAsync", "sceIoWaitAsyncCB", "sceIoGetAsyncStat",
         # hle-utility-args: the parameter block leaves the data cache before InitStart reads it.
         "sceKernelDcacheWritebackAll",
+        # hle-savedata-codes: the savedata calls and the two clock getters, pinned by its Makefile gate.
+        "sceUtilitySavedataInitStart", "sceUtilitySavedataGetStatus", "sceUtilitySavedataUpdate",
+        "sceUtilitySavedataShutdownStart", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt",
     })
     MEASURED_CALL_RE = re.compile(
         r"\b(sceKernel(?:ReferSystemStatus|ReferFplStatus|CreateFpl|TryAllocateFpl|FreeFpl|"
@@ -9290,6 +9296,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         mz_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES\n")
         mz_lines = (probe.count("\n", 0, mz_start),
                     probe.count("\n", 0, probe.index("static int hle_run(void)", mz_start)))
+        # hle-savedata-codes too; HleSavedataCodesProbeTests checks the steps.
+        sv_start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES\n")
+        sv_lines = (probe.count("\n", 0, sv_start),
+                    probe.count("\n", 0, probe.index("static int hle_run(void)", sv_start)))
         # hle-async-pools' alarm handler calls the pools from interrupt context, where nothing can be
         # written; the step is written right before the alarm is set.
         alarm_start = probe.index("static SceUInt hle_ap_alarm(")
@@ -9313,6 +9323,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue  # the same, for hle-sound-codecs
             if mz_lines[0] <= index <= mz_lines[1]:
                 continue  # the same, for hle-mpeg-sizes
+            if sv_lines[0] <= index <= sv_lines[1]:
+                continue  # the same, for hle-savedata-codes
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
             if alarm_lines[0] <= index <= alarm_lines[1]:
@@ -9445,7 +9457,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # the name the last rename left it.
                           "HLE_MISC_A", "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B",
                           # hle-disc-stat: the file it made in its own ms0:/NKDSTAT.
-                          "DS_OWN"])
+                          "DS_OWN",
+                          # hle-savedata-codes: files in its own seven folders, whose names sv_path makes.
+                          "sv_path(folder, names[i]", "sv_path(save, \"DATA.BIN\""])
         # In the other probe file: io-times' own file on ms0:.
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertEqual(re.findall(r"\bsceIoRemove\s*\(([^)]*)\)", issues), ["IO_FILE"])
@@ -24319,6 +24333,443 @@ int main(int argc, char **argv) {
         self.assertEqual(re.findall(r"nkClockSet\(([^)]*)\)\)", self.section), ["cpu, cpu, bus"])
         self.assertNotIn("sceIo", self.section)
         limit = int(re.search(r"#define MZ_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
+        self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
+
+
+class HleSavedataCodesProbeTests(unittest.TestCase):
+    """CASE=hle-savedata-codes (353, PSP-HLE-SAVEDATA-CODES-001): #1386's savedata answers. Its parts run here against a small
+    made-up Memory Stick and savedata utility. They show which folders are touched, which dialogs are started, what reaches
+    a row and that the folders go again. What a PSP answers is the run's business alone."""
+
+    CASE = "hle-savedata-codes"
+    HOST = r"""
+#include <setjmp.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int SceUID; typedef unsigned SceUInt; typedef unsigned SceSize;
+typedef struct { unsigned st_mode; long long st_size; } SceIoStat;
+typedef struct { SceIoStat d_stat; char d_name[256]; void *d_private; int dummy; } SceIoDirent;
+typedef struct SceUtilitySavedataParam SceUtilitySavedataParam;
+#define FIO_S_ISREG(m) ((m) == 0x21ffu)
+#define HLE_SENTINEL 0xA5A5A5A5u
+#define HLE_STEP_LINE(step) step " "
+#define THREAD_ATTR_USER 0x80000000u
+enum { PSP_O_RDONLY = 1, PSP_O_WRONLY = 2, PSP_O_CREAT = 0x200, PSP_O_TRUNC = 0x400 };
+static const char *s_mode;
+static int s_hle_restart_needed, s_gone;
+static jmp_buf s_worker;
+static char s_step[64];
+static int mode(const char *name) { return !strcmp(s_mode, name); }
+typedef struct HleArgRow { const char *case_id; uint32_t words; } HleArgRow;
+static uint32_t s_arg_next;
+static void hle_record(const char *id, const char *status, uint32_t rc, const uint32_t *w, uint32_t n) {
+    printf("row %s %s %x", id, status, rc);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", w[i]);
+    puts("");
+}
+static void hle_arg_row(const HleArgRow *rows, uint32_t rc, const uint32_t *w) {
+    const HleArgRow *row = &rows[s_arg_next++];
+    hle_record(row->case_id, "PASS", rc, w, row->words);
+}
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end) {
+    for (; s_arg_next < end; s_arg_next++) printf("row %s SKIP\n", rows[s_arg_next].case_id);
+}
+static void hle_arg_fill(uint32_t *w, uint32_t n) { while (n--) *w++ = HLE_SENTINEL; }
+static uintptr_t hle_arg_address(uintptr_t f) { return f; }
+/* "hang STEP": the call after that step never comes back. */
+static void hle_step(const char *step) {
+    if (s_gone) exit(9);
+    printf("step %s\n", step);
+    snprintf(s_step, sizeof(s_step), "%s", step);
+    if (!strncmp(s_mode, "hang ", 5) && !strcmp(s_mode + 5, step)) { s_gone = 1; longjmp(s_worker, 1); }
+}
+static void hle_need_restart(const char *line) { s_hle_restart_needed = 1; printf("restart %s\n", line); }
+static int sceKernelSleepThread(void) { exit(8); }
+static int (*s_entry)(SceSize, void *);
+static SceUID sceKernelCreateThread(const char *n, int (*e)(SceSize, void *), int p, int s, unsigned a, void *o) {
+    if (p <= 0x20 || s_gone) exit(7);    /* weaker than main, and nothing new after a hang */
+    s_entry = e;
+    return 2;
+}
+static int sceKernelStartThread(SceUID id, SceSize n, void *a) { if (!setjmp(s_worker)) s_entry(n, a); return 0; }
+static int sceKernelWaitThreadEnd(SceUID id, SceUInt *left) { return s_gone ? (int)0x800201a8 : 0; }
+static int sceKernelDeleteThread(SceUID id) { return 0; }
+static uint32_t mv_linked(const void *f, uint32_t nid) { return mode("unlinked") ? 2 : 1; }
+static int s_sdk;
+int nkSdkVersion(void) { return s_sdk; }
+int nkSdkDeclare606(int version) { s_sdk = version; return 0; }
+static int scePowerGetCpuClockFrequencyInt(void) { return 222; }
+static int scePowerGetBusClockFrequencyInt(void) { return 111; }
+static unsigned s_vblanks;
+static unsigned sceDisplayGetVcount(void) { return s_vblanks; }
+static int sceDisplayWaitVblankStart(void) { s_vblanks++; return 0; }
+static unsigned sceKernelGetSystemTimeLow(void) { return s_vblanks * 16683u; }
+static long long sceKernelGetSystemTimeWide(void) {
+    return mode("slow") && s_vblanks > 1000 ? 196000000ll : s_vblanks * 16683ll + 1;
+}
+
+/* The stick: folders, and files in them. Only names that start with NKPROB may change. */
+typedef struct { char name[32]; int there; struct { char name[16]; int there; unsigned size; uint8_t bytes[8192]; } file[4]; } Folder;
+static Folder s_folders[24];
+static int s_open, s_changes;
+static void own(const char *name) { if (strncmp(name, "NKPROBC01", 9)) exit(6); s_changes++; }
+static Folder *folder_of(const char *name) {
+    for (int i = 0; i < 24; i++) if (s_folders[i].there && !strcmp(s_folders[i].name, name)) return &s_folders[i];
+    return NULL;
+}
+static Folder *make(const char *name) {
+    Folder *f = folder_of(name);
+    for (int i = 0; !f; i++) if (i == 24) exit(5); else if (!s_folders[i].there) f = &s_folders[i];
+    memset(f, 0, sizeof(*f));
+    snprintf(f->name, sizeof(f->name), "%s", name);
+    f->there = 1;
+    return f;
+}
+static int file_of(Folder *f, const char *name, int create) {
+    for (int i = 0; i < 4; i++) if (f->file[i].there && !strcmp(f->file[i].name, name)) return i;
+    for (int i = 0; create && i < 4; i++) if (!f->file[i].there) {
+        snprintf(f->file[i].name, 16, "%s", name); f->file[i].there = 1; f->file[i].size = 0; return i;
+    }
+    return -1;
+}
+/* 0 absent; otherwise the folder, and the file's name or NULL */
+static Folder *split(const char *path, const char **file) {
+    static char name[64];
+    const char *at = path + strlen("ms0:/PSP/SAVEDATA/"), *slash = strchr(at, '/');
+    if (strncmp(path, "ms0:/PSP/SAVEDATA/", 18)) exit(4);
+    snprintf(name, sizeof(name), "%.*s", slash ? (int)(slash - at) : 60, at);
+    *file = slash ? slash + 1 : NULL;
+    return folder_of(name);
+}
+int sceIoGetstat(const char *path, SceIoStat *stat) {
+    const char *file; Folder *f = split(path, &file);
+    const int i = f && file ? file_of(f, file, 0) : 0;
+    if (!f || i < 0) return 0x80010002;
+    stat->st_mode = file ? 0x21ff : 0x11ff; stat->st_size = file ? f->file[i].size : 0;
+    return 0;
+}
+static Folder *s_f; static int s_i;
+int sceIoOpen(const char *path, int flags, int perm) {
+    const char *file; s_f = split(path, &file);
+    if (!s_f) return 0x80010002;
+    s_i = file_of(s_f, file, flags & PSP_O_CREAT);
+    if (s_i < 0) return 0x80010002;
+    if (flags & PSP_O_WRONLY) { own(s_f->name); s_f->file[s_i].size = 0; }
+    s_open++;
+    return 3;
+}
+int sceIoRead(int fd, void *p, unsigned n) {
+    if (n > s_f->file[s_i].size) n = s_f->file[s_i].size;
+    memcpy(p, s_f->file[s_i].bytes, n);
+    return n;
+}
+int sceIoWrite(int fd, const void *p, unsigned n) { if (n > 8192) exit(5); memcpy(s_f->file[s_i].bytes, p, n); return s_f->file[s_i].size = n; }
+int sceIoClose(int fd) { s_open--; return 0; }
+int sceIoMkdir(const char *path, int perm) { own(path + 18); make(path + 18); return 0; }
+int sceIoRemove(const char *path) {
+    const char *file; Folder *f = split(path, &file);
+    const int i = f ? file_of(f, file, 0) : -1;
+    if (i < 0) exit(5);
+    own(f->name); f->file[i].there = 0;
+    return 0;
+}
+int sceIoRmdir(const char *path) {
+    const char *file; Folder *f = split(path, &file);
+    for (int i = 0; f && i < 4; i++) if (f->file[i].there) f = NULL;
+    if (!f) exit(5);
+    own(f->name); f->there = 0;
+    return 0;
+}
+static Folder *s_list; static int s_listed;
+int sceIoDopen(const char *path) {
+    const char *file;
+    s_listed = 0; s_list = NULL;
+    if (strcmp(path, "ms0:/PSP/SAVEDATA") && !(s_list = split(path, &file))) return 0x80010002;
+    s_open++;
+    return 4;
+}
+int sceIoDclose(int fd) { s_open--; return 0; }
+int sceIoDread(int fd, SceIoDirent *e) {
+    if (e->d_private || e->d_name[0]) exit(3);    /* an entry must be zero before the call */
+    if (mode("list-breaks") && !s_list && s_listed == 2) return 0x80010005;
+    for (; s_listed < (s_list ? 4 : 24);) {
+        const int i = s_listed++;
+        if (!(s_list ? s_list->file[i].there : s_folders[i].there)) continue;
+        strcpy(e->d_name, s_list ? s_list->file[i].name : s_folders[i].name);
+        e->d_stat.st_mode = s_list ? 0x21ff : 0x11ff;
+        return 1;
+    }
+    return 0;
+}
+int sceUtilitySavedataInitStart(SceUtilitySavedataParam *p);
+int sceUtilitySavedataGetStatus(void);
+int sceUtilitySavedataUpdate(int n);
+int sceUtilitySavedataShutdownStart(void);
+"""
+    HOST_MAIN = r"""
+/* The utility. It works on the program's own buffers, which it takes by name, as a pointer does not fit a word here. Its rules
+   are made up: a file must fit, free space is 100 sectors, a new save costs 3 sectors more than its rounded size. */
+#define SECTOR 0x10000u
+static int s_state, s_polls, s_dialogs, s_done;
+static uint32_t at(uint32_t offset) { uint32_t v; memcpy(&v, s_sv_param + offset, 4); return v; }
+static void set(uint32_t offset, uint32_t v) { memcpy(s_sv_param + offset, &v, 4); }
+static int match(const char *p, const char *t) {
+    if (*p == '*') return match(p + 1, t) || (*t && match(p, t + 1));
+    return *p ? *t && (*p == '?' || *p == *t) && match(p + 1, t + 1) : !*t;
+}
+static void put_file(Folder *f, const char *name, const void *bytes, uint32_t size) {
+    const int i = file_of(f, name, 1);
+    memcpy(f->file[i].bytes, bytes, size); f->file[i].size = size;
+}
+static uint32_t work(uint32_t m) {
+    char name[64];
+    snprintf(name, sizeof(name), "%s%s", (char *)s_sv_param + 0x3c, (char *)s_sv_param + 0x4c);
+    const char *file = (char *)s_sv_param + 0x64;
+    Folder *f = folder_of(name);
+    if (!name[0]) exit(20);
+    if (m == 1 || m == 13 || m == 14 || m == 17 || m == 18) {
+        if (at(0x7c) > at(0x78)) return 0x80110388;
+        if (m >= 17 && !f) return 0x80110327;
+        own(name);
+        if (!f) f = make(name);
+        if (file[0]) put_file(f, file, s_sv_data, at(0x7c));
+        static uint8_t sfo[0x400];
+        static const uint32_t head[5] = {0x46535000, 0x101, 52, 84, 2};
+        static const uint16_t first[2] = {0, 0x204}, second[2] = {16, 4};
+        memcpy(sfo, head, 20);
+        memcpy(sfo + 20, first, 4); sfo[32] = 0;
+        memcpy(sfo + 36, second, 4); sfo[48] = 128;
+        strcpy((char *)sfo + 52, "SAVEDATA_PARAMS"); strcpy((char *)sfo + 68, "TITLE");
+        sfo[84] = at(0x5dc) ? 0x41 : 0; strcpy((char *)sfo + 84 + 128, "NK probe");
+        put_file(f, "PARAM.SFO", sfo, sizeof(sfo));
+        return 0;
+    }
+    if (m == 0 || m == 15 || m == 16) {
+        if (!f) return 0x80110327;
+        const int i = file_of(f, file, 0);
+        if (file_of(f, "PARAM.SFO", 0) < 0) return 0x80110326;
+        if (i < 0) return 0x80110329;
+        if (f->file[i].size > at(0x78)) return 0x80110328;
+        if (!at(0x74)) exit(21);
+        memcpy(s_sv_data, f->file[i].bytes, f->file[i].size);
+        set(0x7c, f->file[i].size); set(0x34, 1021);
+        return 0;
+    }
+    if (m == 11) {
+        uint32_t n = 0;
+        for (int i = 0; i < 24 && n < s_sv_id_info[0]; i++)
+            if (s_folders[i].there && match(name, s_folders[i].name)) {
+                uint8_t *e = s_sv_ids + 72 * n++;
+                const uint32_t dir = 0x11ff;
+                memcpy(e, &dir, 4); memset(e + 52, 0, 20);
+                strcpy((char *)e + 52, s_folders[i].name + strlen((char *)s_sv_param + 0x3c));
+            }
+        s_sv_id_info[1] = n;
+        return 0;
+    }
+    if (m == 22) {
+        if (!at(0x5fc)) return 0;
+        uint64_t bytes, need = 0; const uint64_t free = 100ull * SECTOR;
+        for (int i = 0; i < 2; i++) if (s_sv_size_info[i]) {
+            memcpy(&bytes, s_sv_size_entry[i && s_sv_size_info[0]], 8);
+            need += (bytes + SECTOR - 1) / SECTOR * SECTOR;
+        }
+        need += 3 * SECTOR;
+        s_sv_size_info[4] = SECTOR; s_sv_size_info[5] = 100; s_sv_size_info[6] = 6400;
+        s_sv_size_info[9] = need > free ? (uint32_t)((need - free) / 1024) : 0;
+        if (f && need > free) s_sv_size_info[12] = need > free + 2 * SECTOR ? 1 : 0;
+        return f ? 0 : 0x80110327;
+    }
+    if (m == 19 || m == 20) {
+        if (!f) return 0x80110327;
+        if (!file[0]) return 0;
+        const int i = file_of(f, file, 0);
+        if (i < 0) return 0x80110329;
+        own(name); f->file[i].there = 0;
+        return 0;
+    }
+    if (m == 8) return 0;
+    if (m == 23 || m == 0xffffffff) return 0x80110300;
+    exit(22);    /* a mode that could wait for a person */
+}
+int sceUtilitySavedataInitStart(SceUtilitySavedataParam *p) {
+    if (at(0) != 0x600) return 0x80110004;
+    if (s_state) return 0x80110001;
+    s_dialogs++; s_state = 1; s_polls = 0;
+    return 0;
+}
+int sceUtilitySavedataGetStatus(void) {
+    if (!s_state) return 0x80110005;
+    if (s_done) { s_done = 0; s_state = 3; }
+    const int now = s_state;
+    if (now == 1 && ++s_polls == 2) s_state = 2;
+    if (now == 4) s_state = 5;
+    if (now == 5) s_state = 0;
+    return now == 5 ? 0 : now;
+}
+int sceUtilitySavedataUpdate(int n) {
+    if (s_state != 2) return 0x80110001;
+    if (!strncmp(s_mode, "stays ", 6) && !strcmp(s_mode + 6, s_step)) return 0;
+    set(0x1c, work(at(0x30)));
+    s_done = 1;
+    return 0;
+}
+int sceUtilitySavedataShutdownStart(void) { if (s_state != 3) return 0x80110001; s_state = 4; return 0; }
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? argv[1] : "";
+    make("GAME00001A"); make("ZZ"); make("GAME00002");
+    if (mode("exists")) make("nkprobOLD");
+    const int ok = hle_run();
+    int own_folders = 0, others = 0;
+    for (int i = 0; i < 24; i++) if (s_folders[i].there) *(strncmp(s_folders[i].name, "NKPROB", 6) ? &others : &own_folders) += 1;
+    printf("end ok %d restart %d own %d others %d open %d changes %d dialogs %d\n", ok, s_hle_restart_needed, own_folders, others,
+           s_open, s_changes != 0, s_dialogs != 0);
+    return 0;
+}
+"""
+    section: ClassVar[str]
+    makefile: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES\n")
+        cls.section = probe[start:probe.index("#endif /* HLE_CASE_SAVEDATA_CODES */", start)]
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+
+    def _runs(self, *modes: str) -> dict[str, list[str]]:
+        compiler = shutil.which("gcc")
+        if compiler is None:
+            self.skipTest("TOOLCHAIN_MISSING: no gcc for the savedata-codes probe")
+        code = re.sub(r"^__asm__\(.*?\);\n", "", self.section.split("\n", 1)[1], flags=re.MULTILINE | re.DOTALL)
+        out = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            program = Path(tmp) / "savedata_codes"
+            subprocess.run([compiler, "-std=gnu11", "-O1", "-w", "-x", "c", "-", "-o", str(program)],
+                           input=(self.HOST + code + self.HOST_MAIN).encode(), check=True)
+            for mode in modes:
+                done = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=60)
+                self.assertEqual(done.returncode, 0, f"{mode}: {done.stdout[-400:]}")
+                out[mode] = done.stdout.splitlines()
+        return out
+
+    @staticmethod
+    def _rows(lines: list[str]) -> dict[str, list[str]]:
+        return {line.split()[1]: line.split()[2:] for line in lines if line.startswith("row ")}
+
+    def _dialogs(self, row: list[str], words: int = 8) -> list[list[str]]:
+        return [row[2 + i:2 + i + words] for i in range(0, 24, words)]
+
+    def test_every_path_writes_the_same_rows_and_leaves_no_folder(self) -> None:
+        body = self.section.split("k_sv_rows[] = {", 1)[1].split("};", 1)[0]
+        self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)),
+                         parse_golden.HLE_SAVEDATA_CODES_ROWS)
+        names = [name for name, _ in parse_golden.HLE_SAVEDATA_CODES_ROWS]
+        ends = {"good": "end ok 1 restart 0 own 0 others 3 open 0 changes 1 dialogs 1",
+                "slow": "end ok 0 restart 0 own 0 others 3 open 0 changes 1 dialogs 1",
+                "exists": "end ok 0 restart 0 own 0 others 4 open 0 changes 0 dialogs 0",
+                "list-breaks": "end ok 0 restart 0 own 0 others 3 open 0 changes 0 dialogs 0",
+                "unlinked": "end ok 0 restart 0 own 0 others 3 open 0 changes 0 dialogs 0"}
+        for mode, lines in self._runs(*ends).items():
+            with self.subTest(mode=mode):
+                rows = self._rows(lines)
+                self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                for name, count in parse_golden.HLE_SAVEDATA_CODES_ROWS:
+                    self.assertIn(len(rows[name]), (1,) if rows[name][0] == "SKIP" else (count + 2,), name)
+                self.assertEqual(lines[-1], ends[mode])
+                made = [name for name in names if rows[name][0] != "SKIP"]
+                if mode == "good":
+                    self.assertEqual(made, names)
+                elif mode == "slow":    # late: no new part, but the folders go
+                    self.assertEqual(made[-2:], ["clean", "clean-list"])
+                    self.assertLess(len(made), len(names) - 1)
+                else:
+                    self.assertEqual((made, rows["control"][0]), (["control"], "FAIL"))
+
+    def test_the_rows_say_what_the_utility_did(self) -> None:
+        rows = self._rows(self._runs("good")["good"])
+        self.assertEqual(rows["control"][1:], ["80110004", "0", "3", "1", "80010002", "f", "80110005", "80110004", "de", "6f",
+                                               "0", "0", "6060010"])
+        self.assertEqual(rows["saves"][1:], ["0"] + ["0", "7", "400", "400"] * 4)
+        self.assertEqual(rows["files"][1:], ["0", "400", "41", "1"] + ["400", "0", "0"] * 3)
+        # full, half a buffer, and after one change of the file: what came back and how much of it is right.
+        self.assertEqual(self._dialogs(rows["load-key-full"])[0][:7], ["0", "1230", "0", "3fd", "400", "40003fc", "400"])
+        unread = ["1230", "0", "a5a5a5a5", "a5a5a5a5", "0"]
+        for name in ("load-key-small", "load-bare-zero"):
+            self.assertEqual([d[:6] for d in self._dialogs(rows[name])], [["80110328", *unread]] * 3)
+        self.assertEqual(self._dialogs(rows["key-data-changed"])[1][6], "100")
+        self.assertEqual(self._dialogs(rows["bare-data-half"])[2][4:7], ["200", "20001fe", "200"])
+        self.assertEqual(self._dialogs(rows["key-data-gone"])[0][0], "80110329")
+        self.assertEqual(rows["key-restored"], rows["load-key-roomy"])
+        # TRY is number 5, OTHER (the other game's MAIN) 4, and nothing of a name we didn't make.
+        self.assertEqual([d[2:5] for d in self._dialogs(rows["list-0"], 6)],
+                         [["1", "18", "1"], ["0", "0", "0"], ["0", "0", "0"], ["4", "60", "4321"]])
+        self.assertEqual([d[4] for d in self._dialogs(rows["list-4"], 6)], ["4", "4321", "1", "0"])
+        self.assertEqual([d[2] for d in self._dialogs(rows["list-5"], 6)], ["0", "0", "1", "0"])
+        # 100 sectors free, 3 more than the rounded size: 97 sectors fit, and two more before anything else is asked for.
+        self.assertEqual(rows["edge-need"][1:6], [rows["edge-need"][-1], "10000", "3", "30000", "0"])
+        self.assertEqual(rows["edge-need"][6:8], ["0", "40"])
+        self.assertEqual(rows["edge-need-missing"][5:7], ["80110327", "80110327"])
+        self.assertEqual(rows["edge-write"][4], "10000")
+        self.assertEqual(rows["edge-write"][10], "1")
+        # Before and after: a new save, a refused one, a write over 1,024 bytes by 768 others, an erase.
+        self.assertEqual([d[4:] for d in self._dialogs(rows["make-good"])], [["700", "300", "400", "300"]] * 3)
+        self.assertEqual(self._dialogs(rows["make-over"])[0], ["80110388", "1230", "0", "400", "0", "a5a5a5a5", "a5a5a5a5", "0"])
+        self.assertEqual(self._dialogs(rows["change-good"])[0][4:], ["707", "80000300", "400", "300"])
+        self.assertEqual(self._dialogs(rows["change-good"])[2][4:], ["307", "a5a5a5a5", "400", "0"])
+        self.assertEqual(self._dialogs(rows["change-again"])[1][0], "80110327")
+        self.assertEqual(rows["t-autosave"][1], "5")
+        refused = "80110001"
+        none = "80110005"
+        for name in ("moment-0", "moment-1", "moment-2"):
+            self.assertEqual([rows[name][2 + 4 * i:6 + 4 * i] for i in range(5)],
+                             [["1", refused, refused, "1"], ["2", "0", refused, "3"], ["3", refused, "0", "4"],
+                              ["0", refused, refused, none], [none, refused, refused, none]])
+        self.assertEqual(rows["no-update"][2:5], ["12", "1230", "0"])
+        self.assertEqual(rows["no-poll-0"][2:], ["1", "1", "4", "0", "0", "0"])
+        self.assertEqual(rows["clean"][1:], ["0", "4", "3", "1"] + ["80010002"] * 7)
+        self.assertEqual(rows["clean-list"][1:], ["0", "0", "3", "1"])
+        self.assertEqual(rows["modes"][2:9], ["80110300", "1230", "0", "a5a5a5a5", "a5a5a5a5", "0", "0"])
+
+    def test_a_dialog_that_stays_ends_the_run_after_the_cleanup(self) -> None:
+        for step in ("save-m", "load-bare-half-15", "list-form-7", "make-nosave-13", "mode-23"):
+            lines = self._runs(f"stays {step}")[f"stays {step}"]
+            with self.subTest(step=step):
+                self.assertEqual(lines[-2:], ["restart dialog-stays restart-needed ",
+                                              "end ok 0 restart 1 own 0 others 3 open 0 changes 1 dialogs 1"])
+                later = [line for line in lines[lines.index(f"step {step}") + 1:] if line.startswith("step ")]
+                self.assertEqual(later, [] if step == "mode-23" else ["step clean-before", "step clean-remove", "step clean-after"])
+
+    def test_a_late_worker_starts_nothing_new(self) -> None:
+        for step in ("control-list", "save-key", "edge-need", "change-good-20", "key-sfo-half-0", "clean-remove", "mode-minus-1"):
+            lines = self._runs(f"hang {step}")[f"hang {step}"]
+            with self.subTest(step=step):
+                self.assertEqual(lines[-3:-1], [f"step {step}", "restart worker-timeout restart-needed "])
+                self.assertTrue(lines[-1].startswith("end ok 0 restart 1 "))
+
+    def test_what_the_program_can_call_and_how_long(self) -> None:
+        gate = self.makefile.rsplit("\nifeq ($(CASE),hle-savedata-codes)\n", 1)[1].split("\nendif\n", 1)[0]
+        pins = dict(re.findall(r"--exact-library (\w+)=(\S+)", gate))
+        nids = {name: nid.upper() for nid, name in re.findall(
+            r'\{0x([0-9a-f]{8})u, "(\w+)"\}',
+            (Path(__file__).resolve().parents[1] / "src/rt/nid_names.h").read_text(encoding="utf-8"))}
+        code = re.sub(r"/\*.*?\*/", "", self.section, flags=re.DOTALL)
+        called = {"0x" + nids[name] for name in re.findall(r"\b(sceIo\w+)\(", code)}
+        self.assertLessEqual(called, set(pins["IoFileMgrForUser"].split(",")))
+        for name in ("sceIoRename", "sceIoChstat", "sceIoDevctl", "sceIoIoctl", "sceIoAssign", "sceIoUnassign", "sceIoSync"):
+            self.assertNotIn(nids[name], pins["IoFileMgrForUser"], name)
+        # Every path comes from sv_path or is the folder of all saves, which is only listed.
+        self.assertEqual(set(re.findall(r"\bsceIo(?:Open|Remove|Rmdir|Mkdir|Getstat|Dopen)\((\w+)", code)), {"sv_path", "SV_ROOT"})
+        self.assertEqual(code.count("(SV_ROOT)"), 1)
+        folders = re.findall(r'\{"(NKPROB\w+)", (\w+|"\w*"), "(\w*)"\}', code)
+        self.assertEqual(len(folders), 7)
+        for folder, game, save in folders:
+            self.assertEqual(folder, {"SV_GAME": "NKPROBC01"}.get(game, game.strip('"')) + save)
+        limit = int(re.search(r"#define SV_LIMIT_US (\d+)u", self.section).group(1))  # type: ignore[union-attr]
         self.assertGreaterEqual(run_psplink.CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[self.CASE] * 1_000_000, limit + 60_000_000)
 
 

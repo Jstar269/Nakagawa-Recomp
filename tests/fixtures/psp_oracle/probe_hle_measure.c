@@ -134,6 +134,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_DISC_STAT 350
 #define HLE_CASE_SOUND_CODECS 351
 #define HLE_CASE_MPEG_SIZES 352
+#define HLE_CASE_SAVEDATA_CODES 353
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -359,6 +360,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-mpeg-sizes"
 #define HLE_TEST_ID "PSP-HLE-MPEG-SIZES-001"
 #define HLE_LOG "host0:/hle_mpeg_sizes_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES
+#define HLE_CAMPAIGN_ID "hle-savedata-codes"
+#define HLE_TEST_ID "PSP-HLE-SAVEDATA-CODES-001"
+#define HLE_LOG "host0:/hle_savedata_codes_log.txt"
 #elif defined(HLE_PENDING)
 /* The Makefile supplies the case, test and host0 log names. */
 #else
@@ -9795,7 +9800,8 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_MPEG_CSC16 || PSP_ORACLE_CASE == HLE_CASE_MPEG_REST || defined(HLE_PENDING) || \
     PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || \
     PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || \
-    PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+    PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES || \
+    PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
@@ -9949,7 +9955,7 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
 
 #if PSP_ORACLE_CASE != HLE_CASE_FIRST_CALLS && PSP_ORACLE_CASE != HLE_CASE_NET_TEARDOWN && \
     PSP_ORACLE_CASE != HLE_CASE_DISC_STAT && PSP_ORACLE_CASE != HLE_CASE_SOUND_CODECS && \
-    (!defined(HLE_PENDING) || PENDING_MOVIE)
+    PSP_ORACLE_CASE != HLE_CASE_SAVEDATA_CODES && (!defined(HLE_PENDING) || PENDING_MOVIE)
 #if PSP_ORACLE_CASE == 310 || PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
 #define MV_REST_STUBS \
         MV_STUB("mv_sceMpeg", 0xF8DCB679, nkMpegQueryAtracEsSize) \
@@ -12446,7 +12452,8 @@ static int hle_run(void)
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS || \
     PSP_ORACLE_CASE == HLE_CASE_ASYNC_POOLS || PSP_ORACLE_CASE == HLE_CASE_FIRST_CALLS || \
     PSP_ORACLE_CASE == HLE_CASE_NET_TEARDOWN || PSP_ORACLE_CASE == HLE_CASE_DISC_STAT || \
-    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES
+    PSP_ORACLE_CASE == HLE_CASE_SOUND_CODECS || PSP_ORACLE_CASE == HLE_CASE_MPEG_SIZES || \
+    PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES
 
 /* #6094's six cases, and #5868's and #2397's, share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
@@ -20086,6 +20093,1233 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_MPEG_SIZES */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_SAVEDATA_CODES
+
+/* #1386, #3511, #6398: what the savedata utility answers when something is wrong: buffers that are too small, empty names,
+   damaged files, unknown modes; GETSIZE for a save that exists; what LIST matches; how long each step lasts; and Update
+   and ShutdownStart at the wrong moment. Only modes that end without a person are used. Nothing is drawn.
+
+   Memory Stick: only the seven folders of k_sv_folders, all named NKPROB..., with at most 8 KB in each file. Row control
+   lists ms0:/PSP/SAVEDATA first; when a name there starts with NKPROB, or the list does not end, nothing is written and
+   every other row is SKIP. Foreign entries are only counted, and no name is recorded. A game name and a save name are
+   never both empty. Row clean removes the folders and lists again.
+
+   All parts share one deadline, and after SV_SOFT_US no new part but the cleanup begins. A late worker is never ended and
+   starts nothing new (sv_go). A dialog gets at most SV_POLLS polls; one that stays ends the run: the folders are removed,
+   no further dialog is started, and the program stays loaded and asks for a restart. In both cases, and only then,
+   folders may be left; the next run then refuses to start.
+
+   Every dialog is driven as a game does it: GetStatus once a VBLANK, Update(1) at status 2, ShutdownStart once at status 3,
+   its end at status 0. The caller's priority is 0x28, the utility's threads have 16 to 19. The parameter block has 0x600
+   bytes. Words the utility may write hold 0xA5A5A5A5 before, so that value means "not written" or "not asked".
+
+   "call" is InitStart's answer when that isn't 0, otherwise ShutdownStart's. "status" holds the values GetStatus gave, one
+   digit for each change, the first highest (14: an error), without 4, which a poll may miss. A row's result is the number of its dialogs whose "call" is not 0 or that were
+   not made; for rows of one dialog, InitStart's answer. Rows:
+
+   - control (12): own and foreign entries of ms0:/PSP/SAVEDATA, 1 when the list ended; sceIoGetstat of an own folder (must
+     fail); the four calls are linked (a bit each, 15); GetStatus without a dialog and InitStart with a size of 0x10 (both
+     must fail); CPU and bus clock in MHz; the SDK version before, the answer to declaring 0x06060010, the version after.
+     FAIL, and nothing after it, when one of them is wrong.
+   - saves (16): AUTOSAVE of KEY (with a made-up key), BARE, M and OTHER (key of zeros; OTHER is NKPROBC012's save MAIN),
+     1,024 bytes each. Four words each: result, folder files (see below), size of DATA.BIN, size of PARAM.SFO.
+   - files (12): three words for each of them: leading bytes of DATA.BIN that equal what was given; the first word of
+     SAVEDATA_PARAMS in PARAM.SFO; how many of its 128 bytes are not 0.
+   - load-key-..., load-bare-... (24): AUTOLOAD, READDATASECURE, READDATA (modes 0, 15, 16), eight words each: result;
+     status; call; the bind word (+0x34); dataSize (+0x7c); bytes of the 2,048-byte buffer that are not 0xA5 (for the whole
+     save 1,020) and, from bit 16, the last one's place counted from 1; leading bytes that equal what was saved; the
+     first word of the title (+0x80). full: dataBufSize is 1,024; roomy 2,048; small 1,023; half 512; zero 0; noname: an
+     empty fileName; nofile: a file that isn't there. null: dataBuf NULL with dataBufSize 0, asked only when all three
+     dialogs of "zero" answered an error and wrote nothing. NULL with a size is not asked: a write there can stop the PSP.
+   - key-..., bare-... (24): the same with a buffer of 2,048 after one change of the files: data-minus: one byte less;
+     data-half; data-empty; data-plus: 16 bytes more; data-changed: byte 256 inverted; data-gone; sfo-magic: its first byte
+     inverted; sfo-title: the first letter of TITLE; sfo-params: byte 32 of SAVEDATA_PARAMS; sfo-half; sfo-empty.
+     key-restored and bare-restored come last, with the files as they were (a control: as roomy).
+   - list-N (24): four LISTs of k_sv_lists, six words each: result; call; resultCount; bytes of the eight entries that are not
+     0xA5; a digit for each entry, the first lowest: 0 not written, 1-7 the folder of that place in k_sv_folders without the
+     game's name, 8-14 the same with it, 15 another name; from bit 0 the first entry's st_mode and, from bit 24, the number of
+     entries whose name is another one.
+   - gs-... (14), one GETSIZE: result; status; call; then words 4 to 14 of sizeInfo: sector size, free sectors, free KB,
+     free text (2), needed KB, needed text (2), overwrite KB, overwrite text (2). The save is KEY and the entry a secure
+     one named DATA.BIN, but: none: no entry; other: another file name; normal: a normal entry; two: both; null: no sizeInfo.
+     fits... ask for 8,192 bytes, over... for the free space and ten sectors.
+   - edge-..., (12): the largest size that GETSIZE still takes, found by halving between the free space less 16 sectors and
+     plus 16 sectors. "need": neededKB is 0. "write": overwriteKB is 0 or neededKB is 0. Words: sector size; bit 0 the
+     low end was taken, bit 1 the high end was not (3, or the row says nothing); free bytes less the size found (low word);
+     result there; then of one byte more: result, needed KB and text (2), overwrite KB and text (2); dialogs made, which is the
+     result too.
+     missing: a save that isn't there. other, normal: as above.
+   - make-... (24): AUTOSAVE, MAKEDATASECURE, MAKEDATA (1, 13, 14); change-... (24): WRITEDATASECURE, WRITEDATA, ERASE (17, 18,
+     20); erase-... (24): ERASESECURE (19) with good, noname and nosave. Eight words for each dialog: result; status; call;
+     dataSize; folder files before and, from bit 8, after; size of DATA.BIN, and bit 31 when it isn't what it was before;
+     size of PARAM.SFO, and bit 31 the same; leading bytes of DATA.BIN that equal what was given.
+     Before a make dialog the folder is absent, before a change dialog it holds KEY's files as they were saved. Each gives
+     768 new bytes in a buffer said to have 1,024. nodata: dataSize is 0; over: dataSize 1,024, dataBufSize 512; nobuffer:
+     dataBufSize 0; noname: empty fileName; nosave: empty saveName (folder NKPROBC01); nogame: empty gameName and the save
+     NKPROBC01X; sfo: fileName PARAM.SFO; nokey: a key of zeros; again: the other state before (make: the files are there and
+     `overwrite` is 0; change: no folder).
+   - t-... (24): five rounds of one dialog. Least, middle and most of: VBLANKs to status 2, at status 2, from ShutdownStart to
+     0, and all together; then microseconds of InitStart, the first Update, ShutdownStart, and the whole dialog.
+     Result: rounds whose result word was 0. All of these are times.
+   - moment-N (20), three rounds of AUTOLOAD: GetStatus, Update(1), ShutdownStart, GetStatus, one after the other right after
+     InitStart, at the first status 2, at status 3, right after the accepted ShutdownStart, and after status 0.
+   - no-update (6): AUTOLOAD without an Update for 120 VBLANKs: status until then, status at all; result; call; VBLANKs
+     from the start to status 2 and to status 3 (both times).
+   - no-poll-N (6): 120 VBLANKs without any call after InitStart and after ShutdownStart: two GetStatus after each, result, call.
+   - clean (10): own and foreign entries and the end of the list before the folders are removed; for the seven folders
+     sceIoGetstat after it, which must say absent. Its result is 1 when one is left.
+   - clean-list (3): the same three words afterwards: own must be 0 and foreign what it was in row control.
+   - modes (14): modes 23 and -1 for a save that isn't there, last: result; status; call; bind; dataSize; bytes of the buffer that
+     are not 0xA5; folder files afterwards. Result: as above.
+
+   "folder files": bit 0 the folder is there, bit 1 PARAM.SFO, bit 2 DATA.BIN.
+
+   Two runs have to agree in every word but these. Times: the t- rows, and words 4 and 5 of no-update. Free figures of the
+   Memory Stick: words 4 to 7 of the gs- rows, and 8 to 13 of the gs-over rows. What the PSP encrypts with a random start, for
+   a save with a key: the leading equal bytes of DATA.BIN (word 0 of files, the eighth word of a make or change dialog) and
+   words 1 and 2 of files; and the sixth and seventh word of a dialog of the key-data- rows, if it wrote garbled bytes. Foreign
+   entries and free figures are the same as long as nothing else wrote to the Memory Stick in between. Words 12 to 15 of the
+   moment- rows are read while the utility closes, so a status there can be 4 or 0. */
+
+__asm__(MV_LIBRARY_AS("nk_sysmem", "SysMemUserForUser", "0x40000000")
+        MV_STUB("nk_sysmem", 0xFC114573, nkSdkVersion)
+        MV_STUB("nk_sysmem", 0x358CA1BB, nkSdkDeclare606) ".text\n");
+int nkSdkVersion(void);
+int nkSdkDeclare606(int version);
+
+#define SV_LIMIT_US 240000000u    /* for all parts together */
+#define SV_SOFT_US 195000000u     /* after this no new part begins but the cleanup */
+#define SV_POLLS 1200u
+#define SV_QUIET 120u             /* VBLANKs without a call */
+#define SV_ABSENT 0x80010002u
+#define SV_ROOT "ms0:/PSP/SAVEDATA"
+#define SV_GAME "NKPROBC01"
+#define SV_ROOM 2048u             /* the data buffer */
+#define SV_SAVED 1024u            /* what each save holds */
+#define SV_GIVEN 768u             /* what make and change dialogs give */
+#define SV_FILE_MAX 8192u
+#define SV_PARAM 0x600u
+#define SV_ENTRIES 8u
+#define SV_ENTRY 72u
+#define SV_COUNT(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+static const HleArgRow k_sv_rows[] = {
+    {"control", 12u}, {"saves", 16u}, {"files", 12u},
+    {"load-key-full", 24u}, {"load-key-roomy", 24u}, {"load-key-small", 24u}, {"load-key-half", 24u}, {"load-key-zero", 24u},
+    {"load-key-noname", 24u}, {"load-key-nofile", 24u}, {"load-key-null", 24u},
+    {"load-bare-full", 24u}, {"load-bare-roomy", 24u}, {"load-bare-small", 24u}, {"load-bare-half", 24u},
+    {"load-bare-zero", 24u}, {"load-bare-noname", 24u}, {"load-bare-nofile", 24u}, {"load-bare-null", 24u},
+    {"list-0", 24u}, {"list-1", 24u}, {"list-2", 24u}, {"list-3", 24u}, {"list-4", 24u}, {"list-5", 24u},
+    {"gs-fits", 14u}, {"gs-fits-none", 14u}, {"gs-fits-other", 14u}, {"gs-fits-normal", 14u}, {"gs-fits-two", 14u},
+    {"gs-over", 14u}, {"gs-over-other", 14u}, {"gs-over-normal", 14u}, {"gs-over-two", 14u}, {"gs-null", 14u},
+    {"edge-need-missing", 12u}, {"edge-need", 12u}, {"edge-need-other", 12u}, {"edge-need-normal", 12u},
+    {"edge-write", 12u}, {"edge-write-other", 12u},
+    {"make-good", 24u}, {"make-nodata", 24u}, {"make-over", 24u}, {"make-nobuffer", 24u}, {"make-noname", 24u},
+    {"make-nosave", 24u}, {"make-nogame", 24u}, {"make-sfo", 24u}, {"make-nokey", 24u}, {"make-again", 24u},
+    {"change-good", 24u}, {"change-nodata", 24u}, {"change-over", 24u}, {"change-nobuffer", 24u}, {"change-noname", 24u},
+    {"change-nosave", 24u}, {"change-nogame", 24u}, {"change-sfo", 24u}, {"change-nokey", 24u}, {"change-again", 24u},
+    {"erase-secure", 24u},
+    {"key-data-minus", 24u}, {"key-data-half", 24u}, {"key-data-empty", 24u}, {"key-data-plus", 24u},
+    {"key-data-changed", 24u}, {"key-data-gone", 24u}, {"key-sfo-magic", 24u}, {"key-sfo-title", 24u},
+    {"key-sfo-params", 24u}, {"key-sfo-half", 24u}, {"key-sfo-empty", 24u}, {"key-restored", 24u},
+    {"bare-data-minus", 24u}, {"bare-data-half", 24u}, {"bare-data-empty", 24u}, {"bare-data-plus", 24u},
+    {"bare-data-changed", 24u}, {"bare-data-gone", 24u}, {"bare-sfo-magic", 24u}, {"bare-sfo-title", 24u},
+    {"bare-sfo-params", 24u}, {"bare-sfo-half", 24u}, {"bare-sfo-empty", 24u}, {"bare-restored", 24u},
+    {"t-getsize", 24u}, {"t-list", 24u}, {"t-sizes", 24u}, {"t-autoload", 24u}, {"t-readdata", 24u}, {"t-autosave", 24u},
+    {"t-makedata", 24u}, {"t-writedata", 24u},
+    {"moment-0", 20u}, {"moment-1", 20u}, {"moment-2", 20u}, {"no-update", 6u},
+    {"no-poll-0", 6u}, {"no-poll-1", 6u}, {"no-poll-2", 6u},
+    {"clean", 10u}, {"clean-list", 3u}, {"modes", 14u},
+};
+#define SV_ROWS SV_COUNT(k_sv_rows)
+#define SV_CLEAN_ROW (SV_ROWS - 3u)
+
+enum { SV_KEY, SV_BARE, SV_M, SV_OTHER, SV_TRY, SV_NOSAVE, SV_NOGAME, SV_FOLDERS };
+/* The folder, and the game and save name that give it. */
+static const struct {
+    const char *folder, *game, *save;
+} k_sv_folders[SV_FOLDERS] = {
+    {"NKPROBC01MAIN", SV_GAME, "MAIN"}, {"NKPROBC01MAIL", SV_GAME, "MAIL"}, {"NKPROBC01M", SV_GAME, "M"},
+    {"NKPROBC012MAIN", "NKPROBC012", "MAIN"}, {"NKPROBC01TRY", SV_GAME, "TRY"},
+    {"NKPROBC01", SV_GAME, ""}, {"NKPROBC01X", "", "NKPROBC01X"},
+};
+
+static uint8_t s_sv_param[SV_PARAM] __attribute__((aligned(64)));
+static uint8_t s_sv_data[SV_ROOM] __attribute__((aligned(64)));
+static uint8_t s_sv_saved[SV_SAVED], s_sv_given[SV_SAVED];
+static uint8_t s_sv_file[SV_FILE_MAX + 64u] __attribute__((aligned(64)));
+/* KEY's and BARE's files as they were saved: [save][0 DATA.BIN, 1 PARAM.SFO]. */
+static uint8_t s_sv_kept[2][2][SV_FILE_MAX] __attribute__((aligned(64)));
+static uint32_t s_sv_kept_size[2][2];
+static uint32_t s_sv_size_info[15] __attribute__((aligned(64)));
+static uint8_t s_sv_size_entry[2][24] __attribute__((aligned(64)));
+static uint32_t s_sv_id_info[3] __attribute__((aligned(64)));
+static uint8_t s_sv_ids[SV_ENTRIES * SV_ENTRY] __attribute__((aligned(64)));
+static uint32_t s_sv_used[7] __attribute__((aligned(64)));
+static SceIoDirent s_sv_entry;
+static uint32_t s_sv_foreign;        /* of row control */
+static uint64_t s_sv_free;           /* bytes, of the last GETSIZE */
+static uint32_t s_sv_sector;
+static int s_sv_ours;                /* the folders were absent, so whatever is in them is ours */
+static int s_sv_stuck;               /* a dialog did not end: no further one is started */
+static int s_sv_failed;              /* a file of ours could not be written or removed */
+
+/* Before every call and every row. A late worker starts nothing new. */
+static void sv_go(void)
+{
+    for (; s_hle_restart_needed;) {
+        sceKernelSleepThread();
+    }
+}
+
+static void sv_step(const char *step)
+{
+    sv_go();
+    hle_step(step);
+    sv_go();
+}
+
+static void sv_row(uint32_t result, const uint32_t *w)
+{
+    sv_go();
+    hle_arg_row(k_sv_rows, result, w);
+}
+
+static const char *sv_name(void) { return k_sv_rows[s_arg_next].case_id; }    /* of the row that comes next */
+
+/* ---- files ---- */
+
+static const char *const k_sv_files[2] = {"DATA.BIN", "PARAM.SFO"};
+
+static const char *sv_path(int folder, const char *file)
+{
+    static char path[96];
+    snprintf(path, sizeof(path), SV_ROOT "/%s%s%.31s", k_sv_folders[folder].folder, file ? "/" : "", file ? file : "");
+    return path;
+}
+
+/* The size of a file, or HLE_SENTINEL when it isn't there. */
+static uint32_t sv_size(int folder, int file)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    sv_go();
+    return sceIoGetstat(sv_path(folder, k_sv_files[file]), &st) < 0 ? HLE_SENTINEL : (uint32_t)st.st_size;
+}
+
+static uint32_t sv_there(int folder)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    sv_go();
+    return (uint32_t)(sceIoGetstat(sv_path(folder, NULL), &st) >= 0) | (uint32_t)(sv_size(folder, 1) != HLE_SENTINEL) << 1 |
+           (uint32_t)(sv_size(folder, 0) != HLE_SENTINEL) << 2;
+}
+
+/* The bytes read into s_sv_file, at most SV_FILE_MAX; 0 when it can't be read. */
+static uint32_t sv_read(int folder, int file)
+{
+    memset(s_sv_file, 0, sizeof(s_sv_file));
+    sv_go();
+    const SceUID fd = sceIoOpen(sv_path(folder, k_sv_files[file]), PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    const int got = sceIoRead(fd, s_sv_file, SV_FILE_MAX);
+    (void)sceIoClose(fd);
+    return got < 0 ? 0u : (uint32_t)got;
+}
+
+static void sv_write(int folder, int file, const uint8_t *bytes, uint32_t size)
+{
+    sv_go();
+    const SceUID fd = sceIoOpen(sv_path(folder, k_sv_files[file]), PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) {
+        s_sv_failed = 1;
+        return;
+    }
+    s_sv_failed |= size && sceIoWrite(fd, bytes, size) != (int)size;
+    s_sv_failed |= sceIoClose(fd) < 0;
+}
+
+/* Removes the regular files of one own folder, and the folder. */
+static void sv_remove(int folder)
+{
+    static char names[8][32];
+    uint32_t count = 0;
+    if (!s_sv_ours) {
+        return;
+    }
+    sv_go();
+    const SceUID dir = sceIoDopen(sv_path(folder, NULL));
+    if (dir < 0) {
+        s_sv_failed |= (uint32_t)dir != SV_ABSENT;
+        return;
+    }
+    for (uint32_t i = 0; i < 16u; i++) {
+        memset(&s_sv_entry, 0, sizeof(s_sv_entry));
+        if (sceIoDread(dir, &s_sv_entry) <= 0) {
+            break;
+        }
+        if (FIO_S_ISREG(s_sv_entry.d_stat.st_mode) && count < SV_COUNT(names) && strlen(s_sv_entry.d_name) < sizeof(names[0]) &&
+            !strchr(s_sv_entry.d_name, '/')) {
+            strcpy(names[count++], s_sv_entry.d_name);
+        }
+    }
+    (void)sceIoDclose(dir);
+    for (uint32_t i = 0; i < count; i++) {
+        sv_go();
+        s_sv_failed |= sceIoRemove(sv_path(folder, names[i])) < 0;
+    }
+    sv_go();
+    s_sv_failed |= sceIoRmdir(sv_path(folder, NULL)) < 0;
+}
+
+/* KEY's or BARE's two files as they were saved, in `folder`. */
+static void sv_restore(int folder, int save)
+{
+    if (!(sv_there(folder) & 1u)) {
+        sv_go();
+        s_sv_failed |= sceIoMkdir(sv_path(folder, NULL), 0777) < 0;
+    }
+    for (int file = 0; file < 2; file++) {
+        sv_write(folder, file, s_sv_kept[save][file], s_sv_kept_size[save][file]);
+    }
+}
+
+/* Own entries, foreign entries, 1 when the list came to its end. */
+static void sv_list_root(uint32_t *w)
+{
+    w[0] = w[1] = w[2] = 0;
+    sv_go();
+    const SceUID dir = sceIoDopen(SV_ROOT);
+    if (dir < 0) {
+        return;
+    }
+    for (uint32_t i = 0; i < 4096u && !w[2]; i++) {
+        memset(&s_sv_entry, 0, sizeof(s_sv_entry));
+        const int got = sceIoDread(dir, &s_sv_entry);
+        if (got < 0) {
+            break;
+        }
+        const char *name = s_sv_entry.d_name;
+        uint32_t k = 0;
+        for (; k < 6u && (name[k] & ~0x20) == "NKPROB"[k]; k++) {
+        }
+        w[2] = got == 0;
+        w[0] += got && k == 6u;
+        w[1] += got && k < 6u && strcmp(name, ".") && strcmp(name, "..");
+    }
+    (void)sceIoDclose(dir);
+    memset(&s_sv_entry, 0, sizeof(s_sv_entry));
+}
+
+/* ---- one dialog ---- */
+
+static void sv_put(uint32_t offset, uint32_t value) { memcpy(s_sv_param + offset, &value, sizeof(value)); }
+
+static uint32_t sv_get(const uint8_t *from, uint32_t offset)
+{
+    uint32_t value;
+    memcpy(&value, from + offset, sizeof(value));
+    return value;
+}
+
+static uint32_t sv_pointer(const void *p) { return (uint32_t)(uintptr_t)p; }
+
+static void sv_text(uint32_t offset, const char *text) { strcpy((char *)s_sv_param + offset, text); }
+
+/* SceUtilitySavedataParam, by the offsets that case 180's assertions check against the header. */
+static void sv_ask(uint32_t mode, const char *game, const char *save, const char *file, int key)
+{
+    memset(s_sv_param, 0, sizeof(s_sv_param));
+    sv_put(0x00u, SV_PARAM);
+    sv_put(0x04u, 1u);              /* English */
+    sv_put(0x08u, 1u);              /* cross accepts */
+    sv_put(0x0cu, 17u);             /* the utility's threads, as in case 180 */
+    sv_put(0x10u, 19u);
+    sv_put(0x14u, 18u);
+    sv_put(0x18u, 16u);
+    sv_put(0x1cu, HLE_SENTINEL);    /* result */
+    sv_put(0x30u, mode);
+    sv_put(0x34u, HLE_SENTINEL);    /* bind */
+    sv_text(0x3cu, game);
+    sv_text(0x4cu, save);
+    sv_text(0x64u, file);
+    sv_put(0x7cu, HLE_SENTINEL);    /* dataSize */
+    if (key) {
+        memcpy(s_sv_param + 0x5dcu, "NKPROBC01KEY0001", 16u);    /* made up */
+    }
+}
+
+static void sv_buffer(const void *buffer, uint32_t size)
+{
+    sv_put(0x74u, sv_pointer(buffer));
+    sv_put(0x78u, size);
+}
+
+static void sv_give(const uint8_t *bytes, uint32_t data_size, uint32_t buffer_size)
+{
+    memset(s_sv_data, 0, sizeof(s_sv_data));
+    memcpy(s_sv_data, bytes, SV_SAVED);
+    sv_buffer(s_sv_data, buffer_size);
+    sv_put(0x7cu, data_size);
+    sv_put(0x38u, 1u);              /* overwrite */
+    sv_text(0x80u, "NK probe");     /* title, save title, detail */
+    sv_text(0x100u, "NK probe");
+    sv_text(0x180u, "NK probe");
+}
+
+typedef struct SvRun {
+    uint32_t init, shutdown, result, status;
+    uint32_t vblanks[4];    /* to status 2, at 2, from ShutdownStart to 0, all */
+    uint32_t us[4];         /* InitStart, first Update, ShutdownStart, all */
+} SvRun;
+
+enum { SV_PLAIN, SV_MOMENTS, SV_NO_UPDATE, SV_NO_POLL };
+static uint32_t s_sv_seen[20];
+
+static uint32_t sv_now(void) { return sceKernelGetSystemTimeLow(); }
+
+static uint32_t sv_call(const SvRun *r) { return r->init ? r->init : r->shutdown; }
+
+static uint32_t sv_digit(uint32_t status) { return status <= 4u ? status : 0xEu; }
+
+static void sv_wait(uint32_t vblanks)
+{
+    while (vblanks--) {
+        sv_go();
+        (void)sceDisplayWaitVblankStart();
+    }
+}
+
+/* PSPSDK declares Update as returning nothing; this is what it leaves in $v0. */
+static uint32_t sv_update(void)
+{
+    return (uint32_t)((int (*)(int))hle_arg_address((uintptr_t)sceUtilitySavedataUpdate))(1);
+}
+
+static uint32_t sv_moment(uint32_t which)
+{
+    uint32_t *w = s_sv_seen + which * 4u;
+    w[0] = (uint32_t)sceUtilitySavedataGetStatus();
+    w[1] = sv_update();
+    w[2] = (uint32_t)sceUtilitySavedataShutdownStart();
+    w[3] = (uint32_t)sceUtilitySavedataGetStatus();
+    return w[2];
+}
+
+/* 1 when the dialog ended or was refused by InitStart. */
+static int sv_dialog_as(const char *step, SvRun *r, int way)
+{
+    memset(r, 0xA5, sizeof(*r));
+    memset(s_sv_seen, 0xA5, sizeof(s_sv_seen));
+    if (s_sv_stuck) {
+        return 0;
+    }
+    if (step) {
+        sv_step(step);
+    }
+    sv_go();
+    const uint32_t start = sv_now(), start_vblank = (uint32_t)sceDisplayGetVcount();
+    r->init = (uint32_t)sceUtilitySavedataInitStart((SceUtilitySavedataParam *)(void *)s_sv_param);
+    r->us[0] = sv_now() - start;
+    r->status = 0;
+    if ((int)r->init < 0) {
+        r->status = sv_digit((uint32_t)sceUtilitySavedataGetStatus());
+        r->result = sv_get(s_sv_param, 0x1cu);
+        return 1;
+    }
+    int asked = 0, ended = 0;
+    uint32_t last = HLE_SENTINEL, two = 0, two_at = 0, three_at = 0, closed_at = 0, mark;
+    if (way == SV_MOMENTS) {
+        ended = sv_moment(0) == 0u;
+    } else if (way == SV_NO_POLL) {
+        sv_wait(SV_QUIET);
+        s_sv_seen[0] = (uint32_t)sceUtilitySavedataGetStatus();
+        s_sv_seen[1] = (uint32_t)sceUtilitySavedataGetStatus();
+    }
+    for (uint32_t poll = 0; poll < SV_POLLS; poll++) {
+        sv_go();
+        const uint32_t status = (uint32_t)sceUtilitySavedataGetStatus(), vblank = (uint32_t)sceDisplayGetVcount();
+        if (status != last && status != 4u) {    /* 4, closing, is seen or not by the moment of the poll */
+            r->status = r->status << 4 | sv_digit(status);
+            last = status;
+        }
+        if (way == SV_NO_UPDATE && poll == SV_QUIET) {
+            s_sv_seen[0] = r->status;
+        }
+        if (status == 2u) {
+            if (!two) {
+                two = 1;
+                two_at = vblank;
+                r->vblanks[0] = vblank - start_vblank;
+                if (way == SV_MOMENTS) {
+                    ended |= sv_moment(1) == 0u;
+                }
+            }
+            if (way != SV_NO_UPDATE || poll >= SV_QUIET) {
+                mark = sv_now();
+                (void)sv_update();
+                if (r->us[1] == HLE_SENTINEL) {
+                    r->us[1] = sv_now() - mark;
+                }
+            }
+        } else if (status == 3u && !asked) {
+            asked = 1;
+            three_at = vblank;
+            r->vblanks[1] = two ? vblank - two_at : HLE_SENTINEL;
+            s_sv_seen[19] = way == SV_NO_UPDATE ? three_at - start_vblank : s_sv_seen[19];
+            mark = sv_now();
+            if (way == SV_MOMENTS) {
+                r->shutdown = sv_moment(2);
+                (void)sv_moment(3);
+            } else {
+                r->shutdown = (uint32_t)sceUtilitySavedataShutdownStart();
+            }
+            r->us[2] = sv_now() - mark;
+            closed_at = vblank;
+            ended |= (int)r->shutdown >= 0;
+            if (way == SV_NO_POLL) {
+                sv_wait(SV_QUIET);
+                s_sv_seen[2] = (uint32_t)sceUtilitySavedataGetStatus();
+                s_sv_seen[3] = (uint32_t)sceUtilitySavedataGetStatus();
+            }
+        } else if ((status == 0u || (int)status < 0) && ended) {    /* an ended dialog's status is an error the second time */
+            r->vblanks[2] = asked ? vblank - closed_at : HLE_SENTINEL;
+            r->vblanks[3] = vblank - start_vblank;
+            r->us[3] = sv_now() - start;
+            r->result = sv_get(s_sv_param, 0x1cu);
+            if (way == SV_MOMENTS) {
+                (void)sv_moment(4);
+            }
+            return 1;
+        }
+        (void)sceDisplayWaitVblankStart();
+    }
+    r->result = sv_get(s_sv_param, 0x1cu);
+    s_sv_stuck = 1;
+    return 0;
+}
+
+static int sv_dialog(const char *step, SvRun *r) { return sv_dialog_as(step, r, SV_PLAIN); }
+
+static uint32_t sv_same(const uint8_t *a, const uint8_t *b, uint32_t bytes)
+{
+    uint32_t i = 0;
+    for (; i < bytes && a[i] == b[i]; i++) {
+    }
+    return i;
+}
+
+/* How many bytes are not 0xA5, and from bit 16 the place of the last one, counted from 1. */
+static uint32_t sv_written(const uint8_t *bytes, uint32_t size)
+{
+    uint32_t count = 0, end = 0;
+    for (uint32_t i = 0; i < size; i++) {
+        if (bytes[i] != 0xA5u) {
+            count++;
+            end = i + 1u;
+        }
+    }
+    return count | end << 16;
+}
+
+/* ---- control and the four saves ---- */
+
+static uint32_t sv_linked(void)
+{
+    return (uint32_t)(mv_linked((const void *)sceUtilitySavedataInitStart, 0x50C4CD57u) == 1u) |
+           (uint32_t)(mv_linked((const void *)sceUtilitySavedataGetStatus, 0x8874DBE0u) == 1u) << 1 |
+           (uint32_t)(mv_linked((const void *)sceUtilitySavedataUpdate, 0xD4B95FFBu) == 1u) << 2 |
+           (uint32_t)(mv_linked((const void *)sceUtilitySavedataShutdownStart, 0x9790B33Cu) == 1u) << 3;
+}
+
+static int sv_control(void)
+{
+    uint32_t w[12];
+    SceIoStat st;
+    hle_arg_fill(w, 12u);
+    for (uint32_t i = 0; i < SV_SAVED; i++) {
+        s_sv_saved[i] = (uint8_t)(i * 7u + 0x4eu);
+        s_sv_given[i] = (uint8_t)(i * 11u + 0x21u);
+    }
+    sv_step("control-list");
+    sv_list_root(w);
+    s_sv_foreign = w[1];
+    memset(&st, 0, sizeof(st));
+    sv_step("control-absent");
+    w[3] = (uint32_t)sceIoGetstat(sv_path(SV_KEY, NULL), &st);
+    w[4] = sv_linked();
+    if (w[4] == 15u) {
+        sv_step("control-no-dialog");
+        w[5] = (uint32_t)sceUtilitySavedataGetStatus();
+        sv_ask(22u, SV_GAME, "NOPE", "DATA.BIN", 0);
+        sv_put(0x00u, 0x10u);
+        sv_step("control-bad-size");
+        w[6] = (uint32_t)sceUtilitySavedataInitStart((SceUtilitySavedataParam *)(void *)s_sv_param);
+    }
+    w[7] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    w[8] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    w[9] = (uint32_t)nkSdkVersion();
+    w[10] = (uint32_t)nkSdkDeclare606(0x06060010);
+    w[11] = (uint32_t)nkSdkVersion();
+    const int ok = w[0] == 0u && w[2] == 1u && w[3] == SV_ABSENT && w[4] == 15u && (int)w[5] < 0 && (int)w[6] < 0 &&
+                   w[11] == 0x06060010u;
+    sv_go();
+    s_sv_ours = ok;
+    s_arg_next++;
+    hle_record("control", ok ? "PASS" : "FAIL", w[6], w, 12u);
+    return ok;
+}
+
+/* The place of a key's data in s_sv_file, which holds a PARAM.SFO of `size` bytes; 0 without it. */
+static uint32_t sv_sfo(const uint8_t *sfo, uint32_t size, const char *key)
+{
+    if (size < 20u || sv_get(sfo, 0) != 0x46535000u || sv_get(sfo, 16u) > 32u) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < sv_get(sfo, 16u); i++) {
+        const uint8_t *e = sfo + 20u + 16u * i;
+        const uint32_t name = sv_get(sfo, 8u) + e[0] + 256u * e[1], data = sv_get(sfo, 12u) + sv_get(e, 12u);
+        if (name + 24u <= size && data + 128u <= size && !strcmp((const char *)sfo + name, key)) {
+            return data;
+        }
+    }
+    return 0;
+}
+
+static int sv_saves(void)
+{
+    uint32_t w[16], f[12], refused = 0;
+    SvRun r;
+    hle_arg_fill(w, 16u);
+    hle_arg_fill(f, 12u);
+    for (int i = 0; i < 4; i++) {
+        static const char *const steps[] = {"save-key", "save-bare", "save-m", "save-other"};
+        sv_ask(1u, k_sv_folders[i].game, k_sv_folders[i].save, "DATA.BIN", i == SV_KEY);
+        sv_give(s_sv_saved, SV_SAVED, SV_SAVED);
+        if (!sv_dialog(steps[i], &r)) {
+            return 0;
+        }
+        refused += sv_call(&r) != 0u;
+        w[4 * i] = r.result;
+        w[4 * i + 1] = sv_there(i);
+        for (int file = 0; file < 2; file++) {
+            const uint32_t size = w[4 * i + 2 + file] = sv_size(i, file), got = sv_read(i, file);
+            if (file == 0) {
+                f[3 * i] = sv_same(s_sv_file, s_sv_saved, got < SV_SAVED ? got : SV_SAVED);
+            } else {
+                const uint32_t at = sv_sfo(s_sv_file, got, "SAVEDATA_PARAMS");
+                if (at) {
+                    f[3 * i + 1] = sv_get(s_sv_file, at);
+                    f[3 * i + 2] = 0;
+                    for (uint32_t b = 0; b < 128u; b++) {
+                        f[3 * i + 2] += s_sv_file[at + b] != 0u;
+                    }
+                }
+            }
+            if (i < 2) {
+                memcpy(s_sv_kept[i][file], s_sv_file, got);
+                s_sv_kept_size[i][file] = got;
+                s_sv_failed |= got == 0u || got != size || got + 16u > SV_FILE_MAX;
+            }
+        }
+    }
+    sv_row(refused, w);
+    sv_row(refused, f);
+    return !s_sv_failed && w[0] == 0u && w[4] == 0u;
+}
+
+/* ---- loads ---- */
+
+enum { SV_FULL, SV_ROOMY, SV_SMALL, SV_HALF, SV_ZERO, SV_NONAME, SV_NOFILE, SV_NULL, SV_LOADS };
+
+/* One row: modes 0, 15 and 16. 0 when a dialog stayed. */
+static int sv_load_row(int save, int how)
+{
+    static const uint32_t modes[] = {0u, 15u, 16u};
+    static const uint32_t sizes[SV_LOADS] = {SV_SAVED, SV_ROOM, SV_SAVED - 1u, SV_SAVED / 2u, 0u, SV_SAVED, SV_SAVED, 0u};
+    static int s_zero_is_safe;
+    char step[48];
+    uint32_t w[24], refused = 0;
+    SvRun r;
+    hle_arg_fill(w, 24u);
+    if (how == SV_NULL && !s_zero_is_safe) {
+        sv_row(3u, w);
+        return 1;
+    }
+    s_zero_is_safe = how == SV_ZERO || (how > SV_ZERO && s_zero_is_safe);
+    for (uint32_t i = 0; i < 3u; i++) {
+        uint32_t *c = w + 8u * i;
+        sv_ask(modes[i], SV_GAME, k_sv_folders[save].save,
+               how == SV_NONAME ? "" : how == SV_NOFILE ? "NOFILE.BIN" : "DATA.BIN", save == SV_KEY);
+        memset(s_sv_data, 0xA5, sizeof(s_sv_data));
+        sv_buffer(how == SV_NULL ? NULL : s_sv_data, sizes[how]);
+        sv_put(0x80u, HLE_SENTINEL);
+        snprintf(step, sizeof(step), "%s-%u", sv_name(), (unsigned)modes[i]);
+        if (!sv_dialog(step, &r)) {
+            return 0;
+        }
+        refused += sv_call(&r) != 0u;
+        c[0] = r.result;
+        c[1] = r.status;
+        c[2] = sv_call(&r);
+        c[3] = sv_get(s_sv_param, 0x34u);
+        c[4] = sv_get(s_sv_param, 0x7cu);
+        c[5] = sv_written(s_sv_data, SV_ROOM);
+        c[6] = sv_same(s_sv_data, s_sv_saved, SV_SAVED);
+        c[7] = sv_get(s_sv_param, 0x80u);
+        if (how == SV_ZERO) {
+            s_zero_is_safe &= (int)c[0] < 0 && c[0] != HLE_SENTINEL && c[5] == 0u;
+        }
+    }
+    sv_row(refused, w);
+    return 1;
+}
+
+static int sv_loads(void)
+{
+    int ok = 1;
+    for (int i = 0; ok && i < 2 * SV_LOADS; i++) {
+        ok = sv_load_row(i / SV_LOADS, i % SV_LOADS);
+    }
+    return ok;
+}
+
+/* ---- damaged files ---- */
+
+static int sv_damage(int save)
+{
+    for (int what = 0; what < 12; what++) {
+        const int file = what >= 6, kept = (int)s_sv_kept_size[save][file];
+        uint32_t size = (uint32_t)kept, at = 0;
+        sv_restore(save, save);
+        memset(s_sv_file, 0x5A, sizeof(s_sv_file));
+        memcpy(s_sv_file, s_sv_kept[save][file], size);
+        switch (what) {
+        case 0: size -= 1u; break;
+        case 1: case 9: size /= 2u; break;
+        case 2: case 10: size = 0; break;
+        case 3: size += 16u; break;
+        case 4: at = 256u; break;
+        case 7:
+        case 8:
+            at = sv_sfo(s_sv_file, size, what == 7 ? "TITLE" : "SAVEDATA_PARAMS");
+            s_sv_failed |= at == 0u;
+            at += what == 7 ? 0u : 32u;
+            break;
+        default: break;
+        }
+        if (what == 4 || (what >= 6 && what <= 8)) {
+            s_sv_file[at] ^= 0xFFu;
+        }
+        if (what == 5) {
+            sv_go();
+            s_sv_failed |= sceIoRemove(sv_path(save, "DATA.BIN")) < 0;
+        } else if (what < 11) {
+            sv_write(save, file, s_sv_file, size);
+        }
+        if (!sv_load_row(save, SV_ROOMY)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sv_damage_key(void) { return sv_damage(SV_KEY); }
+static int sv_damage_bare(void) { return sv_damage(SV_BARE); }
+
+/* ---- LIST ---- */
+
+static const struct {
+    const char *game, *save;
+    uint32_t room;             /* maxCount */
+    const char *names[2];      /* saveNameList, or none */
+} k_sv_lists[24] = {
+    {SV_GAME, "MAIN", 8u, {NULL, NULL}}, {SV_GAME, "", 8u, {NULL, NULL}},
+    {SV_GAME, "<>", 8u, {NULL, NULL}}, {SV_GAME, "*", 8u, {NULL, NULL}},
+    {SV_GAME, "?", 8u, {NULL, NULL}}, {SV_GAME, "????", 8u, {NULL, NULL}},
+    {SV_GAME, "MA*", 8u, {NULL, NULL}}, {SV_GAME, "MAI?", 8u, {NULL, NULL}},
+    {SV_GAME, "M?", 8u, {NULL, NULL}}, {SV_GAME, "M*", 8u, {NULL, NULL}},
+    {SV_GAME, "*N", 8u, {NULL, NULL}}, {SV_GAME, "M*N", 8u, {NULL, NULL}},
+    {SV_GAME, "main", 8u, {NULL, NULL}}, {SV_GAME, "MAIN*", 8u, {NULL, NULL}},
+    {SV_GAME, "MAIN?", 8u, {NULL, NULL}}, {SV_GAME, "**", 8u, {NULL, NULL}},
+    {"NKPROBC012", "*", 8u, {NULL, NULL}}, {"NKPROBC0", "*", 8u, {NULL, NULL}},
+    {"NKPROBC0?", "MAIN", 8u, {NULL, NULL}}, {"NKPROBC0", "", 8u, {NULL, NULL}},
+    {SV_GAME, "<>", 8u, {"MAIN", "MAIL"}}, {SV_GAME, "", 8u, {"MAIN", "MAIL"}},
+    {SV_GAME, "*", 1u, {NULL, NULL}}, {SV_GAME, "*", 0u, {NULL, NULL}},
+};
+
+static void sv_ask_list(const char *game, const char *save, uint32_t room)
+{
+    sv_ask(11u, game, save, "", 0);
+    memset(s_sv_ids, 0xA5, sizeof(s_sv_ids));
+    s_sv_id_info[0] = room;
+    s_sv_id_info[1] = HLE_SENTINEL;
+    s_sv_id_info[2] = sv_pointer(s_sv_ids);
+    sv_put(0x5f4u, sv_pointer(s_sv_id_info));
+}
+
+/* The digit of one entry's name. */
+static uint32_t sv_which(const uint8_t *name, uint32_t game_length)
+{
+    char text[21];
+    if (sv_get(name, 0) == HLE_SENTINEL) {
+        return 0;
+    }
+    memcpy(text, name, 20u);
+    text[20] = '\0';
+    for (uint32_t i = 0; i < SV_FOLDERS; i++) {
+        const char *folder = k_sv_folders[i].folder;
+        if (strlen(folder) >= game_length && !strcmp(text, folder + game_length)) {
+            return i + 1u;
+        }
+        if (!strcmp(text, folder)) {
+            return i + 8u;
+        }
+    }
+    return 15u;
+}
+
+static int sv_lists(void)
+{
+    static char names[3][20] __attribute__((aligned(64)));
+    uint32_t w[24], refused = 0;
+    char step[32];
+    SvRun r;
+    for (uint32_t i = 0; i < SV_COUNT(k_sv_lists); i++) {
+        uint32_t *c = w + 6u * (i % 4u), others = 0;
+        sv_ask_list(k_sv_lists[i].game, k_sv_lists[i].save, k_sv_lists[i].room);
+        if (k_sv_lists[i].names[0]) {
+            memset(names, 0, sizeof(names));
+            strcpy(names[0], k_sv_lists[i].names[0]);
+            strcpy(names[1], k_sv_lists[i].names[1]);
+            sv_put(0x60u, sv_pointer(names));
+        }
+        snprintf(step, sizeof(step), "list-form-%u", (unsigned)i);
+        if (!sv_dialog(step, &r)) {
+            return 0;
+        }
+        refused += sv_call(&r) != 0u;
+        c[0] = r.result;
+        c[1] = sv_call(&r);
+        c[2] = s_sv_id_info[1];
+        c[3] = sv_written(s_sv_ids, sizeof(s_sv_ids)) & 0xFFFFu;
+        c[4] = 0;
+        for (uint32_t e = 0; e < SV_ENTRIES; e++) {
+            const uint32_t which = sv_which(s_sv_ids + e * SV_ENTRY + 52u, (uint32_t)strlen(k_sv_lists[i].game));
+            c[4] |= which << (4u * e);
+            others += which == 15u;
+        }
+        c[5] = (sv_get(s_sv_ids, 0) & 0xFFFFFFu) | others << 24;
+        memset(s_sv_ids, 0, sizeof(s_sv_ids));
+        if (i % 4u == 3u) {
+            sv_row(refused, w);
+            refused = 0;
+        }
+    }
+    return 1;
+}
+
+/* ---- GETSIZE ---- */
+
+enum { SV_OTHER_NAME = 1, SV_NORMAL = 2, SV_TWO = 4, SV_NONE = 8, SV_MISSING = 16, SV_NO_INFO = 32 };
+
+static void sv_ask_size(uint64_t bytes, int form)
+{
+    sv_ask(22u, SV_GAME, form & SV_MISSING ? "NOPE" : "MAIN", "DATA.BIN", 1);
+    memset(s_sv_size_entry, 0, sizeof(s_sv_size_entry));
+    for (uint32_t i = 0; i < 2u; i++) {
+        memcpy(s_sv_size_entry[i], &bytes, sizeof(bytes));
+        strcpy((char *)s_sv_size_entry[i] + 8, (form & SV_OTHER_NAME) || i ? "NEW.BIN" : "DATA.BIN");
+    }
+    hle_arg_fill(s_sv_size_info, 15u);
+    s_sv_size_info[0] = !(form & (SV_NORMAL | SV_NONE));
+    s_sv_size_info[1] = !!(form & (SV_NORMAL | SV_TWO));
+    s_sv_size_info[2] = s_sv_size_info[0] ? sv_pointer(s_sv_size_entry[0]) : 0u;
+    s_sv_size_info[3] = s_sv_size_info[1] ? sv_pointer(s_sv_size_entry[form & SV_TWO ? 1 : 0]) : 0u;
+    if (!(form & SV_NO_INFO)) {
+        sv_put(0x5fcu, sv_pointer(s_sv_size_info));
+    }
+}
+
+static int sv_sizes(void)
+{
+    static const int forms[] = {0, SV_NONE, SV_OTHER_NAME, SV_NORMAL, SV_TWO, 0, SV_OTHER_NAME, SV_NORMAL, SV_TWO, SV_NO_INFO};
+    uint32_t w[14];
+    SvRun r;
+    for (uint32_t i = 0; i < SV_COUNT(forms); i++) {
+        sv_ask_size(i >= 5u && i < 9u ? s_sv_free + 10u * (uint64_t)s_sv_sector : 8192u, forms[i]);
+        if (!sv_dialog(sv_name(), &r)) {
+            return 0;
+        }
+        w[0] = r.result;
+        w[1] = r.status;
+        w[2] = sv_call(&r);
+        memcpy(w + 3, s_sv_size_info + 4, 11u * sizeof(w[0]));
+        if (i == 0u) {
+            s_sv_sector = s_sv_size_info[4];
+            s_sv_free = (uint64_t)s_sv_size_info[5] * s_sv_sector;
+        }
+        sv_row(r.init, w);
+        if (s_sv_sector == HLE_SENTINEL || s_sv_sector < 512u || s_sv_sector > 0x100000u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sv_taken(int write)
+{
+    return s_sv_size_info[9] == 0u || (write && s_sv_size_info[12] == 0u);
+}
+
+static int sv_edges(void)
+{
+    static const struct {
+        int form, write;
+    } edges[] = {{SV_MISSING, 0}, {0, 0}, {SV_OTHER_NAME, 0}, {SV_NORMAL, 0}, {0, 1}, {SV_OTHER_NAME, 1}};
+    const uint64_t span = 16u * (uint64_t)s_sv_sector;
+    for (uint32_t i = 0; i < SV_COUNT(edges); i++) {
+        uint64_t low = s_sv_free > span ? s_sv_free - span : 0u, high = s_sv_free + span;
+        uint32_t w[12], made = 0;
+        SvRun r;
+        hle_arg_fill(w, 12u);
+        w[0] = s_sv_sector;
+        w[1] = 0;
+        sv_step(sv_name());
+        for (uint32_t end = 0; end < 2u; end++, made++) {
+            sv_ask_size(end ? high : low, edges[i].form);
+            if (!sv_dialog(NULL, &r)) {
+                return 0;
+            }
+            w[1] |= (uint32_t)(sv_taken(edges[i].write) == !end) << end;
+        }
+        while (w[1] == 3u && high - low > 1u) {
+            const uint64_t middle = low + (high - low) / 2u;
+            sv_ask_size(middle, edges[i].form);
+            if (!sv_dialog(NULL, &r)) {
+                return 0;
+            }
+            made++;
+            *(sv_taken(edges[i].write) ? &low : &high) = middle;
+        }
+        for (uint32_t more = 0; more < 2u && w[1] == 3u; more++, made++) {
+            sv_ask_size(low + more, edges[i].form);
+            if (!sv_dialog(NULL, &r)) {
+                return 0;
+            }
+            w[3u + more] = r.result;
+        }
+        if (w[1] == 3u) {
+            w[2] = (uint32_t)(s_sv_free - low);
+            memcpy(w + 5, s_sv_size_info + 9, 6u * sizeof(w[0]));
+        }
+        w[11] = made;
+        sv_row(made, w);
+    }
+    return 1;
+}
+
+/* ---- saves, writes and erases with something wrong ---- */
+
+enum {
+    SV_GOOD, SV_NO_DATA, SV_OVER, SV_NO_BUFFER, SV_NO_NAME, SV_NO_SAVE, SV_NO_GAME, SV_SFO_NAME, SV_NO_KEY, SV_AGAIN, SV_FAULTS
+};
+
+static int sv_fault_dialog(uint32_t mode, int fault, int there, uint32_t *c, uint32_t *refused)
+{
+    const int folder = fault == SV_NO_SAVE ? SV_NOSAVE : fault == SV_NO_GAME ? SV_NOGAME : SV_TRY;
+    char step[48];
+    SvRun r;
+    sv_remove(folder);
+    if (there) {
+        sv_restore(folder, SV_KEY);
+    }
+    sv_ask(mode, k_sv_folders[folder].game, k_sv_folders[folder].save,
+           fault == SV_NO_NAME ? "" : fault == SV_SFO_NAME ? "PARAM.SFO" : "DATA.BIN", fault != SV_NO_KEY);
+    sv_give(s_sv_given, fault == SV_NO_DATA ? 0u : fault == SV_OVER ? 1024u : SV_GIVEN,
+            fault == SV_OVER ? 512u : fault == SV_NO_BUFFER ? 0u : 1024u);
+    if (fault == SV_AGAIN) {
+        sv_put(0x38u, 0u);
+    }
+    c[4] = sv_there(folder);
+    snprintf(step, sizeof(step), "%s-%u", sv_name(), (unsigned)mode);
+    if (!sv_dialog(step, &r)) {
+        return 0;
+    }
+    *refused += sv_call(&r) != 0u;
+    c[0] = r.result;
+    c[1] = r.status;
+    c[2] = sv_call(&r);
+    c[3] = sv_get(s_sv_param, 0x7cu);
+    c[4] |= sv_there(folder) << 8;
+    for (int file = 0; file < 2; file++) {
+        c[5 + file] = sv_size(folder, file);
+        const uint32_t got = sv_read(folder, file);
+        if (there && c[5 + file] != HLE_SENTINEL &&
+            (got != s_sv_kept_size[SV_KEY][file] || memcmp(s_sv_file, s_sv_kept[SV_KEY][file], got))) {
+            c[5 + file] |= 0x80000000u;
+        }
+        if (file == 0) {
+            c[7] = sv_same(s_sv_file, s_sv_given, got < SV_SAVED ? got : SV_SAVED);
+        }
+    }
+    sv_remove(folder);
+    return 1;
+}
+
+static int sv_faults(int change)
+{
+    static const uint32_t modes[2][3] = {{1u, 13u, 14u}, {17u, 18u, 20u}};
+    for (int fault = 0; fault < SV_FAULTS; fault++) {
+        uint32_t w[24], refused = 0;
+        hle_arg_fill(w, 24u);
+        for (uint32_t i = 0; i < 3u; i++) {
+            if (!sv_fault_dialog(modes[change][i], fault, change ^ (fault == SV_AGAIN), w + 8u * i, &refused)) {
+                return 0;
+            }
+        }
+        sv_row(refused, w);
+    }
+    return 1;
+}
+
+static int sv_makes(void) { return sv_faults(0); }
+static int sv_changes(void) { return sv_faults(1); }
+
+static int sv_erases(void)
+{
+    static const int faults[] = {SV_GOOD, SV_NO_NAME, SV_NO_SAVE};
+    uint32_t w[24], refused = 0;
+    hle_arg_fill(w, 24u);
+    for (uint32_t i = 0; i < 3u; i++) {
+        if (!sv_fault_dialog(19u, faults[i], 1, w + 8u * i, &refused)) {
+            return 0;
+        }
+    }
+    sv_row(refused, w);
+    return 1;
+}
+
+/* ---- times and wrong moments ---- */
+
+static void sv_ask_load(uint32_t mode)
+{
+    sv_ask(mode, SV_GAME, "MAIN", "DATA.BIN", 1);
+    sv_buffer(s_sv_data, SV_ROOM);
+}
+
+static int sv_times(void)
+{
+    static const uint32_t modes[] = {22u, 11u, 8u, 0u, 15u, 1u, 13u, 17u};
+    for (uint32_t i = 0; i < SV_COUNT(modes); i++) {
+        uint32_t w[24], kept[8][5], good = 0;
+        SvRun r;
+        if (modes[i] == 1u || modes[i] == 13u) {
+            sv_remove(SV_TRY);
+        }
+        for (uint32_t round = 0; round < 5u; round++) {
+            if (modes[i] == 22u) {
+                sv_ask_size(8192u, 0);
+            } else if (modes[i] == 11u) {
+                sv_ask_list(SV_GAME, "MA*", SV_ENTRIES);
+            } else if (modes[i] == 8u) {
+                sv_ask(8u, SV_GAME, "MAIN", "DATA.BIN", 1);
+                sv_put(0x5d8u, sv_pointer(s_sv_used));
+            } else if (modes[i] == 0u || modes[i] == 15u) {
+                sv_ask_load(modes[i]);
+            } else {    /* the first round makes the save, the others write over it */
+                sv_ask(modes[i], SV_GAME, "TRY", "DATA.BIN", 1);
+                sv_give(s_sv_given, SV_GIVEN, 1024u);
+            }
+            if (!sv_dialog(sv_name(), &r)) {
+                return 0;
+            }
+            good += r.result == 0u;
+            for (uint32_t k = 0; k < 4u; k++) {
+                kept[k][round] = r.vblanks[k];
+                kept[k + 4u][round] = r.us[k];
+            }
+        }
+        for (uint32_t k = 0; k < 8u; k++) {
+            for (uint32_t a = 1; a < 5u; a++) {
+                for (uint32_t b = a; b > 0u && kept[k][b] < kept[k][b - 1u]; b--) {
+                    const uint32_t swap = kept[k][b];
+                    kept[k][b] = kept[k][b - 1u];
+                    kept[k][b - 1u] = swap;
+                }
+            }
+            w[3u * k] = kept[k][0];
+            w[3u * k + 1u] = kept[k][2];
+            w[3u * k + 2u] = kept[k][4];
+        }
+        sv_row(good, w);
+    }
+    sv_remove(SV_TRY);
+    return 1;
+}
+
+static int sv_moments(void)
+{
+    uint32_t w[6];
+    SvRun r;
+    for (uint32_t i = 0; i < 3u; i++) {
+        sv_ask_load(0u);
+        if (!sv_dialog_as(sv_name(), &r, SV_MOMENTS)) {
+            return 0;
+        }
+        sv_row(r.init, s_sv_seen);
+    }
+    sv_ask_load(0u);
+    if (!sv_dialog_as(sv_name(), &r, SV_NO_UPDATE)) {
+        return 0;
+    }
+    w[0] = s_sv_seen[0];
+    w[1] = r.status;
+    w[2] = r.result;
+    w[3] = sv_call(&r);
+    w[4] = r.vblanks[0];
+    w[5] = s_sv_seen[19];
+    sv_row(r.init, w);
+    for (uint32_t i = 0; i < 3u; i++) {
+        sv_ask_load(0u);
+        if (!sv_dialog_as(sv_name(), &r, SV_NO_POLL)) {
+            return 0;
+        }
+        memcpy(w, s_sv_seen, 4u * sizeof(w[0]));
+        w[4] = r.result;
+        w[5] = sv_call(&r);
+        sv_row(r.init, w);
+    }
+    return 1;
+}
+
+/* ---- the end ---- */
+
+static int sv_clean(void)
+{
+    uint32_t w[10];
+    SceIoStat st;
+    int ok = 1;
+    sv_step("clean-before");
+    sv_list_root(w);
+    sv_step("clean-remove");
+    for (int i = 0; i < SV_FOLDERS; i++) {
+        sv_remove(i);
+        memset(&st, 0, sizeof(st));
+        sv_go();
+        w[3 + i] = (uint32_t)sceIoGetstat(sv_path(i, NULL), &st);
+        ok &= w[3 + i] == SV_ABSENT;
+    }
+    sv_row((uint32_t)!ok, w);
+    sv_step("clean-after");
+    sv_list_root(w);
+    sv_row((uint32_t)!ok, w);
+    return ok && w[0] == 0u && w[1] == s_sv_foreign && w[2] == 1u && !s_sv_failed;
+}
+
+static int sv_modes(void)
+{
+    uint32_t w[14], refused = 0;
+    SvRun r;
+    for (uint32_t i = 0; i < 2u; i++) {
+        uint32_t *c = w + 7u * i;
+        sv_ask(i ? 0xFFFFFFFFu : 23u, SV_GAME, "TRY", "DATA.BIN", 1);
+        memset(s_sv_data, 0xA5, sizeof(s_sv_data));
+        sv_buffer(s_sv_data, SV_ROOM);
+        if (!sv_dialog(i ? "mode-minus-1" : "mode-23", &r)) {
+            return 0;
+        }
+        refused += sv_call(&r) != 0u;
+        c[0] = r.result;
+        c[1] = r.status;
+        c[2] = sv_call(&r);
+        c[3] = sv_get(s_sv_param, 0x34u);
+        c[4] = sv_get(s_sv_param, 0x7cu);
+        c[5] = sv_written(s_sv_data, SV_ROOM) & 0xFFFFu;
+        c[6] = sv_there(SV_TRY);
+    }
+    sv_row(refused, w);
+    return (w[6] | w[13]) == 0u;
+}
+
+static struct {
+    int (*part)(void);
+    volatile int answer;
+} s_sv_part;
+
+static int sv_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_sv_part.answer = s_sv_part.part();
+    return 0;
+}
+
+/* A part's answer, or 0 when its thread could not be made. The wait leaves the rest of its time in s_left. */
+static int sv_within_time(int (*part)(void))
+{
+    static SceUInt s_left = SV_LIMIT_US;
+    const SceUID worker = sceKernelCreateThread("nk-savedata-codes", sv_worker, 0x28, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    s_sv_part.part = part;
+    s_sv_part.answer = 0;
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    if (sceKernelWaitThreadEnd(worker, &s_left) < 0) {
+        hle_need_restart(HLE_STEP_LINE("worker-timeout") HLE_STEP_LINE("restart-needed"));
+        return 0;
+    }
+    return sceKernelDeleteThread(worker) < 0 ? 0 : s_sv_part.answer;
+}
+
+/* Whether a new part may still begin: counted from the first call, which hle_run makes before the first part. */
+static int sv_early(void)
+{
+    static uint64_t s_began;
+    const uint64_t now = (uint64_t)sceKernelGetSystemTimeWide();
+    s_began = s_began ? s_began : now;
+    return now - s_began < SV_SOFT_US;
+}
+
+/* The folders are removed whatever happened before, unless a worker is late. The unknown modes come after that. */
+static int hle_run(void)
+{
+    static int (*const parts[])(void) = {
+        sv_saves, sv_loads, sv_lists, sv_sizes, sv_edges, sv_makes, sv_changes, sv_erases, sv_damage_key, sv_damage_bare,
+        sv_times, sv_moments,
+    };
+    int ok = sv_early() && sv_within_time(sv_control);
+    if (ok) {
+        for (uint32_t i = 0; ok && i < SV_COUNT(parts); i++) {
+            ok = sv_early() && sv_within_time(parts[i]);
+        }
+        if (s_hle_restart_needed) {
+            return 0;    /* no row after it: the run has failed */
+        }
+        hle_arg_skip_to(k_sv_rows, SV_CLEAN_ROW);
+        ok = sv_within_time(sv_clean) && ok;
+        ok = ok && sv_within_time(sv_modes);
+    }
+    if (!s_hle_restart_needed && s_sv_stuck) {
+        hle_need_restart(HLE_STEP_LINE("dialog-stays") HLE_STEP_LINE("restart-needed"));
+    }
+    if (s_hle_restart_needed) {
+        return 0;
+    }
+    hle_arg_skip_to(k_sv_rows, SV_ROWS);
+    return ok;
+}
+
+#endif /* HLE_CASE_SAVEDATA_CODES */
 
 #ifdef HLE_PENDING
 /* #6301. PSPSDK declares the print and cache calls void. Read $v0 as

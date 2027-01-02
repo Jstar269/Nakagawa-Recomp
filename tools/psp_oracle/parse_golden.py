@@ -2385,6 +2385,34 @@ HLE_MPEG_SIZES_ROWS = (
 )
 _register_campaign_probe("hle-mpeg-sizes", "PSP-HLE-MPEG-SIZES-001", HLE_MPEG_SIZES_ROWS)
 
+# hle-savedata-codes (353, probe_hle_measure.c): #1386's savedata answers. The program's comment names every word, and which
+# are times or free figures.
+HLE_SAVEDATA_CODES_ROWS = (
+    ("control", 12), ("saves", 16), ("files", 12), ("load-key-full", 24), ("load-key-roomy", 24),
+    ("load-key-small", 24), ("load-key-half", 24), ("load-key-zero", 24), ("load-key-noname", 24),
+    ("load-key-nofile", 24), ("load-key-null", 24), ("load-bare-full", 24), ("load-bare-roomy", 24),
+    ("load-bare-small", 24), ("load-bare-half", 24), ("load-bare-zero", 24), ("load-bare-noname", 24),
+    ("load-bare-nofile", 24), ("load-bare-null", 24), ("list-0", 24), ("list-1", 24), ("list-2", 24), ("list-3", 24),
+    ("list-4", 24), ("list-5", 24), ("gs-fits", 14), ("gs-fits-none", 14), ("gs-fits-other", 14),
+    ("gs-fits-normal", 14), ("gs-fits-two", 14), ("gs-over", 14), ("gs-over-other", 14), ("gs-over-normal", 14),
+    ("gs-over-two", 14), ("gs-null", 14), ("edge-need-missing", 12), ("edge-need", 12), ("edge-need-other", 12),
+    ("edge-need-normal", 12), ("edge-write", 12), ("edge-write-other", 12), ("make-good", 24), ("make-nodata", 24),
+    ("make-over", 24), ("make-nobuffer", 24), ("make-noname", 24), ("make-nosave", 24), ("make-nogame", 24),
+    ("make-sfo", 24), ("make-nokey", 24), ("make-again", 24), ("change-good", 24), ("change-nodata", 24),
+    ("change-over", 24), ("change-nobuffer", 24), ("change-noname", 24), ("change-nosave", 24), ("change-nogame", 24),
+    ("change-sfo", 24), ("change-nokey", 24), ("change-again", 24), ("erase-secure", 24), ("key-data-minus", 24),
+    ("key-data-half", 24), ("key-data-empty", 24), ("key-data-plus", 24), ("key-data-changed", 24),
+    ("key-data-gone", 24), ("key-sfo-magic", 24), ("key-sfo-title", 24), ("key-sfo-params", 24), ("key-sfo-half", 24),
+    ("key-sfo-empty", 24), ("key-restored", 24), ("bare-data-minus", 24), ("bare-data-half", 24),
+    ("bare-data-empty", 24), ("bare-data-plus", 24), ("bare-data-changed", 24), ("bare-data-gone", 24),
+    ("bare-sfo-magic", 24), ("bare-sfo-title", 24), ("bare-sfo-params", 24), ("bare-sfo-half", 24),
+    ("bare-sfo-empty", 24), ("bare-restored", 24), ("t-getsize", 24), ("t-list", 24), ("t-sizes", 24),
+    ("t-autoload", 24), ("t-readdata", 24), ("t-autosave", 24), ("t-makedata", 24), ("t-writedata", 24),
+    ("moment-0", 20), ("moment-1", 20), ("moment-2", 20), ("no-update", 6), ("no-poll-0", 6), ("no-poll-1", 6),
+    ("no-poll-2", 6), ("clean", 10), ("clean-list", 3), ("modes", 14),
+)
+_register_campaign_probe("hle-savedata-codes", "PSP-HLE-SAVEDATA-CODES-001", HLE_SAVEDATA_CODES_ROWS)
+
 # #6301. A known control precedes each observation, including the isolated fault cases.
 PENDING_HLE = (
     (310, "hle-mpeg-atrac", ("empty", "avc-au", "atrac-au", "rgb", "yuv", "audio", "csc", "copy")),
