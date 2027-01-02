@@ -15,10 +15,11 @@
  * for a test or a frame capture.
  *
  * The Vulkan presenter's plan (Sdl3VkPresentPlan, sdl3vk_present_plan) is honoured only in part:
- * GlPresentRect takes its x, y, w, h and nearest, but not its prescale. So a plan of the sharp
- * scaling mode (SR_PRESENT_SCALING=sharp, the default), which blits the frame nearest into an
- * integer multiple and then filters linearly when the window is not an exact multiple, is drawn
- * here as one linear pass: plain bilinear.
+ * GlPresentRect takes its x, y, w, h and nearest, but not its prescale or its halvings. So a plan
+ * of the sharp scaling mode (SR_PRESENT_SCALING=sharp, the default), which blits the frame nearest
+ * into an integer multiple and then filters linearly when the window is not an exact multiple, is
+ * drawn here as one linear pass: plain bilinear. A frame more than twice the rectangle, which the
+ * plan halves first, is also one linear pass here, and that pass skips pixels.
  *
  * A pixel the rectangle maps one to one keeps its bytes when the default framebuffer is linear.
  * The presenter turns off dithering, and on desktop OpenGL sRGB writes; OpenGL ES 3.0 has no such
@@ -28,8 +29,8 @@
  * pack and unpack skips. Anything else a caller sharing the context changes (the draw and read
  * buffers, desktop polygon mode, sample coverage) must be at its default.
  *
- * Not here yet: the prescale pass, drawing GE primitives (stage 2), the SDL window and input host
- * (R1), and any caller in the player. */
+ * Not here yet: the prescale and halving passes, drawing GE primitives (stage 2), the SDL window
+ * and input host (R1), and any caller in the player. */
 #ifndef GL_PRESENT_H
 #define GL_PRESENT_H
 

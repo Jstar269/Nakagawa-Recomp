@@ -658,7 +658,7 @@ int main(void) {
     {
 #define PLAN_IS(p, X, Y, W, H, PRE, NEAR) \
     ((p).x == (X) && (p).y == (Y) && (p).w == (W) && (p).h == (H) && \
-     (p).prescale == (PRE) && (p).nearest == (NEAR))
+     (p).prescale == (PRE) && (p).nearest == (NEAR) && (p).halvings == 0)
         enum { SHARP = SDL3VK_SCALING_SHARP, INTEGER = SDL3VK_SCALING_INTEGER,
                BILINEAR = SDL3VK_SCALING_BILINEAR };
         assert(sdl3vk_parse_present_scaling(NULL) == SHARP);
@@ -733,6 +733,7 @@ int main(void) {
                     for (int m = 0; m < 3; m += 2) {   /* sharp and bilinear keep the fit */
                         p = sdl3vk_present_plan(modes[m], 480 * k, 272 * k, dw, dh, 4096);
                         assert(p.w == vw && p.h == vh && p.x == (dw - vw) / 2 && p.y == (dh - vh) / 2);
+                        assert(p.halvings == 0 || (240 * k >= vw && 136 * k >= vh));
                     }
                 }
         /* A widescreen Fill picture, (480 + 2D) x 272, fits its own shape (#1881): 21:9's D 76
@@ -743,6 +744,30 @@ int main(void) {
         assert(PLAN_IS(p, 14, 0, 3811, 1080, 4, 0));
         p = sdl3vk_present_plan(INTEGER, 960, 272, 3840, 1080, 4096);
         assert(PLAN_IS(p, 480, 132, 2880, 816, 1, 1));
+        /* A picture more than twice its place on both axes is halved until the last blit shrinks it
+         * by 2 or less (#2580). Every row's count is worked by hand from the fit in the comment. */
+        {
+            static const struct { int sw, sh, dw, dh, w, h, halvings; } shrinks[] = {
+                { 1920, 1088,  960,  544,  960,  544, 0 },  /* exactly 2x: the last blit halves it */
+                { 1440,  816,  722,  409,  722,  409, 0 },  /* 1.99x */
+                { 1440,  816,  719,  408,  719,  407, 1 },  /* 2.003x */
+                { 3840, 2176, 1920, 1080, 1905, 1080, 1 },  /* 8x in a 1080p window, 2.02x */
+                { 3840, 2176, 1280,  725, 1280,  725, 1 },  /* 3x */
+                { 1920, 1088,  640,  363,  640,  362, 1 },  /* 3x */
+                { 3840, 2176,  960,  544,  960,  544, 1 },  /* exactly 4x */
+                { 3840, 2176,  900,  500,  882,  500, 2 },  /* 4.35x */
+                { 3840, 2176,  240,  136,  240,  136, 3 },  /* exactly 16x */
+                { 5056, 2176, 1264,  544, 1264,  544, 1 },  /* a Fill picture, exactly 4x */
+                { 1440,  816,   30,   17,   30,   17, 4 },  /* 90x51 is left: 51 has no half */
+            };
+            for (size_t i = 0; i < sizeof shrinks / sizeof shrinks[0]; i++)
+                for (int m = 0; m < 3; m++) {
+                    p = sdl3vk_present_plan(modes[m], shrinks[i].sw, shrinks[i].sh, shrinks[i].dw,
+                                            shrinks[i].dh, 8192);
+                    assert(p.w == shrinks[i].w && p.h == shrinks[i].h);
+                    assert(p.prescale == 1 && p.nearest == 0 && p.halvings == shrinks[i].halvings);
+                }
+        }
         /* A display cutout (#4038): the picture is fitted beside the strip and kept off it.
          * 1920x1080 with an 80-pixel strip at one short edge: Sharp fits 1840x1042 against it
          * (prescale 4x), at either edge; Integer's 1440x816 already clears it and stays centred. */
@@ -769,7 +794,7 @@ int main(void) {
                     for (int dh = 1; dh <= 2400; dh += 89) {
                         const Sdl3VkPresentPlan a = sdl3vk_present_plan(modes[m], 632, 272, dw, dh, 4096);
                         p = sdl3vk_present_plan_inset(modes[m], 632, 272, dw, dh, kept[i], 4096);
-                        assert(PLAN_IS(p, a.x, a.y, a.w, a.h, a.prescale, a.nearest));
+                        assert(memcmp(&p, &a, sizeof p) == 0);
                     }
         p = sdl3vk_present_plan_inset(SHARP, 480, 272, 1920, 1080, (Sdl3VkInsets){ 960, 0, 960, 0 }, 4096);
         assert(PLAN_IS(p, 7, 0, 1905, 1080, 4, 0));

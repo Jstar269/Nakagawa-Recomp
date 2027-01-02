@@ -5931,7 +5931,7 @@ int sdl3vk_parse_dst_read(const char *value) {
 }
 
 Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int dh, int max_dim) {
-    Sdl3VkPresentPlan p = { 0, 0, 0, 0, 1, 0 };
+    Sdl3VkPresentPlan p = { 0, 0, 0, 0, 1, 0, 0 };
     if (srcw <= 0 || srch <= 0 || dw <= 0 || dh <= 0) return p;
     /* Aspect-correct fit of the source, letterboxed. Every 480k x 272k source fits as the PSP
      * picture always did (the same ratio, so the same integer results); a widescreen Fill
@@ -5950,6 +5950,16 @@ Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int 
         int k = (vw + srcw - 1) / srcw, ky = (vh + srch - 1) / srch;
         if (ky < k) k = ky;
         if ((long long)k * srcw <= max_dim && (long long)k * srch <= max_dim) p.prescale = k;
+    }
+    /* A linear blit reads 2x2 source pixels for each pixel it writes, so one that shrinks by more
+     * than 2 skips the rest. Halve first while the source is at least twice the picture on both
+     * axes. A shrink by exactly 2 is left to the last blit, which is that same halving, and an odd
+     * side ends it: half of one is no whole number of pixels. */
+    while (srcw % 2 == 0 && srch % 2 == 0 && srcw / 2 >= vw && srch / 2 >= vh &&
+           (srcw / 2 > vw || srch / 2 > vh)) {
+        srcw /= 2;
+        srch /= 2;
+        p.halvings++;
     }
     p.x = (dw - vw) / 2; p.y = (dh - vh) / 2; p.w = vw; p.h = vh;
     return p;
@@ -5983,11 +5993,14 @@ int sdl3vk_wants_fullscreen(const char *value, int android) {
 }
 
 /* A transfer image (TRANSFER_DST | TRANSFER_SRC, device-local), made again only when its size
- * changes: the window's sharp-scaling image, and the recording's target and its own. */
+ * changes: the window's sharp-scaling image, the halved pictures, and the recording's target and
+ * its own. */
 typedef struct RecImage {
     VkImage img;
     VkDeviceMemory mem;
     int w, h;
+    int failed_w, failed_h;   /* scale_image_ensure: the size that could not be made, and ... */
+    uint64_t failed_gen;      /* ... the swapchain it was tried for */
 } RecImage;
 
 static void rec_image_free(RecImage *r) {
@@ -6034,46 +6047,69 @@ static int rec_image_ensure(RecImage *r, int w, int h, VkFormat fmt) {
  * UNDEFINED behind a transfer-stage barrier, which also orders the write after the previous
  * frame's read on this queue. */
 static RecImage s_prescale;
-/* The size whose image could not be made, and the swapchain it was tried for. That size is not
- * tried again on every present of the same swapchain; a new swapchain (a resize, a re-init)
- * tries it again, and shutdown forgets it. */
-static int      s_prescale_failed_w, s_prescale_failed_h;
-static uint64_t s_prescale_failed_gen;
+/* The halved pictures of a shrink by more than 2, used the same way. Their sizes, a half and a
+ * quarter of the shown picture's, do not depend on where it goes, so the window and the recording
+ * share them. */
+static RecImage s_halved[2];
 
-/* Sharp-scaling fault seam for the capture selftest: the next prescale image is not made, as
+/* Fault seam for the capture selftest: the next sharp-scaling or halving image is not made, as
  * a failed allocation would leave it. One-shot; 0 in production. */
-static int s_prescale_fault = 0;
+static int s_scale_image_fault = 0;
 
-static void prescale_free(void) {
-    rec_image_free(&s_prescale);
-    s_prescale_failed_w = s_prescale_failed_h = 0;
-    s_prescale_failed_gen = 0;
-}
-
-/* A w x h prescale image, recreated only when the size changes (a window resize). Returns 0
- * when it cannot be made; the caller then presents with one linear blit. */
-static int prescale_ensure(int w, int h) {
-    if (s_prescale.img && s_prescale.w == w && s_prescale.h == h) return 1;
-    if (s_prescale_failed_w == w && s_prescale_failed_h == h &&
-        s_prescale_failed_gen == s_swapchain_gen)
-        return 0;
+/* r as a w x h image, recreated only when the size changes (a window resize, another render
+ * scale). Returns 0 when it cannot be made; the caller then presents without it. A size that could
+ * not be made is not tried again on every present of the same swapchain; a new swapchain (a
+ * resize, a re-init) tries it again, and shutdown forgets it. */
+static int scale_image_ensure(RecImage *r, int w, int h, const char *what) {
+    if (r->img && r->w == w && r->h == h) return 1;
+    if (r->failed_w == w && r->failed_h == h && r->failed_gen == s_swapchain_gen) return 0;
     int made;
-    if (s_prescale_fault) {
-        s_prescale_fault = 0;
+    if (s_scale_image_fault) {
+        s_scale_image_fault = 0;
         made = 0;
     } else {
-        made = rec_image_ensure(&s_prescale, w, h, VK_FORMAT_R8G8B8A8_UNORM);
+        made = rec_image_ensure(r, w, h, VK_FORMAT_R8G8B8A8_UNORM);
     }
     if (!made) {
-        s_prescale_failed_w = w;
-        s_prescale_failed_h = h;
-        s_prescale_failed_gen = s_swapchain_gen;
-        fprintf(stderr, "sdl3vk: no %dx%d sharp-scaling image; presenting with linear "
-                        "filtering\n", w, h);
+        r->failed_w = w;
+        r->failed_h = h;
+        r->failed_gen = s_swapchain_gen;
+        fprintf(stderr, "sdl3vk: no %dx%d %s image; presenting with linear filtering\n", w, h, what);
         return 0;
     }
-    s_prescale_failed_w = s_prescale_failed_h = 0;
+    r->failed_w = r->failed_h = 0;
     return 1;
+}
+
+/* A plan's halvings of the picture *src (*w x *h, TRANSFER_SRC_OPTIMAL): each is a linear blit by
+ * exactly 2, so a pixel is the plain mean of the four it covers, as in Supersampling's resolve
+ * (ge_gpu.c, ssaa_half). From the third on, a halving goes to the corner of the image the one
+ * before it has just read. Leaves *src, *w and *h at the last halved picture. Returns how many were
+ * made: fewer than n when an image could not be, and the caller's blit shrinks the rest. */
+static int present_halve(VkCommandBuffer cmd, VkImage *src, int *w, int *h, int n) {
+    VkImageBlit b = {0};
+    b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    b.srcSubresource.layerCount = 1;
+    b.dstSubresource = b.srcSubresource;
+    for (int i = 0; i < n; i++) {
+        RecImage *to = &s_halved[i % 2];
+        if (i < 2 && !scale_image_ensure(to, *w / 2, *h / 2, "halving")) return i;
+        b.srcOffsets[1] = (VkOffset3D){ *w, *h, 1 };
+        b.dstOffsets[1] = (VkOffset3D){ *w / 2, *h / 2, 1 };
+        barrier(cmd, to->img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdBlitImage(cmd, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       to->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+        barrier(cmd, to->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        *src = to->img;
+        *w /= 2;
+        *h /= 2;
+    }
+    return n;
 }
 
 /* ---- video recording (videorec.h, #1273) ---------------------------------------------------
@@ -6193,11 +6229,15 @@ static int rec_record(VkCommandBuffer cmd, PresentFrame *f, VkImage show, int sh
         bh = s_rec_pre.h;
         prescaled = 1;
     }
+    /* A plan that halves enlarges nothing: neither pass above ran. */
+    const int halved = present_halve(cmd, &blit_src, &bw, &bh, plan.halvings);
     /* What record.json says made this picture: the blits issued here, never the scaling
      * setting's name. Sharp at an exact multiple, and bilinear there too, are one nearest blit;
-     * sharp shrinking, or without its prescale image, is one linear blit. A 1:1 copy is none. */
+     * sharp shrinking by 2 or less, or without its prescale image, is one linear blit, and so is
+     * a larger shrink without its halving image. A 1:1 copy is none. */
     int filter = upscaled ? (by_anime4k ? SR_VIDEOREC_FILTER_ANIME4K : SR_VIDEOREC_FILTER_FSR1)
                : prescaled ? SR_VIDEOREC_FILTER_SHARP
+               : halved ? SR_VIDEOREC_FILTER_HALVED
                : plan.nearest ? SR_VIDEOREC_FILTER_NEAREST
                : SR_VIDEOREC_FILTER_LINEAR;
     if (plan.w == showw && plan.h == showh) filter = SR_VIDEOREC_FILTER_NONE;
@@ -6820,7 +6860,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             bh = plan.h;
             plan.nearest = 1;
         } else if (plan.prescale > 1 &&
-                   prescale_ensure(plan.prescale * showw, plan.prescale * showh)) {
+                   scale_image_ensure(&s_prescale, plan.prescale * showw, plan.prescale * showh,
+                                      "sharp-scaling")) {
             /* Sharp scaling, pass 1: nearest enlargement to the integer multiple. */
             barrier(cmd, s_prescale.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -6838,6 +6879,8 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             bw = s_prescale.w;
             bh = s_prescale.h;
         }
+        /* A shrink by more than 2, pass 1. A plan that halves enlarges nothing: neither pass above ran. */
+        (void)present_halve(cmd, &blit_src, &bw, &bh, plan.halvings);
         if (plan.w > 0 && plan.h > 0) {
             blt.srcOffsets[1].x = bw;              blt.srcOffsets[1].y = bh;
             blt.dstOffsets[0].x = plan.x;          blt.dstOffsets[0].y = plan.y;
@@ -8442,7 +8485,8 @@ static void vulkan_stop(void) {
     sr_capture_set_probe_resolver(NULL);
     cap_free_buffer(&s_cap);
     cap_free_buffer(&s_probe);
-    prescale_free();
+    rec_image_free(&s_prescale);
+    for (int i = 0; i < 2; i++) rec_image_free(&s_halved[i]);
     hdr_destroy(s_hdr);
     s_hdr = NULL;
     /* A recorded picture no VBLANK has written yet goes to the recorder before its buffer goes. */

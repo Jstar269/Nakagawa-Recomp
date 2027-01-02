@@ -7616,6 +7616,18 @@ static size_t test_rec_diff(const uint8_t *pic, int pw, int x0, int y0, const ui
         }
     return bad;
 }
+
+/* Removes the folder of a raw test recording. */
+static void test_rec_remove(const char *dir) {
+    static const char *const files[] = { "record.json", "record.json.tmp", "video.bgr0",
+                                         "audio.wav", "frames.csv", "logic.srt" };
+    char p[96];
+    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, files[i]);
+        remove(p);
+    }
+    (void)cap_test_rmdir(dir);
+}
 #endif
 
 /* ---- present pacing: the guest clock never waits for the display ------------------------
@@ -9188,6 +9200,318 @@ out:
 }
 #endif
 
+#if defined(SR_WINDOW_SELFTEST) && defined(SR_VIDEOREC_SELFTEST)
+/* ---- shrinking a picture (#2580) ---------------------------------------------------------
+ * One linear blit reads 2x2 source pixels for each pixel it writes, so a picture shrunk by more
+ * than 2 is halved first. Each case is one present of an image in a w x h window and a w x h
+ * recording, both read back. What a case expects comes from the source alone (a mean worked out
+ * here, or the one blit a smaller shrink always was), never from the presenter's halving. */
+enum { SHRINK_W = 8 * PSP_W, SHRINK_H = 8 * PSP_H, SHRINK_NOISE = 4 };
+
+/* Byte ch of the 3840x2176 source: vertical stripes, two white columns and two black, shifted by
+ * `kind` columns; or, for SHRINK_NOISE, bytes with no pattern, where every skipped pixel shows. */
+static unsigned shrink_texel(int kind, int x, int y, int ch) {
+    if (kind != SHRINK_NOISE) return ((x + kind) & 3) < 2 ? 255u : 0u;
+    uint32_t n = (uint32_t)(y * SHRINK_W + x) * 3u + (uint32_t)ch;
+    n = (n ^ (n >> 15)) * 0x2c1b3c6du;
+    n = (n ^ (n >> 12)) * 0x297a2d39u;
+    return (n ^ (n >> 15)) & 0xffu;
+}
+
+static int shrink_upload(CapTestImage *t, int kind) {
+    uint8_t *at = (uint8_t *)t->staging_map;
+    for (int y = 0; y < t->h; y++)
+        for (int x = 0; x < t->w; x++, at += 4) {
+            for (int ch = 0; ch < 3; ch++) at[ch] = (uint8_t)shrink_texel(kind, x, y, ch);
+            at[3] = 0xFF;
+        }
+    return cap_test_image_submit(t);
+}
+
+/* The two pictures of a case, BGRX and tightly packed; window 0 = the window cannot be read. */
+typedef struct ShrinkPics {
+    uint8_t *pic[2];
+    int window, filter, blit_w;
+} ShrinkPics;
+
+static const char *const k_shrink_where[2] = { "window", "recording" };
+
+/* Present src at w x h. The extent stands in for the one create_swapchain stored. */
+static int shrink_present(const CapTestImage *src, int w, int h, ShrinkPics *out) {
+    const VkExtent2D saved = s_swap_ext;
+    const size_t bytes = (size_t)w * (size_t)h * 4u;
+    int rgba = 0;
+    (void)sdl3vk_swap_format_order((int)s_swap_fmt, &rgba, NULL);
+    s_swap_ext.width = s_rec_w = (uint32_t)w;
+    s_swap_ext.height = s_rec_h = (uint32_t)h;
+    memset(&s_last_blit, 0, sizeof s_last_blit);
+    const int shown = sdl3vk_present_image_ex((void *)src->img, src->w, src->h);
+    int ok = shown == 1 && test_rec_read(out->pic[1], bytes, &out->filter);
+    if (out->window && !window_pixels(shown)) ok = 0;
+    s_swap_ext = saved;
+    s_rec_pending = NULL;
+    out->blit_w = s_last_blit.sw;
+    if (!ok) {
+        fprintf(stderr, "shrink: %dx%d at %dx%d was not shown and read back\n", src->w, src->h, w, h);
+        return 0;
+    }
+    if (out->window) {
+        memcpy(out->pic[0], s_window_pixels.map, bytes);
+        for (size_t i = 0; rgba && i < bytes; i += 4u) {
+            const uint8_t red = out->pic[0][i];
+            out->pic[0][i] = out->pic[0][i + 2u];
+            out->pic[0][i + 2u] = red;
+        }
+    }
+    return 1;
+}
+
+static int shrink_named(const ShrinkPics *got, int sw, int w, int want) {
+    if (got->filter == want) return 1;
+    fprintf(stderr, "shrink: %d to %d wide was named %s, want %s\n", sw, w,
+            sr_videorec_filter_name(got->filter), sr_videorec_filter_name(want));
+    return 0;
+}
+
+/* The one blit from src that a shrink by 2 or less is, read back into ref (RGBA). */
+static int shrink_one_blit(CapBuffer *ref, const CapTestImage *src, int w, int h, VkFilter filter) {
+    CapTestImage dst;
+    VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!cap_test_image_create(&dst, w, h)) return 0;
+    int ok = cap_ensure(ref, (uint32_t)w, (uint32_t)h) &&
+             vkResetCommandBuffer(s_cmd, 0) == VK_SUCCESS &&
+             vkBeginCommandBuffer(s_cmd, &bi) == VK_SUCCESS;
+    if (ok) {
+        VkImageBlit b = {0};
+        b.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.srcSubresource.layerCount = 1;
+        b.dstSubresource = b.srcSubresource;
+        b.srcOffsets[1] = (VkOffset3D){ src->w, src->h, 1 };
+        b.dstOffsets[1] = (VkOffset3D){ w, h, 1 };
+        barrier(s_cmd, dst.img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        vkCmdBlitImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, filter);
+        barrier(s_cmd, dst.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        ok = cap_record(s_cmd, ref, dst.img, w, h);
+        ok = vkEndCommandBuffer(s_cmd) == VK_SUCCESS && ok;
+        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &s_cmd;
+        ok = ok && vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS &&
+             vkQueueWaitIdle(s_queue) == VK_SUCCESS && cap_invalidate_readback(ref);
+    }
+    cap_test_image_destroy(&dst);
+    return ok;
+}
+
+/* The stripes are as much white as black in every four columns, so shrunk by more than 2 they
+ * are one grey, 128, wherever the four begin. */
+static int shrink_stripes(CapTestImage *src, ShrinkPics *got) {
+    static const struct { int w, h, x, pw; } at[] = {
+        { 960, 544, 0, 960 },   /* 4x */
+        { 900, 500, 9, 882 },   /* 4.35x: 882x500, with 9 black columns on each side */
+    };
+    int ok = 1;
+    for (int phase = 0; phase < 4; phase++) {
+        if (!shrink_upload(src, phase)) return 0;
+        for (size_t i = 0; i < sizeof at / sizeof at[0]; i++) {
+            if (!shrink_present(src, at[i].w, at[i].h, got)) return 0;
+            for (int p = !got->window; p < 2; p++) {
+                size_t off = 0;
+                int low = 255, high = 0;
+                for (int y = 0; y < at[i].h; y++)
+                    for (int x = at[i].x; x < at[i].x + at[i].pw; x++) {
+                        const int v = got->pic[p][((size_t)y * (size_t)at[i].w + (size_t)x) * 4u];
+                        off += v < 127 || v > 129;
+                        if (v < low) low = v;
+                        if (v > high) high = v;
+                    }
+                if (off) {
+                    fprintf(stderr, "shrink: stripes at phase %d in a %dx%d %s: %zu pixels are not "
+                                    "128 (from %d to %d)\n", phase, at[i].w, at[i].h,
+                            k_shrink_where[p], off, low, high);
+                    ok = 0;
+                }
+            }
+            ok &= shrink_named(got, src->w, at[i].w, SR_VIDEOREC_FILTER_HALVED);
+        }
+    }
+    return ok;
+}
+
+/* Shrunk by 4, 8 and 16, each pixel of the noise is the mean of its whole square of the source,
+ * within one step for each of the two, three or four blits: lavapipe rounds every one up. */
+static int shrink_means(CapTestImage *src, ShrinkPics *got) {
+    int ok = 1;
+    if (!shrink_upload(src, SHRINK_NOISE)) return 0;
+    for (int n = 4, blits = 2; n <= 16; n *= 2, blits++) {
+        const int w = SHRINK_W / n, h = SHRINK_H / n;
+        size_t off[2] = { 0, 0 };
+        if (!shrink_present(src, w, h, got)) return 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                for (int ch = 0; ch < 3; ch++) {
+                    unsigned sum = 0;
+                    for (int j = 0; j < n; j++)
+                        for (int i = 0; i < n; i++)
+                            sum += shrink_texel(SHRINK_NOISE, x * n + i, y * n + j, ch);
+                    const int want = (int)((sum + (unsigned)(n * n) / 2u) / (unsigned)(n * n));
+                    for (int p = !got->window; p < 2; p++) {
+                        const size_t at = ((size_t)y * (size_t)w + (size_t)x) * 4u + 2u - (size_t)ch;
+                        off[p] += abs(got->pic[p][at] - want) > blits;
+                    }
+                }
+        for (int p = !got->window; p < 2; p++)
+            if (off[p]) {
+                fprintf(stderr, "shrink: noise by %d in the %s: %zu of %d bytes are not the mean of "
+                                "the pixels they cover\n", n, k_shrink_where[p], off[p], w * h * 3);
+                ok = 0;
+            }
+        ok &= shrink_named(got, src->w, w, SR_VIDEOREC_FILTER_HALVED);
+    }
+    return ok;
+}
+
+/* At 2 or less nothing is halved: the picture is, byte for byte, the one blit from the source. */
+static int shrink_unchanged(ShrinkPics *got) {
+    static const struct { int sw, sh, w, h, filter; } cases[] = {
+        { 1920, 1088, 960, 544, SR_VIDEOREC_FILTER_LINEAR },   /* exactly 2x */
+        { 1440, 816, 722, 409, SR_VIDEOREC_FILTER_LINEAR },    /* 1.99x */
+        { 1440, 816, 960, 544, SR_VIDEOREC_FILTER_LINEAR },    /* 1.5x */
+        { 960, 544, 960, 544, SR_VIDEOREC_FILTER_NONE },
+        { PSP_W, PSP_H, 960, 544, SR_VIDEOREC_FILTER_NEAREST },
+    };
+    CapBuffer ref;
+    int ok = 1;
+    memset(&ref, 0, sizeof ref);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const int w = cases[i].w, h = cases[i].h;
+        CapTestImage src;
+        memset(&src, 0, sizeof src);
+        if (!cap_test_image_create(&src, cases[i].sw, cases[i].sh) || !cap_test_image_upload(&src) ||
+            !shrink_present(&src, w, h, got) ||
+            !shrink_one_blit(&ref, &src, w, h, cases[i].filter == SR_VIDEOREC_FILTER_LINEAR
+                                                   ? VK_FILTER_LINEAR : VK_FILTER_NEAREST)) {
+            fprintf(stderr, "shrink: the %dx%d case did not run\n", cases[i].sw, cases[i].sh);
+            ok = 0;
+        } else {
+            for (int p = !got->window; p < 2; p++) {
+                int fx = 0, fy = 0;
+                const size_t bad = test_rec_diff(got->pic[p], w, 0, 0, (const uint8_t *)ref.map, w, h,
+                                                 &fx, &fy);
+                if (bad) {
+                    fprintf(stderr, "shrink: %dx%d in a %dx%d %s: %zu pixels differ from one blit, "
+                                    "first at %d,%d\n", src.w, src.h, w, h, k_shrink_where[p], bad,
+                            fx, fy);
+                    ok = 0;
+                }
+            }
+            ok &= shrink_named(got, src.w, w, cases[i].filter);
+        }
+        (void)wait_all_present_frames();
+        cap_test_image_destroy(&src);
+    }
+    cap_free_buffer(&ref);
+    return ok;
+}
+
+/* A capture of a picture that is halved on its way to the window is the guest's whole frame. */
+static int shrink_capture(ShrinkPics *got) {
+    CapTestImage src;
+    memset(&src, 0, sizeof src);
+    const int ok = cap_test_image_create(&src, 4 * PSP_W, 4 * PSP_H) && cap_test_image_upload(&src) &&
+                   sr_capture_arm("selftest_shrink.ppm") && shrink_present(&src, PSP_W, PSP_H, got) &&
+                   sr_capture_result() == 1 &&
+                   cap_test_verify_ppm("selftest_shrink.ppm", src.w, src.h);
+    if (!ok) fprintf(stderr, "shrink: the capture of a shrunk picture is not the guest's frame\n");
+    remove("selftest_shrink.ppm");
+    (void)wait_all_present_frames();
+    cap_test_image_destroy(&src);
+    return ok && shrink_named(got, 4 * PSP_W, PSP_W, SR_VIDEOREC_FILTER_HALVED);
+}
+
+/* Without the first halving image the picture is one linear blit, as before, and is named so; the
+ * image is tried again only with a new swapchain. Without the second, one halving is kept. */
+static int shrink_no_image(const CapTestImage *src, ShrinkPics *got) {
+    static const struct { int missing, w, h, blit_w, filter; } cases[] = {
+        { 0, 960, 544, SHRINK_W, SR_VIDEOREC_FILTER_LINEAR },
+        { 1, PSP_W, PSP_H, SHRINK_W / 2, SR_VIDEOREC_FILTER_HALVED },
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const int w = cases[i].w, h = cases[i].h;
+        int reached = 0;
+        if (!wait_all_present_frames()) return 0;
+        rec_image_free(&s_halved[cases[i].missing]);
+        s_scale_image_fault = 1;
+        for (int k = 0; k < 2; k++) {
+            if (!shrink_present(src, w, h, got)) ok = 0;
+            if (k == 0) reached = s_scale_image_fault == 0;
+            if (got->blit_w != cases[i].blit_w) ok = 0;
+            ok &= shrink_named(got, src->w, w, cases[i].filter);
+        }
+        s_scale_image_fault = 0;
+        const int again = create_swapchain() && shrink_present(src, w, h, got);
+        if (!reached || !again || got->blit_w != 2 * w || got->filter != SR_VIDEOREC_FILTER_HALVED) {
+            fprintf(stderr, "shrink: without halving image %d: fault reached %d; with a new swapchain "
+                            "shown %d from %d columns (want %d)\n", cases[i].missing, reached, again,
+                    got->blit_w, 2 * w);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+static int shrink_selftest(void) {
+    const char *dir = "selftest_videorec_shrink";
+    const int scaling = s_scaling, hud = s_hud_enabled;
+    const size_t bytes = 960u * 544u * 4u;
+    int srgb = 0, ok = 0;
+    ShrinkPics got = { { (uint8_t *)malloc(bytes), (uint8_t *)malloc(bytes) }, 0, -1, 0 };
+    CapTestImage src;
+    memset(&src, 0, sizeof src);
+    (void)sdl3vk_swap_format_order((int)s_swap_fmt, NULL, &srgb);
+    got.window = s_window_readable && !s_hdr_on && !srgb;
+    if (!got.window) fprintf(stderr, "shrink: SKIP the window (its pixels cannot be read); recording only\n");
+    s_scaling = SDL3VK_SCALING_SHARP;
+    hud_set_mode(SDL3VK_HUD_OFF);
+    if (!got.pic[0] || !got.pic[1] || s_swap_ext.width < 960u || s_swap_ext.height < 544u ||
+        (got.window && !cap_ensure(&s_window_pixels, 960u, 544u)) ||
+        !cap_test_image_create(&src, SHRINK_W, SHRINK_H) || !sr_videorec_test_start(dir, "raw")) {
+        fprintf(stderr, "shrink: setup failed\n");
+    } else {
+        s_rec_state = -1;   /* rec_on() asks the recorder again */
+        ok = shrink_stripes(&src, &got);
+        ok &= shrink_means(&src, &got);
+        ok &= shrink_unchanged(&got);
+        ok &= shrink_capture(&got);
+        ok &= shrink_no_image(&src, &got);
+    }
+    sr_videorec_test_reset();
+    (void)wait_all_present_frames();
+    s_rec_state = -1;
+    s_rec_w = s_rec_h = 0;
+    rec_image_free(&s_rec_target);
+    rec_image_free(&s_rec_pre);
+    cap_free_buffer(&s_window_pixels);
+    cap_test_image_destroy(&src);
+    test_rec_remove(dir);
+    free(got.pic[0]);
+    free(got.pic[1]);
+    s_scaling = scaling;
+    hud_set_mode(hud);
+    fprintf(stderr, "gpu capture selftest: shrinking %s\n",
+            ok ? "OK (stripes at 4 phases, means by 4, 8 and 16, one blit at 2 or less)" : "failed");
+    return ok;
+}
+#endif
+
 static int sdl3vk_capture_selftest_body(const char *root) {
     (void)root;
     int ok = 1;
@@ -10248,16 +10572,16 @@ static int sdl3vk_capture_selftest_body(const char *root) {
                                                            (int)s_max_image_dim);
         int sw[3] = { 0, 0, 0 }, shown = 1;
         int reached = 0;
-        s_prescale_fault = 1;
+        s_scale_image_fault = 1;
         for (int k = 0; k < 3; k++) {
             if (k == 2) shown &= create_swapchain();   /* stores the window's real extent */
             s_swap_ext.width = 900u;
             s_swap_ext.height = 500u;
             shown &= sdl3vk_present_rgba(px) == 1;
-            if (k == 0) reached = s_prescale_fault == 0;
+            if (k == 0) reached = s_scale_image_fault == 0;
             sw[k] = s_last_blit.sw;
         }
-        s_prescale_fault = 0;
+        s_scale_image_fault = 0;
         s_swap_ext = saved_ext;
         s_scaling = saved_scaling;
         if (plan.prescale < 2 || !shown || !reached || sw[0] != PSP_W || sw[1] != PSP_W ||
@@ -10631,16 +10955,7 @@ static int sdl3vk_capture_selftest_body(const char *root) {
         free(plain_pic);
         free(case_pic);
         free(sharp_pic);
-        {
-            static const char *const files[] = { "record.json", "record.json.tmp", "video.bgr0",
-                                                 "audio.wav", "frames.csv", "logic.srt" };
-            char p[96];
-            for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-                snprintf(p, sizeof p, "%s/%s", dir, files[i]);
-                remove(p);
-            }
-            (void)cap_test_rmdir(dir);
-        }
+        test_rec_remove(dir);
         if (ok) printf("gpu capture selftest: FSR 1 recording OK (%dx%d to %dx%d, equals the "
                        "pass's output, differs from nearest; %u sizes and modes named by their "
                        "blits)\n", PSP_W, PSP_H, RW, RH, 10u);
@@ -10649,6 +10964,10 @@ static int sdl3vk_capture_selftest_body(const char *root) {
     fprintf(stderr, "record upscale: built without SR_VIDEOREC_SELFTEST, so the recording cell "
                     "cannot run\n");
     ok = 0;
+#endif
+
+#if defined(SR_WINDOW_SELFTEST) && defined(SR_VIDEOREC_SELFTEST)
+    if (!shrink_selftest()) ok = 0;
 #endif
 
     /* ---- the UI pass (#2151): the render notice changes no captured byte ----------------

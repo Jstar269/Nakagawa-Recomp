@@ -18,7 +18,7 @@ uint64_t sr_videorec_frame_sample(uint64_t k) {
 }
 
 static const char *const k_vr_filter_names[SR_VIDEOREC_FILTER_COUNT] = {
-    "none", "nearest", "sharp", "linear", "fsr1", "anime4k"
+    "none", "nearest", "sharp", "linear", "fsr1", "anime4k", "halved"
 };
 
 const char *sr_videorec_filter_name(int filter) {
