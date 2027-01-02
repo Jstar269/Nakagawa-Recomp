@@ -1735,6 +1735,7 @@ class CitedRecordTests(unittest.TestCase):
     WITHOUT_ROW = frozenset({
         "PSP-GE-EXACT-009", "PSP-AT3-002", "PSP-AT3-003", "PSP-FONTFILES-001", "PSP-HLE-MODULE-RESULT-001",
         "PSP-MPEG-001", "PSP-REGISTRY-002", "PSP-SAS-001", "PSP-THREAD-K0-001", "PSP-VFPU-001",
+        "PSP-HLE-323",   # its row comes with the program hle-mpeg-restart (#6435)
     })
 
     def test_every_cited_record_has_a_row(self) -> None:

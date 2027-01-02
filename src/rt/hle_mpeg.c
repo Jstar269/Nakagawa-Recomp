@@ -1637,7 +1637,8 @@ static uint32_t h_MpegFlushStream(CpuState *s) {
  * The ring is left alone: PPSSPP's handler (a2001917, Core/HLE/sceMpeg.cpp) does not touch it,
  * only sceMpegFlushAllStream clears its counters, and a guest PSMF player calls this on entering
  * its decode state with the whole movie already in the ring, then reads the ring's free space
- * (#286). What a PSP's decoder discards here is unmeasured. */
+ * (#286). The decoder drops the picture it owes and starts over (PSP-HLE-323, boot 538;
+ * mpeg_avc_decode_flush). */
 static uint32_t h_MpegAvcDecodeFlush(CpuState *s) {
     uint32_t mpegAddr = A0;
     if (!mpegAddr || !sr_guest_span_readable(mpegAddr, 4u)) return 0x80020003u;

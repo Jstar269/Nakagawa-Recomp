@@ -4153,10 +4153,13 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
     ctx->streamEnded = 1;
     /* Synthetic EOS. A unit without a picture cannot drain the held picture for DecodeStop. */
     ctx->h264Pictureless++;
+    ctx->h264Undecoded = 1;   /* MUTANT: mpeg_unit_decoded doesn't ask h264Pictureless */
     const int before = s_hb.asked;
     CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
               MEM_R32(HB_INIT) == 0u && s_hb.asked == before && ctx->h264Units == 2 && !ctx->unitsNoPicture,
           "held-back: a pictureless last unit leaves the second picture pending");
+    CHECK(ctx->h264Undecoded == 1, "held-back: its decode is not the decode of a unit with a picture");
+    ctx->h264Undecoded = 0;
     const uint32_t small = SR_GUEST_RAM_END - HB_BYTES / 2u;   /* past the arena: a write would crash */
     CHECK(sr_guest_span_writable(small, HB_BYTES / 2u) && !sr_guest_span_writable(small, HB_BYTES),
           "held-back: a buffer with room for half a picture");
@@ -4191,6 +4194,11 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
     CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
               MEM_R32(HB_INIT) == 0u,
           "held-back: a decode of a drained decoder keeps its error");
+    ctx->h264Units += 2;
+    ctx->h264Undecoded = 2;   /* MUTANT: mpeg_units_write_off keeps h264Undecoded */
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              ctx->h264Units == ctx->h264Frames && !ctx->h264Undecoded,
+          "held-back: a unit that is written off waits for no decode");
 
     /* PSP-MPEG-YCBCR-001, boot 416, yc_mode_one in probe_hle_measure.c. Queue enough
      * pictures that the host never has to wait. Only the first unit has a time. */
@@ -4242,6 +4250,69 @@ static void test_mpeg_avc_decode_picture_held_back(void) {
               ctx->h264Units == 5 && ctx->picDelivered == 5 && !ctx->unitPtsCount && mpeg_pictures_add_up(ctx),
           "boot 416: another stop takes nothing and all five pictures count once");
 
+    /* PSP-HLE-323 (hle-mpeg-restart, boot 538, PSP-3000): a direct movie with a DecodeStop after the second picture
+     * and a DecodeFlush after the fourth. Each time the next decode gives no picture and leaves the buffer alone,
+     * and the one after it gives its picture. So picture 3, owed at the flush, never comes. */
+    CHECK(mpeg_flush_all_stream(HB_DESC) == 0u && mpeg_ringbuffer_put(NULL, HB_RING, 1u, 1u) == 1u,
+          "boot 538: the movie from its start");
+    for (int i = 0; i < 6; i++) {
+        if (i == 2)
+            CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 1u &&
+                      guest_bytes_are(HB_FRAME, HB_BYTES, 0x22), "boot 538: the stop gives picture 1");
+        if (i == 4)
+            CHECK(guest_mpeg_import(0x4571cc64u, HB_DESC, 0u, 0u, 0u, 0u) == 0u, "boot 538: the flush answers 0");
+        memset(SR_HOST(HB_FRAME), 0x5a, HB_BYTES);
+        CHECK(guest_mpeg_import(0xfe246728u, HB_DESC, avc, HB_AU, 0u, 0u) == 0u &&
+                  guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u &&
+                  MEM_R32(HB_INIT) == (uint32_t)(i & 1) &&
+                  guest_bytes_are(HB_FRAME, HB_BYTES, i & 1 ? (uint8_t)(0x11 * i) : 0x5au),
+              "boot 538: no picture first, then pictures 0, 2 and 4");
+    }
+    CHECK(ctx->h264Units == 6 && ctx->picDelivered == 4u && ctx->picStale == 1u && mpeg_pictures_add_up(ctx) &&
+              ctx->lastPicturePts == 90000 + 4 * videoTimestampStep,
+          "boot 538: the dropped picture counts as stale, and picture 4 has its own time");
+
+    /* What PSP-HLE-323 did not ask, as this model has it (not measured). Unit 2 is taken before the flush and decoded
+     * after it, so only picture 1 was in the decoder: picture 2 still comes, in the second decode after the flush.
+     * sceMpegFlushAllStream forgets a unit that was never decoded, or the count left over would make the stop after it
+     * take its own unit for one that was never decoded.
+     *
+     * MUTANT: mpeg_get_avc_au doesn't count h264Undecoded -- the flush drops picture 2 as well.
+     * MUTANT: mpeg_flush_all_stream keeps h264Undecoded -- the stop has no picture to give. */
+    for (int run = 0; run < 2; run++) {
+        CHECK(mpeg_flush_all_stream(HB_DESC) == 0u && mpeg_ringbuffer_put(NULL, HB_RING, 1u, 1u) == 1u,
+              "flush: the movie from its start");
+        for (int i = 0; i < (run ? 1 : 4); i++) {
+            CHECK(guest_mpeg_import(0xfe246728u, HB_DESC, avc, HB_AU, 0u, 0u) == 0u &&
+                      (i != 2 || guest_mpeg_import(0x4571cc64u, HB_DESC, 0u, 0u, 0u, 0u) == 0u),
+                  "flush: unit 2 is taken before it");
+            memset(SR_HOST(HB_FRAME), 0x5a, HB_BYTES);
+            CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u &&
+                      MEM_R32(HB_INIT) == (uint32_t)(i & 1) &&
+                      guest_bytes_are(HB_FRAME, HB_BYTES, i & 1 ? (uint8_t)(0x11 * i) : 0x5au),
+                  "flush: no picture first, then pictures 0 and 2");
+        }
+        CHECK(ctx->picStale == (run ? 0u : 1u), "flush: picture 1 alone is dropped");
+        if (!run) CHECK(guest_mpeg_import(0xfe246728u, HB_DESC, avc, HB_AU, 0u, 0u) == 0u, "flush: unit 4 is taken only");
+    }
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 1u &&
+              guest_bytes_are(HB_FRAME, HB_BYTES, 0x11), "flush: the stop gives the movie's first picture again");
+
+    /* The same flush between two sceMpegAvcDecodeYCbCr calls drops one picture too, not one more for the count of the
+     * direct calls (not measured). MUTANT: the flush adds what is owed to ycbcrStale -- picture 2 is dropped as well. */
+    CHECK(mpeg_flush_all_stream(HB_DESC) == 0u && mpeg_ringbuffer_put(NULL, HB_RING, 1u, 1u) == 1u,
+          "flush: the movie once more, in YCbCr");
+    MEM_W32(HB_PTR, HB_YC);
+    for (int i = 0; i < 4; i++)
+        CHECK((i != 2 || guest_mpeg_import(0x4571cc64u, HB_DESC, 0u, 0u, 0u, 0u) == 0u) &&
+                  guest_mpeg_import(0xfe246728u, HB_DESC, avc, HB_AU, 0u, 0u) == 0u &&
+                  guest_mpeg_import(NID_DECODE_YCBCR, HB_DESC, HB_AU, HB_PTR, HB_INIT, 0u) == 0u &&
+                  MEM_R32(HB_INIT) == (uint32_t)(i & 1) && (!(i & 1) || MEM_R8(HB_YC + 128u) == (uint8_t)(0x11 * i)),
+              "flush: YCbCr gives no picture first, then pictures 0 and 2");
+    CHECK(ctx->picStale == 1u && ctx->picDelivered == 2u && mpeg_pictures_add_up(ctx) && ctx->ycbcrAuCount == 1u &&
+              ctx->ycbcrAuPts[ctx->ycbcrAuHead] == 90000 + 3 * videoTimestampStep,
+          "flush: YCbCr drops picture 1 alone, and the time that waits is unit 3's");
+
     /* #279: take three units before decoding any. The second must not borrow the third's clock. */
     CHECK(mpeg_flush_all_stream(HB_DESC) == 0u && mpeg_ringbuffer_put(NULL, HB_RING, 1u, 1u) == 1u,
           "held-back: the same movie opens again");
@@ -4262,9 +4333,11 @@ done:
 }
 
 /* The direct calls after a sceMpegAvcDecodeStopYCbCr in mid-stream (flush 0), and after a sceMpegAvcDecodeFlush in
- * the middle of a direct movie (flush 1), with the decoder that holds one picture. A picture that the stop dropped
- * is owed to nobody: DecodeStop has none to give, and the direct decodes start at the unit after it. A flush leaves
- * the picture that is owed, so that no later one comes a call further behind. */
+ * the middle of a direct movie (flush 1), with the decoder that holds one picture. A picture that the stop or the
+ * flush dropped is owed to nobody: DecodeStop has none to give, and the direct decodes start at the unit after it.
+ * For the flush PSP-HLE-323 (hle-mpeg-restart, boot 538, PSP-3000) measured it: with picture 3 owed, the next
+ * decode gave none and left the buffer alone, and the one after it gave picture 4. This test expected picture 3
+ * at once before, which was a guess. */
 static void test_mpeg_direct_after_stop_and_flush(int flush) {
     enum {
         DS_DESC = 0x08360000u, DS_DATA = 0x08370000u, DS_AU = 0x08380000u, DS_PTR = 0x08390000u,
@@ -4293,9 +4366,19 @@ static void test_mpeg_direct_after_stop_and_flush(int flush) {
     if (flush) {
         CHECK(DS_UNIT() && DS_DIRECT(decode, 0) && DS_UNIT() && DS_DIRECT(decode, 1),
               "direct-after flush: two decodes give the first picture");
-        for (int i = 2; i < 4; i++)
-            CHECK(guest_mpeg_import(decode_flush, DS_DESC, 0u, 0u, 0u, 0u) == 0u && DS_UNIT() && DS_DIRECT(decode, i),
-                  "direct-after flush: the next decode gives the picture that is owed, however many flushes there were");
+        /* The game has the third unit but hasn't decoded it: the flush drops only the second one's picture. */
+        CHECK(DS_UNIT() && ++ctx->h264Undecoded == 1, "direct-after flush: a third unit is taken");
+        for (int i = 0; i < 2; i++)
+            CHECK(guest_mpeg_import(decode_flush, DS_DESC, 0u, 0u, 0u, 0u) == 0u && ctx->ycbcrStale == 1,
+                  "direct-after flush: one picture is dropped, however many flushes there are");
+        CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0 && DS_DIRECT(stop, 0),
+              "direct-after flush: DecodeStop has none to give, though the decoder has both pictures ready "
+              "(PSP-MPEG-REST-001, mr-direct-stop)");
+        CHECK(DS_DIRECT(decode, 0) && !ctx->h264Undecoded,
+              "direct-after flush: the next decode gives no picture and leaves the buffer alone (PSP-HLE-323)");
+        ctx->h264Units++;
+        CHECK(DS_DIRECT(decode, 3) && ctx->picStale == 1u,
+              "direct-after flush: the decode after it gives the picture of the first unit after the flush (PSP-HLE-323)");
     } else {
         CHECK(guest_mpeg_import(NID_INIT_YCBCR, DS_DESC, 1u, 64u, 64u, DS_YC) == 0u, "direct-after stop: a YCbCr buffer");
         for (int i = 0; i < 2; i++) {
@@ -4320,7 +4403,7 @@ static void test_mpeg_direct_after_stop_and_flush(int flush) {
     }
     ctx->streamEnded = 1;
     CHECK(DS_DIRECT(stop, 4) && DS_DIRECT(stop, 0), "direct-after: DecodeStop gives the last picture once");
-    CHECK(ctx->h264Frames == 4 && ctx->h264Units == 4 && ctx->picDelivered == (flush ? 4u : 3u) &&
+    CHECK(ctx->h264Frames == 4 && ctx->h264Units == 4 && ctx->picDelivered == 3u &&
               mpeg_pictures_add_up(ctx), "direct-after: every picture is counted once");
     mpeg_reset();
 

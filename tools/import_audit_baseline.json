@@ -1576,7 +1576,7 @@
     "classification": "dedicated",
     "handler": "h_MpegAvcDecodeFlush",
     "name": "sceMpegAvcDecodeFlush",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x469989ad": {
     "classification": "dedicated",
