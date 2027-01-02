@@ -19,8 +19,10 @@
  * unknown-id code live with the scheduler (sched_alarm_set / sched_alarm_cancel).  A NULL
  * handler is refused with the project's invalid-guest-address code
  * (SCE_KERNEL_ERROR_ILLEGAL_ADDR); the console's own code for it is not measured.  A zero
- * clock is accepted and fires at the next interrupt-service point; the console's answer to
- * it is not measured either. */
+ * clock is accepted and its handler runs, as on a PSP (PSP-HLE-TIMER-ORDER-001).  Like every
+ * clock below 205 us it is called by the timer interrupt that the set begins, 210 us after the
+ * call (sched_timer_list_add).  A PSP holds a clock of 10 back like that (PSP-WAIT-KINDS-001);
+ * how long it takes for 0 is not measured. */
 static uint32_t h_SetAlarm(CpuState *s) {
     (void)s;
     if (A1 == 0u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -242,7 +244,8 @@ static uint32_t h_GetVTimerTime(CpuState *s) {
  *     handler scheduled at 20000, timer set to 20000 1 ms after Start) does not call the handler
  *     inside the Set; it runs after the next 1 ms delay, and its return of 100000 moves the
  *     schedule to 120000. Here the handler deadline is derived from the timer's time on every
- *     scheduler pass (vtimer_handler_deadline), so a Set takes effect at the next pass.
+ *     scheduler pass (vtimer_handler_deadline), and the Set begins the timers' pause anew, so that
+ *     handler comes 210 us after the Set.
  * A running timer keeps running from the new time: its open interval restarts now. That the PSP
  * counts on from the set value while running is what "While scheduled" shows (the handler due
  * at 20000 runs once the timer had been set to 20000 and run on); the exact microseconds are not

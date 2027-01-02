@@ -7956,16 +7956,17 @@ static void test_each_due_timer_of_a_masked_window_runs_once_before_its_vblank(v
 
 /* ---- late timers against the PSP's record (#6438) ---------------------------------------
  *
- * intr-late-timers and intr-late-turns ran on a PSP-3000 (6.60) on 1 January 2027, each on two boots
- * with the same order of calls. docs/HARDWARE_ORACLE.md, "Late timers", has the results.
+ * intr-late-timers ran on three boots of a PSP-3000 (6.61) on 1 January 2027, intr-late-turns on two. At 222 MHz
+ * every boot gave the same order of calls. docs/HARDWARE_ORACLE.md, "Late timers", has the results.
  *
  * A log has one letter per handler call: A and B are alarms, U and V VTimers, 'v' the VBLANK handler.
  * "|215 " says that the interrupted thread ran on, and that the next call came 215 us after the
- * return of the last one; letters side by side follow one another before any thread. `psp` is the record at
- * 222 MHz, a bar without a number where it gives only "about 210". `here` is what this runtime must do to the
- * microsecond. The two have the same letters and bars, and the pauses agree to 25 us: a PSP enters a
- * handler 5 to 15 us after its interrupt, which is not modelled, and one pause of 234 us has no
- * explanation yet.
+ * return of the last one; letters side by side follow one another before any thread. `psp` is one pass at 222 MHz
+ * (the second one of boot 658), or for intr-late-turns the order of every pass, its bars without a number. `here` is
+ * what this runtime must do to the microsecond. The two have the same letters and bars, and the pauses agree to
+ * 25 us: a PSP enters a handler 5 to 15 us after its interrupt, which is not modelled. Two things have no
+ * explanation yet: the pause of 234 us in the VBLANK row, which every pass has, and single pauses of 353 to 376 us,
+ * up to two in a hundred, which this pass does not have.
  *
  * MUTANT, each fails here: no pause, a pause for alarms only, or one pause per timer; a pause counted from the
  *   handler's entry; each late timer called once per interrupt; the timer that has just run called
@@ -7985,9 +7986,9 @@ typedef struct {
 } LtCell;
 static const LtCell k_late_cells[] = {
     {"an alarm that is never late", 0u, {{'A', 4533, 500, 8, 0, 0}},
-     "A|492 A|500 A|502 A|499 A|500 A|500 A|500 A", "A|500 A|500 A|500 A|500 A|500 A|500 A|500 A"},
+     "A|491 A|499 A|501 A|498 A|499 A|499 A|499 A", "A|500 A|500 A|500 A|500 A|500 A|500 A|500 A"},
     {"a VTimer that is never late", 0u, {{'V', 4533, 500, 8, 0, 0}},
-     "V|492 V|500 V|502 V|499 V|500 V|500 V|500 V", "V|500 V|500 V|500 V|500 V|500 V|500 V|500 V"},
+     "V|490 V|499 V|499 V|499 V|499 V|499 V|499 V", "V|500 V|500 V|500 V|500 V|500 V|500 V|500 V"},
     {"one late alarm", 12000u, {{'A', 4533, 500, 8, 0, 0}},
      "A|215 A|212 A|210 A|209 A|209 A|210 A|213 A", "A|215 A|210 A|210 A|210 A|210 A|210 A|210 A"},
     {"a late alarm that catches up", 12000u, {{'A', 5033, 2000, 6, 0, 0}},
@@ -8001,15 +8002,15 @@ static const LtCell k_late_cells[] = {
     {"a VTimer's handler of 300 us", 12000u, {{'V', 4533, 500, 8, 300, 0}},
      "V|216 V|213 V|210 V|210 V|210 V|211 V|211 V", "V|215 V|210 V|210 V|210 V|210 V|210 V|210 V"},
     {"a second late alarm with one call", 12000u, {{'A', 4533, 500, 8, 0, 0}, {'B', 5233, 0, 1, 300, 0}},
-     "AB|219 A|214 A|210 A|210 A|210 A|210 A|210 A", "AB|215 A|210 A|210 A|210 A|210 A|210 A|210 A"},
+     "AB|219 A|214 A|209 A|209 A|211 A|210 A|209 A", "AB|215 A|210 A|210 A|210 A|210 A|210 A|210 A"},
     {"a late VTimer and a late alarm with one call", 12000u, {{'V', 4533, 500, 8, 0, 0}, {'B', 5233, 0, 1, 300, 0}},
      "VB|218 V|213 V|210 V|210 V|210 V|211 V|211 V", "VB|215 V|210 V|210 V|210 V|210 V|210 V|210 V"},
     {"an alarm that falls due in the first one's handler", 12000u,
      {{'A', 4533, 500, 8, 0, 150}, {'B', 12113, 0, 1, 0, 0}},
-     "A|221 AB|224 A|210 A|210 A|210 A|210 A|210 A", "A|215 AB|210 A|210 A|210 A|210 A|210 A|210 A"},
+     "A|221 AB|224 A|211 A|209 A|213 A|210 A|210 A", "A|215 AB|210 A|210 A|210 A|210 A|210 A|210 A"},
     {"the same, and its own handler takes 300 us", 12000u,
      {{'A', 4533, 500, 8, 0, 150}, {'B', 12113, 0, 1, 300, 0}},
-     "A|216 AB|222 A|210 A|210 A|210 A|210 A|210 A", "A|215 AB|210 A|210 A|210 A|210 A|210 A|210 A"},
+     "A|216 AB|222 A|211 A|209 A|211 A|210 A|211 A", "A|215 AB|210 A|210 A|210 A|210 A|210 A|210 A"},
     {"two late alarms take turns", 12000u, {{'A', 4533, 500, 8, 0, 0}, {'B', 4733, 500, 8, 0, 0}},
      "ABABABABABABABAB", "ABABABABABABABAB"},
     {"two late VTimers take turns", 12000u, {{'V', 4533, 500, 8, 0, 0}, {'U', 4733, 500, 8, 0, 0}},
@@ -8284,7 +8285,8 @@ static void test_an_alarm_return_below_100us_counts_as_100us(void) {
 
 /* A program that puts a timer into the list sets the timer interrupt again, never nearer than the pause. The
  * PSP: an alarm set 20 ms ahead 117 us after a late alarm's call moved its next one to 328 us after it
- * instead of 215, and an alarm or a VTimer set for less than about 205 us came about 210 us after the set.
+ * instead of 215. An alarm set for 10 us and a VTimer's handler began 269 and 259 us after the start of that call, with
+ * a delay begun in between (PSP-WAIT-KINDS-001).
  * MUTANT: leave sched_timer_list_add() out of sched_alarm_set -- the first and the third part fail; move an
  *   interrupt that is up already -- the last. */
 static void test_a_timer_set_by_a_thread_starts_the_pause_anew(void) {
@@ -8335,8 +8337,8 @@ static void test_a_timer_set_by_a_thread_starts_the_pause_anew(void) {
 
 /* A thread that the late alarm's first call readies runs before the interrupted one, the alarm's next call
  * interrupts it, and a second late alarm comes before it. The PSP: 1,800 of 1,800 repeats at 222 MHz for a
- * wakeup, a resume, a raised priority and a rotation. The rotation is not here: a handler's
- * sceKernelRotateThreadReadyQueue leaves the interrupted thread at the front (#6366).
+ * wakeup, a resume, a raised priority and a rotation. The rotation needs #6366 and is not here: without it a
+ * handler's sceKernelRotateThreadReadyQueue leaves the interrupted thread at the front.
  * MUTANT: service the next late call at the resume -- "AWA" becomes "AA"; end the round before the second
  *   alarm -- "ABWA" becomes "AWB". */
 enum { LW_MAIN = 0x093a0000u, LW_THREAD = 0x093a0100u, LW_OBJ = 0x5300b001u };
@@ -8412,8 +8414,15 @@ static void test_a_woken_thread_runs_between_two_late_calls(void) {
 }
 
 /* What no row shows but must hold: every interrupt ends, also on a virtual clock that stands still while
- * handlers run, and the pause is the same one for everything that waits for it. */
+ * handlers run, and the pause is the same one for everything that waits for it.
+ * MUTANT: read the clock after a VBLANK handler only, not after a GE completion's -- "gA" becomes "g|1 A". */
 static unsigned g_le_calls;
+static void le_ge_service(void) {             /* a finish callback of 300 us that does not read the clock */
+    lt_enter('g');
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+    g_test_host_ns += 300000ull;
+    g_lt_exit = lt_now();
+}
 static void endless_body(CpuState *s) {
     const uint32_t kind = s->r[4];
     if (++g_le_calls > 1000u) { s->r[2] = 0u; return; }        /* a scheduler without an end fails, it does not hang */
@@ -8492,6 +8501,18 @@ static void test_late_timers_end_their_interrupt(void) {
     expect(g_ge_fake_calls == 1u && g_ge_fake_seen_time == 12100u, "a GE completion does not wait for the timers' pause");
     lt_thread_runs(500u);
     expect(!strcmp(g_lt_log, "A|215 A"), "nor does it move the late alarm");
+
+    /* One that outlasts the pause is followed by the late alarm before the thread, like a VBLANK handler (the
+     * runtime's choice: no row has one). */
+    lt_close();
+    const uint32_t long_one = lt_open(late);
+    g_ge_fake_deadline = SCHED_WAIT_FOREVER;
+    sched_set_ge_timing_hooks(ge_fake_next_deadline, le_ge_service);
+    set_host_us(12000u);
+    sched_resume_interrupts(long_one);
+    g_ge_fake_deadline = 12050u;
+    lt_thread_runs(1000u);
+    expect(!strcmp(g_lt_log, "A|50 gA"), "a GE completion that outlasts the pause: the late alarm, then the thread");
     sched_set_ge_timing_hooks(NULL, NULL);
 
     /* A VBLANK inside the pause: one handler shorter than the rest of the pause leaves it standing. */

@@ -3431,7 +3431,8 @@ static int vblank_event_producible(void) {
  * the VBLANK source uses).  The model, in the order the scheduler applies it:
  *
  *   - Set: the deadline is the guest clock (vtime_refresh) plus the requested
- *     microseconds.  A zero request is due at the next service point.
+ *     microseconds.  A zero request is due at once, and is called after the timers' pause, which
+ *     the set begins anew (sched_timer_list_add).
  *   - Delivery is an interrupt-service step, so it happens exactly where VBLANK
  *     delivery does: scheduler_service_pending(), which only runs while CPU interrupts
  *     are enabled and never re-enters itself.  An alarm that comes due under a
@@ -3967,6 +3968,13 @@ static void scheduler_service_resume(int window_ended, int timers_first) {
         s_timer_gate_us = sat_add_u64(s_timer_gate_us, SCHED_TIMER_RESUME_GAP_US);
 }
 
+/* After a handler that is not a timer's: one that outlasts the timers' pause is followed by them, before
+ * any thread, and it need not have read the clock. A PSP does that after a VBLANK handler (#6438: VTimer,
+ * VBLANK handler of 300 us, VTimer). That a GE completion's handler is like it is this runtime's choice. */
+static void sched_read_clock_in_pause(void) {
+    if (s_vtime_us < s_timer_gate_us) vtime_refresh();
+}
+
 /* Deliver every VBLANK episode the display source has raised.
  *
  * The source raises a COUNT (s_pending_vblanks), one per elapsed display period,
@@ -3990,8 +3998,9 @@ static void scheduler_service_pending(void) {
         /* Timers are the lowest-priority source here: only once no VBLANK episode is owed.
          * A due GE completion (opt-in model) sits between the two. */
         if (!(s_pending_interrupts & SCHED_INTR_VBLANK) && !s_pending_vblanks) {
-            if (scheduler_ge_due()) scheduler_ge_service();
-            else scheduler_timer_interrupt();
+            if (!scheduler_ge_due()) { scheduler_timer_interrupt(); continue; }
+            scheduler_ge_service();
+            sched_read_clock_in_pause();
             continue;
         }
         s_pending_interrupts &= ~SCHED_INTR_VBLANK;
@@ -4036,9 +4045,7 @@ static void scheduler_service_pending(void) {
 #endif
         sr_perf_vblank_service(episodes);
         s_vblank_episodes_served += episodes;
-        /* A handler that outlasts the timers' pause is followed by them, before any thread (#6438: VTimer,
-         * VBLANK handler of 300 us, VTimer), and it need not have read the clock. */
-        if (s_vtime_us < s_timer_gate_us) vtime_refresh();
+        sched_read_clock_in_pause();
     }
     s_servicing_interrupts = 0;
 }

@@ -967,9 +967,8 @@ One console is one data point; see §11. Nothing here closes issue #70
     the timer interrupt that the call sets, 210 us later, and a one-shot whose handler returned 0 is released, so
     `CancelAlarm` on it returns `SCHED_ERROR_UNKNOWN_ALMID` (0x8002019F).
     `test_alarm_delivery_order_matches_the_timer_order_probe` pins these orders. The VTimer handler
-    cells do not match: `sceKernelSetVTimerHandler` is refused by name with 0x80020002, because the
-    handler family needs the timer interrupt model (issue #325), where the console returned 0 and ran the
-    handler. Nothing in the runtime changed for it.
+    cells match too: `sceKernelSetVTimerHandler` returns 0 and the handler runs at its time, in one list with the
+    alarms, so before the alarm that is due after it.
   - *Audio SRC channel (`PSP-HLE-AUDIO-SRC-001`, issue #339).* With nothing reserved, `sceAudioSRCChRelease()` and `sceAudioSRCOutputBlocking` (one silent 1024-sample stereo block at the maximum volume) each returned 0x80260008. `sceAudioSRCChReserve(1024, 44100, 2)` returned 0, an identical second reserve returned 0x80268002, and `sceAudioSRCOutputBlocking` then returned 0x400, the sample count. `sceAudioSRCChRelease()` returned 0 and a second release returned 0x80260008. Reserve shapes, with nothing reserved:
 
     | Shape (samples, Hz, channels) | Return |
@@ -3181,15 +3180,16 @@ One console is one data point; see §11. Nothing here closes issue #70
   - a timer's handler reading the VCOUNT: the resume has already credited it.
 
 - **Late timers: PSP-3000 runs of `intr-late-timers` and `intr-late-turns` (2027-01-01)**: one PSP-3000, system software
-  6.60, game context, at 222 and at 333 MHz. `intr-late-timers` ran on boots 658, 660 and 668, `intr-late-turns` on
-  boots 680 and 682; all five launches are acceptance-eligible. The programs declare no SDK version; five cells of the second
-  one ran again with 6.06 declared, without a difference. Their source is not in the repository yet
+  6.61 (PSPLink `pspver` 6.6.1), custom firmware ARK 5.3.1, game context, at 222 and at 333 MHz. `intr-late-timers` ran on
+  boots 658, 660 and 668, `intr-late-turns` on boots 680 and 682; all five launches are acceptance-eligible. The programs
+  declare no SDK version; five cells of the second one ran again with 6.06 declared, without a difference. Their source is
+  not in the repository yet
   ([#6438](https://github.com/Jstar269/nakagawa-recomp/issues/6438)). The raw logs stay private.
 
   | Evidence id | Cells cited | Not cited | Outcome (2027-01-01) |
   | --- | --- | --- | --- |
-  | `PSP-HLE-INTR-003` | late alarms and VTimers, one and two together, 30 cells of three passes at each clock | which thread of the system a rare short gap belongs to | MEASURED: the same order of calls on every boot |
-  | `PSP-HLE-INTR-004` | two and three late timers, a thread's wait between them, calls of a thread in the pause, 36 rows of 100 repeats | a handler that sets or cancels another timer; two timers with the same time | MEASURED: one order per row, the same on both boots |
+  | `PSP-HLE-INTR-003` | late alarms and VTimers, one and two together, and a thread that the first call readies: 35 cells of three passes and nine rows of 100 repeats at each clock | which thread of the system a rare short gap belongs to | MEASURED: the same order of calls on every boot; at 333 MHz the late alarm's next call came before the readied thread in 2 of 1,500 repeats |
+  | `PSP-HLE-INTR-004` | two and three late timers, a thread's wait between them, calls of a thread in the pause: 19 cells of three passes at each clock, five more with 6.06 declared, and 36 rows of 100 repeats | a handler that sets or cancels another timer; two timers with the same time | MEASURED: one order per row, the same on both boots |
 
   **The rule.** A PSP keeps one list in the order of the times. Alarms, VTimers, thread delays and waits with a time
   limit stand in it together.
@@ -3209,23 +3209,26 @@ One console is one data point; see §11. Nothing here closes issue #70
   | The next call is due up to 200 us after the return, or earlier | after the same pause | the same |
   | The next call is due 205 us after the return, or later | at its time, and about 6 us | at its time |
   | A return of 1, 20, 50, 80, 99 or 100 us / of 101 us | the schedule moves by 100 us / by 101 us | the same |
-  | Two late timers with one period: two alarms, two VTimers, or one of each | they take turns, 5 to 11 us apart, and no thread runs in between | the same, without the microseconds between |
+  | Two late timers with one period: two alarms, two VTimers, or one of each | they take turns, 4 to 14 us apart, and no thread runs in between | the same, without the microseconds between |
   | Three late timers with one period | A B V A B V, and so on | the same |
   | A second late alarm with one call | directly after the first one's handler, before the thread that it woke | the same |
   | A timer that falls due while another one's handler runs | with the next interrupt, and after a timer that stands in front of it then | the same |
   | A every 100 us, far behind B (every 500 us); a bar is a pause | A B, bar, A B, bar, A B | the same |
   | A every 1,000, B every 100, V every 500 us | A B A V A V A, bar, B V A, bar, B V, bar, B V, bar, B | the same |
   | A thread that a handler wakes, resumes or raises | begins about 90 us after the handler's return, before the interrupted thread; the late timer's next call interrupts it | the same order; it begins at once |
-  | The same by `sceKernelRotateThreadReadyQueue` in the handler | the same | the interrupted thread goes on first (#6366) |
+  | The same by `sceKernelRotateThreadReadyQueue` in the handler | the same | the same with #6366; without it the interrupted thread goes on first |
   | A late VTimer and an owed VBLANK whose handler takes 300 us | VTimer, VBLANK handler, VTimer, then the thread | the same |
   | A thread sets an alarm 117 us into the pause | the late alarm comes 211 us after that call, 328 after its own last one | 210 and 327 us |
-  | A thread sets an alarm or a VTimer for less than about 205 us | it comes about 210 us after that call | 210 us |
+  | A thread sets an alarm or a VTimer for 10 us and begins a delay | the handler begins 269 or 259 us after the start of the first call, both calls' own time included (`PSP-WAIT-KINDS-001`) | 210 us after the alarm or VTimer is set |
   | A thread's delay or timed wait that ends between two late calls | it ends in the same round, and the second call follows 12 us later | not modelled (#6101) |
   | `sceKernelDelayThread(100)` or `(300)` in the pause | the thread goes on after 261 or 471 us | not modelled (#6101) |
 
-  INFERRED, as the one reading that fits every row: the PSP takes the following entry before it calls a handler. That a
-  program's `sceKernelStartVTimer` and `sceKernelSetVTimerTime` set the interrupt again when the timer has a handler, and that an
-  interrupt whose time has come is not put off by such a call, is inferred too.
+  INFERRED, as the one reading that fits every row: the PSP takes the following entry before it calls a handler. Three more
+  things are inferred and no row shows them:
+  - a program's `sceKernelStartVTimer` and `sceKernelSetVTimerTime` set the interrupt again when the timer has a handler;
+  - an interrupt whose time has come is not put off by such a call;
+  - a VTimer that a program stops and starts again while it is behind stands in the list by how far it is behind, in front of
+    its new start, and so keeps its turn among the other late timers.
 
   Runtime comparison: `src/rt/sched.c` (`scheduler_timer_interrupt`) follows the rule for alarms and VTimers. Before it, every
   late call of an alarm or a VTimer ran at once, and no near call waited.
@@ -3236,7 +3239,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - the exact pause at other clocks than 222 MHz;
   - two timers with exactly the same time: an alarm goes before a VTimer here, then the one that was set or made first;
   - thread delays and waits with a time limit, which neither wait for the interrupt nor set it here until #6101;
-  - one pause of 232 to 237 us, the fourth after the VTimer and the VBLANK, in every pass at 222 MHz: nothing explains it yet.
+  - longer pauses, which nothing explains yet and which are not modelled. In the row with the VBLANK the pause before the
+    VTimer's fifth call took 232 to 237 us in every pass at 222 MHz, and 221 to 226 us at 333 MHz. The rows of 100 repeats
+    have single pauses of 353 to 376 us at 222 MHz and of 299 to 311 us at 333 MHz, at most two per row where they are
+    counted, and a few passes of the other cells have one. So about 210 us is the usual pause, not the longest one.
 
 - **PSP-3000 run of `ge-time-all` (2026-12-26 UTC), captured, not complete**: one PSP-3000, game context, one launch
   on boot 448, case 1275 in `tests/fixtures/psp_oracle/probe_ge_sample.c` at `969cd62103ff`. It runs the five

@@ -109464,7 +109464,8 @@ static void vtl_alarm_fn(CpuState *cpu) {
     cpu->r[2] = n < 8u ? s_vth_returns[n] : 0u;
 }
 
-/* The order of calls in one timer interrupt: 'V' the VTimer, 'A' the alarm.
+/* The order of calls in one timer interrupt: 'V' the VTimer, 'A' the alarm. The PSP's record has the first
+ * case. No record has the second, a late timer that is stopped and started again: its place is inferred.
  * MUTANT: give a schedule behind a restarted timer the Start as its time -- the second case fails. */
 static void test_late_vtimer_and_alarm_take_turns(void) {
     int saved_pace = s_pace_on;

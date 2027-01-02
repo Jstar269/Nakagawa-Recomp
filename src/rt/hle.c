@@ -3798,7 +3798,8 @@ uint32_t s_vtimer_in_handler;   /* uid whose handler is running, else 0 */
 
 /* Guest time at which a running timer with a handler reaches its schedule, else UINT64_MAX. A schedule
  * that lay behind the timer's time at its last start gives a time before that start, so that each call
- * the timer still owes has a place of its own among the other timers. */
+ * the timer still owes has a place of its own among the other timers. INFERRED: no record has a timer
+ * that is stopped and started again while it is behind. */
 static uint64_t vtimer_handler_deadline(const VTimer *t) {
     if (!t->used || !t->running || !t->handler || s_vtimer_in_handler == t->uid) return UINT64_MAX;
     if (t->schedule <= t->accum_us) {
