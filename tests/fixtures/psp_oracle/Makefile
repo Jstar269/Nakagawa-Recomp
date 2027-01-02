@@ -1799,11 +1799,12 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet
 endif
-# hle-disc-dread (353): the four calls that find and start the drive, the three of a listing (the other file calls are the
-# C library's and the log's) and the SDK version pair.
+# hle-disc-dread (353): the four calls that find and start the drive, the file calls that a listing, the log and the C library
+# need (none that makes, renames or removes a file or folder) and the SDK version pair.
 ifeq ($(CASE),hle-disc-dread)
 LIBS += -lpspumd
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0x56202973,0x6B4A146C,0xC6183D47
+USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x109F50BC,0x27EB27B8,0x42EC03AC,0x55F4717D,0x6A638D83,0x810C4BC3,0xACE946E8,0xB29DDF9C,0xE3EB004C,0xEB092469
 USER_MODE_IMPORT_GATE_ARGS += --exact-library SysMemUserForUser=0x237DBD4F,0xB6D61D02,0x9D9A5BA1,0xA291F107,0xFC114573,0x358CA1BB
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceOpenPSID --forbid-library sceNet

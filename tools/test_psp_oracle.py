@@ -23375,7 +23375,7 @@ int sceIoClose(int fd) { s_open--; return 0; }
 int sceIoWrite(int fd, const void *p, unsigned n) { if (fd != 3 + OWN) exit(5); return n; }
 int sceIoMkdir(const char *path, int perm) {
     if (strcmp(path, "ms0:/NKDSTAT")) exit(5);
-    if (mode("exists")) return 0x80010011;
+    if (mode("exists") || s_folder_made) return 0x80010011;
     s_folder_made = 1;
     return 0;
 }
@@ -23464,6 +23464,7 @@ int sceIoRead(int fd, void *out, unsigned n) {
     const long long left = size_of(fd) - s_at;
     if (n > left) n = (unsigned)left;
     memset(p, 0x5E, n);
+    if (fd == 3 + OWN && !mode("not-mine")) { memset(p, 0, n); memcpy(p, "nk", 2); }
     s_at += n;
     return n;
 }
@@ -23511,6 +23512,7 @@ int sceUmdUnRegisterUMDCallBack(int id) { if (id != 77 || !s_registered) return 
 int main(int argc, char **argv) {
     s_mode = argc > 1 ? argv[1] : "";
     if (mode("no-disc") || mode("asleep")) s_ready = 0;
+    if (mode("leftover") || mode("not-mine")) s_folder_made = s_file_made = 1;
     const int ok = hle_run();
     if (PSP_ORACLE_CASE == HLE_CASE_DISC_DREAD) printf("filled %d after %d\n", s_filled, s_after);
     printf("end ok %d restart %d ready %d open %d files %d registered %d\n", ok, s_hle_restart_needed, s_ready, s_open,
@@ -23534,10 +23536,9 @@ int main(int argc, char **argv) {
 
     def _code(self, case: int) -> str:
         """The section as one of the two cases has it."""
-        def half(match: re.Match[str]) -> str:
-            return match.group(1 if case == 350 else 2)
-        return re.sub(r"^#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n(.*?)^#else /\* HLE_CASE_DISC_DREAD \*/\n(.*?)^#endif\n", half,
-                      self.section, flags=re.MULTILINE | re.DOTALL)
+        part = r"((?:(?!#else|#endif).*\n)*)"
+        return re.sub(rf"^#if PSP_ORACLE_CASE == HLE_CASE_DISC_STAT\n{part}(?:#else .*\n{part})?#endif\n",
+                      lambda match: match.group(1 if case == 350 else 2) or "", self.section, flags=re.MULTILINE)
 
     def _runs(self, *modes: str, case: int = 350) -> dict[str, list[str]]:
         compiler = shutil.which("gcc")
@@ -23565,14 +23566,16 @@ int main(int argc, char **argv) {
             body = self._code(case).split("k_ds_rows[] = {", 1)[1].split("};", 1)[0]
             self.assertEqual(tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body)), wanted)
         names = [name for name, _ in parse_golden.HLE_DISC_STAT_ROWS]
-        for mode, lines in self._runs("good", "asleep", "no-disc", "no-font", "unlinked", "exists", "stuck").items():
+        for mode, lines in self._runs("good", "asleep", "no-disc", "no-font", "unlinked", "exists", "stuck", "leftover", "not-mine").items():
             with self.subTest(mode=mode):
                 rows = self._rows(lines)
                 self.assertEqual([line.split()[1] for line in lines if line.startswith("row ")], names)
+                # What a crashed run left is removed only when it is this program's own file.
+                self.assertEqual("step own-file-left" in lines, mode == "leftover")
                 for name, count in parse_golden.HLE_DISC_STAT_ROWS:
                     self.assertIn(len(rows[name]), (1,) if rows[name][0] == "SKIP" else (count + 2,), name)
                 made = [name for name in names if rows[name][0] != "SKIP"]
-                if mode in ("good", "asleep"):
+                if mode in ("good", "asleep", "leftover"):
                     self.assertEqual(made, names)
                     self.assertEqual(lines[-1], self.CLEAN_END)
                 elif mode == "no-disc":
@@ -23582,7 +23585,8 @@ int main(int argc, char **argv) {
                 elif mode != "stuck":
                     self.assertEqual(made, ["drive", "control"])
                     self.assertEqual(rows["control"][0], "FAIL")
-                    self.assertEqual(lines[-1], self.CLEAN_END.replace("ok 1", "ok 0"))
+                    end = self.CLEAN_END.replace("ok 1", "ok 0")
+                    self.assertEqual(lines[-1], end.replace("files 0", "files 2") if mode == "not-mine" else end)
 
     def test_a_stat_row_holds_all_words_and_says_which_were_written(self) -> None:
         runs = self._runs("good", "wild", "writes-on")

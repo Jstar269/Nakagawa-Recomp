@@ -15929,8 +15929,8 @@ static int hle_run(void)
    every disc has. No byte of a file, no other name and no title is recorded; of the directory sectors only the place,
    size, date, flags and name length of those names. The program declares SDK 2.00 in row versions and 6.06 in row sdk.
 
-   It writes one file of 16 bytes in a folder of its own on the Memory Stick and removes both; if the folder exists
-   already, nothing in it is touched and row control is FAIL. The drive is ready again at the end. All parts share one
+   It writes one file of 16 bytes in a folder of its own on the Memory Stick and removes both, also those of an earlier run
+   that crashed (step own-file-left); if the folder holds anything else, that stays and row control is FAIL. The drive is ready again at the end. All parts share one
    deadline; a late worker is never ended and starts nothing new (ds_go), and the program then stays loaded.
 
    A word is HLE_SENTINEL when its call was not made or what it describes did not come. Rows:
@@ -16506,6 +16506,28 @@ static void ds_versions_row(void)
     ds_row(rc, w);
 }
 
+/* A run that crashed leaves the own file and its folder behind. They go only when the file holds just the 16 bytes that
+   this program writes. Anything else stays, and row control fails. */
+static void ds_clear_leftover(const uint8_t *bytes)
+{
+    uint8_t left[17];
+    ds_go();
+    const int fd = sceIoOpen(DS_OWN, PSP_O_RDONLY, 0);
+    if (fd < 0) {
+        return;
+    }
+    ds_go();
+    const int count = sceIoRead(fd, left, sizeof(left));
+    ds_go();
+    if (sceIoClose(fd) < 0 || count != 16 || memcmp(left, bytes, 16u) != 0) {
+        return;
+    }
+    ds_step("own-file-left");
+    (void)sceIoRemove(DS_OWN);
+    ds_go();
+    (void)sceIoRmdir(DS_OWN_DIR);    /* an answer that was wrong shows in row control: the folder is still there */
+}
+
 static int ds_dates(void)
 {
     static DsEntry root[4] = {{.name = "."}, {.name = ".."}, {.name = "UMD_DATA.BIN"}, {.name = "PSP_GAME"}};
@@ -16518,6 +16540,7 @@ static int ds_dates(void)
     hle_arg_fill(lists, 24u);
 
     ds_step("own-file");
+    ds_clear_leftover(bytes);
     c[0] = (uint32_t)sceIoMkdir(DS_OWN_DIR, 0777);
     const int made = (int)c[0] >= 0;
     if (made) {
@@ -17046,8 +17069,9 @@ static void ds_list_as(const char *folder, uint32_t filled, uint32_t *w, uint32_
 
 static int ds_filled(void)
 {
-    static const char *const folders[4][2] = {
-        {"filled-font", "flash0:/font"}, {"filled-ms", "ms0:/PSP"}, {"filled-root", "disc0:/"}, {"filled-game", "disc0:/PSP_GAME"},
+    static const char *const folders[4][3] = {
+        {"zeros-font", "filled-font", "flash0:/font"}, {"zeros-ms", "filled-ms", "ms0:/PSP"},
+        {"zeros-root", "filled-root", "disc0:/"}, {"zeros-game", "filled-game", "disc0:/PSP_GAME"},
     };
     ds_sdk_row();
     for (uint32_t i = 0; i < DS_COUNT(folders); i++) {
@@ -17056,10 +17080,10 @@ static int ds_filled(void)
         w[8] = (1u << DS_STAT_WORDS) - 1u;
         w[9] = 0;
         w[10] = 7u;
-        ds_step("with-zeros");
-        ds_list_as(folders[i][1], 0u, w, &w[8], &w[9], &w[10]);
-        ds_step(folders[i][0]);
-        ds_list_as(folders[i][1], 1u, w + 4, &w[8], &w[9], &w[10]);
+        for (uint32_t filled = 0; filled < 2u; filled++) {
+            ds_step(folders[i][filled]);
+            ds_list_as(folders[i][2], filled, w + filled * 4u, &w[8], &w[9], &w[10]);
+        }
         ds_row(0u, w);
     }
     memset(s_ds_kept, 0, sizeof(s_ds_kept));
