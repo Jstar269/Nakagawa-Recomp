@@ -1809,15 +1809,28 @@ class LauncherControllerSelectionWiringSourceTests(unittest.TestCase):
 
     def test_the_chosen_pad_carries_the_recognised_name(self) -> None:
         main = _c_code("src/player/main.c")
-        named = _c_function_body(main, "player_pad_name")
+        edge = _c_code("src/ui/nk_ui_sdl_input.c")
+        overlay = _c_code("src/rt/overlay/overlay_host.c")
+        for caller in ("player_pad_consider", "player_pad_refresh_name", "player_pad_event"):
+            self.assertIn("nk_ui_sdl_pad_name(", _c_function_body(main, caller))
+        self.assertIn("host_controller_name(", _c_function_body(overlay, "host_frame"))
+        self.assertIn("nk_ui_sdl_pad_name(", _c_function_body(overlay, "host_controller_name"))
+        self.assertIn("nk_platform_close_controllers();", _c_function_body(overlay, "nk_overlay_host_destroy"))
+        identity = _c_function_body(edge, "pad_identity")
         for call in ("SDL_GetGamepadName(gamepad)", "SDL_GetGamepadVendor(gamepad)",
-                     "SDL_GetGamepadProduct(gamepad)", "player_host_controller_ids(",
-                     "input_settings_listed_product(", "input_settings_controller_name("):
+                     "SDL_GetGamepadProduct(gamepad)"):
+            self.assertIn(call, identity)
+        for source in (main, edge, overlay):
+            self.assertNotRegex(source, r"SDL_Get(Gamepad|Joystick)(Serial|Path)",
+                                "a serial number, a Bluetooth address or a path could reach the log")
+        named = _c_function_body(edge, "nk_ui_sdl_pad_name")
+        for call in ("pad_identity(gamepad)", "nk_platform_controller_ids(",
+                     "nk_pad_listed_product(", "nk_pad_display_name("):
             self.assertIn(call, named)
         self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_pad_publish"))
         self.assertIn("player_pad_refresh_name(run,", _c_function_body(main, "player_frame_events"))
-        self.assertIn("player_host_close_controllers();", _c_function_body(main, "player_shutdown"))
-        host = _c_code("src/player/player_host.c")
+        self.assertIn("nk_platform_close_controllers();", _c_function_body(main, "player_shutdown"))
+        host = _c_code("src/core/nk_platform_win32.c")
         for call in ("get_RawGameControllers(", "get_HardwareVendorId(", "get_HardwareProductId("):
             self.assertIn(call, host)
 
@@ -14752,6 +14765,61 @@ class NativePlayerUiTests(unittest.TestCase):
                          ("Xbox_Elite_Series_2", "1"))
         self.assertEqual((pads[-1]["open"], pads[-1]["controller"], pads[-1]["connected"]),
                          ("-", "none", "0"))
+
+    def test_next_ui_matching_controllers_are_numbered_while_both_are_connected(self) -> None:
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            path = Path(tmp) / "input_profile.json"
+            kept = {"NK_INPUT_PROFILE": str(path)}
+            self.next_ui_run(
+                "controller", ("WAIT_MS=100",) + self.vpad_press(1, "dpdown") +
+                self.vpad_press(1, "a") + self.vpad_press(1, "x") + ("WAIT_MS=100",),
+                env_extra={**kept, **self.vpads("elite")},
+            )
+            saved = path.read_bytes()
+            run = self.next_ui_run(
+                "controller",
+                ("WAIT_MS=100",) + self.vpad_press(2, "dpdown") +
+                ("WAIT_MS=50", "VPAD_DETACH=1", "WAIT_MS=50"),
+                env_extra={**kept, **self.vpads("elite,elite")},
+            )
+            self.assertEqual(path.read_bytes(), saved)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual({f["start_binding"] for f in frames}, {"2"}, "Start stays on West")
+        names = ["#1 Xbox Elite Series 2", "#2 Xbox Elite Series 2", "Xbox Elite Series 2"]
+        self.assertEqual([p["controller"] for p in self.pad_lines(run)],
+                         [name.replace(" ", "_") for name in names])
+        self.assertEqual([line for line in self.pad_log(run) if "in use" in line],
+                         ["[PLAYER] Gamepad in use: " + name for name in names])
+
+    def test_next_ui_a_controller_that_comes_back_gets_the_next_number(self) -> None:
+        """#4312: the one that stayed is alone without a number and number 1 once the other is back:
+        the numbers follow the order the two connected in, also in the log."""
+        model = "Xbox Elite Series 2"
+        run = self.next_ui_run(
+            "controller",
+            ("WAIT_MS=100", "VPAD_DETACH=1", "WAIT_MS=50", "VPAD_ATTACH=1:elite", "WAIT_MS=50") +
+            self.vpad_press(1, "dpdown") + ("WAIT_MS=50", "VPAD_DETACH=2", "WAIT_MS=50"),
+            env_extra=self.vpads("elite,elite"),
+        )
+        self.assertEqual(self.pad_log(run), ["[PLAYER] Gamepad " + line for line in (
+            f"connected: #1 {model}", f"connected: #2 {model}", f"in use: #1 {model}",
+            f"disconnected: #1 {model}", f"in use: {model}",
+            f"connected: #2 {model}", f"in use: #1 {model}", f"in use: #2 {model}",
+            f"disconnected: #1 {model}", f"in use: {model}")])
+
+    def test_next_ui_an_odd_controller_name_stays_on_its_log_line(self) -> None:
+        """#4312: SDL passes a pad's name on as the pad reports it. A line break or an escape code in it
+        writes no line of its own into the log, and a pad without a name is "controller" there."""
+        run = self.next_ui_run("controller", ("WAIT_MS=100", "VPAD_DETACH=1", "WAIT_MS=50"),
+                               env_extra=self.vpads("broken,unnamed"))
+        name = "Studio[31m pad[PLAYER] Gamepad in use: made up"
+        self.assertEqual(self.pad_log(run), ["[PLAYER] Gamepad " + line for line in (
+            f"connected: {name}", "connected: controller", f"in use: {name}",
+            f"disconnected: {name}", "in use: controller")])
+        self.assertNotIn("\x1b", str(run["stdout"]))
+        self.assertEqual([(p["controller"], p["connected"]) for p in self.pad_lines(run)],
+                         [(name.replace(" ", "_"), "1"), ("none", "1")], "Settings then uses its own words")
 
     def test_next_ui_xinput_name_follows_the_list_and_hot_plug(self) -> None:
         """#4312: the owner's USB IDs. The fake Windows list is empty twice. A second

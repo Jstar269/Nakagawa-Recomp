@@ -298,13 +298,20 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 ### 6.2 Xbox controllers on Windows
 
 The player and the game use SDL's default route for Xbox pads on Windows, XInput. It can report the same ID
-(`045e:02ff`) for several models. When SDL gives only a family name or no name with that ID, the launcher checks
-Windows.Gaming.Input ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)). It uses the listed ID only
-when SDL sees one pad and the complete Windows list has one Microsoft controller. An Elite Series 2 ID gives
-**Xbox Elite Series 2** in Settings and the log. The ID cannot tell a Core from the full pad.
+(`045e:02ff`) for several models. When SDL gives only a family name or no name with that ID, the launcher, and the
+game on the pause menu's **Controls** page, check Windows.Gaming.Input
+([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)). They use the listed ID only when SDL sees one pad and the complete Windows list has one Microsoft controller. An Elite Series 2 ID gives
+**Xbox Elite Series 2** in Settings, on that page and in the log. The ID cannot tell a Core from the full pad.
 
-Windows can take time to list the pad. The launcher keeps the factory open and checks again once a second for up to
-five seconds while the ID is unknown. It checks again when a pad joins or leaves. If the match is unclear, SDL's
+On every system, a family name with the ID of a known model becomes the model's name (`nk_pad_model_name`, with IDs
+from SDL's controller list). A more specific name from SDL stays. Two connected pads with the same name get `#1` and
+`#2` in front, in the order they connected, until one leaves. The launcher and the game each count for themselves, so a
+pad can have another number in the game. Control characters and bytes that are not UTF-8 are left out of a pad's name,
+because the log is a text file players post. Nakagawa never asks SDL for a pad's serial number, Bluetooth address or
+device path.
+
+Windows can take time to list the pad. Both keep the factory open and check again once a second for up to
+five seconds while the ID is unknown. They check again when a pad joins or leaves. If the match is unclear, SDL's
 name stays. The lookup changes only the label.
 
 XInput has no Share button or paddles, so they cannot be bound

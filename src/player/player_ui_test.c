@@ -390,9 +390,9 @@ static bool player_ui_test_joystick_step(const char *step) {
 }
 
 /* SDL virtual gamepads a script attaches (#4980, #4982), in slots 1 to UI_TEST_VPAD_SLOTS: a
-   DualSense, an Xbox pad, a TV remote or an Xbox Elite pad, told apart by SDL by their USB IDs
-   and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...] attaches some
-   before the launcher chooses its pad, as pads connected when the player starts. In a UI-test
+   DualSense, an Xbox pad, a TV remote, an Xbox Elite pad or a pad with an odd name, told apart by
+   SDL by their USB IDs and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...]
+   attaches some before the launcher chooses its pad, as pads connected when the player starts. In a UI-test
    run the player opens only a script's own devices, which are SDL's virtual ones (these,
    VIRTUAL_PAD's and JOY_PLUG's: player_ui_test_pad_allowed), so a real controller plugged into
    the PC never reaches a test. */
@@ -404,7 +404,8 @@ enum {
     UI_TEST_VPAD_UP,
     UI_TEST_VPAD_AXIS
 };
-static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite", "xinput"};
+static const char *const k_ui_test_vpad_kinds[] = {"dualsense", "xbox", "remote", "elite", "xinput",
+                                                   "broken", "unnamed"};
 static SDL_JoystickID s_ui_test_vpad_id[UI_TEST_VPAD_SLOTS + 1];
 static SDL_Joystick *s_ui_test_vpad_joy[UI_TEST_VPAD_SLOTS + 1];
 static bool s_ui_test_vpads_used;
@@ -496,6 +497,9 @@ static bool player_ui_test_vpad_attach(int slot, int kind) {
         /* SDL's family name for an Elite Series 2 on Bluetooth LE (#4481). */
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b22, true},
         {"Xbox One Controller", 0x045e, 0x02ff, true},
+        /* Names SDL passes on as the pad reports them (#4312). */
+        {"Studio\x1b[31m pad\n[PLAYER] Gamepad in use: made up", 0x1234, 0x0001, true},
+        {" ", 0x1234, 0x0002, true},
     };
     SDL_VirtualJoystickDesc desc;
     if (s_ui_test_vpad_id[slot] != 0 || kind < 0 || kind >= (int)(sizeof(pads) / sizeof(pads[0])))

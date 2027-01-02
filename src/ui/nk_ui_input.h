@@ -334,6 +334,13 @@ bool nk_ui_prompt_draw(NkUiDrawBuffer *buffer, const NkUiPromptSpec *spec,
 /* SDL translation                                                      */
 /* ------------------------------------------------------------------ */
 
+/* The launcher and pause menu share the same display label. Only a connected
+   pad in use asks Windows for a model. Tests can restrict the list to virtual pads. */
+struct SDL_Gamepad;
+typedef bool (*NkUiPadAllowed)(uint32_t id);
+void nk_ui_sdl_pad_name(struct SDL_Gamepad *gamepad, NkUiPadAllowed allowed,
+                        bool *retry, char *out, size_t size);
+
 union SDL_Event;
 
 typedef struct {

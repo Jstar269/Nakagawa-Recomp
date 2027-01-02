@@ -55,6 +55,8 @@ static void test_setenv(const char *name, const char *val) {
     native_test_set_env(name, val);
 }
 
+/* Model IDs from SDL release-3.4.22, src/joystick/controller_list.h.
+   The Windows family names and XInput placeholder come from #4312. */
 static void test_controller_name(void) {
     static const struct {
         const char *reported;
@@ -68,6 +70,19 @@ static void test_controller_name(void) {
         {"Xbox Elite Wireless Controller", 0x045e, 0x0b05, "Xbox Elite Series 2"},
         {NULL, 0x045e, 0x0b00, "Xbox Elite Series 2"},
         {"", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Generic Gamepad", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Xbox Wireless Controller", 0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {"Xbox One Controller", 0x045e, 0x0b12, "Xbox Series Controller"},
+        {"Gamepad", 0x045e, 0x0b13, "Xbox Series Controller"},
+        {"Wireless Controller", 0x054c, 0x05c4, "DualShock 4"},
+        {"Controller", 0x054c, 0x09cc, "DualShock 4"},
+        {"Wireless Controller", 0x054c, 0x0ba0, "DualShock 4"},
+        {"Wireless Controller", 0x054c, 0x0ce6, "DualSense"},
+        {"PS5 Controller", 0x054c, 0x0df2, "DualSense Edge"},
+        {"Pro Controller", 0x057e, 0x2009, "Nintendo Switch Pro Controller"},
+        {"Wireless Controller", 0x045e, 0x0ce6, "Wireless Controller"},
+        {"Wireless Controller", 0x054c, 0xffff, "Wireless Controller"},
+        {"8BitDo Lite 2", 0x057e, 0x2009, "8BitDo Lite 2"},
         /* Keep a specific SDL name even for a recognized pair. */
         {"Xbox One Elite 2 Controller", 0x045e, 0x0b00, "Xbox One Elite 2 Controller"},
         {"Xbox One Controller Custom", 0x045e, 0x0b00, "Xbox One Controller Custom"},
@@ -92,8 +107,8 @@ static void test_controller_name(void) {
         {"", 0, 0, ""},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        const char *name = input_settings_controller_name(cases[i].reported, cases[i].vendor,
-                                                          cases[i].product);
+        const char *name = nk_pad_model_name(cases[i].reported, cases[i].vendor,
+                                             cases[i].product);
         assert(strcmp(name, cases[i].expected) == 0);
     }
 }
@@ -123,19 +138,110 @@ static void test_controller_name_from_listed_ids(void) {
         {0x1234, 0x02ff, {0x045e}, {0x0b00}, 1, 1, 0x02ff},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-        uint16_t product = input_settings_listed_product(
+        uint16_t product = nk_pad_listed_product(
             cases[i].vendor, cases[i].product, cases[i].vendors, cases[i].products,
             cases[i].listed, cases[i].pads);
         assert(product == cases[i].expected);
-        const char *name = input_settings_controller_name("Xbox One Controller", cases[i].vendor,
-                                                          product);
-        bool elite = product == 0x0b00 || product == 0x0b05;
-        assert(strcmp(name, elite ? "Xbox Elite Series 2" : "Xbox One Controller") == 0);
+        const char *name = nk_pad_model_name("Xbox One Controller", cases[i].vendor,
+                                             product);
+        const char *expected = product == 0x0b12 ? "Xbox Series Controller" :
+                               product == 0x0b00 || product == 0x0b05 ? "Xbox Elite Series 2" :
+                               "Xbox One Controller";
+        assert(strcmp(name, expected) == 0);
     }
-    assert(input_settings_listed_product(0x045e, 0x02ff, NULL, NULL, 1, 1) == 0x02ff);
-    assert(!input_settings_needs_pad_model("Studio Pad", 0x045e, 0x02ff));
-    assert(!input_settings_needs_pad_model("Xbox One Controller", 0x045e, 0x0b12));
-    assert(input_settings_needs_pad_model("Xbox One Controller", 0x045e, 0x02ff));
+    assert(nk_pad_listed_product(0x045e, 0x02ff, NULL, NULL, 1, 1) == 0x02ff);
+    assert(!nk_pad_needs_model("Studio Pad", 0x045e, 0x02ff));
+    assert(!nk_pad_needs_model("Xbox One Controller", 0x045e, 0x0b12));
+    assert(nk_pad_needs_model("Xbox One Controller", 0x045e, 0x02ff));
+}
+
+static void test_controller_display_name(void) {
+    const NkPadIdentity pads[] = {
+        {9, "Xbox One Controller", 0x045e, 0x0b00},
+        {3, "Xbox Elite Series 2", 0, 0},
+        {2, "Xbox One Controller", 0x045e, 0x02ff},
+        {5, NULL, 0, 0}, {6, "", 0, 0}
+    };
+    const char *expected[] = {"#2 Xbox Elite Series 2", "#1 Xbox Elite Series 2",
+                              "Xbox One Controller", "#1 controller", "#2 controller"};
+    char label[64];
+    for (size_t i = 0; i < sizeof(pads) / sizeof(*pads); ++i) {
+        nk_pad_display_name(pads[i], pads, 5, "controller", label, sizeof(label));
+        assert(strcmp(label, expected[i]) == 0);
+    }
+    /* Settings then says that a controller is connected, in its own words. */
+    nk_pad_display_name(pads[3], pads, 4, "controller", label, sizeof(label));
+    assert(strcmp(label, "") == 0);
+
+    /* A saved binding still works after the model is identified and a peer arrives. */
+    const char *path = RUN_FILE("named_pad.json");
+    InputSettingsState state, loaded;
+    input_settings_init(&state);
+    strcpy(state.profile.guid, "030000005e040000000b000000000000");
+    strcpy(state.profile.name_hint, pads[0].name);
+    state.profile.psp_buttons[NK_PSP_BTN_CROSS].primary =
+        (NkBindingSource){NK_BINDING_HOST_BUTTON, NK_HOST_BUTTON_MISC1, 0};
+    assert(input_settings_save(&state, path) == NK_OK);
+    for (size_t count = 1; count <= 2; ++count) {
+        nk_pad_display_name(pads[0], pads, count, "controller", label, sizeof(label));
+        assert(strcmp(label, count == 1 ? "Xbox Elite Series 2" : expected[0]) == 0);
+        assert(input_settings_load(&loaded, path) == NK_OK);
+        assert(strcmp(loaded.profile.guid, state.profile.guid) == 0);
+        assert(strcmp(loaded.profile.name_hint, "Xbox One Controller") == 0);
+        bool buttons[NK_HOST_BUTTON_COUNT] = {[NK_HOST_BUTTON_MISC1] = true};
+        int16_t axes[NK_HOST_AXIS_COUNT] = {0};
+        assert(nk_input_profile_eval_buttons(&loaded.profile, buttons, axes) == NK_PSP_BTN_CROSS_BIT);
+    }
+}
+
+/* What a pad can report: no line break or escape code reaches the log, a long name is cut between
+   characters, and a name with nothing to show counts as none. */
+static void test_controller_display_name_of_odd_names(void) {
+    char letters[200], kana[200] = "", label[64];
+    memset(letters, 'A', sizeof(letters) - 1u);
+    letters[sizeof(letters) - 1u] = '\0';
+    for (int i = 0; i < 40; ++i) strcat(kana, "\xE3\x82\xA2");
+    const struct { const char *reported, *alone, *second; } cases[] = {
+        {"Pad\n[PLAYER] made up", "Pad[PLAYER] made up", "#2 Pad[PLAYER] made up"},
+        {"\x1b[31mRed\a pad\x7f", "[31mRed pad", "#2 [31mRed pad"},
+        {"a\xFF" "b\xC2\x9B" "c\xC3", "abc", "#2 abc"},
+        {"  Studio  Pad \r\n", "Studio  Pad", "#2 Studio  Pad"},
+        {"Man\xC3\xA9ttan", "Man\xC3\xA9ttan", "#2 Man\xC3\xA9ttan"},
+        {" \t ", "", "#2 controller"},
+        {"%s%n #1", "%s%n #1", "#2 %s%n #1"},
+        {letters, NULL, NULL},
+        {kana, NULL, NULL}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const NkPadIdentity pads[] = {{4, cases[i].reported, 1, 1}, {7, cases[i].reported, 1, 1}};
+        nk_pad_display_name(pads[1], pads + 1, 1, "controller", label, sizeof(label));
+        if (cases[i].alone) assert(strcmp(label, cases[i].alone) == 0);
+        else assert(strlen(label) == 63u && strncmp(label, cases[i].reported, 63u) == 0);
+        nk_pad_display_name(pads[1], pads, 2, "controller", label, sizeof(label));
+        if (cases[i].second) assert(strcmp(label, cases[i].second) == 0);
+        else assert(strlen(label) == 63u && strncmp(label, "#2 ", 3u) == 0 &&
+                    strncmp(label + 3, cases[i].reported, 60u) == 0);
+    }
+    /* 62 bytes of room hold 20 characters of three bytes, not a piece of the next. */
+    nk_pad_display_name((NkPadIdentity){1, kana, 0, 0}, NULL, 0, "controller", label, 63);
+    assert(strlen(label) == 60u);
+
+    /* Names that look the same are the same name, and a name of blanks is no name. */
+    const NkPadIdentity alike[][2] = {
+        {{4, "Studio Pad", 1, 1}, {7, "Studio\n Pad ", 1, 2}}, {{4, NULL, 1, 1}, {7, " ", 1, 2}},
+        {{4, " ", 0x054c, 0x0ce6}, {7, "DualSense", 1, 1}}
+    };
+    const char *const second[] = {"#2 Studio Pad", "#2 controller", "#2 DualSense"};
+    for (size_t i = 0; i < sizeof(alike) / sizeof(*alike); ++i) {
+        nk_pad_display_name(alike[i][1], alike[i], 2, "controller", label, sizeof(label));
+        assert(strcmp(label, second[i]) == 0);
+    }
+    /* Too little room for the number itself: nothing is written past the end. */
+    for (size_t size = 1; size <= 4; ++size) {
+        memset(label, '~', sizeof(label));
+        nk_pad_display_name(alike[0][1], alike[0], 2, "controller", label, size);
+        assert(strlen(label) == size - 1u && label[size] == '~');
+    }
 }
 
 /* -----------------------------------------------------------------------------
@@ -3412,6 +3518,8 @@ int main(void) {
 
     test_controller_name();
     test_controller_name_from_listed_ids();
+    test_controller_display_name();
+    test_controller_display_name_of_odd_names();
     test_default_load();
     test_binding_words_fit();
     test_binding_words_follow_the_pad();

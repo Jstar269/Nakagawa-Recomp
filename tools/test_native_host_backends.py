@@ -1564,8 +1564,8 @@ class NativeHostExitSourceTests(unittest.TestCase):
 
         model = _function_body(gui, "static NkOverlayModel gui_pause_model(void) {")
         for field in fields:
-            if re.search(rf"\bmodel->{field} = ", host):
-                continue   # the page host's own: the layout's size, and whether a pad is connected
+            if re.search(rf"\bmodel->{field} = |\bsnprintf\(model->{field}, ", host):
+                continue   # the page host's own: the layout's size, and the pad's connection and name
             with self.subTest(field=field):
                 given = re.findall(rf"\bmodel\.{field} = |&model\.{field}\b", model)
                 self.assertEqual(len(given), 1, f"gui_pause_model must set {field} once")

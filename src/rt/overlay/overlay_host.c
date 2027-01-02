@@ -51,6 +51,9 @@ struct NkOverlayHost {
     NkUiPromptImages prompt_images;
     NkUiViewport viewport;
     NkOverlayState state;
+    SDL_JoystickID named_pad;
+    char pad_name[64];
+    double name_retry, name_deadline;
     int page_frames;              /* frames drawn of the page that is up */
 };
 
@@ -328,6 +331,7 @@ NkOverlayHost *nk_overlay_host_create(const char *ui_root, char *error, size_t e
 
 void nk_overlay_host_destroy(NkOverlayHost *host) {
     if (host == NULL) return;
+    nk_platform_close_controllers();
     nk_ui_sdlr_destroy(host->backend);
     nk_ui_destroy(host->ui);
     nk_ui_prompt_images_free(&host->prompt_images);
@@ -411,6 +415,8 @@ void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint3
     SDL_JoystickID *pads;
     if (host == NULL) return;
     nk_overlay_open(&host->state, reason);
+    host->named_pad = 0;
+    host->name_retry = 0;
     host->page_frames = 0;
     /* The pads the game's input has open, each told to the input model: their connections
        went to the game's input while it ran. A pad it left closed sends no input, so it is
@@ -501,6 +507,8 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t
         host_note_opened_pads(host, event->gdevice.which);
     }
     relisted = host_list_pad_in_use_last(host, pad_in_use);
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED)
+        host->named_pad = 0;
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
     return count > 0u || relisted || event->type == SDL_EVENT_GAMEPAD_ADDED ||
@@ -519,7 +527,36 @@ bool nk_overlay_host_next_wake(const NkOverlayHost *host, double now_s, double *
         *at_s = now_s;
         return true;
     }
-    return nk_ui_input_next_wake(&host->input.input, at_s);
+    bool pending = nk_ui_input_next_wake(&host->input.input, at_s);
+    if (host->name_retry && (!pending || host->name_retry < *at_s)) {
+        *at_s = host->name_retry;
+        return true;
+    }
+    return pending;
+}
+
+/* Follow the same pad as the Controls button labels, including after a key press. */
+static void host_controller_name(NkOverlayHost *host, NkOverlayModel *model, double now) {
+    NkUiInput *input = &host->input.input;
+    model->controller_name[0] = '\0';
+    if (!input->pad_count || host->state.screen != NK_OVERLAY_SCREEN_CONTROLS) {
+        host->named_pad = 0;
+        host->name_retry = 0;
+        return;
+    }
+    SDL_JoystickID id = (SDL_JoystickID)nk_ui_input_last_device(input);
+    if (!id) id = (SDL_JoystickID)input->pad_ids[input->pad_count - 1];
+    if (id != host->named_pad || (host->name_retry && now >= host->name_retry)) {
+        SDL_Gamepad *pad = SDL_GetGamepadFromID(id);
+        bool retry = false;
+        host->name_retry = 0;
+        if (!pad) return;
+        if (id != host->named_pad) host->name_deadline = now + 5.0;
+        nk_ui_sdl_pad_name(pad, NULL, &retry, host->pad_name, sizeof(host->pad_name));
+        if (retry && now < host->name_deadline) host->name_retry = now + 1.0;
+        host->named_pad = id;
+    }
+    snprintf(model->controller_name, sizeof(model->controller_name), "%s", host->pad_name);
 }
 
 bool nk_overlay_system_choice(const char *choice, bool system) {
@@ -604,6 +641,7 @@ static const NkUiDrawList *host_frame(NkOverlayHost *host, int pixel_w, int pixe
     model->pad_connected = nk_ui_input_pad_connected(&host->input.input);
     for (int layouts = 1;; ++layouts) {
         const NkOverlayScreen before = host->state.screen;
+        host_controller_name(host, model, now_s);
         const bool opening = host->page_frames < 2;
         NkOverlayAction chosen;
         nk_ui_begin(host->ui, now_s);

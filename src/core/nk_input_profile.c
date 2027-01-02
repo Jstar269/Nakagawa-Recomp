@@ -26,6 +26,108 @@ static void diag_set(char *buf, size_t sz, const char *fmt, ...) {
     va_end(ap);
 }
 
+/* Match whole family labels only. A custom SDL mapping can name a more specific pad. */
+static bool controller_name_is_generic(const char *name) {
+    static const char *const generic[] = {
+        "Controller", "Gamepad", "Generic Controller", "Generic Gamepad", "USB Gamepad",
+        "Wireless Controller", "Pro Controller", "PS4 Controller", "PS5 Controller",
+        "Xbox Controller", "Xbox One Wireless Controller",
+        "Xbox Wireless Controller", "Xbox One Controller", "Xbox One Game Controller",
+        "Xbox Elite Wireless Controller"
+    };
+    if (!name || !name[0]) return true;
+    for (size_t i = 0; i < sizeof(generic) / sizeof(*generic); ++i)
+        if (strcmp(name, generic[i]) == 0) return true;
+    return false;
+}
+
+bool nk_pad_needs_model(const char *name, uint16_t vendor, uint16_t product) {
+    return vendor == 0x045e && product == 0x02ff && controller_name_is_generic(name);
+}
+
+uint16_t nk_pad_listed_product(uint16_t vendor, uint16_t product,
+                               const uint16_t *vendors, const uint16_t *products,
+                               size_t listed, size_t pads) {
+    if (!nk_pad_needs_model(NULL, vendor, product) || pads != 1 || !vendors || !products)
+        return product;
+    uint16_t found = 0;
+    for (size_t i = 0; i < listed; ++i) {
+        if (!vendors[i] || !products[i]) return product;
+        if (vendors[i] != vendor) continue;
+        if (found) return product;
+        found = products[i];
+    }
+    return found ? found : product;
+}
+
+const char *nk_pad_model_name(const char *name, uint16_t vendor, uint16_t product) {
+    /* IDs from SDL release-3.4.22, src/joystick/controller_list.h.
+       No Elite ID distinguishes Core. XInput's 045e:02ff identifies no model. */
+    static const struct {
+        uint16_t vendor, product;
+        const char *model;
+    } models[] = {
+        {0x045e, 0x0b00, "Xbox Elite Series 2"},
+        {0x045e, 0x0b05, "Xbox Elite Series 2"},
+        {0x045e, 0x0b22, "Xbox Elite Series 2"},
+        {0x045e, 0x0b12, "Xbox Series Controller"},
+        {0x045e, 0x0b13, "Xbox Series Controller"},
+        {0x054c, 0x05c4, "DualShock 4"},
+        {0x054c, 0x09cc, "DualShock 4"},
+        {0x054c, 0x0ba0, "DualShock 4"},   /* through Sony's USB wireless adapter */
+        {0x054c, 0x0ce6, "DualSense"},
+        {0x054c, 0x0df2, "DualSense Edge"},
+        {0x057e, 0x2009, "Nintendo Switch Pro Controller"}
+    };
+    if (!controller_name_is_generic(name)) return name;
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i)
+        if (vendor == models[i].vendor && product == models[i].product) return models[i].model;
+    return name ? name : "";
+}
+
+/* A pad can report any bytes as its name. Control characters, bytes that are not UTF-8 and blanks
+   at the ends are left out, so a name can't write a line of its own into the log. */
+static void copy_pad_name(char *out, size_t size, const char *name) {
+    size_t left = strlen(name), used = 0, end = 0;
+    while (left) {
+        const unsigned char *at = (const unsigned char *)name;
+        size_t width = nk_utf8_char_len(at, left, NK_UTF8_REJECT_C1);
+        const bool shown = width && *at >= 0x20u && *at != 0x7fu && (used || *at != ' ');
+        if (!width) width = 1;
+        if (shown) {
+            if (used + width >= size) break;
+            memcpy(out + used, name, width);
+            used += width;
+            if (*at != ' ') end = used;
+        }
+        name += width;
+        left -= width;
+    }
+    out[end] = '\0';
+}
+
+/* Two names are the same when they look the same, so each is cleaned before it is compared. */
+static const char *pad_label(const NkPadIdentity *pad, char *buf, size_t size) {
+    copy_pad_name(buf, size, pad->name ? pad->name : "");
+    return nk_pad_model_name(buf, pad->vendor, pad->product);
+}
+
+void nk_pad_display_name(NkPadIdentity pad, const NkPadIdentity *peers, size_t count,
+                         const char *fallback, char *out, size_t size) {
+    char own[NK_PAD_LABEL_SIZE], other[NK_PAD_LABEL_SIZE];
+    const char *name = pad_label(&pad, own, sizeof(own));
+    size_t number = 1;
+    bool duplicate = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (peers[i].id == pad.id || strcmp(name, pad_label(&peers[i], other, sizeof(other))) != 0) continue;
+        duplicate = true;
+        if (peers[i].id < pad.id) ++number;
+    }
+    int prefix = duplicate ? snprintf(out, size, "#%zu ", number) : 0;
+    if (prefix < 0 || (size_t)prefix >= size) return;
+    copy_pad_name(out + prefix, size - prefix, duplicate && !name[0] ? fallback : name);
+}
+
 /* -----------------------------------------------------------------------------
  * Name Registries
  * -------------------------------------------------------------------------- */

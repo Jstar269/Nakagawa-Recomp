@@ -430,13 +430,14 @@ endif
 # The host is runtime code and always needs SDL3, so the SKIP variant builds the test alone.
 # The test lives in its own folder: SDL's base path is one of the host's font fallbacks, and
 # `make player` stages the fonts in $(BUILD_ROOT), so its font fixtures need a folder without them.
+# NK_PLAYER_UI_REGRESSION_TEST gives it the synthetic list of Windows controllers (nk_ui_sdl_input.c).
 .PHONY: nk-ui-overlay-host-selftest
 nk-ui-overlay-host-selftest:
 	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT)/overlay-host)
 	@sdl_defs=""; sdl_libs=""; host_srcs=""; \
 	if printf '%s\n' '#include <SDL3/SDL.h>' '#include <SDL3_ttf/SDL_ttf.h>' '#include <SDL3_ttf/SDL_textengine.h>' | $(CC) -E -x c $(SDL3_INC_FLAGS) - >/dev/null 2>&1; then \
-		sdl_defs="-DNK_UI_WITH_SDL -DNK_UI_WITH_SDL3 -DNK_UI_WITH_SDL_TTF"; sdl_libs="$(LDFLAGS) -lSDL3"; \
+		sdl_defs="-DNK_UI_WITH_SDL -DNK_UI_WITH_SDL3 -DNK_UI_WITH_SDL_TTF -DNK_PLAYER_UI_REGRESSION_TEST"; sdl_libs="$(LDFLAGS) -lSDL3"; \
 		host_srcs="$(NK_UI_CORE_SRCS) $(NK_UI_EDGE_SRCS) src/ui/backend/nk_ui_sdlr.c $(NK_UI_OVERLAY_C9C_SRCS) $(NK_UI_OVERLAY_HOST_SRCS) $(NK_UI_OVERLAY_CORE_SRCS)"; \
 	else \
 		echo "nk-ui-overlay-host-selftest: SDL3 or SDL3_ttf headers not found; building the SKIP variant"; \

@@ -859,6 +859,19 @@ bool nk_platform_resolve_windows_data_base(
     char *out_base,
     size_t max_len
 );
+
+/* Windows.Gaming.Input's complete list of hardware IDs, or zero if unavailable,
+ * incomplete or too large. Read and close it on the event loop's thread (#4312). */
+size_t nk_platform_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap);
+void nk_platform_close_controllers(void);
+#else
+static inline size_t nk_platform_controller_ids(uint16_t *vendors, uint16_t *products, size_t cap) {
+    (void)vendors;
+    (void)products;
+    (void)cap;
+    return 0;
+}
+static inline void nk_platform_close_controllers(void) {}
 #endif
 
 /* Convert a validated Shift-JIS (CP932) archive member path to the host path encoding.
