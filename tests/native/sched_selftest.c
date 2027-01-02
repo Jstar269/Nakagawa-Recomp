@@ -34,6 +34,11 @@
 #endif
 
 #include <assert.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
@@ -276,7 +281,9 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
     (void)stack; (void)start; (void)end;
     return 0;
 }
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    (void)interrupted_sp; (void)handler_sp;
     if (scope) memset(scope, 0, sizeof(*scope));
 }
 int sr_aot_return_boundary_scope_end(CpuState *s,
@@ -899,7 +906,7 @@ static void liveness_callback_body(CpuState *s) {
 
 /* ---- pick_next() decision tests ---------------------------------------------------- */
 
-/* The chosen thread runs and goes behind its equals, as at the end of a slice or a rotation. */
+/* The chosen thread runs and explicitly rotates behind its equals. */
 static int pick_and_requeue(void) {
     const int idx = pick_next();
     if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
@@ -1477,10 +1484,11 @@ static void test_determinism(void) {
  * MUTANT: drop the sched_preempt_timer_arm() call at the switch-in in sched_run -- nothing
  *   is published, the slice runs to its count, and the stronger thread runs TIMESLICE
  *   yields late. MUTANT: compare priorities with <= in sched_preempt_timer_target_us() --
- *   the equal-priority waiter takes the CPU early and the second cell fails. */
+ *   the equal-priority waiter arms the timer. */
 enum {
     PT_WEAK_ENTRY = 0x09300000u,
     PT_WAITER_ENTRY = 0x09300100u,
+    PT_PEER_ENTRY = 0x09300200u,
     PT_YIELD_PC = 0x09300040u,
     PT_START_US = 1000u,
     PT_DELAY_US = 5000u,
@@ -1492,6 +1500,10 @@ static unsigned g_pt_yield, g_pt_waiter_ran_at, g_pt_done;
 static uint64_t g_pt_waiter_armed_ns;
 
 static void preempt_timer_body(CpuState *s) {
+    if (s_tcb[s_cur].entry == PT_PEER_ENTRY) {
+        expect(g_pt_yield == PT_YIELDS, "the interrupted spinner resumes before its equal");
+        return;
+    }
     if (s_tcb[s_cur].entry == PT_WAITER_ENTRY) {
         sched_delay_current(PT_DELAY_US);
         g_pt_waiter_ran_at = g_pt_yield;
@@ -1501,6 +1513,10 @@ static void preempt_timer_body(CpuState *s) {
     uint32_t waiter = sched_create_thread(PT_WAITER_ENTRY, g_pt_waiter_priority, 0);
     sched_start_thread(waiter, 0, 0);
     sched_yield_current_behind_peers();    /* the waiter runs first and parks in its delay */
+    if (g_pt_waiter_priority == 32)
+        expect(s_preempt_timer_at_ns == UINT64_MAX, "an equal waiter does not arm the timer");
+    else
+        sched_start_thread(sched_create_thread(PT_PEER_ENTRY, 32, 0), 0, 0);
     for (g_pt_yield = 0; g_pt_yield < PT_YIELDS; g_pt_yield++) {
         if (g_pt_yield == PT_DUE_AT_YIELD) {
             set_host_us(PT_START_US + PT_DELAY_US + 1u);   /* the delay has run out */
@@ -1514,6 +1530,9 @@ static void preempt_timer_body(CpuState *s) {
         }
         SR_YIELD(s, PT_YIELD_PC);
     }
+    /* pspautotests threads/scheduling/readyqueue.expected: only an explicit
+     * rotation should let the waiting equal run while the caller stays ready. */
+    sched_rotate_thread_ready_queue(0);
     g_pt_done = 1;
 }
 
@@ -1704,7 +1723,7 @@ static void test_stop_request_returns_a_lone_runner_to_the_scheduler(void) {
 /* The COSIM guest lane holds the scheduler (#2201). A cosim call's guest lane runs the game's
  * own export and refuses any import it reaches; its refusal and memory rollback are
  * process-wide, so no other thread or interrupt handler may run inside it. Here the lane's
- * thread has an equal-priority peer ready and VBLANK periods elapse at each yield. While held,
+ * thread has a stronger peer ready and VBLANK periods elapse at each yield. While held,
  * sr_yield switches to no other fiber and delivers no VBLANK, but guest time still follows the
  * host clock; the first yield after the lane switches to the peer and delivers what came due.
  *
@@ -1722,7 +1741,7 @@ static void guest_lane_body(CpuState *s) {
         g_gl_peer_ran++;
         return;
     }
-    const uint32_t peer = sched_create_thread(GL_PEER, 32, 0x4000u);
+    const uint32_t peer = sched_create_thread(GL_PEER, 16, 0x4000u);
     sched_start_thread(peer, 0u, 0u);
     const unsigned vblank_before = g_test_vblank_delivered;
     uint64_t host_us = GL_START_US;
@@ -1821,6 +1840,17 @@ static void guest_lane_spin_body(CpuState *s) {
 }
 static int guest_lane_spin_stop(void) { return g_glc_ran_on; }
 
+/* A file of this process alone: two runs of the test may share a folder. */
+static const char *own_file(char *out, size_t size, const char *name) {
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)_getpid();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(out, size, "sched_selftest_%lu_%s", pid, name);
+    return out;
+}
+
 static void non_cb_sleep_test_body(CpuState *s);
 static int guest_lane_child(const char *mode) {
     if (strcmp(mode, "switch") == 0) {
@@ -1871,6 +1901,11 @@ static int guest_lane_child(const char *mode) {
         sched_terminate_thread(tid);
         return 0;
     }
+    if (strcmp(mode, "file") == 0) {
+        char name[64];
+        fprintf(stderr, "%s", own_file(name, sizeof name, mode));
+        return 0;
+    }
     fprintf(stderr, "guest lane child: unknown mode %s\n", mode);
     return 2;
 }
@@ -1879,9 +1914,11 @@ static int guest_lane_child(const char *mode) {
 static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
     char out_path[512], command[2048];
     const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
-    snprintf(out_path, sizeof out_path, "%s/nk_sched_guest_lane_%s_%lu.txt", tmp ? tmp : ".",
-             mode, (unsigned long)time(NULL));
     log[0] = '\0';
+    char name[64];
+    int n = snprintf(out_path, sizeof out_path, "%s/%s_guest_lane.txt", tmp ? tmp : ".",
+                     own_file(name, sizeof name, mode));
+    if (n < 0 || (size_t)n >= sizeof out_path) return -1;
 #ifdef _WIN32
     snprintf(command, sizeof command, "\"\"%s\" --guest-lane-child %s 2>\"%s\"\"", g_self_path,
              mode, out_path);
@@ -1915,7 +1952,11 @@ static void test_guest_lane_stops_by_name(void) {
     sched_destroy_thread_coro(&unused_slot);
     sr_guest_lane_hold.held = 0;
     expect(1, "guest lane: destroying a never-used slot under a threadless lane is no stop");
-    int code = run_guest_lane_child("switch", log, sizeof log);
+    char name[64];
+    int code = run_guest_lane_child("file", log, sizeof log);
+    expect(code == 0 && strstr(log, "_file") && strcmp(log, own_file(name, sizeof name, "file")) != 0,
+           "two processes write files of different names");
+    code = run_guest_lane_child("switch", log, sizeof log);
     expect(code == 1 && strstr(log, "SR_COSIM_FATAL: a fiber switch inside the COSIM guest lane"),
            "guest lane: a fiber switch inside the held lane stops the run by name");
     code = run_guest_lane_child("spin", log, sizeof log);
@@ -2674,7 +2715,8 @@ static void test_a_handler_may_resume_a_suspended_thread(void) {
 }
 
 static void test_deadlock_records_the_boot_event(void) {
-    const char *path = "sched_selftest_deadlock.events";
+    char name[64];
+    const char *path = own_file(name, sizeof(name), "deadlock.events");
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
     char *saved = NULL;
     if (prior) {
@@ -2723,8 +2765,8 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
     expect(preempt_timer_run(16, 0, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
     const unsigned equal = preempt_timer_run(32, 0, 0);
-    expect(equal != UINT32_MAX && equal > PT_DUE_AT_YIELD,
-           "an equal-priority waiter whose delay ran out does not take the CPU early");
+    expect(equal == PT_YIELDS,
+           "an equal-priority waiter runs at the rotation, even after three slices");
     /* The weak thread's slice ends by its count before the timer fires, and the stronger
      * thread it switches to has no stronger waiter of its own: the weak thread's deadline is
      * spent with the slice and must not stay armed to end the new thread's slices.
@@ -6248,7 +6290,8 @@ static void flight_threads_body(CpuState *s) {
 }
 
 static void test_flight_recorder_thread_snapshot(void) {
-    const char *output = "flight_recorder_sched_threads_selftest.json";
+    char name[64];
+    const char *output = own_file(name, sizeof(name), "threads.json");
     static char bundle[16384];
     char needle[512];
     FILE *file;

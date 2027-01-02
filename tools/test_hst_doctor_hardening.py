@@ -751,7 +751,9 @@ class BuildOutputDirectoryTests(unittest.TestCase):
         return env
 
     def _products(self, root: Path, env: dict[str, str]) -> dict[str, nk_doctor_core.Result]:
-        with mock.patch.dict(os.environ, env, clear=True):
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            nk_doctor_checks.platform, "system", return_value="Windows"
+        ):
             report = nk_doctor.Report(root, "products")
             nk_doctor_checks.check_build_products(report, "demo")
             nk_doctor_checks.check_build_profile(report, root, "demo")
@@ -833,7 +835,9 @@ class BuildOutputDirectoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             context = nk_doctor_checks.title_diagnostic_context(root, None, game_name="demo")
-            with mock.patch.dict(os.environ, self._env(NK_BUILD_ROOT="moved"), clear=True):
+            with mock.patch.dict(os.environ, self._env(NK_BUILD_ROOT="moved"), clear=True), mock.patch.object(
+                nk_doctor_checks.platform, "system", return_value="Windows"
+            ):
                 candidates = dict(nk_doctor._long_path_candidates(root, context, None))
                 resolved = nk_doctor_checks.resolve_build_dir(root, "demo")
             self.assertEqual(resolved, root / "moved" / "demo")

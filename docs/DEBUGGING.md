@@ -719,12 +719,12 @@ read. The list and the counts come from the user's own disc, so they stay privat
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
 `SR_CODE_CAPTURE=<folder>` makes such a stop also write one capture to the folder, and print one more
-line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`. The capture
-holds the target and the main RAM around it, up to 64 KiB on each side, that no executable span and
-no bound module owns. A bound translation of earlier captures owns only the words it translated. A
-call into the rest of its image, an entry no earlier target led to, is captured again. That capture
-lies inside the earlier window, and the two merge when their bytes agree, so the next build seeds
-both targets. The run still stops. Rebuild with the folder:
+line, `CODE_CAPTURE: wrote code_capture_<target>_<digest>.nkcap [lo,hi) target=...`.
+The Monster Hunter games in #6296 name pieces in type-zero program headers with no file bytes.
+The build takes the largest word-aligned size at each start in main RAM as a slot. A stop there
+records the slot, including earlier captures. Elsewhere it records up to 64 KiB on each side.
+Neither crosses static code or a loaded program file. A miss inside such a file says why a
+capture cannot bind there. The run still stops. Rebuild with the folder:
 
 ```powershell
 python tools/code_capture.py info <folder>           # the images the captures make
@@ -732,14 +732,28 @@ python tools/code_capture.py info <folder>           # the images the captures m
 ```
 
 Captures that overlap and agree byte for byte become one image. Each image is translated as an ELF type
-0xFFA8 overlay at its own address. Its analysis is seeded only from the addresses the runs called, so a
-word that only looks like code is never translated. The translation's identity is the words it
+0xFFA8 overlay at its own address, starting at the addresses the runs called. The title build and
+Learn from play also check captures within a slot, or within a gap between loaded segments when
+traced code in the main program calls or jumps into the capture. A gap never widens a recording.
+Direct targets and table entries beside a known function need a complete short return, or a stack frame
+that is released on every recorded return path. The build checks the frame and the table's known
+function with the instruction emitter, including delay slots. It accepts a load into `$ra` only from
+an aligned word inside the frame where the straight-line prologue already saved `$ra`. These checks
+cannot establish that the game calls the function. A lone pointer or a neighbour whose instructions
+the emitter refuses gives no evidence. Overlapping recordings can join despite changed
+data if they agree on every shared code word and the result translates exactly the same bodies.
+
+The translation's identity is the words it
 translated, as for the overlays of #1938. At instruction-cache maintenance the runtime binds it only
 while memory holds exactly those words (`CODE_OVERLAY_BOUND`). The data around the code does not
 matter. When one of those words differs, the translation is unbound, and a call there stops again and
-writes a capture of the new bytes. Captures of the same address with different bytes stay separate
+writes a capture of the new bytes. Captures of the same address with different code stay separate
 images, and they swap as memory changes. A captured target the build cannot translate is named
-(`captured target 0x... has no translation`), and a call to it still stops by name.
+(`captured target 0x... has no translation`), and a call to it still stops by name. A capture whose window ends before all of its image's code also
+keeps a translation of its own, because nothing shows that the rest was in memory with it. The
+runtime uses that one while only its own code is there. Captures with disjoint instruction spans
+can run together, even across gaps. A resident capture gives way only if the new one can bind and
+covers all its instruction spans and callable entries.
 
 A capture holds bytes of your own game: keep the folder with the title's other private files. The
 repository ignores `*.nkcap`, and a capture is never committed or published.
@@ -1974,16 +1988,36 @@ with `depth_8888: true` rotates address bits 5 through 9 left once before applyi
 
 Set `SR_GESCENE=<frame>` and `SR_GESCENE_DIR=<existing-directory>` to write every PRIM of one GE
 frame to `gescene_f<frame>.bin`: each draw's identity, the GE state it draws with (matrices, lights,
-material, texture, targets) and its vertices in model space, before skinning. The format is
-versioned and documented in `src/rt/ge_scene.h`. The runtime prints
-`GESCENE: frame <n>: <k> records -> <path>` once a later frame begins. It prints
-`GESCENE NOT_CAPTURED (...)` if the run ends first, by any exit, `SR_EXIT_AT_VBLANK` and the other
-debug stops included; a file already started then holds only part of the frame. It prints
+material, texture, targets and fragment tests) and its vertices in model space, before skinning.
+The version 1 header and vertex offsets stay the same. After the vertices come the stencil test
+and operations, colour test, reference and mask, logic operation and triangle count. The packed
+alpha test, both write masks and fixed blend colours are in the original output block. See
+`src/rt/ge_scene.h` for offsets and how to detect the extension by record length.
+
+At the next frame the runtime prints `GESCENE: frame <n>: <k> records -> <path>` followed by the
+omitted Bezier and spline command counts and immediate vertex count (one per VAP). A frame with
+only those commands reports the counts with `GESCENE NOT_CAPTURED` and writes no file. It also prints
+`GESCENE NOT_CAPTURED (...)` if the run ends before the next frame, by any exit, `SR_EXIT_AT_VBLANK`
+and the other debug stops included; a file already started then holds only part of the frame. It prints
 `GESCENE CONFIG_FAIL (...)` for a frame number that is not plain digits or is above 4294967295, an
 `SR_GESCENE_DIR` too long for a path, or an unset or empty `SR_GESCENE_DIR`, and
 `GESCENE WRITE_FAIL (...)` if the file cannot be created (a folder that does not exist), written or
 closed. Off by default and host-side; with no dump, nothing the GE draws changes. The file holds
 decoded game geometry: like a VRAM dump, it is private evidence and never published.
+
+Code that registers a consumer with `ge_scene_set_consumer`, which ends the dump, can collect
+`ge_scene_draw` snapshots until presentation and pass them in order to `ge_scene_classify` with the
+displayed address. These classes are hints. Draws on other targets are helpers. Through draws, clears and
+constant-w projections on the display count as UI. Of the remaining draws, those that test depth and are
+no stencil overlay vote with their triangles for their camera: view, projection, viewport and screen
+offset. A depth test that always passes, with depth writes off, counts as no depth test. The camera with
+the most triangles wins, and the first wins ties. Draws with other cameras are helpers. The rest use the
+winning camera. Before the first draw that voted, a draw without a depth test is sky. After it, an
+overlay that tests the stencil for equality and can write neither stencil nor depth is a sticker. All
+others are the scene. Check `has_object` before using a sticker's reference. It reports a matching
+earlier scene write under the test mask, without checking pixel coverage or a clear in between.
+`GE_SCENE_NO_CAMERA` means that no draw voted, also when a game draws its whole scene without a depth
+test. More than 32 cameras with votes return `GE_SCENE_CAMERA_LIMIT` with no classes.
 
 #### Where `SR_EXIT_AT_VBLANK` actually stops
 
@@ -2524,7 +2558,8 @@ capture.
 | `SR_WATCHDOG_EXIT=N` | Abort after N vblanks with no new frame; a firing is a NO-NEW-FLIP observation, not a hang verdict -- classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints |
 | `SR_GE_THREAD=1` | Developer switch (issue [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)), off by default: in a paced run, display lists run on a host thread of their own beside the guest ([The GE thread](ARCHITECTURE.md#the-ge-thread)). The turbo and deterministic clocks, a verify build, a GE capture, a draw observer, a store watch, the GE flight-recorder events, the enqueue and transition traces, a scene consumer, a motion tap and the movie texture measurement keep the synchronous path and say so. Startup prints `GE_THREAD: on, ...`; the run ends with one `GE_THREAD: lists= runs= run_ms= waits ...` line that names, for each reason, how often and for how long the guest's thread waited for the GE. `SR_PERF` counts nothing the GE thread does: its `run_ms` is that line's |
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and its numbers were measured on a PSP-3000 with `CASE=ge-timing` (PR #1321) and `CASE=ge-time-*` (issue #6092): per list, command word and PRIM, per vertex by its bytes, weights and lights, per row by the 64-byte blocks it touches, per texture line loaded, per patch section, palette loads and block transfers. Classes no measurement covers are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. [The GE time model](#the-ge-time-model) says how close it is and what is missing. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
-| `SR_WAIT_TIMING=1` | Opt in to fitted deadlines for `sceKernelDelayThread` and timed `sceKernelWaitSema` in any mode (#6101). Only `1` enables it. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Actual dispatch can be later. Other calls and internal waits keep their own deadlines. |
+| `SR_WAIT_TIMING=1` | Opt in to fitted deadlines in any mode (#6101). Only `1` enables it. This covers DelayThread and DelaySysClockThread with and without callbacks, and timed WaitSema, WaitEventFlag, ReceiveMbx and WaitThreadEnd without callbacks. AllocateTlspl also uses the semaphore fit. PSP-WAIT-KINDS-001 measured 10 and 500 us at 222 and 333 MHz. A 10 us delay targets 231 and 220 us respectively. Other inputs are estimates. A signal can win until the extended timeout, an unmeasured choice. Time left uses the original limit. Dispatch can be later. Alarms, virtual timers and internal waits keep their deadlines. |
+| `SR_DELAYLOG=1` | Count `GUEST_DELAY` lines with `requested_us` from 1 to 200 for short pauses. Each request logs once, even if a callback interrupts it. For paced idle waits before VBLANK, subtract `requested_ns` from `elapsed_ns` on each `HOST_WAIT` line to measure host lateness. Logging itself can affect timing. |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
 | `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
 | `SR_HEAP_BASE=HEX` | Override heap base address |

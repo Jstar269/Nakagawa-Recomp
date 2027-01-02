@@ -421,7 +421,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     if (strcmp(mode, "reject") == 0) {
         CHECK(iso_list("", 0, &e) == -1);
         CHECK(iso_list("", 0, &e) == -1);
-        CHECK(iso_lookup("MULTI.BIN", &lba, &size) == -1);
+        CHECK(iso_lookup("MULTI.BIN", &lba, &size) == ISO_LOOKUP_FAILED);   /* not "no such file" */
         return 0;
     }
     /* One long name, or the whole list of them, can't be used (#5901): the file has its plain
@@ -436,14 +436,14 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_list("", 1, &e) == 1 && !strcmp(e.name, short_plain ? "SHORT.TXT" : "long name.txt"));
         CHECK(!e.is_symlink == !link);
         CHECK(iso_lookup("long name.txt", &lba, &size) == (short_plain ? -1 : 0));
-        CHECK(iso_lookup("SHORT.TXT", &lba, &size) == (link ? -1 : 0));
+        CHECK(iso_lookup("SHORT.TXT", &lba, &size) == (link ? ISO_LOOKUP_FAILED : 0));
         if (!link) CHECK(lba == 31 && iso_read(lba, 0, data, 3) == 3 && !memcmp(data, "raw", 3));
-        CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && iso_lookup("LINK", &lba, &size) == -1);
+        CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && iso_lookup("LINK", &lba, &size) == ISO_LOOKUP_FAILED);
         CHECK(iso_list("", 3, &e) == 1 && !strcmp(e.name, "SUB") && iso_list("", 4, &e) == 0);
         CHECK(iso_list("SUB", 0, &e) == 1 && !strcmp(e.name, short_plain || long_sub ? apple : "CAFE_1.TXT"));
         CHECK(iso_list("SUB", 1, &e) == 0);
         CHECK(iso_lookup("SUB/CAFE_1.TXT", &lba, &size) == 0 && lba == 32 && size == 5);
-        CHECK(iso_lookup("ghost.txt", &lba, &size) == -1);
+        CHECK(iso_lookup("ghost.txt", &lba, &size) == ISO_LOOKUP_ABSENT);
         return 0;
     }
     /* SUB holds the plain folder DEEP, whose sector a long name of the root gives for SUB. */
@@ -455,7 +455,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     /* A folder that only the long names have, and whose list is damaged. */
     if (strcmp(mode, "longonly") == 0) {
         CHECK(iso_lookup("MULTI.BIN", &lba, &size) == 0 && iso_is_folder("SUB"));
-        CHECK(iso_list("Extra", 0, &e) == -1 && iso_lookup("Extra/X.BIN", &lba, &size) == -1);
+        CHECK(iso_list("Extra", 0, &e) == -1 && iso_lookup("Extra/X.BIN", &lba, &size) == ISO_LOOKUP_FAILED);
         return 0;
     }
     if (strcmp(mode, "longloop") == 0) {
@@ -474,7 +474,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         strcmp(mode, "damaged-sub") == 0) {
         const char *gone = !mode[7] ? "MULTI.BIN" : mode[9] == 'h' ? "SHORT.TXT" : "SUB";
         const char *const names[] = {"MULTI.BIN", "SHORT.TXT", "SUB"};
-        CHECK(iso_lookup(gone, &lba, &size) == -1 && !iso_is_folder(gone));
+        CHECK(iso_lookup(gone, &lba, &size) == ISO_LOOKUP_FAILED && !iso_is_folder(gone));
         for (unsigned i = 0; i < 2; i++)
             CHECK(!strcmp(names[i], gone) || iso_lookup(names[i], &lba, &size) == 0);
         CHECK(!strcmp(gone, "SUB") || iso_lookup("SUB/CAFE_1.TXT", &lba, &size) == 0);
@@ -524,7 +524,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_init() == 0 && !s_folder);
         for (size_t i = 0; i < ISO_KEPT_FOLDERS; i++)
             CHECK(!s_folders[i].used && !s_folders[i].dir.members && !s_folders[i].path[0]);
-        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == -1);
+        CHECK(iso_lookup("F00/X.BIN", &lba, &size) == ISO_LOOKUP_ABSENT);
         return 0;
     }
     CHECK(iso_init() == 0 && iso_sector_count(&sectors) == 0 && sectors == 40);
@@ -543,7 +543,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
         CHECK(iso_read(34, 0, data, 4) == 4 && !memcmp(data, "taXl", 4));
         iso_set_overlay(NULL);
         CHECK(iso_read(34, 0, data, 4) == 4 && !memcmp(data, "tail", 4));
-        CHECK(iso_lookup("LINK", &lba, &size) == -1);
+        CHECK(iso_lookup("LINK", &lba, &size) == ISO_LOOKUP_FAILED);
         return 0;
     }
     CHECK(iso_lookup("disc0:/multi.bin", &token, &size) == 0 && size == 2052);
@@ -553,7 +553,7 @@ static int extensions(const char *path, const char *mode, const char *plain) {
     CHECK(iso_lookup("long name.txt", &lba, &size) == 0 && lba == 31 && size == 3);
     CHECK(iso_lookup("SHORT.TXT;1", &lba, &size) == 0 && lba == 31);
     CHECK(iso_list("", 2, &e) == 1 && e.is_symlink && !e.is_dir && !strcmp(e.name, "LINK"));
-    CHECK(iso_lookup("LINK", &lba, &size) == -1 && iso_list("LINK", 0, &e) == -1);
+    CHECK(iso_lookup("LINK", &lba, &size) == ISO_LOOKUP_FAILED && iso_list("LINK", 0, &e) == -1);
     CHECK(iso_list("", 3, &e) == 1 && !strcmp(e.name, "SUB") && e.is_dir);
     CHECK(iso_list("", 4, &e) == 0);
     CHECK(iso_list("sub", 0, &e) == 1 && !strcmp(e.name, apple) && e.lba == 32);
@@ -616,10 +616,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "FAIL: sector-extent name with PSP_ISO unset should be not-found\n");
             return 1;
         }
+        /* An image that can't be opened says nothing about a file, but nothing about another device either. */
         set_env_iso("nonexistent_file_path.iso");
-        if (iso_lookup("disc0:/sce_lbn0x25_size0x1000", &no_lba, &no_sz) != -1 ||
+        if (iso_lookup("disc0:/sce_lbn0x25_size0x1000", &no_lba, &no_sz) != ISO_LOOKUP_FAILED ||
+            iso_lookup("disc0:/PSP_GAME/USRDIR/MPEG.PRX", &no_lba, &no_sz) != ISO_LOOKUP_FAILED ||
+            iso_lookup("flash0:/kd/mpeg.prx", &no_lba, &no_sz) != ISO_LOOKUP_ABSENT ||
             no_lba != 0xFFFFFFFFu || no_sz != 0xFFFFFFFFu) {
-            fprintf(stderr, "FAIL: sector-extent name with no image should be not-found\n");
+            fprintf(stderr, "FAIL: a lookup with an image that can't be opened should fail, not miss\n");
             return 1;
         }
     }
@@ -685,8 +688,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (iso_lookup("disc0:/PSP_GAME/SYSDIR/MISSING.PRX", &lba, &sz) == 0) {
-        fprintf(stderr, "FAIL: lookup missing file should fail\n");
+    if (iso_lookup("disc0:/PSP_GAME/SYSDIR/MISSING.PRX", &lba, &sz) != ISO_LOOKUP_ABSENT ||
+        iso_lookup("disc0:/NONE/SYSDIR/EBOOT.BIN", &lba, &sz) != ISO_LOOKUP_ABSENT) {
+        fprintf(stderr, "FAIL: a missing file should be absent\n");
         return 1;
     }
     if (iso_lookup("disc0:/PSP_GAME", &lba, &sz) == 0 ||
@@ -935,7 +939,7 @@ int main(int argc, char **argv) {
             set_env_iso(device_iso);
             uint32_t d_lba = 0, d_sz = 0;
             if (iso_init() == 0 ||
-                iso_lookup("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN", &d_lba, &d_sz) != -1) {
+                iso_lookup("disc0:/PSP_GAME/SYSDIR/EBOOT.BIN", &d_lba, &d_sz) != ISO_LOOKUP_FAILED) {
                 fprintf(stderr, "FAIL: a PSP_ISO naming a device should open no image: %s\n",
                         device_iso);
                 return 1;

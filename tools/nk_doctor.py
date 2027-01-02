@@ -27,6 +27,7 @@ from typing import Sequence
 from nk_doctor_core import Report
 from nk_doctor_checks import (
     TitleDiagnosticContext,
+    build_executable_name,
     check_agent_identity,
     check_build_products,
     check_build_toolchain,
@@ -42,6 +43,7 @@ from nk_doctor_checks import (
     check_save_root,
     check_vfpu_assets,
     check_worktree_accumulation,
+    is_linux_host,
     resolve_build_dir,
     title_diagnostic_context,
 )
@@ -119,7 +121,7 @@ def _long_path_candidates(
             add("configured asset input root", path)
 
     build_dir = resolve_build_dir(root, title_context.game_name)
-    add("build executable output", build_dir / f"{title_context.game_name}.exe")
+    add("build executable output", build_dir / build_executable_name(title_context.game_name))
     add("build image output", build_dir / f"{title_context.game_name}_image.bin")
 
     memstick_value = os.environ.get("SR_MEMSTICK")
@@ -286,7 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         check_worktree_accumulation(report, root)
     if args.scope in {"build", "run", "all"}:
         check_platform(report)
-    if args.scope in {"build", "all"}:
+    if args.scope in {"build", "all"} or (args.scope == "run" and is_linux_host()):
         check_build_toolchain(report, args.msys_path, args.vulkan_sdk, root, sdl3_path=args.sdl3_path)
     if args.scope in {"inputs", "build", "all"}:
         check_private_inputs(
@@ -311,8 +313,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         check_build_profile(report, root, title_context.game_name, build_dir=build_dir)
     if args.scope in {"run", "all"}:
         check_vfpu_assets(report)
-        check_runtime_dependencies(report, args.msys_path, title_context.game_name, build_dir=build_dir)
-        check_typography_runtime(report, args.msys_path)
+        if not is_linux_host():
+            check_runtime_dependencies(report, args.msys_path, title_context.game_name, build_dir=build_dir)
+            check_typography_runtime(report, args.msys_path)
     if args.disc_id:
         if args.user_data_root is None:
             report.fail(
