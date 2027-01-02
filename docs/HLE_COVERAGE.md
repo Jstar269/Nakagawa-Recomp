@@ -471,7 +471,7 @@ a title that translates none has generated code unchanged.
 | `0x67af3428` | `sceUtilityMsgDialogShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x67f0ed84` | `sceJpegCsc` | mpeg | `unverified` | no recorded evidence |
 | `0x67f17ed7` | `sceFontNewLib` | font | `ppsspp-derived` | handler comment names PPSSPP; unlinked hardware note |
-| `0x682a619b` | `sceMpegInit` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0x682a619b` | `sceMpegInit` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; unlinked hardware note |
 | `0x68651cbc` | `sceMp4Init` | mpeg | `ppsspp-derived` | handler comment names PPSSPP; registry notes name PPSSPP |
 | `0x687660fa` | `sceCtrlGetIdleCancelThreshold` | input | `synthetic` | HLE selftest dispatch |
 | `0x68963324` | `sceIoLseek32` | io | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -570,7 +570,7 @@ a title that translates none has generated code unchanged.
 | `0x868120b5` | `sceAtracSetLoopNum` | audio_codec | `ppsspp-derived` | sceAtrac block: stream bookkeeping ported from PPSSPP sceAtrac.cpp; unlinked hardware note |
 | `0x86abdb1b` | `sceUtilityNpSigninGetStatus` | utility | `synthetic` | HLE selftest dispatch |
 | `0x87440f5e` | `scePowerIsPowerOnline` | power | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0x874624d6` | `sceMpegFinish` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0x874624d6` | `sceMpegFinish` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; unlinked hardware note |
 | `0x87533940` | `sceUmdReplaceProhibit` | umd | `synthetic` | HLE selftest dispatch |
 | `0x87677e40` | `sceMp3GetBitRate` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0x876dbfad` | `sceKernelSendMsgPipe` | kernel_sync | `synthetic` | HLE selftest dispatch; unlinked hardware note |
@@ -858,7 +858,7 @@ a title that translates none has generated code unchanged.
 | `0xd8779ac6` | `sceKernelIcacheClearAll` | cache_dma | `synthetic` | HLE selftest dispatch |
 | `0xd8b299ae` | `sceKernelSetVTimerHandler` | kernel_time | `hardware-measured` | PSP oracle PSP-HLE-TIMER-ORDER-001 |
 | `0xd8b73127` | `sceKernelGetModuleIdByAddress` | kernel_module | `synthetic` | HLE selftest dispatch; unlinked hardware note |
-| `0xd8c5f121` | `sceMpegCreate` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
+| `0xd8c5f121` | `sceMpegCreate` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c; unlinked hardware note |
 | `0xd8f54a51` | `sceMp3GetLoopNum` | audio_codec | `ppsspp-derived` | sceMp3 block: derived-translated from PPSSPP at a pinned revision |
 | `0xd979e9bf` | `sceKernelAllocateFpl` | kernel_memory | `synthetic` | conformance cells and HLE selftest dispatch; unlinked hardware note |
 | `0xd97f94d8` | `sceDmacTryMemcpy` | cache_dma | `hardware-measured` | PSP oracle PSP-DMAC-001 |

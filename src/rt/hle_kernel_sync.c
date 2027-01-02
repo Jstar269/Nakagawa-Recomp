@@ -1095,7 +1095,7 @@ static uint32_t h_PollMbx(CpuState *s) {
 
 /* The wait of sceKernelReceiveMbx[CB] once the thread is queued. `restored`: a direct save state put the
  * thread back inside the block, which has just ended. */
-static uint32_t mbx_wait(CpuState *s, uint64_t end_time, int is_cb, int restored) {
+static uint32_t mbx_wait(CpuState *s, uint64_t end_time, uint64_t deadline, int is_cb, int restored) {
     const uint32_t uid = A0, pmsg = A1, toptr = A2;
     const uint32_t cur_thid = sched_current_uid();
     Mbx *m;
@@ -1105,6 +1105,7 @@ static uint32_t mbx_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
             uint64_t words[SR_PARK_WORDS];
             timed_out = sched_finish_parked_block(toptr != 0u, words);
             end_time = words[0];
+            deadline = words[1] ? words[1] : end_time;
             restored = 0;
         } else {
             if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
@@ -1139,16 +1140,16 @@ static uint32_t mbx_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
             if (toptr) {
                 sched_vtime_refresh();
                 uint64_t now = sched_vtime_us();
-                if (now >= end_time) {
+                if (now >= deadline) {
                     m = mbx_find(uid);
                     if (m) mbx_remove_waiter(m, cur_thid);
                     MEM_W32(toptr, 0u);
                     return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
                 }
-                remaining = (uint32_t)(end_time - now);
+                remaining = (uint32_t)(deadline - now);
             }
             if (is_cb) sched_set_current_cb_wait(1);
-            sched_park_next_block(SR_PARK_MBX, end_time, 0u);
+            sched_park_next_block(SR_PARK_MBX, end_time, deadline != end_time ? deadline : 0u);
             if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
             else sched_block_on(uid);
         }
@@ -1199,7 +1200,7 @@ static uint32_t mbx_wait(CpuState *s, uint64_t end_time, int is_cb, int restored
         if (stop) return stop;
     }
 }
-uint32_t hle_mbx_wait_restored(CpuState *s, int is_cb) { return mbx_wait(s, 0u, is_cb, 1); }
+uint32_t hle_mbx_wait_restored(CpuState *s, int is_cb) { return mbx_wait(s, 0u, 0u, is_cb, 1); }
 
 static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
     const uint32_t refused = hle_wait_refused();
@@ -1214,7 +1215,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         return 0;
     }
 
-    uint64_t end_time = 0;
+    uint64_t end_time = 0, deadline = 0;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         uint32_t usec = MEM_R32(toptr);
@@ -1224,6 +1225,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         }
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)usec);
+        deadline = is_cb ? end_time : sched_vtime_deadline_after(wait_timing_mbx_us(usec));
     }
 
     uint32_t cur_thid = sched_current_uid();
@@ -1232,7 +1234,7 @@ static uint32_t receive_mbx_common(CpuState *s, int is_cb) {
         uint32_t stop = mbx_add_waiter(m, cur_thid, pmsg, 0);
         if (stop) return stop;
     }
-    return mbx_wait(s, end_time, is_cb, 0);
+    return mbx_wait(s, end_time, deadline, is_cb, 0);
 }
 
 static uint32_t h_ReceiveMbx(CpuState *s) { return receive_mbx_common(s, 0); }
@@ -1627,7 +1629,7 @@ static void sema_wait_park(const SemaWait *w) {
 static int sema_wait_unpark(SemaWait *w, uint32_t toptr) {
     uint64_t words[SR_PARK_WORDS];
     const int timed_out = sched_finish_parked_block(toptr != 0u, words);
-    *w = (SemaWait){.end = words[0], .asked = words[2], .order = words[1] >> 1, .blocked = (int)(words[1] & 1u)};
+    *w = (SemaWait){.end = words[0], .asked = words[2] ? words[2] : words[0], .order = words[1] >> 1, .blocked = (int)(words[1] & 1u)};
     return timed_out;
 }
 
@@ -3125,6 +3127,7 @@ static uint32_t evf_wait_entry(uint32_t bits, uint32_t mode) {
  * are then kept with the thread. */
 static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
     const uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
+    uint64_t asked = 0u;
     Sync *m = evf_find(uid);
     int blocked = 0;            /* `end` is fixed by the first block; see sema_wait */
     /* pspautotests tests/threads/events/wait, as read in issue #5681: a timeout of 0 that expires
@@ -3137,6 +3140,7 @@ static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
             timed_out = sched_finish_parked_block(toptr != 0u, words);
             end = words[0];
             timeout_zero = (int)words[1];
+            asked = words[2] ? words[2] : end;
             blocked = 1;
             restored = 0;
         } else {
@@ -3147,6 +3151,8 @@ static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
                 usec = MEM_R32(toptr);
                 sched_vtime_refresh();
                 if (!blocked) {
+                    asked = sched_vtime_deadline_after(usec);
+                    usec = wait_timing_event_us(usec);
                     end = sched_vtime_deadline_after((uint64_t)usec);
                     blocked = 1;
                 } else {
@@ -3159,8 +3165,9 @@ static uint32_t evf_wait(CpuState *s, uint64_t end, int restored) {
                     }
                 }
             }
-            evf_waiter_begin(uid, outp, bits, mode, toptr, end);
+            evf_waiter_begin(uid, outp, bits, mode, toptr, asked);
             sched_park_next_block(SR_PARK_EVF, end, (uint64_t)timeout_zero);
+            sched_park_next_third(asked != end ? asked : 0u);
             if (toptr) timed_out = sched_block_on_timeout(uid, usec);
             else sched_block_on(uid);
         }

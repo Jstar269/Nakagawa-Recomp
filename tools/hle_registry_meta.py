@@ -2492,28 +2492,34 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_MpegCreate": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)",
+            "tests/native/psmf_media_selftest.c:test_mpeg_lifecycle",
             "PSPAutotests tests/video/mpeg/basic.expected (e37443a6, recorded on a PSP): 0, and the handle's memory starts with LIBMPEG",
             "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
             "tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt",
         ],
-        "limitation": "a create with enough memory and a sound ring answers 0; the codes for too little memory, a ninth context and a bad ring are not measured, and only the first fields of the PSP's context are written",
+        "limitation": "Without Init, Create answers 0x80618009 and leaves the handle alone. The order against bad arguments and the errors for a bad ring, short buffer or ninth context are unmeasured. Only the first context fields are written.",
     },
     "h_MpegInit": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)",
+            "tests/native/psmf_media_selftest.c:test_mpeg_lifecycle",
             "PSPAutotests tests/video/pmf/pmf.expected (e37443a6, recorded on a PSP): 0",
             "tests/native/psmf_media_selftest.c:test_mpeg_ringbuffer_available_needs_a_live_context",
         ],
-        "limitation": "a first call answers 0; a second call, or one with no AV module loaded, is not measured",
+        "limitation": "Init answers 0 once and 0x80618005 until Finish succeeds. Init without the AV module is unmeasured.",
     },
     "h_MpegFinish": {
         "status": "partial",
         "evidence": [
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MPEG-LIFECYCLE-001, case 260)",
+            "tests/native/psmf_media_selftest.c:test_mpeg_lifecycle",
             "src/rt/mpeg.c:mpeg_finish",
             "PSPAutotests tests/video/mpeg/shared.c calls Finish without printing its result (59f23c04)",
             "tests/native/hle_thread_selftest.c:test_mpeg_create_refused_in_interrupt",
         ],
-        "limitation": "The host frees live contexts, clears initialization and returns zero. The thread test uses a library stub. No PSP result is recorded here, including repeated calls or a live context. Interrupt and suspended dispatch calls are unmeasured.",
+        "limitation": "Finish answers 0x80618009 before Init, after Finish or with a live handle. A live player counts as a handle by inference. Interrupt and suspended dispatch calls are unmeasured.",
     },
     "h_MpegQueryMemSize": {
         "status": "partial",
@@ -5384,7 +5390,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_issue339_sysclock_delay_dispatch",
         ],
-        "limitation": "waits the full 64-bit microsecond value; the context refusal is recorded, the NULL pointer's 0x800200D3 and the delay's length are source-tested, not measured",
+        "limitation": "uses the 64-bit delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and the NULL pointer's 0x800200D3 is source-tested",
     },
     "h_DelaySysClockThreadCB": {
         "status": "partial",
@@ -5394,7 +5400,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_issue339_callback_wait_dispatch",
         ],
-        "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
+        "limitation": "runs pending callbacks within the requested delay or the opt-in PSP-WAIT-KINDS-001 fit. The context refusal is recorded and callback order is source-tested",
     },
     "h_KernelPrintf": {
         "status": "partial",
@@ -5630,7 +5636,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics",
             "tests/native/hle_thread_selftest.c:test_delay_threadcb_zero_bounds_a_self_renotifying_callback",
         ],
-        "limitation": "a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured; nonzero delays and the callback pump while blocked are not measured (#325)",
+        "limitation": "a zero delay returning 0 without yielding and dispatching the pending callback exactly once is measured. Nonzero delays have an opt-in PSP-WAIT-KINDS-001 fit and callbacks while blocked remain unmeasured (#325)",
     },
     "h_ExitGame": {
         "status": "partial",
@@ -5649,7 +5655,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_already_ended",
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_blocking_and_resume",
         ],
-        "limitation": "the cells join a worker that exits at once (return, ExitThread or ExitDeleteThread with four status values) with a NULL timeout; a join that blocks on a running thread, timeouts, multiple joiners and the remaining-time write are source-selftested only",
+        "limitation": "the exit cells join a worker that exits at once with a NULL timeout. Timed joins have an opt-in PSP-WAIT-KINDS-001 fit. Multiple joiners and the remaining-time write are source-selftested only",
     },
     "h_WaitThreadEndCB": {
         "status": "partial",

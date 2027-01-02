@@ -6,19 +6,17 @@
 // See NOTICE.md for upstream lineage and modification provenance.
 
 /* *
- * PSP threads are priority-scheduled and a busy-waiting thread is preempted by its timeslice
- * so a sibling can run. The recompiled code is straight C, so to suspend a thread mid-call-
+ * PSP threads run by priority. The recompiled code is straight C, so to suspend a thread mid-call-
  * stack we run each guest thread on its own coroutine (sr_coro: Win32 fibers on Windows,
  * ucontext on POSIX) and switch between them. All threads
  * share one CpuState; on a switch its contents are saved into the outgoing thread's control
  * block and the incoming thread's are loaded, so the single register file follows whichever
  * thread is running. SR_YIELD (emitted by codegen at function entry and loop back-edges) burns
- * the timeslice and switches when it reaches zero, giving preemption without a real timer.
+ * the timeslice and checks for events when it reaches zero.
  *
  * The highest-priority ready thread runs; ready threads of one priority run in the order they
- * became ready (pick_next), and one whose slice ends goes behind the others;
- * sceKernelDelayThread blocks until enough yields have elapsed. It is enough to interleave the
- * boot threads the way the game's startup expects, not a cycle-accurate kernel.
+ * became ready (pick_next). A stronger thread can interrupt the runner, which resumes first
+ * among its equals.
  */
 
 /* Without a thread adapter the host clock and sleep are POSIX clock_gettime and
@@ -173,7 +171,7 @@ atomic_int_least32_t sr_preempt_due = 0;
  * sees more time pass, and one that does the same work sees the same time, whatever the host
  * did. It decides guest results, so a picture-gate reference records it. */
 #define SCHED_DET_SLICE_US_DEFAULT 100u
-#define TIMESLICE 1000           /* yields per thread run before preemption (smaller = more frequent vblank delivery, fixes UMD-init spin) */
+#define TIMESLICE 1000           /* yield points between scheduler checks, including VBLANK during UMD init */
 #define MAXTHREADS 128
 
 enum { TH_DORMANT = 0, TH_READY, TH_RUNNING, TH_WAIT_DELAY, TH_WAIT_OBJ };
@@ -515,6 +513,7 @@ static void sched_wait_abandon_owner(TCB *owner);
 static void sched_wait_record_wake(TCB *owner, int terminal, uint32_t result);
 
 static int      s_ntcb = 0;
+static int      s_interrupted = -1; /* running thread while a handler owns the CPU */
 static int      s_cur = -1;      /* index of running thread, -1 = scheduler */
 /* The ready queue. PSP-recorded, pspautotests at 49ed32c, tests/threads/scheduling/
  * readyqueue.expected and vblankwake.expected: ready threads of one priority run first in, first
@@ -798,9 +797,9 @@ static void sched_ready_at_back(TCB *t) {
     t->to_back = 0;
 }
 static void sched_ready_at_front(TCB *t) {
-    if (t->to_back) { sched_ready_at_back(t); return; }
     t->state = TH_READY;
-    t->ready_place = --s_ready_front;
+    if (!t->to_back) t->ready_place = --s_ready_front;
+    t->to_back = 0;
 }
 /* The thread blocked on obj whose wait began next after `after`'s (NULL: the first). A wake of
  * all of them readies them in this order. Waits that began together go by slot. */
@@ -1123,7 +1122,7 @@ void sched_init(CpuState *cpu) {
 
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
-    s_cur = -1;
+    s_cur = s_interrupted = -1;
     s_ready_back = s_ready_front = 0;
     s_wait_order = 0;
     s_hold_expiry = -1;
@@ -1360,6 +1359,7 @@ int sched_is_intr_context(void) {
  * switch the handler owes (sched_preempt) once its own state allows one. */
 SrSchedHandlerFrame sched_interrupt_handler_enter(void) {
     const SrSchedHandlerFrame frame = { s_cur, s_servicing_interrupts };
+    if (s_cur >= 0) s_interrupted = s_cur;
     s_cur = -1;
     s_servicing_interrupts = 1;
     return frame;
@@ -1367,6 +1367,7 @@ SrSchedHandlerFrame sched_interrupt_handler_enter(void) {
 
 void sched_interrupt_handler_leave(SrSchedHandlerFrame frame) {
     s_cur = frame.cur;
+    if (s_cur >= 0) s_interrupted = -1;
     s_servicing_interrupts = frame.servicing;
 }
 
@@ -3031,13 +3032,23 @@ static void pace_wait_ns(uint64_t ns) {
     }
 }
 
+static int sched_delaylog_on(void);
+
 /* Sleep (host) until the virtual clock reaches target_us. Real-time mode only. */
 static void sleep_until_us(uint64_t target_us) {
     sr_rt_phase = SR_RT_PHASE_HOST_WAIT;
     for (;;) {
         uint64_t now = host_us();
         if (now >= target_us) break;
-        pace_wait_ns(pace_to_host_ns((target_us - now) * 1000u));
+        const uint64_t ns = pace_to_host_ns((target_us - now) * 1000u);
+        const int log = sched_delaylog_on();
+        const uint64_t start = log ? host_now_ns() : 0u;
+        pace_wait_ns(ns);
+        if (log) {
+            const uint64_t elapsed = host_now_ns() - start;
+            fprintf(stderr, "HOST_WAIT requested_ns=%llu elapsed_ns=%llu\n",
+                    (unsigned long long)ns, (unsigned long long)elapsed);
+        }
     }
     sr_rt_phase = SR_RT_PHASE_SCHED;
     vtime_refresh();
@@ -3183,10 +3194,11 @@ static void sched_pump_host_window(void) {
  * that nested entry its own return-boundary floor so it cannot consume the
  * interrupted thread's direct-call frames. */
 static int sched_dispatch_interrupt_guest(CpuState *cpu, uint32_t entry,
+                                          uint32_t interrupted_sp,
                                           const char *owner,
                                           uint32_t *fatal_target) {
     SrAotReturnBoundaryScope scope;
-    sr_aot_return_boundary_scope_begin(&scope);
+    sr_aot_return_boundary_scope_begin(&scope, interrupted_sp, cpu->r[29]);
     dispatch_from_host(cpu, entry);
     const uint32_t flow_kind = cpu->flow_kind;
     const uint32_t flow_target = cpu->flow_target;
@@ -3314,7 +3326,7 @@ static void deliver_vblank(void) {
     }
     CpuState save;
     memcpy(&save, s_cpu, sizeof(CpuState));
-    int save_cur = s_cur; s_cur = -1;    /* interrupt context: SR_YIELD must not switch */
+    const SrSchedHandlerFrame interrupt_frame = sched_interrupt_handler_enter();
     uint32_t interrupt_fatal_target = 0u;
     int interrupt_fatal = 0;
     int handler_ran = 0;
@@ -3357,7 +3369,7 @@ static void deliver_vblank(void) {
                     MEM_R32(h), MEM_R32(h + 4), MEM_R32(h + 8));
             fflush(stderr);
         }
-        interrupt_fatal = sched_dispatch_interrupt_guest(s_cpu, h, "VBLANK sub-interrupt",
+        interrupt_fatal = sched_dispatch_interrupt_guest(s_cpu, h, save.r[29], "VBLANK sub-interrupt",
                                                          &interrupt_fatal_target);
         if (sched_cbsnap_on()) {
             fprintf(stderr, "CBSNAP: legacy-post entry=0x%08x v0=0x%08x a0=0x%08x sp=0x%08x ra=0x%08x\n",
@@ -3370,7 +3382,7 @@ static void deliver_vblank(void) {
      * vblank interrupt dispatches no callbacks); its return-boundary scope stays so that a
      * future hook running guest code is bounded the same way as the handlers above. */
     SrAotReturnBoundaryScope callback_scope;
-    sr_aot_return_boundary_scope_begin(&callback_scope);
+    sr_aot_return_boundary_scope_begin(&callback_scope, save.r[29], s_cpu->r[29]);
     sr_vblank_dispatch_registered();
     int callback_scope_failed = sr_aot_return_boundary_scope_end(
         s_cpu, &callback_scope, "VBLANK callback pump");
@@ -3379,7 +3391,7 @@ static void deliver_vblank(void) {
         interrupt_fatal_target = s_cpu->flow_target;
     }
 
-    s_cur = save_cur;
+    sched_interrupt_handler_leave(interrupt_frame);
     memcpy(s_cpu, &save, sizeof(CpuState));
     if (interrupt_fatal) {
         s_cpu->flow_kind = SR_FLOW_FATAL;
@@ -3594,12 +3606,12 @@ static void scheduler_alarm_deliver(int slot) {
     s_cpu->r[31] = SR_HOST_RETURN_PC;
     s_cpu->vfpuCtrl[0] = 0xe4; s_cpu->vfpuCtrl[1] = 0xe4;
     s_cpu->pc = handler;
-    int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
+    const SrSchedHandlerFrame interrupt_frame = sched_interrupt_handler_enter();
     uint32_t interrupt_fatal_target = 0u;
     int interrupt_fatal = sched_dispatch_interrupt_guest(
-        s_cpu, handler, "scheduler alarm handler", &interrupt_fatal_target);
+        s_cpu, handler, save.r[29], "scheduler alarm handler", &interrupt_fatal_target);
     const uint32_t period = s_cpu->r[2];
-    s_cur = save_cur;
+    sched_interrupt_handler_leave(interrupt_frame);
     memcpy(s_cpu, &save, sizeof(CpuState));
     if (interrupt_fatal) {
         s_cpu->flow_kind = SR_FLOW_FATAL;
@@ -3670,9 +3682,9 @@ static int scheduler_ge_due(void) {
 /* One interrupt episode: complete every due list.  The completion path saves and restores
  * the interrupted register file around each guest finish callback itself. */
 static void scheduler_ge_service(void) {
-    int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
+    const SrSchedHandlerFrame interrupt_frame = sched_interrupt_handler_enter();
     s_ge_timing_service();
-    s_cur = save_cur;
+    sched_interrupt_handler_leave(interrupt_frame);
     sr_cpu_link_clear(s_cpu);
 }
 
@@ -3709,9 +3721,9 @@ static int scheduler_vtimer_due(void) {
 /* One interrupt episode: the handler of VTimer `uid` if it is due, or the most overdue one for
  * uid 0.  hle.c saves and restores the interrupted register file around the guest handler. */
 static void scheduler_vtimer_service(uint32_t uid) {
-    int save_cur = s_cur; s_cur = -1;     /* interrupt context: SR_YIELD must not switch */
+    const SrSchedHandlerFrame interrupt_frame = sched_interrupt_handler_enter();
     s_vtimer_service(uid);
-    s_cur = save_cur;
+    sched_interrupt_handler_leave(interrupt_frame);
     sr_cpu_link_clear(s_cpu);
 }
 
@@ -3989,9 +4001,9 @@ static void scheduler_service_pending(void) {
              * is UNMEASURED; this keeps each callback next to the handler that raised it, as
              * when it ran inside that handler. */
             if (s_ge_waiting_deliver && s_interrupts_enabled) {
-                int save_cur = s_cur; s_cur = -1;
+                const SrSchedHandlerFrame interrupt_frame = sched_interrupt_handler_enter();
                 s_ge_waiting_deliver();
-                s_cur = save_cur;
+                sched_interrupt_handler_leave(interrupt_frame);
                 sr_cpu_link_clear(s_cpu);
             }
         }
@@ -5926,8 +5938,9 @@ void sr_yield(CpuState *s) {
      * closed. */
     if (!s_dispatch_enabled && !stopping) { sched_preempt_timer_arm(); return; }
     memcpy(&t->saved, s, sizeof(CpuState));
-    /* The slice is over: behind the ready threads of this priority. */
-    if (t->state == TH_RUNNING) sched_ready_at_back(t);
+    /* A scheduler check leaves the runner first among equals, as in sched_preempt.
+     * sched_ready_at_front also honours a deferred rotation. */
+    if (t->state == TH_RUNNING) sched_ready_at_front(t);
     s_pause_switch_from_yield = 1;
     t->yield_switched = 1;
     switch_to_scheduler();
@@ -6394,14 +6407,9 @@ void sched_preempt(void) {
     }
     sched_promote_expired_waits();
     TCB *cur = &s_tcb[s_cur];
-    int best = -1;
-    for (int i = 0; i < s_ntcb; i++) {
-        if (i == s_cur) continue;
-        if (s_tcb[i].state == TH_READY && !s_tcb[i].suspended &&
-            (best < 0 || s_tcb[i].priority < s_tcb[best].priority))
-            best = i;
-    }
-    if (best >= 0 && s_tcb[best].priority < cur->priority) {   /* strictly higher priority ready */
+    const int best = sched_ready_head(-1);
+    if (best >= 0 && (s_tcb[best].priority < cur->priority ||
+        (cur->to_back && s_tcb[best].priority == cur->priority && s_tcb[best].ready_place < cur->ready_place))) {
 #ifdef SR_SCHED_LIVENESS_TEST
         SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_PREEMPT, best, 0u);
 #endif
@@ -6831,7 +6839,7 @@ int sched_reset_for_loadexec(void) {
     sr_aot_return_boundaries_reset();
     memset(s_tcb, 0, sizeof(s_tcb));
     s_ntcb = 0;
-    s_cur = -1;
+    s_cur = s_interrupted = -1;
     s_ready_back = s_ready_front = 0;
     s_wait_order = 0;
     s_hold_expiry = -1;
@@ -7555,8 +7563,7 @@ static int sched_pc_in_module(uint32_t pc, uint32_t start, uint32_t end) {
  * for a pc it had left, and its next load of the player failed for good (#286). Such a thread
  * goes on at $ra, the check that stays. The callers further out are in its live calls: a thread
  * that went from this image into another, and there called on, names the image only there (#3974).
- * A call that the interpreter makes inline has no record, so a caller further out than $ra that made
- * one does not hold the image.
+ * This includes the return PCs of calls the interpreter runs inline.
  */
 int sched_module_range_busy(uint32_t start, uint32_t end, uint32_t ignored_uid) {
     if (start >= end) return 0;
@@ -7684,6 +7691,10 @@ int sched_current_priority(void) { return s_cur >= 0 ? s_tcb[s_cur].priority : 3
  * disabled. */
 #define SCHED_USER_PRIORITY_MIN 0x08
 #define SCHED_USER_PRIORITY_MAX 0x77
+static TCB *sched_queue_runner(void) {
+    const int i = s_cur >= 0 ? s_cur : s_interrupted;
+    return i >= 0 && s_tcb[i].state == TH_RUNNING ? &s_tcb[i] : NULL;
+}
 static void sched_yield_current_behind_peers(void);
 uint32_t sched_set_priority(uint32_t uid, int priority) {
     uid = resolve_thread_uid(uid);
@@ -7697,7 +7708,7 @@ uint32_t sched_set_priority(uint32_t uid, int priority) {
     if (priority < SCHED_USER_PRIORITY_MIN || priority > SCHED_USER_PRIORITY_MAX)
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     t->priority = priority;
-    if (s_cur >= 0 && t == &s_tcb[s_cur]) {
+    if (t == sched_queue_runner()) {
         sched_promote_expired_waits();
         sched_yield_current_behind_peers();
         sched_preempt_timer_arm();   /* which waiters are stronger than it has changed */
@@ -7871,9 +7882,8 @@ uint32_t sched_resume_thread(uint32_t uid) {
  * priority (the public PSPSDK convention for this call).
  *
  * Rotating moves the head of that priority's ready queue (sched_ready_head) to the back:
- *   - if the caller runs at that priority it IS the head (the running thread leads its
- *     priority's queue), so it goes behind its ready peers and yields to the first of
- *     them;
+ *   - the runner leads its queue unless a deferred rotation or priority
+ *     change already placed it behind a peer;
  *   - otherwise the head is the first ready, non-suspended thread of that priority.
  * PSP-recorded: readyqueue.expected, "sceKernelRotateThreadReadyQueue" (ABM, ABM, MBA).
  * Suspended threads are not in the ready queue and are never rotated.  The yield is
@@ -7890,11 +7900,13 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     }
     sched_promote_expired_waits();
-    if (s_cur >= 0 && s_tcb[s_cur].priority == priority) {
+    TCB *runner = sched_queue_runner();
+    const int head = sched_ready_head(priority);
+    if (runner && runner->priority == priority &&
+        (!runner->to_back || head < 0 || runner->ready_place < s_tcb[head].ready_place)) {
         sched_yield_current_behind_peers();
         return 0;
     }
-    const int head = sched_ready_head(priority);
     if (head >= 0) sched_ready_at_back(&s_tcb[head]);
     (void)sched_preempt_answer(0u);   /* a wait that just ended may owe a stronger thread the CPU */
     return 0;
@@ -7903,14 +7915,18 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
 /* The running caller goes to the back of its priority's queue: it gives the CPU to the scheduler
  * when a ready, non-suspended peer of that priority or a stronger one exists; with no such peer
  * the queue is just the caller and it keeps running.  The switch is deferred, like every other
- * one, while interrupts or dispatch are disabled; the caller then goes to the back when it is
- * next interrupted. */
+ * one, while a handler runs or interrupts or dispatch are disabled. */
 static void sched_yield_current_behind_peers(void) {
-    if (s_cur < 0) return;
-    TCB *cur = &s_tcb[s_cur];
+    TCB *cur = sched_queue_runner();
+    if (!cur) return;
+    /* Reserve the place now. A second rotation or a wake can follow in the handler. */
+    if (s_cur < 0 || !s_interrupts_enabled || !s_dispatch_enabled) {
+        cur->ready_place = ++s_ready_back;
+        cur->to_back = 1;
+        return;
+    }
     const int head = sched_ready_head(-1);
     if (head < 0 || s_tcb[head].priority > cur->priority) return;
-    if (!s_interrupts_enabled || !s_dispatch_enabled) { cur->to_back = 1; return; }
     memcpy(&cur->saved, s_cpu, sizeof(CpuState));
     sched_ready_at_back(cur);
     cur->park_wait = SR_PARK_ANSWER;   /* as sched_preempt_answer: both callers have only to answer 0 */
@@ -8792,6 +8808,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             sr_perf_sched_switch(previous_uid, t->uid);
             sr_perf_guest_begin();
         }
+        t->aot_return_boundary_stack.guest_top = t->stack_base + t->stack_size;
         sr_aot_return_boundary_stack_swap(&t->aot_return_boundary_stack);
         sr_exec_slice_begin(t->exec_tier);
         sr_coro_switch(t->coro);           /* run until it yields/blocks/exits */

@@ -7610,8 +7610,8 @@ fit one picture for two Updates. That is a reading of the two runs; no run varie
 
 **A second Create over a living player** answers `0x80618005` and clears the player word. `sceMpegFinish` after it and after the Delete that found no
 player answered `0x80618009`, the answer of a library that is not initialised. The cause is open. The refused Create did not end `sceMpeg` in PSPAutotests:
-in `create.expected` a new Create works right after one, with no new `sceMpegInit`. Whether `sceMpegFinish` answers this while a player lives, case 260
-(`hle-mpeg-lifecycle`) can show.
+in `create.expected` a new Create works right after one, with no new `sceMpegInit`. Case 260 found the same refusal with a live MPEG handle.
+The runtime treats a live player as holding one. Neither run tested that link directly.
 
 **Where this project's runtime differs** (`src/rt/hle_mpeg.c` on `main` `a45e344a5`). Create, SetPsmfCB, Start, Update, GetVideoData, Stop,
 ReleasePsmf and Delete were driven with the same movie through the media self-test; ConfigPlayer, SetTempBuf, Break, GetAudioOutSize and the missing
