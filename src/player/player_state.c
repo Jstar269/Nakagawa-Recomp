@@ -2215,6 +2215,13 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"captions", "Movie captions",
      "Shows captions from captions.txt in your data folder.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
+    /* A guest-visible item (contract 10.30 and 11.3.17, #6388): every present commits the frame, its
+       darkened corners included, to guest VRAM unless Full 32-bit color keeps them off it. Off by default
+       and in no preset until its "nothing worse" runs exist (11.2 item 4), with its own off switch in the
+       library and each title (item 2). */
+    {"contact", "Contact shadows",
+     "Darkens corners and where things touch in 3D scenes. Uses the GPU. Save pictures show it too.",
+     2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -2226,7 +2233,7 @@ const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
 bool player_enhanced_part_experimental(int part) {
     return part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
            part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE || part == PLAYER_PART_CAPTIONS ||
-           part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
+           part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR || part == PLAYER_PART_CONTACT;
 }
 
 /* The index of `value` in the part's list, or -1. */
@@ -2961,7 +2968,7 @@ static void play_settings_write(FILE *f, const PlayerSettings *settings) {
             settings->enhanced.library == PLAYER_PLAY_ENHANCED ? "enhanced" : "authentic");
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
         /* Keep existing settings files unchanged until the library opts in. */
-        if (p == PLAYER_PART_CAPTIONS && !settings->enhanced.part[p]) continue;
+        if ((p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_CONTACT) && !settings->enhanced.part[p]) continue;
         fprintf(f, ", \"%s\": \"%s\"", k_enhanced_parts[p].key,
                 enhanced_part_word(p, settings->enhanced.part[p]));
     }
@@ -4118,8 +4125,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
    reach the guest and stay off by default, 11.3.3), 32-bit depth (it reaches the guest and
-   stays off by default, 11.3.12), Smooth lines (the same, 11.3.14), Sharp game text (likewise, 11.3.5) or Sharper movies (its
-   look in games is not yet judged, 2.2): those stay the library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
+   stays off by default, 11.3.12), Smooth lines (the same, 11.3.14), Sharp game text (likewise, 11.3.5),
+   Contact shadows (likewise, 11.3.17) or Sharper movies (its look in games is not yet judged, 2.2): those stay the library's and each game's own (sound covers Clean pitched sound and Unclipped sound, 10.22).
    docs/PLAYER_UI_DESIGN.md lists the same values, and test_graphics_presets checks that every
    other part is -1, so a new part needs a choice. */
 #define PRESET_PART_LIST(X, text, upscale, twin)                                          \
@@ -4128,7 +4135,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
     X(WIDE_SHAPE, -1) X(LATENCY, -1) X(HDR, -1) X(FF_SPEED, -1) X(LINES, -1) X(GLYPHS, -1) X(MOVIE, -1) \
-    X(CAPTIONS, -1)
+    X(CAPTIONS, -1) X(CONTACT, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -5886,12 +5893,13 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
         /* The upscalers travel as SR_PRESENT_UPSCALE and SR_MOVIE_UPSCALE (player_play_present_upscale,
            player_play_movie_upscale), which the launcher exports for every session; the runtime's
            SR_ACE line has no such key. Stick,
-           load, depth, ssaa, peak, glyphs, texpack, pad, shadow, texscale, smart2d, lines and cull come
+           load, depth, ssaa, peak, glyphs, texpack, pad, shadow, texscale, smart2d, lines, contact and cull come
            last, in the Ace line's own order (src/rt/ace.c), whatever the enum's. */
         if (p == PLAYER_PART_UPSCALE || p == PLAYER_PART_MOVIE || p == PLAYER_PART_STICK || p == PLAYER_PART_LOAD ||
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
-            p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_LINES || p == PLAYER_PART_CULL) continue;
+            p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_GLYPHS || p == PLAYER_PART_LINES ||
+            p == PLAYER_PART_CONTACT || p == PLAYER_PART_CULL) continue;
         /* Low latency and HDR output travel as SR_LOW_LATENCY and SR_HDR, as the upscaler does. */
         if (p == PLAYER_PART_LATENCY || p == PLAYER_PART_HDR) continue;
         /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
@@ -5995,6 +6003,11 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
     /* Smooth lines are an Ace item (contract 11.3.14): lines=smooth just before cull. */
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_LINES] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_LINES)) return false;
+    }
+    /* Contact shadows are an Enhanced part (contract 10.30, 11.3.17): a missing contact is off, so either
+       tier carries contact=on only when the part is on, as ace_format writes it. */
+    if (play->part[PLAYER_PART_CONTACT] == 1) {
+        if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CONTACT)) return false;
     }
     if (play->mode == PLAYER_PLAY_ACE && play->part[PLAYER_PART_CULL] == 1) {
         if (!launch_line_append_on(out, cap, &used, PLAYER_PART_CULL)) return false;
@@ -13320,6 +13333,15 @@ void player_launch_work_run(PlayerLaunchWork *work) {
             (void)player_play_launch_line(&ace, session->config.ace_spec,
                                           sizeof(session->config.ace_spec));
             printf("[PLAYER] %s was built before Smooth lines existed: its lines are drawn as before. "
+                   "Rebuild the game to use them.\n", game->disc_id);
+        }
+        if (strstr(session->config.ace_spec, ";contact=") &&
+            !nk_launch_runtime_reads_contact_shadows(session->executable_path)) {
+            /* The same for a game built before contact shadows. */
+            ace.part[PLAYER_PART_CONTACT] = 0;
+            (void)player_play_launch_line(&ace, session->config.ace_spec,
+                                          sizeof(session->config.ace_spec));
+            printf("[PLAYER] %s was built before Contact shadows existed: it is drawn without them. "
                    "Rebuild the game to use them.\n", game->disc_id);
         }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;

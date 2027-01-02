@@ -335,7 +335,7 @@ page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pac
 Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text, Sharp game text, Sharper
 movies and HDR output), **Motion** (Smooth motion, Low latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound),
 **Controls** (Stick dead zone), **On-screen** (Speed readout and Game badge), and **Advanced** (Finer patches, Wider
-culling, Loading speed, Late pad sampling, Soft shadows and Fast forward speed). Each option is one row: move between
+culling, Loading speed, Late pad sampling, Soft shadows, Contact shadows and Fast forward speed). Each option is one row: move between
 rows with Up and Down, change the focused row's value with Left and Right, or click the value you want. A panel on the
 right gives the focused option's value, description and caveats. On a game's page, inherited values are shown as
 `Library (value)` in muted text and an override is highlighted. Ace-only and Experimental options carry a tag; options
@@ -344,6 +344,9 @@ folder** and **Remove texture pack** rows are the last rows of Picture.
 
 **Sharp game text** (Experimental) makes a game's text sharper when the render scale is above 1x. Some soft shapes may
 get double edges. Save pictures show the sharp text too.
+
+**Contact shadows** (Experimental) darkens corners and the places where things touch in 3D scenes. It uses the GPU. Save
+pictures show it too, unless Full 32-bit color or Supersampling is on.
 
 **Sharper movies** (Experimental) uses Anime4K or FSR 1 to make a game's movies sharper. Screenshots and save pictures
 keep movies as they are. If the graphics card can't run the GPU renderer and the game is drawn in

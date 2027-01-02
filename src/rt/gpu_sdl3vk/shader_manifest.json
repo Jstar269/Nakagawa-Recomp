@@ -185,6 +185,15 @@
       "spirv_bytes": 4284,
       "spirv_sha256": "a3f6ea2fb47a5e5252b1e66c88b058aec1e3ddc97b33563525f117ec1379134b",
       "stage": "comp"
+    },
+    {
+      "embedded": "contact_comp.inc",
+      "embedded_sha256": "82d3420cd015603c7f9e49a4a254b531d8ba6f3d4ae6af7920af61ac43cc1377",
+      "source": "shaders/contact.comp",
+      "source_sha256": "216558806cab75a42d301fd222ca81fae1ad73faaa797ea3e8bf7989000f12cf",
+      "spirv_bytes": 23500,
+      "spirv_sha256": "a9f743abb8b9d9fab47ca8101cbf37c51c19f875301a32d47127d4a717d37f28",
+      "stage": "comp"
     }
   ]
 }

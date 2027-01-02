@@ -141,7 +141,8 @@ static const EnhancedWords k_enhanced_words[PLAYER_PART_COUNT] = {
     [PLAYER_PART_LINES] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_GLYPHS] = ENHANCED_WORDS(k_enhanced_switch_labels),
     [PLAYER_PART_MOVIE] = ENHANCED_WORDS(k_enhanced_movie_labels),
-    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels)};
+    [PLAYER_PART_CAPTIONS] = ENHANCED_WORDS(k_enhanced_switch_labels),
+    [PLAYER_PART_CONTACT] = ENHANCED_WORDS(k_enhanced_switch_labels)};
 #undef ENHANCED_WORDS
 /* The most words any part has, for the stays-put test's steps. */
 enum { ENHANCED_MAX_WORDS = 6 };
@@ -947,7 +948,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             settings.enhanced_rows[i].experimental =
                 part == PLAYER_PART_LOAD || part == PLAYER_PART_TEXPACK ||
                 part == PLAYER_PART_GLYPHS || part == PLAYER_PART_MOVIE || part == PLAYER_PART_CAPTIONS ||
-                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR;
+                part == PLAYER_PART_LATENCY || part == PLAYER_PART_HDR || part == PLAYER_PART_CONTACT;
             CHECK(k_enhanced_words[part].count > 0,
                   "every Settings > Enhanced part has its words in this test");
             settings.enhanced_rows[i].labels = k_enhanced_words[part].labels;
@@ -5963,9 +5964,9 @@ static const struct {
     {"SOUND", 2, {PLAYER_PART_SAS, PLAYER_PART_PEAK}},
     {"CONTROLS", 1, {PLAYER_PART_STICK}},
     {"ON-SCREEN", 3, {PLAYER_PART_READOUT, PLAYER_PART_NOTICE, PLAYER_PART_CAPTIONS}},
-    {"ADVANCED", 7,
+    {"ADVANCED", 8,
      {PLAYER_PART_TESS, PLAYER_PART_CULL, PLAYER_PART_LOAD, PLAYER_PART_PAD,
-      PLAYER_PART_SHADOW, PLAYER_PART_FF_SPEED, PLAYER_PART_LINES}}};
+      PLAYER_PART_SHADOW, PLAYER_PART_CONTACT, PLAYER_PART_FF_SPEED, PLAYER_PART_LINES}}};
 
 /* The tab a part is on, by that table; -1 for a part on none. */
 static int enhanced_tab_of(int part) {
@@ -7046,7 +7047,8 @@ static void test_settings_pages(void) {
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_GLYPHS) == 0x468Eu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_MOVIE) == 0x468Fu &&
               PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_CAPTIONS) == 0x4690u &&
-              PLAYER_PART_COUNT == 30,
+              PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_CONTACT) == 0x4691u &&
+              PLAYER_PART_COUNT == 31,
           "the part rows' ids: 13 in the first range, the rest in the second, in part order");
     /* Every part's row, on the tab that shows it: the select button steps the part, Left and
        Right set the value before and after the one marked, and a click on a value sets that
@@ -7375,6 +7377,7 @@ static void test_settings_pages(void) {
             {PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
             {PLAYER_PART_TEXPACK, PLAYER_UI_ENHANCED_GROUP_PICTURE},
             {PLAYER_PART_GLYPHS, PLAYER_UI_ENHANCED_GROUP_PICTURE},
+            {PLAYER_PART_CONTACT, PLAYER_UI_ENHANCED_GROUP_ADVANCED},
             {PLAYER_PART_MOVIE, PLAYER_UI_ENHANCED_GROUP_PICTURE},
             {PLAYER_PART_HDR, PLAYER_UI_ENHANCED_GROUP_PICTURE},
             {PLAYER_PART_LATENCY, PLAYER_UI_ENHANCED_GROUP_MOTION}};
@@ -7404,8 +7407,8 @@ static void test_settings_pages(void) {
             }
         }
         g_flow_text_size_pct = saved;
-        CHECK(whole, "Loading speed, Texture pack, Sharp game text, Sharper movies, HDR output and Low "
-                     "latency show the EXPERIMENTAL tag whole beside their names at every window and "
+        CHECK(whole, "Loading speed, Texture pack, Sharp game text, Contact shadows, Sharper movies, HDR "
+                     "output and Low latency show the EXPERIMENTAL tag whole beside their names at every window and "
                      "text size, and the panel tags them too");
         /* Texture pack's values fit beside its name and tag at every size, so Loading speed is
            the row whose stepper form is checked. */

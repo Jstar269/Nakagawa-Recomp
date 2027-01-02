@@ -1268,8 +1268,8 @@ A game can notice a part when it can read back a changed picture or sound, or me
 These are all of them:
 
 - **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
-  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
-  Automatic, and Fast forward speed while fast forward runs.
+  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Contact shadows,
+  Loading speed on Automatic, and Fast forward speed while fast forward runs.
 - **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling, Soft shadows,
   Smooth lines and patched game files (`files=patch`, on a launch line written by hand).
 
@@ -1298,11 +1298,12 @@ sections 10.15.1 and 11.3.10), `depth` (`32` or `off`, section 10.20), `ssaa` (`
 section 10.22), `glyphs` (`on` or `off`, sections 10.13 and 11.3.5), `texpack` (`on` or `off`, section 11.3.4),
 `shadow` (`soft` or `off`, sections 10.23 and 11.3.13), `texscale` (`2` to `6` or `off`) and `smart2d` (`on` or
 `off`, both sections 10.10 and 11.3.3), `files` (`patch` or `off`, section 11.3.15), `captions` (`on` or `off`,
-section 10.28), `lines` (`smooth` or `off`, sections 10.29 and 11.3.14) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
+section 10.28), `lines` (`smooth` or `off`, sections 10.29 and 11.3.14), `contact` (`on` or `off`, sections 10.30 and
+11.3.17) and `cull` (`on` or `off`, section 11.3.6) are the other keys a
 line may leave out: a missing `mips`, `stick`, `load`, `depth`, `ssaa`, `peak`, `glyphs`, `texpack`, `shadow`,
-`texscale`, `smart2d`, `files`, `captions`, `lines` or
+`texscale`, `smart2d`, `files`, `captions`, `lines`, `contact` or
 `cull` is off by default, `stick=<counts>`, `load=fast`, `shadow=soft`, `files=patch`, `lines=smooth` and `cull=on` need `tier=ace` (`mips=on`, `depth=32`,
-`ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6` and `smart2d=on` do not), the launcher writes
+`ssaa=2|4`, `peak=limit`, `glyphs=on`, `texpack=on`, `texscale=2..6`, `smart2d=on` and `contact=on` do not), the launcher writes
 `;mips=on` for an Enhanced or Ace
 launch with that part on, `;load=fast`, `;shadow=soft`, `;lines=smooth` and `;cull=on` only for an Ace launch with that part on,
 `;depth=32` for an Enhanced or Ace launch with the 32-bit depth part on,
@@ -1312,9 +1313,9 @@ launch with the Unclipped sound part on, `;glyphs=on` for an Enhanced or Ace lau
 (section 11.3.5), `;texpack=on` for an Enhanced or Ace
 launch with the Texture pack part on for a title that has a pack, and `;texscale=<factor>` and `;smart2d=on` for an
 Enhanced or Ace launch with the Texture scaling or the Smart 2D filter part on. The Movie captions switch
-adds `;captions=on` in either tier. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
+adds `;captions=on` in either tier, and the Contact shadows part `;contact=on`. No launcher writes `files` yet: a line that carries it is written by hand. A line writes
 them only when on, in that order, `mips` right after `twin`, `shadow` after `texpack` (and after `pad`, below),
-`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` just before `cull`, and `cull` last, so a line with
+`texscale`, `smart2d`, `files` and then `captions` after `shadow`, `lines` and then `contact` just before `cull`, and `cull` last, so a line with
 them off is the line without them, byte for byte. No environment variable switches a part the line carries:
 `SR_GLYPHS`, `SR_TEX_SCALE` and `SR_SMART_2D`, which once did, are retired, and a run started with one of them set to
 anything stops at once with a line that names the key (sections 10.10 and 10.13). The launcher exports all three
@@ -1452,6 +1453,8 @@ device is created with no feature outside Ace but the last two.
   reads stays 16-bit and unchanged. It is a guest-visible item, not yet admitted. Its entry is section 11.3.12.
 - **Lines:** `lines=smooth` (Ace only) draws a sloped line as one strip at a render scale above 1x, in the frames a
   present commits to guest VRAM. It is a guest-visible item. Its entry is section 11.3.14.
+- **Shading:** `contact=on` darkens the corners of a 3D scene in the frames a present commits to guest VRAM, unless a host
+  twin keeps it off them. It is a guest-visible item, not yet admitted. Its entry is section 11.3.17.
 
 ### 10.4. Stamps and Evidence
 
@@ -1940,7 +1943,8 @@ checks smooth far textures (`"mips"`: `on` or `off`) and the `mips=on` it adds t
 back from the line a session is configured with; `test_play_mode_depth_settings` checks 32-bit depth (`"depth"`: `32`
 or `off`), the `depth=32` it adds to the launch line after `load` and before `ssaa`, and that the runtime's parser
 reads it back; `test_play_mode_glyphs_settings` checks the same of sharp game text (`"glyphs"`: `on` or `off`) and the
-`glyphs=on` it adds after `peak` and before `texpack`.
+`glyphs=on` it adds after `peak` and before `texpack`; `test_play_mode_contact_settings` checks contact shadows
+(`"contact"`: `on` or `off`) and the `contact=on` it adds after `lines` and before `cull`.
 
 ### 10.10. Texture Scaling and the Smart 2D Filter
 
@@ -3816,6 +3820,64 @@ one strip instead (`line_strip` in `src/rt/gpu_sdl3vk/ge_gpu.c`). Section 11.3.1
   draws the same bytes as without the part. It repeats them after changes of the render scale in the same run, and
   checks what the run then says of the part. `ace-selftest` and `test_play_mode_lines_settings` check the key and the settings.
 
+### 10.30. Contact Shadows (`contact=on`)
+
+Soft darkening where surfaces of a 3D scene meet: in corners, along the foot of a wall, around the base of a box
+([#6388](https://github.com/Jstar269/nakagawa-recomp/issues/6388)). `contact=on` needs nothing
+declared per title: it works from the frame's own depth buffer and the game's own projection. The limits below name the
+games it does nothing for. Section 11.3.17 is what the guest can observe.
+
+- **Technique.** Screen-space ambient occlusion, written from published descriptions: the idea is Mittring's ("Finding
+  Next Gen: CryEngine 2", 2007), the paired samples Loos and Sloan's ("Volumetric Obscurance", 2010), the fall-off with
+  distance McGuire, Osman, Bukowski and Hennessy's ("The Alchemy Screen-Space Ambient Obscurance Algorithm", 2011), the
+  edge-aware blur Tomasi and Manduchi's ("Bilateral Filtering for Gray and Color Images", 1998), and the step back to
+  the picture's own pixels Kopf, Cohen, Lischinski and Uyttendaele's ("Joint Bilateral Upsampling", 2007). No code of
+  another project is used. The pass is `shaders/contact.comp`, `contact_pass.c` and `contact_gpu.inc` in
+  `src/rt/gpu_sdl3vk/`.
+- **What is shaded.** A draw through the game's own perspective that writes depth and covers what is behind it. The
+  pass runs inside the frame, before the first draw that goes over those surfaces, so text, menus, smoke, glass and
+  added light blend onto the darkened picture as the game blends them and change nowhere themselves. What a draw is
+  comes from its GE state: through mode, which smooth motion's HUD mask reads too (section 10.6), or a projection
+  without perspective is 2D. A draw that writes no depth, or whose blend shows what is behind, is transparent.
+- **Distance** comes from each game's own projection matrix, viewport and depth range, whichever way its depth runs and
+  also where the view is part of that matrix. Each camera's surfaces are shaded with the camera they were drawn with. A
+  game without a perspective gets no shading, and the exit line counts its draws. Past 127 cameras in the numbering,
+  which starts again between frames, further ones are not shaded.
+- **Size.** The darkening reaches 12 PSP pixels and leaves at least 35% of the light. It is worked out on a grid of 2x
+  the PSP's pixels at 2x, 4x, 6x and 8x, and of 1x at 1x, 3x, 5x and 7x, and then brought to the picture's own pixels.
+  The reach is in PSP pixels, so a shadow covers the same part of the picture at every render scale.
+- **A scene** starts where a game clears the depth of at least three quarters of the screen in both directions and ends
+  at the next such clear. It gets at most four passes, and a frame at most twelve. After that, later surfaces get the
+  scene's last pass where nothing was drawn over them, or none.
+- **With other parts.** With Full 32-bit colour or supersampling the shading goes into the host's own picture and guest
+  memory keeps the game's (sections 10.11 and 10.21); without them it goes into the frame itself. Smooth motion gets
+  the shaded frame. Ray traced light replaces contact shadows: while it is on, the renderer calls
+  `gegpu_note_ray_light(1)` and no pass runs. Nothing on `main` calls it yet
+  ([#1330](https://github.com/Jstar269/nakagawa-recomp/issues/1330)).
+- **When depth is missing or wrong.** No depth buffer, no image of it, or depth the game or its CPU wrote since the
+  last draw: the scene ends, the picture stays as the game drew it, and the exit line counts it (`depth_lost`). If the
+  device cannot make the pass, the part is reported unavailable with the reason and the run goes on without it.
+- **Limits.** These games or places get no shading: a game that never clears its depth, or draws in tiles (each clear is
+  too small); a frame the software renderer draws; the extra width of Widescreen. A very near clipping plane leaves too
+  few 16-bit depth steps, and the shading fades away by itself; 32-bit depth (section 10.20) helps there. A sky box that
+  writes depth is a surface and can get dark corners. So is glass that writes depth and has its transparency only in
+  its texture. Like every screen-space method, it does not see what is off the screen or hidden, so a wall's foot
+  behind an object is shaded unevenly.
+- **Tests.** `gpu-coherence-selftest`'s `contact` case draws a synthetic room with a box. Its corners get darker, and
+  flat walls, text and the smoke and glass in front of a flat wall keep every byte. Over a corner, the smoke, the added
+  light and the glass blend onto the darkened picture as the game's own blend says. It covers two cameras, none,
+  reversed depth, a far and a very near plane, many changes between solid and transparent draws, a wall added to a
+  corner that is already dark, depth that is missing or overwritten, and the stand-in for ray traced light. It runs at
+  1x, 2x and 4x, and the darker corners and the flat walls also at 3x, 5x and 8x. With the part off it compares the
+  picture with the software renderer's at 1x, and `--contact-pictures` writes it at any scale so that two builds can be
+  compared. `ace-selftest` and `test_play_mode_contact_settings` check the key and the settings.
+- **Shown:** the above, on lavapipe (Mesa's software Vulkan driver), at 2x also under the validation layer, without an
+  error. 110 pictures with the part off, at 1x to 5x and 8x, and at 2x with the host twin, supersampling and 32-bit
+  depth, are byte for byte those of the build before it. The buffers take 11 MB at 2x and 78 MB at 8x.
+- **Not shown:** any real game, any graphics card, and the cost on one. On lavapipe one pass took 4 ms at 1x, 15 ms at 2x,
+  27 ms at 4x and 60 ms at 8x, which says nothing about a graphics card. Draws the graphics card transforms itself
+  (`SR_GPU_TNL`) are not tested, because lavapipe cannot do that.
+
 ## 11. Guest-Visible Items
 
 Sections 10.3, 10.6, 10.8, 10.11 and 10.22 describe host-only features: what the guest reads, in its registers, memory and timing, is the
@@ -5383,3 +5445,28 @@ The rest of this entry specifies future work.
 5. Four held windows at 30 updates each must raise no `ENHANCEMENT_LOGIC_SLOWED`. Four unheld windows at
    that rate must still warn. Check the HUD, player line, late pad plan, rate report, switch log and totals.
 6. Record and replay across a hold with `SR_DETERMINISTIC_CLOCK=1`. Compare switches and checkpoints.
+
+#### 11.3.17. Contact Shadows (`contact=on`, Not Yet Admitted)
+
+The feature of section 10.30 (#6388). How it works is described there; this entry is what the guest can observe.
+
+- **Status: Experimental, not admitted under section 11.2.** Its key, its library and per-title settings and this entry
+  are in place (items 2, 3 and 6). The runs of item 4 are owed: no title has been run with it.
+- **Key and off switch.** `contact=on` or `contact=off` on the launch line (section 10.1), an optional key: a line
+  without it reads as off, and any other value refuses the line. The player has a library setting and a per-title
+  setting, "Contact shadows" (`"contact"`), each able to turn it off alone; an unknown value in a settings file reads as
+  off. The line carries `;contact=on` only for an Enhanced or Ace launch with the part on. Performance mode holds it off.
+  A game built before the key would refuse the whole line, so the player leaves the key out for it and says so.
+- **Never silent.** A run with it on prints `ACE_MODE: contact on (...)`, `CONTACT: on (...)`, without a host twin the
+  line `CONTACT: guest-visible: every present commits the darkened frame to guest VRAM`, and at its end `CONTACT: exit
+  (...)` with the scenes, passes and reasons for none. The report carries `contact`. A run in which no scene was shaded
+  reports the part as not run.
+- **What it changes:** the colour of the surfaces it darkens (section 10.30) in the frame a present commits, and in a
+  target the game reads as a texture or copies. Never alpha, and never depth.
+- **VRAM bytes:** differ in those pixels without a host twin. With Full 32-bit colour or supersampling they are the same
+  with the part on or off.
+- **Readbacks:** the same as VRAM: a GE or display readback, save picture or screenshot that covers them.
+- **Timing:** differs in host time only. The GE timing model, the VBLANK schedule and the media clocks are unchanged.
+- **I/O speed:** unchanged.
+- **Tier:** Enhanced and Ace. **Default:** off, and in no graphics preset.
+- **Nothing worse (section 11.2, item 4):** not shown. The tests are synthetic.

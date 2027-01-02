@@ -69,6 +69,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
     {"Sharper movies", "Off",
      "Uses Anime4K or FSR 1 to make movies sharper."},
     {"Movie captions", "Off", "Shows captions from captions.txt in your data folder."},
+    {"Contact shadows", "Off",
+     "Darkens corners and where things touch in 3D scenes. Uses the GPU. Save pictures show it too."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

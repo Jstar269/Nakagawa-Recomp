@@ -183,6 +183,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/ace_hud.c \
               src/rt/gpu_sdl3vk/fsr1_pass.c \
               src/rt/gpu_sdl3vk/hdr_pass.c \
+              src/rt/gpu_sdl3vk/contact_pass.c \
               src/rt/gpu_sdl3vk/anime4k_pass.c \
               src/core/nk_shared_helpers.c \
               src/core/nk_input_profile.c \
@@ -281,7 +282,7 @@ HLE_INCLUDES := -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec -Isrc/rt/atrac3p/li
 # tex_scale.c names soft-shadow textures by an HMAC over the runtime's SHA-256 (vfpu_tables.c),
 # which the runtime's own RT_SRCS already carry.
 GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
-              src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c src/rt/texrepl_dds.c \
+              src/rt/gpu_sdl3vk/glyph_recon.c src/rt/gpu_sdl3vk/contact_pass.c third_party/xbrz/xbrz.c src/rt/texrepl.c src/rt/texrepl_dds.c \
               src/core/nk_zip.c src/core/nk_psp_inflate.c src/rt/vfpu_tables.c
 
 # Everything needed to LINK src/rt/gpu_sdl3vk/sdl3vk.c, in one place. sdl3vk.c

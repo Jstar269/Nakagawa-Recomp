@@ -91,6 +91,7 @@
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
 #define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.29, 11.3.14) */
+#define ACE_HAS_CONTACT 1       /* contact=on: contact shadows in a 3D scene's corners (10.30, 11.3.17) */
 #define ACE_HAS_FILES 1         /* files=patch: a package's byte ranges over disc files (11.3.15) */
 #define ACE_HAS_CAPTIONS 1      /* captions=on: the user's own captions over a game's movies (10.28) */
 
@@ -155,6 +156,8 @@ typedef struct {
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
     int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
                         above 1x (guest-visible, 10.29 and 11.3.14) */
+    int contact;     /* contact=on: the Vulkan renderer darkens the corners of a 3D scene from its depth
+                        (guest-visible, 10.30 and 11.3.17) */
 } AceConfig;
 
 typedef enum {
@@ -183,6 +186,7 @@ typedef enum {
     ACE_FEATURE_LINES,
     ACE_FEATURE_FILES,
     ACE_FEATURE_CAPTIONS,
+    ACE_FEATURE_CONTACT,
     ACE_FEATURE_COUNT
 } AceFeature;
 

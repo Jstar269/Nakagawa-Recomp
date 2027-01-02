@@ -347,6 +347,7 @@ typedef struct {
      * 2 for a later one, which reads the destination snapshot the batch before it read, so
      * submit_list_ops copies none before it; 0 for every other batch. */
     uint8_t mp;
+    uint16_t contact;  /* contact=on only: what the draw is to contact shadows (contact_gpu.inc); 0 otherwise */
 } Batch;
 
 /* Everything besides level 0 that shapes a cached mip chain and its sampler (#1373). All
@@ -1229,6 +1230,9 @@ static void twin_depth_free(DepthEnt *d);
 static VkDescriptorSet twin_dset(const Batch *b);
 static void twin_pc(const Batch *b, PushPC *out);
 static int twin_init(int color);
+static int s_contact;                      /* contact shadows run (contact_gpu.inc) */
+static void contact_make(void);
+static int contact_finish(const struct Target *t);
 static void twin_release(void);
 static Target *s_snap_src = NULL;          /* what the snapshot currently holds */
 static uint64_t s_snap_srcgen = 0;
@@ -5590,6 +5594,13 @@ static int submit_list(Target *t, const Batch *arr, uint32_t n) {
     return ok;
 }
 
+#include "contact_gpu.inc"   /* contact shadows (#6388): the passes between a scene's draws */
+
+/* The batches of the current target. */
+static int submit_target_list(Target *t, const Batch *arr, uint32_t n) {
+    return __builtin_expect(s_contact, 0) ? contact_submit_list(t, arr, n) : submit_list(t, arr, n);
+}
+
 /* The wing batches, each run of one canvas submitted like a target's own (snapshots for
  * destination reads included: the snapshot then holds the canvas, and s_snap_src says so). */
 static int submit_wings(void) {
@@ -5608,13 +5619,13 @@ static int submit_wings(void) {
 static int submit_pending(void) {
     if (__builtin_expect(s_nwbatch != 0, 0)) {
         int ok = 1;
-        if (s_nbatch && s_cur) ok = submit_list(s_cur, s_batch, s_nbatch);
+        if (s_nbatch && s_cur) ok = submit_target_list(s_cur, s_batch, s_nbatch);
         if (!submit_wings()) ok = 0;
         if (!s_nbatch || s_cur) batches_reset();
         return ok;
     }
     if (!s_nbatch || !s_cur) { if (s_nbatch == 0) batches_reset(); return 1; }
-    int ok = submit_list(s_cur, s_batch, s_nbatch);
+    int ok = submit_target_list(s_cur, s_batch, s_nbatch);
     batches_reset();
     return ok;
 }
@@ -5744,6 +5755,7 @@ static int target_readback(Target *t) {
         fprintf(stderr, "gegpu: target readback abandoned: pending batch did not submit\n");
         return 0;
     }
+    if (s_contact && !s_twin && !contact_finish(t)) return 0;
     readback_poll();
     if (t->clean_gen == t->render_gen) return 1;   /* VRAM already current */
     if (t->draw_y0 >= t->draw_y1) {
@@ -5790,6 +5802,7 @@ static int target_readback_span(Target *t, uint32_t off, uint32_t bytes) {
 static int target_prepare_present(Target *t) {
     if (!t || !t->gpu_valid) return 0;
     if (t == s_cur && s_nbatch && !submit_pending()) return 0;
+    if (s_contact && !contact_finish(t)) return 0;
     /* The presenter shows the twin (s_twin) when it is in step with the image: ready it for the
      * blit on the GE chain, which the flush below submits ahead of the presenter's own work. A
      * twin that is behind is re-seeded here, and this present shows the authentic image. */
@@ -6524,6 +6537,7 @@ static void twin_off_for_run(const char *what) {
     for (int i = 0; i < MAX_DEP; i++) twin_depth_free(&s_deps[i]);
     s_tsnap_src = NULL;
     twin_release();
+    contact_make();                        /* the target itself is shown from here, at its own scale */
 }
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -6542,7 +6556,7 @@ static int twin_target_make(Target *t) {
     if (!make_image(TSCL_W, TSCL_H, VK_FORMAT_R8G8B8A8_UNORM,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (t->rmw_set ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                    (t->rmw_set || s_contact ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
                     &t->timg, &t->tmem)) return 0;
     if (!make_view(t->timg, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &t->tview)) return 0;
     t->tlayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -6572,7 +6586,7 @@ static int twin_depth_make(DepthEnt *d) {
      * out of an image made without the usage is not valid, whatever a driver does with it (#3479). */
     if (!make_image(TSCL_W, TSCL_H, s_depth_fmt,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (s_contact ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
                     &d->timg, &d->tmem)) return 0;
     if (!make_view(d->timg, s_depth_fmt, VK_IMAGE_ASPECT_DEPTH_BIT, &d->tview)) return 0;
     d->tlayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -6848,7 +6862,7 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         /* STORAGE_BIT only on the interlock path (#2109): the RMW batches store into the image. */
         s_target_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                         (s_dst_interlock || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
+                         (s_dst_interlock || s_contact || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
         ImageFail fail;
         if (!make_image_quiet(SCL_W, SCL_H, 1u, VK_FORMAT_R8G8B8A8_UNORM, s_target_usage, &t->img, &t->mem, &fail)) {
             target_image_failed(0, fba, &fail);
@@ -7458,7 +7472,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     ImageFail made;
     if (!make_image_quiet(SCL_W, SCL_H, 1u, s_depth_fmt,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (s_contact ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u),
                           &d->img, &d->mem, &made)) {
         target_image_failed(1, zba, &made);
         goto fail;
@@ -7674,6 +7688,7 @@ static int begin_target(void) {
     }
     if (s_cpu_profile) s_cpu_profile_stats.target_acquires++;
     if (s_nbatch) submit_pending();
+    if (s_contact && s_cur) (void)contact_finish(s_cur);
     s_cur = target_acquire();
     return s_cur != NULL;
 }
@@ -11007,6 +11022,7 @@ static int snapshot_refresh(Target *src) {
     if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
     if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     if (s_nbatch) submit_pending();
+    if (s_contact) (void)contact_finish(src);
     uint64_t decision_started = cpu_profile_now();
     if (s_snap_src == src && s_snap_srcgen == src->render_gen) {
         cpu_profile_add(GEGPU_CPU_SNAPSHOT_DECISION, decision_started);
@@ -12578,7 +12594,7 @@ static int batch_extends(const Batch *last, const Batch *b, uint32_t first) {
            last->sx == b->sx && last->sy == b->sy && last->sw == b->sw && last->sh == b->sh &&
            !memcmp(last->bconst, b->bconst, sizeof(b->bconst)) &&
            !memcmp(&last->pc, &b->pc, sizeof(b->pc)) && last->dset == b->dset && last->pset == b->pset &&
-           last->point == b->point && last->mp == b->mp;
+           last->point == b->point && last->mp == b->mp && last->contact == b->contact;
 }
 
 /* A depth-tested stencil state whose stencil-fail op runs, or whose depth-fail op runs and is
@@ -12737,6 +12753,7 @@ static void append(Batch *b, uint32_t first, uint32_t count) {
     if (s_cpu_profile) s_cpu_profile_stats.append_calls++;
     if (b->sw <= 0 || count == 0) return;
     s_soft_last.on = 0;
+    if (s_contact) contact_tag(b, first, count);
     sr_vram_mark_renderer_pending();
     if (g_ace_on && s_cur && !key_is_ram(s_cur->fba)) ace_note_target_draw(s_cur->fba);
     if ((((uint32_t)b->pc.cfg[0] >> 8) & F_SHBLEND) && sr_perf_enabled)
@@ -14110,6 +14127,7 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     }
     /* Let hook_tri see which triangles interpolate different highlights. */
     if (p->params->separate && highlight_mask_partial()) return 0;
+    if (s_contact && contact_reads_alpha()) return 0;
     /* At 1x a textured triangle takes ge.c's whole-number planes, made from its three corners (tri_uvq). A vertex stage
      * sees one corner at a time. */
     if (s_scale == 1 && s_ge->tex_enable) return 0;
@@ -15515,6 +15533,7 @@ static int hook_xfer(uint32_t startdata) {
         queued_draws_meet(&from) || queued_samples_meet(&to)) {
         if (!submit_pending()) return 0;
     }
+    if (s_contact && !contact_finish(src)) return 0;
     /* The copy reads the newest pixels of its source box, and grows dst's drawn box as a draw does. The
      * write-backs reach the two images as held CPU writes, which they take before the copy. */
     if (!depth_before_colour(&from) || !depth_before_colour(&to) || !vram_box_settle(&from, src)) return 0;
@@ -15899,6 +15918,7 @@ int gegpu_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             (unsigned long long)s_cnt_present_gpu + s_cnt_present_cpu, fbaddr, fmt, stride, s_ready);
     }
     if (!s_ready) return GEGPU_PRESENT_NOT_RESIDENT;
+    if (s_contact) contact_frame();
     readback_poll();
     tex_dump_collect();   /* the texture dump's finished files, counted (no wait; nothing when none is out) */
     tex_xs_retire_collect();   /* retired scaled copies the GPU is done with (no wait; nothing when none) */
@@ -16299,16 +16319,17 @@ static int scale_set_make(ScaleSet *n) {
     const VkImageAspectFlags ca = VK_IMAGE_ASPECT_COLOR_BIT, za = VK_IMAGE_ASPECT_DEPTH_BIT;
     const VkImageUsageFlags xfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const VkImageUsageFlags cu = xfer | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    const VkImageUsageFlags zu = xfer | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    const VkImageUsageFlags zu = xfer | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                 (s_contact ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u);
     const VkImageUsageFlags su = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     for (int i = 0; i < MAX_TGT; i++) {
         const Target *t = &s_tgts[i];
         if (!t->used) continue;
         if (!scale_image_make(&n->color[i], w, h, rgba,
-                              cu | (s_dst_interlock || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+                              cu | (s_dst_interlock || s_contact || SR_GPU_DSTREAD_MUTANT == 4 ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
                               ca)) return 0;
         if (!t->timg) continue;
-        if (!scale_image_make(&n->tcolor[i], tw, th, rgba, cu | (t->rmw_set ? VK_IMAGE_USAGE_STORAGE_BIT : 0u), ca))
+        if (!scale_image_make(&n->tcolor[i], tw, th, rgba, cu | (t->rmw_set || s_contact ? VK_IMAGE_USAGE_STORAGE_BIT : 0u), ca))
             return 0;
         if (n->ssaa > 1 && !scale_image_make(&n->resolve[i], w, h, rgba, xfer | VK_IMAGE_USAGE_SAMPLED_BIT, 0u))
             return 0;
@@ -16613,6 +16634,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     }
     if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
     if (s_smooth_lines) ace_set_lines_scale(s_scale);
+    contact_make();
     fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
             (double)(SDL_GetTicksNS() - started) / 1e6);
     return 1;
@@ -16969,6 +16991,7 @@ static int startup_check(void) {
 
 #ifdef SR_GPU_COHERENCE_SELFTEST
 #include "ge_gpu_selftest.inc"
+#include "contact_gpu_selftest.inc"
 #endif
 #ifdef SR_GPU_TEXSCALE_SELFTEST
 #include "tex_scale_gpu_selftest.inc"
@@ -17345,6 +17368,7 @@ static int gegpu_init_parts(void) {
     /* Smooth lines (line_strip): Ace runs only, and nothing to smooth at the PSP's own resolution. The request decides:
      * a renderer start at 1x switches the part off, and a later start above 1x has to bring it back. */
     s_smooth_lines = g_ace_on && ace_requested()->lines;
+    contact_choose();
     if (s_smooth_lines && s_scale < 2) ace_set_lines_scale(s_scale);   /* above 1x: once the renderer is up */
     tex_repl_init(g_ace_on);
     tex_soft_init();
@@ -17561,6 +17585,7 @@ static int gegpu_init_parts(void) {
         return 0;
     }
 #endif
+    contact_make();
     /* The last step that can fail (#2578), before the pipeline cache opens. */
     if (!startup_check()) return 0;
     /* Last, so a failed init leaves no query pool and the switch off. */
@@ -17735,6 +17760,7 @@ static void gegpu_release(void) {
         s_glyphs_asked = s_glyphs = s_glyphs_made = 0;
     }
     s_smooth_lines = 0;
+    contact_shutdown();
     tex_dump_shutdown();   /* its exit line; nothing else depends on it */
     tex_repl_shutdown();   /* the exit line, the pack closed; the scaled-copy machinery it used goes next */
     tex_soft_shutdown();

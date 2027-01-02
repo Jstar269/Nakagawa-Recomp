@@ -1,0 +1,169 @@
+#version 450
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Copyright (C) 2026-2027 the Nakagawa Recomp authors */
+/* contact.comp - contact shadows (gpu_sdl3vk/contact_pass.c, #6388): screen-space ambient occlusion from
+ * the depth a 3D scene left. One module, four stages, chosen by STAGE. Written from these descriptions:
+ *   - M. Mittring, "Finding Next Gen: CryEngine 2", SIGGRAPH 2007 course: occlusion from the depth buffer;
+ *   - B. Loos and P.-P. Sloan, "Volumetric Obscurance", I3D 2010: samples in pairs on both sides of a pixel;
+ *   - M. McGuire et al., "The Alchemy Screen-Space Ambient Obscurance Algorithm", HPG 2011: the height of an
+ *     occluder over its distance, with a fall-off;
+ *   - C. Tomasi and R. Manduchi, "Bilateral Filtering for Gray and Color Images", ICCV 1998, and J. Kopf et
+ *     al., "Joint Bilateral Upsampling", SIGGRAPH 2007: the blur, and the step back to the picture's size.
+ *
+ * Depth after the perspective divide is a straight line across the screen on any flat surface, however it is
+ * tilted. So the mean of two samples on opposite sides of a pixel is the pixel's own value on a flat wall,
+ * and nearer than it in a corner. No normals are needed, which a 16-bit depth buffer gives badly. */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+const int STAGE_GRID = 0, STAGE_OCCLUSION = 1, STAGE_BLUR = 2, STAGE_APPLY = 3;
+layout(constant_id = 0) const int STAGE = 0;
+const int SHADE = 0;   /* STAGE_APPLY's modes; the other two change no colour: */
+const int SEEN = 1;    /* note new pixels as the camera's surfaces, still to be shaded */
+const int NEVER = 2;   /* note new pixels as no surface at all */
+
+layout(set = 0, binding = 0) uniform sampler2D u_depth;
+layout(set = 0, binding = 1, rgba8) uniform image2D u_color;
+/* Two words a device pixel. First what it was when a pass last saw it: bits 0-15 its depth, 16-23 the light
+ * that is left (255: all), 24-30 its camera (0: no surface), 31: set. Then its colour after that pass. */
+layout(set = 0, binding = 2, std430) buffer Seen { uint seen[]; };
+/* Three numbers a grid pixel: its nearness or -1, and the light before and after each blur. */
+layout(set = 0, binding = 3, std430) buffer Work { float work[]; };
+
+layout(push_constant) uniform Push {
+    ivec4 box;             /* [xy, zw) in the pixels this stage writes */
+    ivec4 limit;           /* the grid pixels that hold this scene's depth */
+    vec2 focal;            /* grid pixels a unit of slope covers */
+    float infinity_depth;  /* the depth, 0 to 65535, of a point infinitely far away */
+    float toward;          /* 1: nearer is a larger depth; -1: a smaller one */
+    float clear_depth;
+    float quantum;         /* the step of a stored depth, in 1/65535 */
+    float radius;          /* grid pixels */
+    float reach;           /* the radius as a fraction of the distance */
+    int scale, grid;       /* device and grid pixels a guest pixel */
+    int width, grid_width; /* of a row */
+    uint camera;
+    int mode;              /* STAGE_BLUR: 0 along x, 1 along y; STAGE_APPLY: SHADE, SEEN or NEVER */
+} pc;
+
+const int PAIRS = 8;
+const float STRENGTH = 2.2, DARKEST = 0.35;
+
+/* 1 / distance, up to a factor the whole picture shares. Not positive: no point in front of the camera. */
+float nearness(float depth) { return (depth - pc.infinity_depth) * pc.toward; }
+float stored(ivec2 p) { return texelFetch(u_depth, p, 0).r * 65535.0; }
+
+bool inside(ivec2 g) { return all(greaterThanEqual(g, pc.limit.xy)) && all(lessThan(g, pc.limit.zw)); }
+int cell(ivec2 g, int what) { return 3 * (g.y * pc.grid_width + g.x) + what; }
+float grid_at(ivec2 g) { return inside(g) ? work[cell(g, 0)] : -1.0; }
+
+void stage_grid(ivec2 g) {
+    ivec2 p = (g * pc.scale + pc.scale / 2) / pc.grid;
+    float d = stored(p), n = nearness(d);
+    uint s = seen[2 * (p.y * pc.width + p.x)];
+    bool other = (s >> 31) != 0u && (s & 0xFFFFu) == uint(d + 0.5) && ((s >> 24) & 127u) != pc.camera;
+    work[cell(g, 0)] = other || d == pc.clear_depth || !(n > 0.0) ? -1.0 : n;
+}
+
+void stage_occlusion(ivec2 g) {
+    float n = grid_at(g), light = 1.0;
+    /* Where a step of the depth buffer is no longer small against the reach, its stairs would show. */
+    float fine = n > 0.0 ? 1.0 - smoothstep(0.06, 0.25, pc.quantum / (n * pc.reach)) : 0.0;
+    if (fine > 0.0) {
+        float turn = (float(((g.x & 3) + 4 * (g.y & 3)) * 7 & 15) + 0.5) / 16.0, sum = 0.0, pairs = 0.0;
+        for (int i = 0; i < PAIRS; i++) {
+            float r = (float(i) + turn) / float(PAIRS) * pc.radius, a = float(i) * 2.3999632 + turn * 3.1415927;
+            ivec2 o = ivec2(round(r * vec2(cos(a), sin(a))));
+            if (o == ivec2(0)) o = ivec2(1, 0);
+            if (!inside(g + o) || !inside(g - o)) continue;
+            float n0 = work[cell(g + o, 0)], n1 = work[cell(g - o, 0)];
+            /* How much nearer the two lie. All lengths are fractions of this pixel's distance. */
+            vec2 gap = 1.0 - n / max(vec2(n0, n1), 1e-6);
+            /* A sample on something far in front hides what is beside this pixel: the pair says nothing. */
+            if (any(greaterThan(gap, vec2(pc.reach)))) continue;
+            pairs += 1.0;
+            if (!(n0 > 0.0) || !(n1 > 0.0) || any(lessThan(gap, vec2(-pc.reach)))) continue;
+            /* What a flat wall can show: three depths rounded to a step, and corners snapped to 1/16 pixel. */
+            float flat_error = 1.5 * pc.quantum + 0.0625 * abs(n1 - n0) / length(vec2(o));
+            float rise = (0.5 * (n0 + n1) - n - flat_error) / n;
+            if (rise <= 0.0) continue;
+            vec2 across = vec2(o) / pc.focal;
+            float d2 = dot(across, across) + 0.5 * dot(gap, gap);
+            sum += rise / sqrt(d2) * max(1.0 - d2 / (pc.reach * pc.reach), 0.0);
+        }
+        if (pairs > 0.0) light = 1.0 - min(STRENGTH * fine * sum / max(pairs, 3.0), 1.0 - DARKEST);
+    }
+    work[cell(g, 1)] = light;
+}
+
+void stage_blur(ivec2 g) {
+    ivec2 along = pc.mode == 0 ? ivec2(1, 0) : ivec2(0, 1);
+    float n = grid_at(g), v = work[cell(g, 1 + pc.mode)];
+    if (n > 0.0) {
+        /* Follow the surface: the flatter of the two sides says where its next pixels lie. */
+        float before = grid_at(g - along), after = grid_at(g + along);
+        float s0 = before > 0.0 ? n - before : 1e9, s1 = after > 0.0 ? after - n : 1e9;
+        float slope = abs(s0) < abs(s1) ? s0 : s1, total = 1.0;
+        if (abs(slope) > n) slope = 0.0;
+        for (int i = -3; i <= 3; i++) {
+            float m = grid_at(g + i * along);
+            if (i == 0 || !(m > 0.0)) continue;
+            float off = abs(m - n - slope * float(i));
+            float w = (1.0 - abs(float(i)) * 0.22) * max(1.0 - off / (0.25 * pc.reach * n + 2.0 * pc.quantum), 0.0);
+            v += w * work[cell(g + i * along, 1 + pc.mode)];
+            total += w;
+        }
+        v /= total;
+    }
+    work[cell(g, 2 - pc.mode)] = v;
+}
+
+/* The light at device pixel p of nearness n: the four grid pixels around it, by how close they are and by
+ * whether they lie on the same surface. */
+float light_at(ivec2 p, float n) {
+    vec2 at = (vec2(p) + 0.5) * float(pc.grid) / float(pc.scale) - 0.5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = at - vec2(base);
+    float v = 0.0, total = 0.0, nearest = 1e9, light = 1.0;
+    for (int i = 0; i < 4; i++) {
+        ivec2 c = ivec2(i & 1, i >> 1), g = base + c;
+        float m = grid_at(g);
+        if (!(m > 0.0)) continue;
+        float l = work[cell(g, 1)], off = abs(m - n);
+        vec2 b = mix(1.0 - f, f, vec2(c));
+        float w = b.x * b.y * max(1.0 - off / (0.5 * pc.reach * n + 2.0 * pc.quantum), 0.0);
+        v += w * l;
+        total += w;
+        if (off < nearest) { nearest = off; light = l; }
+    }
+    return total > 0.01 ? v / total : light;
+}
+
+void stage_apply(ivec2 p) {
+    int at = 2 * (p.y * pc.width + p.x);
+    float d = stored(p), n = nearness(d);
+    uint depth = uint(d + 0.5), s = seen[at], camera = pc.mode == NEVER ? 0u : pc.camera, had = 255u, light = 255u;
+    vec4 c = imageLoad(u_color, p);
+    if ((s >> 31) != 0u && (s & 0xFFFFu) == depth) {
+        /* Seen before. Another colour on the same depth is something drawn over the surface, which stays. */
+        if (pc.mode != SHADE || ((s >> 24) & 127u) != camera || (packUnorm4x8(c) & 0xFFFFFFu) != seen[at + 1]) return;
+        had = (s >> 16) & 255u;
+    }
+    if (pc.mode == SHADE && d != pc.clear_depth && n > 0.0) light = uint(light_at(p, n) * 255.0 + 0.5);
+    light = min(light, had);
+    if (light < had) {
+        /* A surface already darkened gets only what is new, so no pass darkens it twice. */
+        c.rgb *= float(light) / float(had);
+        imageStore(u_color, p, c);
+    }
+    seen[at] = 0x80000000u | (camera << 24) | (light << 16) | depth;
+    seen[at + 1] = packUnorm4x8(c) & 0xFFFFFFu;
+}
+
+void main() {
+    ivec2 p = pc.box.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.box.zw))) return;
+    if (STAGE == STAGE_GRID) stage_grid(p);
+    else if (STAGE == STAGE_OCCLUSION) stage_occlusion(p);
+    else if (STAGE == STAGE_BLUR) stage_blur(p);
+    else stage_apply(p);
+}

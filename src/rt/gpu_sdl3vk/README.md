@@ -344,6 +344,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - `glyph_recon.h` / `glyph_recon.c`, `glyph_gpu.inc` — sharp game text (#2110): the setting, the
   refusals and the rebuild in C, and the Vulkan half that `ge_gpu.c` includes. In the player.
   Selftests: `glyph-recon-selftest` (CPU) and `gpu-glyph-selftest` (`glyph_gpu_selftest.inc`).
+- `contact_pass.h` / `contact_pass.c`, `contact_gpu.inc` — contact shadows (`contact=on`, #6388): the Vulkan pass with
+  the camera maths, and the half that `ge_gpu.c` includes, which finds a frame's 3D scenes and runs the pass between
+  their draws; shader `shaders/contact.comp`, embedded as `contact_comp.inc`. In the player. Selftest: the `contact`
+  case of `gpu-coherence-selftest` (`contact_gpu_selftest.inc`).
 - `ace_ui.h` / `ace_ui.c` — Ace Mode's in-game UI (the launch notice, the speed readout and the
   on-screen keyboard), drawn through `src/ui/backend/nk_ui_vk.c` over the presented frame. In the
   player. Selftest: `ace-ui-selftest`.
