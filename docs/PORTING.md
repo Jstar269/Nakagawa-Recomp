@@ -18,8 +18,11 @@ Everything else (runtime, codegen, GPU backend) is shared.
 ## Try it first, without a game
 
 This builds a small PSP program of this project, gives it a name and a C file of your own, and starts it. It needs no
-game. The commands are for Linux, from the repository's folder, after the
-[Linux prerequisites](LINUX_DEVELOPMENT.md#prerequisites) with PSPDEV.
+game. Run the commands from the repository's folder, on Linux after the
+[Linux prerequisites](LINUX_DEVELOPMENT.md#prerequisites) with PSPDEV, on Windows after
+[Setup](SETUP.md#prerequisites) with
+[WSL 2 and PSPDEV](SETUP.md#showcase-demos-on-windows-wsl-2-and-pspdev). On Windows, step 1 runs in Ubuntu, with `make`
+installed there and the `export` line of the Linux prerequisites, and step 3 runs in PowerShell.
 
 1. Build the PSP program into a folder beside the repository:
 
@@ -48,6 +51,15 @@ game. The commands are for Linux, from the repository's folder, after the
    make -j4 run GAME_NAME=my-port GAME_ELF=../my-port/program/profile_zero_guest.prx \
        GAME_BASE=0x08804000 GAME_ENTRY=0x08804150 \
        APP_NAME="Example Port" APP_ID=Example.Port \
+       NK_PORT_API=1 NK_PORT_SOURCES=../my-port/start.c
+   ```
+
+   In PowerShell:
+
+   ```powershell
+   mingw32-make -j4 run GAME_NAME=my-port GAME_ELF=../my-port/program/profile_zero_guest.prx `
+       GAME_BASE=0x08804000 GAME_ENTRY=0x08804150 `
+       APP_NAME="Example Port" APP_ID=Example.Port `
        NK_PORT_API=1 NK_PORT_SOURCES=../my-port/start.c
    ```
 
@@ -252,10 +264,10 @@ partition based below the runtime's stacks (an image linked low)
 ## Step 5: Build
 
 ```bash
-mingw32-make GAME_NAME=mygame GAME_ELF=place_game_here/EBOOT.elf GAME_BASE=0x08804000 GAME_ENTRY=0x08804000
+mingw32-make GAME_NAME=mygame GAME_ELF=place_game_here/EBOOT.elf GAME_BASE=0x08804000 GAME_ENTRY=0x08804150
 ```
 
-On Linux the command is `make`. The build ends with `Build finished: build/mygame/mygame`.
+On Linux the command is `make`. The build ends with `Build finished: build/mygame/mygame` (`mygame.exe` on Windows).
 
 Use `tools/nk_manager.ps1 -TitleManifest` with the title's validated manifest and
 explicit private bindings. The canonical manager supports generic title planning;
@@ -268,11 +280,18 @@ The first build can be substantially slower than a runtime-only rebuild because 
 ## Step 6: Run and observe
 
 Add the goal `run` to the line of Step 5: it builds what changed and starts the game in a window. Or start the program
-yourself (on Windows it is `mygame.exe`):
+yourself:
 
 ```bash
 SR_UI_ROOT="$PWD" PSP_ISO=/path/to/your/game.iso \
     build/mygame/mygame --image build/mygame/mygame_image.bin 0x08804000 0x08804150 none none --gui
+```
+
+In PowerShell:
+
+```powershell
+$env:SR_UI_ROOT = $PWD; $env:PSP_ISO = "C:\path\to\your\game.iso"
+build\mygame\mygame.exe --image build/mygame/mygame_image.bin 0x08804000 0x08804150 none none --gui
 ```
 
 - The two numbers are `GAME_BASE` and `GAME_ENTRY`. `none none` leaves out the two instruction traces.
