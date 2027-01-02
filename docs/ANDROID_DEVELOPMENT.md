@@ -819,6 +819,7 @@ command names no NDK or APK.
 | Low latency, HDR output, fast forward speed | Standard. The first two need display support. | `src/player/player_state.c:2187-2198` |
 | Smooth lines | Runtime in Ace above 1x | `src/player/player_state.c:2199` |
 | Sharp game text, sharper movies, movie captions | Standard. Captions need `captions.txt`. | `src/player/player_state.c:2206-2216` |
+| Contact shadows | Standard. Not tried on a device. | `src/player/player_state.c:2222` |
 | Presets and render scale | Standard, within the device's limits | `src/player/player_state.c:5810-5846` |
 | 60 FPS game logic | Ace timing build. Smooth motion turns off. | `assets/enhancements/ucus98701-60hz.json:3`, `assets/enhancements/ucus98744-60hz.json:3` |
 

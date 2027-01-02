@@ -351,6 +351,8 @@ int gegpu_selftest_startup_fail(int started);
  * draw with the software GE after the failed init. Prepare before init; check the emitted
  * production boot file after init. */
 void gegpu_selftest_twin_refusal_prepare(int mode);
+/* Where the contact case writes its pictures (NULL: nowhere). `folder` is kept, not copied. */
+void gegpu_selftest_contact_pictures(const char *folder);
 int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
 /* After gegpu_shutdown, or the init-fail run's gegpu_init: how many of the objects the init's steps
  * made, and of the cached and retired textures, are still held (0: all were released). */
@@ -391,6 +393,10 @@ void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped);
 #define GEGPU_RESCALE_AUTHENTIC "only Enhanced and Ace runs can change it"
 int gegpu_render_scale_row(void);
 int gegpu_set_render_scale(int scale, char *err, size_t err_cap);
+
+/* Ray traced light lights the scene (on) or no longer does: contact shadows, which stand in for the same
+ * darkening in corners, draw nothing while it does (ENHANCEMENT_CONTRACT.md 10.30). Render thread only. */
+void gegpu_note_ray_light(int on);
 /* The texture dump (#1880; ge_gpu.c, "Texture dump"): the pause menu's Settings > Dump textures.
  * gegpu_texdump_start writes every texture drawn from then on, each level once, as a PNG named the
  * way a pack names it into `dir` (made when missing; a textures.ini is written when it has none),

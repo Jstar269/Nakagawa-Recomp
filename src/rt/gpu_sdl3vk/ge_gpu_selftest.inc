@@ -9204,6 +9204,8 @@ static int sml_check_live_scale(int asked) {
     return ok;
 }
 
+static int coherence_run_contact(void);   /* contact_gpu_selftest.inc */
+
 static int coherence_run_smooth_lines(void) {
     if (dro_interlock_refused()) {
         printf("gpu coherence selftest: SKIP smooth-lines (SR_GPU_DST_READ=interlock was refused; the reason is "
@@ -34553,6 +34555,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "smooth-lines") == 0) return coherence_run_smooth_lines();
+        if (strcmp(only, "contact") == 0) return coherence_run_contact();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "primitives") == 0) return coherence_run_primitives();
         if (strcmp(only, "points") == 0) return coherence_run_points();

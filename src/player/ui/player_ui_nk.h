@@ -984,7 +984,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 30
+#define PLAYER_UI_ENHANCED_ROWS 31
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -1025,6 +1025,7 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_PAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
+    X(PLAYER_PART_CONTACT, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_FF_SPEED, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_LINES, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
 typedef struct {

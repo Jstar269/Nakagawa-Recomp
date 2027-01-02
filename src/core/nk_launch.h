@@ -551,6 +551,8 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
 bool nk_launch_runtime_reads_second_stick(const char *executable_path);
 /* The same for smooth lines (lines=, contract 11.3.14). */
 bool nk_launch_runtime_reads_smooth_lines(const char *executable_path);
+/* The same for contact shadows (contact=, contract 11.3.17). */
+bool nk_launch_runtime_reads_contact_shadows(const char *executable_path);
 bool nk_launch_play_pending(const char *folder, NkFileLock *lock);
 bool nk_launch_play_folder(const char *root, const char *disc_id, char out[NK_MAX_PATH]);
 /* The cheat file a launch with cheats on reads for a title when the session names none:

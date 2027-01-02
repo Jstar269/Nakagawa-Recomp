@@ -237,6 +237,14 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   The launch line carries `lines=smooth`. It changes the frames the game can read back
   ([section 11.3.14](ENHANCEMENT_CONTRACT.md#11314-smooth-lines-linessmooth)); the rules are in
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1029-smooth-lines-linessmooth).
+- **Contact shadows (Experimental).** A part of Enhanced and Ace, off by default and in no graphics preset: Settings >
+  Enhanced offers **Contact shadows** (On or Off) on the Advanced tab, for the library or for one game. It darkens the
+  corners of a 3D scene and the ground around the things that stand on it, with nothing to set up per game, and leaves
+  text, menus, smoke and glass as they are. The launch line carries `contact=on`. It changes the frames the game can read back, unless
+  Full 32-bit color or Supersampling is on
+  ([section 11.3.17](ENHANCEMENT_CONTRACT.md#11317-contact-shadows-contacton-not-yet-admitted)). No game and no graphics
+  card has been measured with it; what it does and where it does nothing is in
+  [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1030-contact-shadows-contacton).
 - **Unclipped sound.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Unclipped sound** (On or Off), for the library or for one game, and the launch line carries it as
   `peak=limit`. Some games add up more sound than the PSP's 16-bit mix can hold, and the PSP cuts the peaks off;

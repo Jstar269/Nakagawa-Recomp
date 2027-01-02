@@ -753,6 +753,7 @@ The tests below are acceptance criteria for GL. Named Vulkan cells need to run a
 | Texture scaling (`texscale`) | Port | xBRZ worker and upload budget | CPU and larger images | Original until ready | Compare scaled pixels and invalidate on rewrite |
 | Smart 2D (`smart2d`) | Port | Detect aligned 1:1 draws and select nearest | Per-draw checks | Game filter | Check a flipped sprite and reject a subpixel drift |
 | Smooth lines (`lines`) | Port | Joined triangle strips above 1x | Geometry and coverage | PSP pixel steps | Check sloped joins for double blending and unchanged 1x |
+| Contact shadows (`contact`) | Port | Compute passes over colour and depth inside the frame | Two storage buffers, up to 78 MB at 8x | Undarkened picture | Check a dark corner, and a flat wall, text and glass unchanged |
 | File patches (`files`) | Shared | Verified disc ranges | Check and merge reads | Original files | Read across both patch edges and check untouched bytes |
 | Movie captions (`captions`) | Port | Picture identity, cue tracking and overlay | Matching and text | No cue | Pause, resume and reject ambiguous copies, check clean recording |
 | 60 FPS game logic | Shared | Verified timing package and clock | More updates | Stock when off, refuse missing selected package | Replay inputs and compare update counts and elapsed guest time |

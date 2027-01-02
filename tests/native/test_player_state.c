@@ -43065,7 +43065,7 @@ static void test_play_mode_settings(void) {
         assert(player_enhanced_part_experimental(p) ==
                (p == PLAYER_PART_LOAD || p == PLAYER_PART_TEXPACK || p == PLAYER_PART_GLYPHS ||
                 p == PLAYER_PART_MOVIE || p == PLAYER_PART_CAPTIONS || p == PLAYER_PART_LATENCY ||
-                p == PLAYER_PART_HDR));
+                p == PLAYER_PART_HDR || p == PLAYER_PART_CONTACT));
         assert(strstr(info->name, "Experimental") == NULL &&
                strncmp(info->sentence, "Experimental", 12) != 0);
     }
@@ -44177,6 +44177,86 @@ static void test_play_mode_lines_settings(void) {
     printf("[PLAYER_STATE_TEST] smooth lines settings and launch line PASSED\n");
 }
 
+static void expect_line_parses_in_runtime(const PlayerPlayResolved *r);
+/* Contact shadows (#6388, contract 10.30, 11.3.17, 11.2 item 2): off in a fresh file and in every preset, and
+ * a file and a launch line with them off are those of a build without the part. A title's own value wins over
+ * the library's, both survive a save and a load, and Enhanced and Ace launches carry ";contact=on" (after
+ * lines, before cull). Authentic, the acceptance checkpoint and Performance mode never do. */
+static void test_play_mode_contact_settings(void) {
+    char sep = nk_platform_path_separator();
+    char cache_root[512], root[700], path[800], line[ACE_SPEC_MAX], plain[ACE_SPEC_MAX];
+    PlayerPlayResolved r;
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache_root, sizeof(cache_root)));
+    snprintf(root, sizeof(root), "%s%cplay_mode_contact_probe", cache_root, sep);
+    assert(nk_platform_mkdir_p(root));
+    snprintf(path, sizeof(path), "%s%csettings.json", root, sep);
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
+    assert(app && config);
+
+    const PlayerEnhancedPartInfo *info = player_enhanced_part(PLAYER_PART_CONTACT);
+    assert(info && strcmp(info->key, "contact") == 0 && info->fresh == 0 && !info->ace_only &&
+           strstr(info->sentence, "Save pictures show it too.") != NULL &&
+           strlen(info->sentence) <= strlen(player_enhanced_part(PLAYER_PART_DEPTH)->sentence));
+    player_app_settings_init_default(&app->settings);
+    assert(app->settings.enhanced.part[PLAYER_PART_CONTACT] == 0);
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    player_play_resolve(&app->settings, "TEST93001", &r);
+    assert(player_play_launch_line(&r, plain, sizeof(plain)) && strstr(plain, "contact") == NULL);
+    for (int preset = PLAYER_PRESET_CUSTOM + 1; preset < PLAYER_PRESET_COUNT; preset++)
+        assert(player_graphics_preset_row(preset)->part[PLAYER_PART_CONTACT] == -1);
+    assert(player_app_save_settings(app, path) == NK_OK);
+    {
+        char *saved = read_text_file(path);
+        assert(saved && strstr(saved, "contact") == NULL);
+        free(saved);
+    }
+
+    write_text_file(path,
+        "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"contact\": \"on\"},"
+        " \"title_play\": {\"TEST93001\": {\"mode\": \"ace\", \"contact\": \"off\"},"
+        " \"TEST93002\": {\"mode\": \"ace\", \"cull\": \"on\", \"lines\": \"smooth\"},"
+        " \"TEST93004\": {\"mode\": \"authentic\", \"contact\": \"on\"}}}");
+    for (int round = 0; round < 2; round++) {                    /* as written, then as saved */
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(app->settings.enhanced.part[PLAYER_PART_CONTACT] == 1);
+        player_play_resolve(&app->settings, "TEST93001", &r);    /* its own value wins */
+        assert(r.on && r.part[PLAYER_PART_CONTACT] == 0);
+        assert(player_play_launch_line(&r, line, sizeof(line)) && strstr(line, "contact") == NULL);
+        player_play_resolve(&app->settings, "TEST93002", &r);    /* follows the library */
+        assert(player_play_launch_line(&r, line, sizeof(line)) &&
+               strcmp(line + strlen(line) - 32, ";lines=smooth;contact=on;cull=on") == 0);
+        expect_line_parses_in_runtime(&r);
+        player_play_resolve(&app->settings, "TEST93003", &r);    /* Enhanced carries it too */
+        assert(r.on && r.mode == PLAYER_PLAY_ENHANCED && r.part[PLAYER_PART_CONTACT] == 1);
+        assert(player_play_launch_line(&r, line, sizeof(line)));
+        expect_line_parses_in_runtime(&r);
+        r.part[PLAYER_PART_CONTACT] = 0;                         /* the key is all the part adds */
+        assert(player_play_launch_line(&r, plain, sizeof(plain)) &&
+               strncmp(line, plain, strlen(plain)) == 0 && strcmp(line + strlen(plain), ";contact=on") == 0);
+        player_play_config_session(&app->settings, "TEST93004", false, false, config, &r);   /* Authentic */
+        assert(!r.on && strcmp(config->ace_spec, "off") == 0);
+        player_play_config_session(&app->settings, "TEST93003", false, true, config, &r);    /* the checkpoint */
+        assert(!r.on && strcmp(config->ace_spec, "off") == 0);
+        app->settings.performance_mode = true;
+        player_play_resolve(&app->settings, "TEST93003", &r);
+        assert(r.on && r.part[PLAYER_PART_CONTACT] == 0);
+        app->settings.performance_mode = false;
+        assert(player_app_save_settings(app, path) == NK_OK);
+    }
+    write_text_file(path, "{\"schema_version\": 2, \"enhanced\": {\"default\": \"enhanced\", \"contact\": \"1\"}}");
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+    assert(app->settings.enhanced.part[PLAYER_PART_CONTACT] == 0);   /* no such word: off */
+
+    remove(path);
+    (void)test_rmdir(root);
+    free(config);
+    free(app);
+    printf("[PLAYER_STATE_TEST] contact shadows settings and launch line PASSED\n");
+}
+
 /* Soft shadows (contract 11.3.13, 11.2 item 2): off in a fresh file and in every preset, a library
  * "shadow" and a title's own are read, the title's wins, both survive a save and a load, only an Ace
  * launch carries ";shadow=soft" (after pad, before cull), and a file without it leaves it off. */
@@ -44405,7 +44485,6 @@ static void test_play_mode_peak_settings(void) {
  * "stick" are read, the title's wins, both survive a save and a load, and only an Ace launch of a
  * title whose catalog entry declares a dead zone carries the key, with the catalog's count. The
  * built-in UCUS98701 declares 64; a disc the catalog does not know declares none. */
-static void expect_line_parses_in_runtime(const PlayerPlayResolved *r);
 
 static void test_play_mode_stick_settings(void) {
     char sep = nk_platform_path_separator();
@@ -48309,6 +48388,8 @@ static void expect_line_parses_in_runtime(const PlayerPlayResolved *r) {
     assert(c.shadow == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_SHADOW] == 1
                             ? ACE_SHADOW_SOFT : ACE_SHADOW_OFF));
     assert(c.lines == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_LINES] == 1 ? 1 : 0));
+    /* Contact shadows (11.3.17) are an Enhanced part: contact=on in either tier when the part is on. */
+    assert(c.contact == (r->part[PLAYER_PART_CONTACT] == 1 ? 1 : 0));
     /* The stick remap is an Ace item that carries the title's declared dead zone, not the part's
        word: off for a title that declares none. */
     assert(c.stick == (r->mode == PLAYER_PLAY_ACE && r->part[PLAYER_PART_STICK] == 1 &&
@@ -48356,7 +48437,7 @@ static void test_play_mode_line_parses_in_runtime(void) {
         /* Every part at its largest value, with a pack stored so texpack is in effect. In Ace every key
            the line can carry is then on, so the line's own key order (ace_format's), not the enum's
            row order, decides where each lands: peak after ssaa, glyphs and texpack after peak, then pad and shadow (both
-           Ace only), then texscale and smart2d (either tier), then lines (Ace only), and cull last. */
+           Ace only), then texscale and smart2d (either tier), then lines (Ace only), contact (either tier), and cull last. */
         settings.title_pack_count = 1;
         memcpy(settings.title_packs[0].key, "TEST93001", sizeof("TEST93001"));
         snprintf(settings.title_packs[0].path, sizeof(settings.title_packs[0].path), "%s",
@@ -48376,9 +48457,9 @@ static void test_play_mode_line_parses_in_runtime(void) {
             const size_t n = strlen(line);
             static const char ace_tail[] =
                 ";ssaa=4;peak=limit;glyphs=on;texpack=on;pad=late;shadow=soft;texscale=6;smart2d=on;captions=on;"
-                "wideshape=32:9;lines=smooth;cull=on";
+                "wideshape=32:9;lines=smooth;contact=on;cull=on";
             static const char enhanced_tail[] =
-                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9";
+                ";ssaa=4;peak=limit;glyphs=on;texpack=on;texscale=6;smart2d=on;captions=on;wideshape=32:9;contact=on";
             const size_t ace_n = sizeof(ace_tail) - 1u;
             const size_t enhanced_n = sizeof(enhanced_tail) - 1u;
             if (modes[m] == PLAYER_PLAY_ACE)
@@ -60354,6 +60435,26 @@ static void test_launch_line_fits_an_older_game(void) {
         assert((strstr(line, ";lines=smooth") != NULL) == (newer != 0));
         player_launch_work_release(work);
     }
+    /* And contact shadows, in an Enhanced launch. */
+    app->settings.enhanced.part[PLAYER_PART_LINES] = 0;
+    app->settings.enhanced.part[PLAYER_PART_CONTACT] = 1;
+    own->mode = PLAYER_PLAY_ENHANCED;
+    for (int newer = 0; newer < 2; newer++) {
+        write_text_file(seed, newer ? "ACE_MODE: contact on (" : "contact on");
+        write_runtime_package_fixture_with_source_media(
+            root, game.disc_id, game.title_id, SR_CPUSTATE_ABI_VERSION,
+            "synthetic-allegrex-v1.exe", FIXTURE_SHA256, seed, media);
+        memset(work, 0, sizeof(*work));
+        assert(player_app_launch_begin(app, 0, work));
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused + 1;
+        player_launch_work_run(work);
+        g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+        assert(work->failed_step == PLAYER_LAUNCH_STEP_START);
+        const char *line = work->session.config.ace_spec;
+        assert(strstr(line, "tier=enhanced;") != NULL);
+        assert((strstr(line, ";contact=on") != NULL) == (newer != 0));
+        player_launch_work_release(work);
+    }
     free(work);
     free(app);
 }
@@ -63526,6 +63627,7 @@ static int run_player_state_test(int argc, char **argv) {
     test_play_mode_cull_settings();
     test_play_mode_shadow_settings();
     test_play_mode_lines_settings();
+    test_play_mode_contact_settings();
     test_play_mode_peak_settings();
     test_play_mode_stick_settings();
     test_play_mode_load_settings();

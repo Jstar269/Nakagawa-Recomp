@@ -570,6 +570,36 @@ static void cell_parse(void) {
                   "lines=%s is a bad value (%s)", bad[i], why);
         }
     }
+    /* contact (contract 11.3.17): optional like smart2d, in either tier; contact=off and a missing key are
+       off and not written, any other value is refused. */
+    {
+        static const char base[] = "v1;af=16;text=on;readout=off;notice=on;wide=off;smooth=off;sas=off;tess=off;twin=off";
+        char spec[ACE_SPEC_MAX], out[ACE_SPEC_MAX], plain[ACE_SPEC_MAX];
+        AceConfig back;
+        CHECK(ace_parse(base, &c, why, sizeof(why)) == 1 && c.contact == 0 && ace_format(&c, plain, sizeof(plain)),
+              "a missing contact is off");
+        snprintf(spec, sizeof(spec), "%s;contact=off", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.contact == 0 && ace_format(&c, out, sizeof(out)) &&
+                  strcmp(out, plain) == 0, "contact=off formats as the line without the key (%s)", out);
+        static const char *const tier[] = { "", ";tier=enhanced", ";tier=ace" };
+        for (size_t i = 0; i < 3; i++) {
+            snprintf(spec, sizeof(spec), "%s;contact=on%s", base, tier[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && c.on && c.contact == 1 &&
+                      ace_format(&c, out, sizeof(out)) && strcmp(out + strlen(out) - 11, ";contact=on") == 0 &&
+                      ace_parse(out, &back, why, sizeof(why)) == 1 && memcmp(&back, &c, sizeof(c)) == 0,
+                  "contact=on is read in every tier and round-trips (%s, %s)", out, why);
+        }
+        snprintf(spec, sizeof(spec), "%s;cull=on;contact=on;tier=ace;lines=smooth", base);
+        CHECK(ace_parse(spec, &c, why, sizeof(why)) == 1 && ace_format(&c, out, sizeof(out)) &&
+                  strcmp(out + strlen(out) - 32, ";lines=smooth;contact=on;cull=on") == 0,
+              "lines, contact and cull format in that order, cull last (%s)", out);
+        static const char *const bad[] = { "1", "On", "on ", "soft" };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            snprintf(spec, sizeof(spec), "%s;contact=%s", base, bad[i]);
+            CHECK(ace_parse(spec, &c, why, sizeof(why)) == 0 && strcmp(why, "bad value") == 0 && c.on == 0,
+                  "contact=%s is a bad value (%s)", bad[i], why);
+        }
+    }
     /* files (contract 11.3.15, Ace only) and captions (10.28, either tier): optional, off when left
        out, and written after smart2d and before cull. */
     {
@@ -786,7 +816,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -843,7 +873,7 @@ static void cell_parse(void) {
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
                               .texpack = 1, .pad = 1, .shadow = ACE_SHADOW_SOFT,
                               .texscale = ACE_TEXSCALE_MAX, .smart2d = 1, .lines = 1,
-                              .files = 1, .captions = 1 };
+                              .files = 1, .captions = 1, .contact = 1 };
         char longest[512];
         const size_t longest_len = ace_longest_line(longest, sizeof(longest));
         char edge[ACE_SPEC_MAX + 1];
@@ -922,6 +952,7 @@ static void cell_parse(void) {
         ACE_WIDEST(lines, 0, 1);
         ACE_WIDEST(files, 0, 1);
         ACE_WIDEST(captions, 0, 1);
+        ACE_WIDEST(contact, 0, 1);
 #undef ACE_WIDEST
         AceConfig back;
         const int formatted = ace_format(&w, big, sizeof(big));
@@ -1533,6 +1564,28 @@ static void cell_switch(void) {
               "an unconfirmed lines=smooth is reported as not run:\n%s", json);
         CHECK(ace_init_spec(k_good, "") == 1 && ace_report_json(json, sizeof(json)) > 0 &&
               strstr(json, "\"lines\"") == NULL, "a run without it says nothing of it:\n%s", json);
+    }
+    /* contact=on (contract 11.3.17): named in the words and the report; a run with no 3D scene for it says
+       so at exit, and an authentic run has none of it. */
+    {
+        static const char contact_line[] =
+            "v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;contact=on";
+        CHECK(ace_init_spec(contact_line, "") == 1 && ace_effective()->contact == 1 &&
+              ace_feature_words(words, sizeof(words)) > 0 && strcmp(words, "contact shadows") == 0,
+              "contact=on turns it on and is named: '%s'", words);
+        ace_confirm(ACE_FEATURE_CONTACT);
+        ace_finish();
+        CHECK(ace_effective()->contact == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"contact\": true") != NULL, "a confirmed contact=on stays on:\n%s", json);
+        CHECK(ace_init_spec(contact_line, "") == 1, "contact=on again");
+        ace_finish();
+        CHECK(ace_effective()->contact == 0 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"contact\": false") != NULL && strstr(json, "no 3D scene it can read") != NULL,
+              "an unconfirmed contact=on is reported as not run:\n%s", json);
+        CHECK(ace_init_spec(k_good, "") == 1 && ace_report_json(json, sizeof(json)) > 0 &&
+              strstr(json, "\"contact\"") == NULL, "a run without it says nothing of it:\n%s", json);
+        CHECK(ace_init_spec("off", "") == 0 && ace_requested()->contact == 0 && ace_effective()->contact == 0,
+              "an authentic run has no contact shadows");
     }
     /* shadow=soft (contract 11.3.13): named in the words and the report; a declaration is kept apart
        from the line and checked whole; with nothing declared, or nothing drawn, ace_finish reports it
@@ -3244,7 +3297,7 @@ static void cell_feature_keys(void) {
         { ACE_FEATURE_PAD, "pad" }, { ACE_FEATURE_SHADOW, "shadow" }, { ACE_FEATURE_TEXSCALE, "texscale" },
         { ACE_FEATURE_SMART2D, "smart2d" }, { ACE_FEATURE_LINES, "lines" },
         { ACE_FEATURE_FILES, "files" },
-        { ACE_FEATURE_CAPTIONS, "captions" },
+        { ACE_FEATURE_CAPTIONS, "captions" }, { ACE_FEATURE_CONTACT, "contact" },
     };
     CHECK(sizeof(want) / sizeof(want[0]) == ACE_FEATURE_COUNT, "feature-keys: the test lacks a part");
     static char json[ACE_REPORT_MAX];

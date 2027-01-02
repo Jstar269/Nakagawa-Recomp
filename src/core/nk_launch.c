@@ -155,6 +155,9 @@ bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
 bool nk_launch_runtime_reads_smooth_lines(const char *executable_path) {
     return launch_runtime_names(executable_path, "ACE_MODE: lines " "smooth");
 }
+bool nk_launch_runtime_reads_contact_shadows(const char *executable_path) {
+    return launch_runtime_names(executable_path, "ACE_MODE: contact " "on");
+}
 
 /* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
    (src/player/cheat_db.h). */

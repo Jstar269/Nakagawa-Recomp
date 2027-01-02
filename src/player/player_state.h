@@ -582,6 +582,10 @@ typedef enum {
                                   the runtime as SR_MOVIE_UPSCALE (NkRuntimeConfig.movie_upscale), not in
                                   the SR_ACE line */
     PLAYER_PART_CAPTIONS,      /* movie captions (section 10.28), off by default */
+    PLAYER_PART_CONTACT,       /* contact shadows (#6388, sections 10.30 and 11.3.17): 0 off, 1 on.
+                                  Guest-visible; off in a fresh file and in every preset. Appended; the
+                                  line carries contact=on after lines, before cull, in either tier, only
+                                  when on */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -4227,6 +4231,8 @@ void player_play_apply_logic_60(PlayerPlayResolved *play, bool logic_60);
  * scaling or the Smart 2D filter part on, in either tier; a missing one is off.
  * ";lines=smooth" follows them, before cull, only for Ace with the Smooth lines part on; a missing
  * lines is off.
+ * ";contact=on" follows lines, before cull, with the Contact shadows part on, in either tier; a missing
+ * contact is off.
  * ";cull=on" follows, last, only for Ace with the Wider culling part on; a missing cull is off.
  * Returns false when it does not fit. */
 bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t cap);
