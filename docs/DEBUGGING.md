@@ -3601,12 +3601,15 @@ movie upscaler (`SR_MOVIE_UPSCALE=anime4k`) doubled once or twice, then FSR 1 to
 unless the doubled picture was already that size; `fsr1`; `sharp` (a nearest prescale to a whole multiple,
 then a linear shrink); `nearest` (one nearest-neighbour blit, which is what any mode draws at an exact
 multiple such as 960x544, and what `integer` draws when a multiple fits); `linear` (one linear blit, as
-`bilinear` draws at other sizes and every mode draws when the recording is smaller than the
-picture); `none` (a picture at its own size, as the CPU presenters record); or `mixed` when the
+`bilinear` draws at other sizes and every mode draws when the picture is larger than the recording, up
+to twice its size); `halved` (linear blits by exactly 2, then one linear blit, which is what every mode
+draws when the picture is more than twice the recording's size); `none` (a picture at its own size, as
+the CPU presenters record); or `mixed` when the
 written frames were made in more than one way. `"filter_frames"` counts the written frames by
 filter. When the recording's FSR 1 pass cannot be made, the log says so once and each frame is
 named by the scaling mode's blits. `gpu-capture-selftest` checks the name in each mode at 960x544 and at
-a letterboxed 1000x600, and with `sharp`, `integer` and FSR 1 at a shrinking 320x180. It is a clean
+a letterboxed 1000x600, with `sharp`, `integer` and FSR 1 at a shrinking 320x180, and `halved` for a
+3840x2176 picture at four smaller sizes. It is a clean
 capture: no host overlay reaches it, neither the HUD and its frame-rate readout nor the player's notices
 nor the pause overlay. `SR_VIDEOREC_SIZE=3840x2160` records 4K whatever the window's size. The CPU
 presenters (GDI, offscreen) record their 480x272 frame.

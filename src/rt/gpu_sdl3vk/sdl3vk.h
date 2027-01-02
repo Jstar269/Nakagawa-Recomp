@@ -324,11 +324,13 @@ typedef struct {
     int x, y, w, h;  /* destination rectangle in the swapchain image; w == 0 means draw nothing */
     int prescale;    /* > 1: nearest blit into a (prescale*srcw x prescale*srch) image first */
     int nearest;     /* filter of the blit that writes the destination: 1 nearest, 0 linear */
+    int halvings;    /* linear blits by exactly 2 that shrink the source before that blit */
 } Sdl3VkPresentPlan;
 
 /* Destination and filtering for a srcw x srch frame in a dw x dh swapchain image (pure, no
  * device needed). max_dim bounds the prescale image (maxImageDimension2D); a sharp prescale
- * beyond it falls back to one linear blit. */
+ * beyond it falls back to one linear blit. A frame more than twice its destination on both axes is
+ * halved until the last blit shrinks it by 2 or less. */
 Sdl3VkPresentPlan sdl3vk_present_plan(int mode, int srcw, int srch, int dw, int dh, int max_dim);
 /* Whether the blit destination leaves any swapchain pixels to clear before presenting. */
 int sdl3vk_present_needs_clear(const Sdl3VkPresentPlan *plan, int dw, int dh);

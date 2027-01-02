@@ -42,6 +42,20 @@ Asset replacement operates at the resource loading boundary. When the guest titl
 Presentation enhancements operate strictly after or alongside the host graphics presentation step.
 
 - **Allowed:** Drawing an ImGui-based diagnostic HUD or FPS counter; applying CRT or CAS post-processing shaders to the final swapchain render target; letterboxing 16:9 PSP output into ultrawide display windows.
+- **Shrinking:** a picture drawn larger than its place in the window (a high render scale in a small
+  window) is shrunk linearly in every `SR_PRESENT_SCALING` mode. One linear blit reads 2x2 source
+  pixels for each window pixel, so past a shrink by 2 it skips the rest. The Vulkan presenter
+  therefore halves a larger picture first, while it is at least twice its place on both axes, by
+  linear blits of exactly 2 (each pixel is the mean of four, as in Supersampling's average, section
+  10.21); the linear blit to its place shrinks what is left. At 2 or less there is only that blit. A
+  run recording halves for its own size, and `record.json` names the picture `halved`
+  (`docs/DEBUGGING.md`). If an image for a halving cannot be made, the log says so and the last blit
+  shrinks the rest. Halving reads the shown picture and writes private images only; captures still
+  hold the guest's frame. Authentic draws at 1x, which only a window under 240x136 halves; a desktop
+  game window is at least 480x272.
+  `gpu-capture-selftest` presents 3840x2176 stripes and noise in the window and in a recording and
+  compares them with means worked out from the source, compares shrinks by 2 or less with the one
+  blit, byte for byte, and checks a capture (#2580).
 - **Upscaling:** `SR_PRESENT_UPSCALE=off|fsr1` (default `off`) enlarges the shown picture to the
   window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS) in place of the bilinear or
   nearest filter. It reads the shown image and writes private images only; captures still hold
