@@ -1072,8 +1072,10 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
   - Evidence: hrydgard/ppsspp 5116eb341614 sceIo.cpp, sceIoGetFdList, sceIoGetDevType and sceIoCancel
 - **`h_IoChangeAsyncPriority`** (`sceIo`): `sceIoChangeAsyncPriority` (0xb293727f)
-  - Limitation: priority selects queued host requests, but PSP priority ordering and its interaction with callbacks are not hardware-measured
+  - Limitation: the numbers it takes (-1 and 8 to 119, else 0x80020193) and the order of three Memory Stick requests are a PSP-3000's (case io-order-and-append, 2027-01-01); a request without a priority came after 0x18 and before a later 0x20 there, asked for by a thread of 0x20, and that it counts with that thread's priority is inferred; what -1 does, other devices and the interaction with callbacks are not hardware-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_async_priority_order
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_async_refusals
 - **`h_IoChdir`** (`sceIo`): `sceIoChdir` (0x55f4717d)
   - Limitation: the modeled current directory is per-thread; the disc and the unpacked files take the Memory Stick's rule for '.' and '..', and PSP behavior for other devices, and for a path that climbs above its device, is not established
   - Evidence: PSPAutotests tests/io/cwd/cwd.expected (recorded on a PSP): on ms0, '.', '..' and repeated slashes are resolved, and a missing folder is an error
@@ -1175,7 +1177,7 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-flash-async-s64-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_flash0_font_device
 - **`h_IoOpen`** (`sceIo`): `sceIoOpen` (0x109f50bc)
-  - Limitation: measured coverage is one host0 file's create/write/read/append/missing-file path, PSP-UMDIO-001's fixed open paths and flags, PSP-KERNEL-SEM-001's Memory Stick exclusive create and PSP-IO-EOF-001's missing-file opens; an open without PSP_O_CREAT never creates a file (write-only, read-write, read-only and write-only with PSP_O_TRUNC each answer 0x80010002), a create under a missing directory is 0x80010002, PSP_O_CREAT|PSP_O_EXCL on an existing file is EEXIST with the file unchanged, and PSP_O_RDONLY|PSP_O_CREAT on a missing Memory Stick file is 0x80010016 and creates nothing (#1380, measured on ms0: and fatms0:); PSP-HLE-IO-SEEK-002 measures on ms0: that PSP_O_RDONLY|PSP_O_CREAT opens an existing file read-only, that adding PSP_O_TRUNC on an existing file is 0x80010016 with the file not cut, and that adding PSP_O_EXCL on a missing name in an existing directory is 0x80010016 with nothing created; PSP-HLE-IO-OPEN-001 measures on ms0: and fatms0: that PSP_O_RDONLY|PSP_O_CREAT with PSP_O_APPEND or PSP_O_TRUNC is 0x80010016 on an existing and on a missing file, that PSP_O_EXCL there is 0x80010011 on an existing file and 0x80010002 under a missing parent directory, and that PSP_O_RDONLY|PSP_O_TRUNC, and on ms0: PSP_O_RDWR|PSP_O_TRUNC|PSP_O_APPEND, on an existing file is 0x80010016, each with nothing created or cut; a read-only create with PSP_O_APPEND or PSP_O_TRUNC under a missing parent directory, or with two of the three flags, is unmeasured and stops at IO_OPEN_READ_ONLY_CREATE, and other PSP_O_TRUNC opens without write access or with PSP_O_APPEND stop at IO_OPEN_TRUNC_UNMEASURED (0x80010086, nothing opened or changed); other flag combinations and general error precedence remain unmeasured (#341). UMD block-device reads and seeks are covered under sceIoRead and sceIoLseek
+  - Limitation: measured coverage is one host0 file's create/write/read/append/missing-file path, PSP-UMDIO-001's fixed open paths and flags, PSP-KERNEL-SEM-001's Memory Stick exclusive create and PSP-IO-EOF-001's missing-file opens; an open without PSP_O_CREAT never creates a file (write-only, read-write, read-only and write-only with PSP_O_TRUNC each answer 0x80010002), a create under a missing directory is 0x80010002, PSP_O_CREAT|PSP_O_EXCL on an existing file is EEXIST with the file unchanged, and PSP_O_RDONLY|PSP_O_CREAT on a missing Memory Stick file is 0x80010016 and creates nothing (#1380, measured on ms0: and fatms0:); PSP-HLE-IO-SEEK-002 measures on ms0: that PSP_O_RDONLY|PSP_O_CREAT opens an existing file read-only, that adding PSP_O_TRUNC on an existing file is 0x80010016 with the file not cut, and that adding PSP_O_EXCL on a missing name in an existing directory is 0x80010016 with nothing created; PSP-HLE-IO-OPEN-001 measures on ms0: and fatms0: that PSP_O_RDONLY|PSP_O_CREAT with PSP_O_APPEND or PSP_O_TRUNC is 0x80010016 on an existing and on a missing file, that PSP_O_EXCL there is 0x80010011 on an existing file and 0x80010002 under a missing parent directory, and that PSP_O_RDONLY|PSP_O_TRUNC, and on ms0: PSP_O_RDWR|PSP_O_TRUNC|PSP_O_APPEND, on an existing file is 0x80010016, each with nothing created or cut; a read-only create with PSP_O_APPEND or PSP_O_TRUNC under a missing parent directory, or with two of the three flags, is unmeasured and stops at IO_OPEN_READ_ONLY_CREATE, and other PSP_O_TRUNC opens without write access or with PSP_O_APPEND stop at IO_OPEN_TRUNC_UNMEASURED (0x80010086, nothing opened or changed); on ms0: PSP_O_TRUNC on a file that a read-only or a read/write descriptor has open is 0x8001000D with the file not cut, beside a write-only descriptor or one whose asynchronous close is pending it is unmeasured and cuts the file, and after an open with PSP_O_APPEND the position is the file's end (PSP-3000, case io-order-and-append, 2027-01-01, and PSP-HLE-IO-TRUNC-001); other flag combinations and general error precedence remain unmeasured (#341). UMD block-device reads and seeks are covered under sceIoRead and sceIoLseek
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-IO-001: io-open-create, io-write, io-read-verify, io-append, io-errors)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: io-open-0000..0012)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-SEM-001: io-missing-parent, io-excl-new, io-excl-existing)
@@ -1183,8 +1185,11 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-open-*)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-TRUNC-001: two-fd-view)
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_trunc_beside_open
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_append_position
 - **`h_IoOpenAsync`** (`sceIo`): `sceIoOpenAsync` (0x89aa9906)
   - Limitation: The host lookup runs at submission. Missing files, folders and exclusive-create collisions return their errors through the descriptor. Completion timing and callback order remain synthetic.
   - Evidence: tests/native/hle_thread_selftest.c:test_fd_namespace
@@ -1210,8 +1215,9 @@ Semantic handler census: **827** handlers across **34** API families, covering *
   - Limitation: empty-directory removal and nonempty refusal are tested with synthetic roots; PSP error precedence beyond those cases remains unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
 - **`h_IoSetAsyncCallback`** (`sceIo`): `sceIoSetAsyncCallback` (0xa12a0514)
-  - Limitation: completion queues the modeled thread callback; PSP callback argument and interleaving behavior remain unmeasured
+  - Limitation: completion queues the modeled thread callback; callback 0 and a deleted one answer 0x800200D2 as on a PSP-3000 (case io-order-and-append, 2027-01-01); whether a refused call leaves the callback set before, as here, and the interleaving behavior remain unmeasured
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
+  - Evidence: tests/native/hle_thread_selftest.c:test_io_async_refusals
 - **`h_IoSync`** (`sceIo`): `sceIoSync` (0xab96437f)
   - Limitation: Memory Stick handles are flushed and synced; other devices and nonzero unknown arguments fail closed with IO_SYNC_DEVICE or IO_SYNC_ARGUMENT
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports

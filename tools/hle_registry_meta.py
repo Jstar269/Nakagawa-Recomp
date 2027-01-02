@@ -3301,10 +3301,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-open-*)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-TRUNC-001: two-fd-view)",
             "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
             "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
+            "tests/native/hle_thread_selftest.c:test_io_trunc_beside_open",
+            "tests/native/hle_thread_selftest.c:test_io_append_position",
         ],
-        "limitation": "measured coverage is one host0 file's create/write/read/append/missing-file path, PSP-UMDIO-001's fixed open paths and flags, PSP-KERNEL-SEM-001's Memory Stick exclusive create and PSP-IO-EOF-001's missing-file opens; an open without PSP_O_CREAT never creates a file (write-only, read-write, read-only and write-only with PSP_O_TRUNC each answer 0x80010002), a create under a missing directory is 0x80010002, PSP_O_CREAT|PSP_O_EXCL on an existing file is EEXIST with the file unchanged, and PSP_O_RDONLY|PSP_O_CREAT on a missing Memory Stick file is 0x80010016 and creates nothing (#1380, measured on ms0: and fatms0:); PSP-HLE-IO-SEEK-002 measures on ms0: that PSP_O_RDONLY|PSP_O_CREAT opens an existing file read-only, that adding PSP_O_TRUNC on an existing file is 0x80010016 with the file not cut, and that adding PSP_O_EXCL on a missing name in an existing directory is 0x80010016 with nothing created; PSP-HLE-IO-OPEN-001 measures on ms0: and fatms0: that PSP_O_RDONLY|PSP_O_CREAT with PSP_O_APPEND or PSP_O_TRUNC is 0x80010016 on an existing and on a missing file, that PSP_O_EXCL there is 0x80010011 on an existing file and 0x80010002 under a missing parent directory, and that PSP_O_RDONLY|PSP_O_TRUNC, and on ms0: PSP_O_RDWR|PSP_O_TRUNC|PSP_O_APPEND, on an existing file is 0x80010016, each with nothing created or cut; a read-only create with PSP_O_APPEND or PSP_O_TRUNC under a missing parent directory, or with two of the three flags, is unmeasured and stops at IO_OPEN_READ_ONLY_CREATE, and other PSP_O_TRUNC opens without write access or with PSP_O_APPEND stop at IO_OPEN_TRUNC_UNMEASURED (0x80010086, nothing opened or changed); other flag combinations and general error precedence remain unmeasured (#341). UMD block-device reads and seeks are covered under sceIoRead and sceIoLseek",
+        "limitation": "measured coverage is one host0 file's create/write/read/append/missing-file path, PSP-UMDIO-001's fixed open paths and flags, PSP-KERNEL-SEM-001's Memory Stick exclusive create and PSP-IO-EOF-001's missing-file opens; an open without PSP_O_CREAT never creates a file (write-only, read-write, read-only and write-only with PSP_O_TRUNC each answer 0x80010002), a create under a missing directory is 0x80010002, PSP_O_CREAT|PSP_O_EXCL on an existing file is EEXIST with the file unchanged, and PSP_O_RDONLY|PSP_O_CREAT on a missing Memory Stick file is 0x80010016 and creates nothing (#1380, measured on ms0: and fatms0:); PSP-HLE-IO-SEEK-002 measures on ms0: that PSP_O_RDONLY|PSP_O_CREAT opens an existing file read-only, that adding PSP_O_TRUNC on an existing file is 0x80010016 with the file not cut, and that adding PSP_O_EXCL on a missing name in an existing directory is 0x80010016 with nothing created; PSP-HLE-IO-OPEN-001 measures on ms0: and fatms0: that PSP_O_RDONLY|PSP_O_CREAT with PSP_O_APPEND or PSP_O_TRUNC is 0x80010016 on an existing and on a missing file, that PSP_O_EXCL there is 0x80010011 on an existing file and 0x80010002 under a missing parent directory, and that PSP_O_RDONLY|PSP_O_TRUNC, and on ms0: PSP_O_RDWR|PSP_O_TRUNC|PSP_O_APPEND, on an existing file is 0x80010016, each with nothing created or cut; a read-only create with PSP_O_APPEND or PSP_O_TRUNC under a missing parent directory, or with two of the three flags, is unmeasured and stops at IO_OPEN_READ_ONLY_CREATE, and other PSP_O_TRUNC opens without write access or with PSP_O_APPEND stop at IO_OPEN_TRUNC_UNMEASURED (0x80010086, nothing opened or changed); on ms0: PSP_O_TRUNC on a file that a read-only or a read/write descriptor has open is 0x8001000D with the file not cut, beside a write-only descriptor or one whose asynchronous close is pending it is unmeasured and cuts the file, and after an open with PSP_O_APPEND the position is the file's end (PSP-3000, case io-order-and-append, 2027-01-01, and PSP-HLE-IO-TRUNC-001); other flag combinations and general error precedence remain unmeasured (#341). UMD block-device reads and seeks are covered under sceIoRead and sceIoLseek",
     },
     "h_IoRead": {
         "status": "partial",
@@ -3419,13 +3422,20 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     "h_IoChangeAsyncPriority": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "priority selects queued host requests, but PSP priority ordering and its interaction with callbacks are not hardware-measured",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_io_async_priority_order",
+            "tests/native/hle_thread_selftest.c:test_io_async_refusals",
+        ],
+        "limitation": "the numbers it takes (-1 and 8 to 119, else 0x80020193) and the order of three Memory Stick requests are a PSP-3000's (case io-order-and-append, 2027-01-01); a request without a priority came after 0x18 and before a later 0x20 there, asked for by a thread of 0x20, and that it counts with that thread's priority is inferred; what -1 does, other devices and the interaction with callbacks are not hardware-measured",
     },
     "h_IoSetAsyncCallback": {
         "status": "partial",
-        "evidence": ["tests/native/hle_thread_selftest.c:test_io_async_and_path_imports"],
-        "limitation": "completion queues the modeled thread callback; PSP callback argument and interleaving behavior remain unmeasured",
+        "evidence": [
+            "tests/native/hle_thread_selftest.c:test_io_async_and_path_imports",
+            "tests/native/hle_thread_selftest.c:test_io_async_refusals",
+        ],
+        "limitation": "completion queues the modeled thread callback; callback 0 and a deleted one answer 0x800200D2 as on a PSP-3000 (case io-order-and-append, 2027-01-01); whether a refused call leaves the callback set before, as here, and the interleaving behavior remain unmeasured",
     },
     "h_IoRmdir": {
         "status": "partial",

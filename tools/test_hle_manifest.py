@@ -1797,8 +1797,11 @@ class LiveManifestTests(unittest.TestCase):
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-001: io-seek-ms-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-SEEK-002: io-edge-ms-*)",
                     "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-open-*)",
+                    "docs/HARDWARE_ORACLE.md (PSP-HLE-IO-TRUNC-001: two-fd-view)",
                     "tests/native/hle_thread_selftest.c:test_ms0_unified_namespace",
                     "tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall",
+                    "tests/native/hle_thread_selftest.c:test_io_trunc_beside_open",
+                    "tests/native/hle_thread_selftest.c:test_io_append_position",
                 ],
             ),
         }

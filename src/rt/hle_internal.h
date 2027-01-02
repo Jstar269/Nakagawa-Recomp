@@ -839,7 +839,8 @@ typedef struct {
     int64_t result;
     uint64_t submitted_epoch;
     uint64_t sequence;
-    int32_t priority;
+    int32_t priority;            /* sceIoChangeAsyncPriority's, or 0: none of its own */
+    int32_t thread_priority;     /* of the thread that asked; it counts while priority is 0 */
     uint32_t a1, a2, a3, stack0, stack1;
     uint32_t callback_uid, callback_arg;
 } IoAsyncRequest;
@@ -859,6 +860,7 @@ typedef struct {
     uint8_t std_stream;          /* 0=stdin, 1=stdout, 2=stderr for FD_KIND_STD */
     uint8_t raw_umd;             /* 1 = UMD block device: size and off count 2048-byte sectors */
     uint8_t on_umd;              /* 1 = a file of the disc, or one served in its place: a read takes the drive's time */
+    uint8_t write_only;          /* 1 = opened with PSP_O_WRONLY: it cannot read */
     uint32_t lba, size, off;
     int64_t async_res;
     int write_counted;           /* writable ordinary host stream has no deferred buffer */
@@ -1625,6 +1627,7 @@ enum {
 int data_loose_folder_find(const char *key, char **path_out, int *fd_out);
 int data_guest_folder(const char *path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
+int io_memstick_file_is_open(const char *guest, int to_read);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
 int hle_io_pgd_read_at(void *source, uint32_t offset, uint8_t *dst, uint32_t len);

@@ -438,8 +438,9 @@ uint32_t h_IoWrite(CpuState *s) {
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
      * after the write the position is the new end and the bytes read back through the
-     * descriptor. PPSSPP's sceIoWrite seeks an append descriptor to its end before each write
-     * in the same way (PPSSPP-derived, not PSP-measured). Publish that offset only on progress. */
+     * descriptor, as on a PSP-3000 (io-order-and-append, 2027-01-01). There the end is the
+     * descriptor's own, so a write can cover what another descriptor added since the open; here it is
+     * the file's, on purpose, and nothing is lost. Publish that offset only on progress. */
     uint32_t write_at = f->off;
     if (f->append && !sr_stream_size_u32(f->host, &write_at)) return 0x80010005u;
     if (count > UINT32_MAX - write_at) {
@@ -2277,6 +2278,7 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     request->submitted_epoch = s_io_dispatch_epoch;
     request->sequence = ++s_io_async_sequence;
     request->priority = priority;
+    request->thread_priority = sched_current_priority();
     request->callback_uid = callback_uid;
     request->callback_arg = callback_arg;
     request->a1 = a1;
@@ -2484,7 +2486,11 @@ static uint32_t h_IoChangeAsyncPriority(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_PRIORITY, "sceIoChangeAsyncPriority");
     if (raw_error != 0u) return raw_error;
-    s_fds[fd].async.priority = (int32_t)A1;
+    /* On a PSP-3000 (io-order-and-append, 2027-01-01) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
+     * answered 0. Inferred: -1 takes the descriptor's own priority away, and a lower number is refused. */
+    const int32_t priority = (int32_t)A1;
+    if (priority != -1 && (priority < 8 || priority > 119)) return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
+    s_fds[fd].async.priority = priority == -1 ? 0 : priority;
     return 0u;
 }
 
@@ -2495,7 +2501,8 @@ static uint32_t h_IoSetAsyncCallback(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_CALLBACK, "sceIoSetAsyncCallback");
     if (raw_error != 0u) return raw_error;
-    if (callback != 0u && !sr_callback_is_valid(callback)) return 0x800201a1u;
+    /* 0 and a deleted callback, measured on a PSP-3000 (io-order-and-append, 2027-01-01). */
+    if (!sr_callback_is_valid(callback)) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     s_fds[fd].async.callback_uid = callback;
     s_fds[fd].async.callback_arg = A2;
     return 0u;
@@ -2977,10 +2984,15 @@ int io_memstick_has_writer(const char *folder) {
 }
 
 /* Whether the game itself has the file open. The descriptor table decides, never the host: POSIX
- * deletes an open file, and Windows refuses one that any program holds. */
-static int io_memstick_file_is_open(const char *guest) {
+ * deletes an open file, and Windows refuses one that any program holds. to_read: only a descriptor
+ * that can read counts, and not one whose asynchronous close is pending. */
+int io_memstick_file_is_open(const char *guest, int to_read) {
     for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
-        if (!io_fd_on_memstick(&s_fds[fd])) continue;
+        const IoAsyncRequest *request = &s_fds[fd].async;
+        if (!io_fd_on_memstick(&s_fds[fd]) ||
+            (to_read && (s_fds[fd].write_only ||
+                         (request->state == IO_ASYNC_PENDING && request->op == IO_ASYNC_CLOSE))))
+            continue;
         const char *rest = io_memstick_below(s_fds[fd].guest_path, guest);
         if (rest && !*rest && io_memstick_one_object(s_fds[fd].guest_path, guest)) return 1;
     }
@@ -3242,7 +3254,7 @@ static uint32_t h_IoRemove(CpuState *s) {
         free(hp);
         return 0x80010002u;
     }
-    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) || io_memstick_file_is_open(path)) {
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) || io_memstick_file_is_open(path, 0)) {
         free(hp);
         return IO_ERROR_ACCESS;
     }
@@ -3265,7 +3277,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (!io_path_device_known(guest)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     sr_cd_status st = ms0_posix_guest_relpath(guest, rel, sizeof(rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
-    if (io_memstick_file_is_open(guest)) return IO_ERROR_ACCESS;
+    if (io_memstick_file_is_open(guest, 0)) return IO_ERROR_ACCESS;
 
     sr_cd_root root;
     st = ms0_posix_root_open(&root);
