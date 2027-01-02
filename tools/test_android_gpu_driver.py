@@ -521,6 +521,47 @@ class GameStartTests(JavaTestCase):
         self.assertEqual(said[2:], ["toast 2", "game"])
 
 
+# What the sources under test and their stand-ins use of Vulkan, by the names and numbers of its specification: not
+# every PC and CI job that runs these tests has its headers. The Android build compiles the sources with the NDK's.
+_VULKAN = """#pragma once
+#include <stdint.h>
+#define VKAPI_ATTR
+#define VKAPI_CALL
+#define VK_NULL_HANDLE 0
+#define VK_API_VERSION_1_0 (1u << 22)
+#define VK_API_VERSION_1_1 (1u << 22 | 1u << 12)
+#define VK_API_VERSION_1_3 (1u << 22 | 3u << 12)
+#define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256
+typedef enum {
+    VK_SUCCESS = 0, VK_INCOMPLETE = 5, VK_ERROR_DEVICE_LOST = -4, VK_ERROR_INCOMPATIBLE_DRIVER = -9,
+    VK_SUBOPTIMAL_KHR = 1000001003
+} VkResult;
+typedef enum { VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1 } VkStructureType;
+typedef struct VkInstance_T *VkInstance;
+typedef struct VkPhysicalDevice_T *VkPhysicalDevice;
+typedef struct VkQueue_T *VkQueue;
+typedef struct VkCommandBuffer_T *VkCommandBuffer;
+typedef uint32_t VkPipelineStageFlags, VkDependencyFlags;
+typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+typedef struct VkPresentInfoKHR VkPresentInfoKHR;
+typedef struct VkMemoryBarrier VkMemoryBarrier;
+typedef struct VkBufferMemoryBarrier VkBufferMemoryBarrier;
+typedef struct VkImageMemoryBarrier VkImageMemoryBarrier;
+typedef struct { VkStructureType sType; uint32_t apiVersion; } VkApplicationInfo;
+typedef struct { VkStructureType sType; const VkApplicationInfo *pApplicationInfo; } VkInstanceCreateInfo;
+typedef struct { uint32_t apiVersion; char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE]; } VkPhysicalDeviceProperties;
+typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo *, const VkAllocationCallbacks *, VkInstance *);
+typedef void (*PFN_vkDestroyInstance)(VkInstance, const VkAllocationCallbacks *);
+typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDeviceProperties *);
+typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
+VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR *);
+void vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t,
+                          const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t,
+                          const VkImageMemoryBarrier *);
+"""
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64" and shutil.which("c++"),
                      "needs a Linux C++ compiler on x86-64")
 class NativeTests(unittest.TestCase):
@@ -534,10 +575,8 @@ class NativeTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(prefix="nk-gpu-driver-")
         cls.addClassCleanup(folder.cleanup)
         cls.work = Path(folder.name)
-        have = subprocess.run(["cc", "-E", "-include", "vulkan/vulkan.h", "-x", "c", os.devnull],
-                              capture_output=True, check=False, timeout=60)
-        if have.returncode:
-            raise unittest.SkipTest("the Vulkan headers are required")
+        (cls.work / "vulkan").mkdir()
+        (cls.work / "vulkan/vulkan.h").write_text(_VULKAN, encoding="utf-8")
         (cls.work / "nk_gpu_vulkan_functions.h").write_text("".join(
             f"NK_VULKAN_FUNCTION({name})\n" for name in (
                 "vkCreateInstance", "vkDestroyInstance", "vkEnumeratePhysicalDevices",
@@ -600,7 +639,7 @@ int main(int, char **argv) {
 }
 """, encoding="utf-8")
         strict = ["-Wall", "-Wextra", "-Werror", f"-I{cls.work}", f"-I{CPP}", f"-I{ROOT / 'third_party/adrenotools'}"]
-        shared = ["-shared", "-fPIC", "-fvisibility=default"]
+        shared = ["-shared", "-fPIC", "-fvisibility=default", "-I."]
         for name, soname, macros in (
                 ("libvulkan.so", "libvulkan.so", {"NAME": '"built-in"'}), ("added.so", "added.so", {"NAME": '"added"'}),
                 ("empty.so", "empty.so", {"DEVICES": "0"}), ("old.so", "old.so", {"VERSION": "VK_API_VERSION_1_0"}),
