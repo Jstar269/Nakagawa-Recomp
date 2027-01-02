@@ -611,6 +611,26 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch; a run that ends with the step restart-needed needs a restart of the PSP"
     },
     {
+      "id": "PSP-GE-QUEUE-002",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "PLANNED. Case 370 has no PSP capture.",
+      "group": "ge",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": [
+        "sceGeListEnQueueHead", "sceGeListEnQueue", "sceGeListUpdateStallAddr", "sceGeListSync", "sceGeDrawSync",
+        "sceGeBreak", "sceGeContinue", "sceGeSetCallback", "sceGeUnsetCallback", "sceGeGetCmd",
+        "sceKernelSetCompiledSdkVersion606"
+      ],
+      "diagnostic_case_ids": ["ge-queue-head"],
+      "case_ids": ["gqh-setup", "gqh-*-p0", "gqh-*-p1", "gqh-*-p2", "gqh-teardown", "ge-queue-head-done"],
+      "invariant": "100 repeats of each cell, and every different combination of an answer with the states just before and just behind it, with its count and the first and last repeat. The head cells ask sceGeListEnQueueHead with another number of free places, in another order and at another pace; the free places are counted before and after, and the places cells count them after each refusal. The sync cells ask sceGeDrawSync(1) behind the last finish. Controls: a refusal for another reason (places-same), a call that must be taken (head-paused), a list that still draws (sync-long), and three calls that must fail in the setup. No value is asserted as a PSP result.",
+      "issues": [341, 2808],
+      "risk": "low; lists of NOP, one material colour, FINISH and END in probe RAM, nothing is drawn; no blocking call; every wait polls for at most 2 s, then sceGeBreak(1), and if the GE stays busy the program starts nothing more and refuses the unload; refused calls may use up the driver's list places, one always stays, and sceGeBreak(1) is expected to free them, which the teardown counts",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch, a restart of the PSP if gqh-teardown counts fewer than 64 free places; a run that ends with the step restart-needed needs a restart of the PSP"
+    },
+    {
       "id": "PSP-GE-RET-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

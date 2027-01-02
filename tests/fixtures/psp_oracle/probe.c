@@ -150,6 +150,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_GE_HANDLER_CALLS 340
 /* #341, #2808: lists waiting behind another, a full queue, callback ids, break and continue; see run_ge_queue_states. */
 #define PSP_ORACLE_CASE_GE_QUEUE_STATES 341
+/* #341, #2808: what a refused sceGeListEnQueueHead costs, and sceGeDrawSync(1) behind a finish; see run_ge_queue_head. */
+#define PSP_ORACLE_CASE_GE_QUEUE_HEAD 370
 /* #1106: a late-loaded PRX that owns a semaphore-blocked waiter, an event flag and a callback. Its
    module_stop returns 0 without deleting, waking or otherwise touching them. PSPLink's modstop and
    modunld then measure what survives. Never returns from main, so the probe teardown never runs. */
@@ -405,6 +407,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/ge_handler_calls_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
 #define PROBE_HOST0_LOG "host0:/ge_queue_states_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD
+#define PROBE_HOST0_LOG "host0:/ge_queue_head_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
 #define PROBE_HOST0_LOG "host0:/refer_status_size_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY
@@ -3033,6 +3037,7 @@ static void run_display_mask_duty(int emulated) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_RET_EMPTY || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_HANDLER_CALLS || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_NAN || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_VRAM_MIRROR || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_TIMING || \
@@ -3079,7 +3084,7 @@ static GeIdleWait ge_wait_idle(int qid, uint32_t deadline_us) {
  * step starts from an empty GE.  sceGeBreak(1, ...) resets all queues
  * (PSPSDK pspge.h); *after receives a bounded wait that shows whether the
  * reset left the GE idle.  Returns the sceGeBreak result. */
-__attribute__((unused))   /* ge-list-in-handler, ge-handler-calls and ge-queue-states have their own */
+__attribute__((unused))   /* ge-list-in-handler, ge-handler-calls, ge-queue-states and ge-queue-head have their own */
 static int ge_reset_queues(GeIdleWait *after) {
     PspGeBreakParam param;
     memset(&param, 0, sizeof(param));
@@ -8239,6 +8244,10 @@ static volatile int s_hgc_restart_needed;
 /* The GE stays busy after sceGeBreak(1): as above. */
 static volatile int s_gqs_restart_needed;
 #endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD
+/* The same. */
+static volatile int s_gqh_restart_needed;
+#endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
 /* A SAS call did not return, so its thread still runs this module's code: as above. */
 static volatile int s_sg_restart_needed;
@@ -8262,6 +8271,9 @@ int module_stop(SceSize args, void *argp) {
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
     if (s_gqs_restart_needed) return 1;
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD
+    if (s_gqh_restart_needed) return 1;
 #endif
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_GENERATORS
     if (s_sg_restart_needed) return 1;
@@ -14328,6 +14340,572 @@ static void run_ge_queue_states(int emulated) {
     emit_record_extended(emulated, GQS_TEST_ID, GQS_CASE "-done", "PASS", 0, &done, 1);
 }
 #endif /* PSP_ORACLE_CASE_GE_QUEUE_STATES */
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD
+/* ge-queue-head (370, PSP-GE-QUEUE-002, #341, #2808): two answers that ge-queue-states (341) left open.
+ *
+ * 1. sceGeListEnQueueHead, while the first list isn't paused, answered 0x800001FE in the passes of 341 and something
+ *    else in some of its repeats. The driver, as uofw reads it, takes one of its 64 places for the new list before it
+ *    refuses, and doesn't give it back. If so, the 63rd such call finds no place (0x80000022) whatever the time, and
+ *    sceGeBreak(1) with a list in the queue frees all 64. The cells change what would matter then (free places, two
+ *    lists or one, a refusal for another reason) and what would matter if it is a matter of time (the waits, the
+ *    order). The free places are counted before and after each.
+ * 2. sceGeDrawSync(1) right behind the last finish answers 0 or 2. The sync cells say how often, whether the finish
+ *    callback had come by then, and how long after it the answer becomes 0.
+ *
+ * The lists hold NOP, one material colour, FINISH and END, so nothing is drawn. Nothing blocks: every wait polls, for
+ * at most 2 s (20 ms in the repeats). A repeat that reaches its limit is the cell's last one. If the GE stays busy
+ * after sceGeBreak(1), no further cell starts and module_stop refuses. The program declares SDK 6.06, as 341 does. */
+#define GQH_CASE "ge-queue-head"
+#define GQH_TEST_ID "PSP-GE-QUEUE-002"
+#define GQH_PASSES 3u
+#define GQH_REPEATS 100u
+#define GQH_SDK 0x06060010
+#define GQH_UNSET 0xC0DE0370u            /* a call that was not made; negative as an id */
+#define GQH_BAD_ID 0x0BADF00D            /* no list has this id */
+#define GQH_LIMIT_US 2000000u
+#define GQH_REPEAT_LIMIT_US 20000u
+#define GQH_SETTLE_US 1000u
+#define GQH_SPIN_CAP 400000u             /* only bounds a system timer that stops */
+#define GQH_LAST_START_US 60000000u
+#define GQH_LISTS 3u                     /* A is first, B waits behind it, C comes with sceGeListEnQueueHead */
+#define GQH_WORDS 16u
+#define GQH_MID 8u                       /* where a list stalled partway stops */
+#define GQH_LONG 65536u                  /* the words of the long list A: about a millisecond */
+#define GQH_MANY 66u
+#define GQH_MARK 0x55u                   /* material ambient colour */
+#define GQH_ROWS 6u
+#define GQH_MORE 8u                      /* sceGeDrawSync(1) after the first 0 */
+
+/* PSPSDK has no stub for the 6.06 call, so the whole SysMemUserForUser block stands here. */
+__asm__(
+    ".include \"pspimport.s\"\n"
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+enum { GQH_PLACES, GQH_HEAD, GQH_SYNC };
+#define GQH_F_MID 1u       /* A is stalled at its word 8, not at its first */
+#define GQH_F_LONG 2u      /* A is the long list and not stalled: the call finds it drawing. In a sync cell A is long */
+#define GQH_F_PAUSED 4u    /* sceGeBreak(0) before the call and sceGeContinue behind it: the call that must be taken */
+#define GQH_F_EARLY 8u     /* the call comes before B is queued */
+#define GQH_F_FAST 16u     /* polls without a pause and no wait anywhere */
+#define GQH_F_SAME 32u     /* the call hands over A's own address: refused for another reason */
+#define GQH_F_ONE 64u      /* sync: A alone */
+#define GQH_F_LIST 128u    /* sync: sceGeListSync(id, 1) of the last list comes before the first sceGeDrawSync(1) */
+
+typedef struct {
+    const char *name;
+    uint8_t kind;
+    uint8_t flags;
+    uint8_t held;          /* more lists that wait behind A and B */
+    uint16_t step_us;      /* head: the pause between two steps and after a repeat. sync: from the release to the question */
+} GqhCell;
+
+static const GqhCell s_gqh_cells[] = {
+    /* The free places after each of eight refusals. */
+    {"places", GQH_PLACES, 0u, 0u, 0u},
+    {"places-same", GQH_PLACES, GQH_F_SAME, 0u, 0u},
+    /* 100 repeats of: A stalled, B, the call, A released, wait. This is head-stalled of 341. */
+    {"head", GQH_HEAD, 0u, 0u, 0u},
+    {"head-slow", GQH_HEAD, 0u, 0u, 2000u},
+    {"head-fast", GQH_HEAD, GQH_F_FAST, 0u, 0u},
+    {"head-early", GQH_HEAD, GQH_F_EARLY, 0u, 0u},
+    {"head-held", GQH_HEAD, 0u, 20u, 0u},
+    {"head-mid", GQH_HEAD, GQH_F_MID, 0u, 0u},
+    {"head-drawing", GQH_HEAD, GQH_F_LONG, 0u, 0u},
+    {"head-paused", GQH_HEAD, GQH_F_PAUSED, 0u, 0u},
+    /* 100 repeats of: A stalled, B, 100 us, A released, sceGeDrawSync(1) until it answers 0. */
+    {"sync", GQH_SYNC, 0u, 0u, 0u},
+    {"sync-list", GQH_SYNC, GQH_F_LIST, 0u, 0u},
+    {"sync-one", GQH_SYNC, GQH_F_ONE, 0u, 0u},
+    {"sync-5", GQH_SYNC, 0u, 0u, 5u},
+    {"sync-20", GQH_SYNC, 0u, 0u, 20u},
+    {"sync-100", GQH_SYNC, 0u, 0u, 100u},
+    {"sync-long", GQH_SYNC, GQH_F_LONG, 0u, 0u},
+};
+#define GQH_CELLS (sizeof(s_gqh_cells) / sizeof(s_gqh_cells[0]))
+
+/* The records -p0, -p1 and -p2; the places are freed before each. A count of places is how many lists the driver takes
+ * until it answers 0x80000022; 0x0BAD0000 + the count if it ended otherwise or a taken list did not finish. */
+enum {
+    GQH_P_FREED,          /* the sceGeBreak(1) that frees the places */
+    GQH_P_FIRST,          /* the free places then */
+    GQH_P_STEPS,          /* eight times the call's answer and the free places after it */
+    GQH_P_AGAIN = GQH_P_STEPS + 16,                          /* one more sceGeBreak(1) */
+    GQH_P_LAST,           /* the free places then */
+    GQH_P_WORDS
+};
+/* BEFORE and AFTER, read just before and just behind the call in question:
+ *   bits 0-3, 4-7, 8-11   sceGeListSync(id, 1) of A, B and C: 0 to 4 as answered, 5 for 0x80000100, 6 for another
+ *                         answer, 7 when the list has no id or wasn't asked
+ *   bits 12-15            sceGeDrawSync(1), in the same way
+ *   bits 16-19, 20-23     finish and signal callbacks since the repeat began, 15 at most. No list has a SIGNAL
+ *   bits 24-27            whose colour word of this repeat ran last: 1 A, 2 B, 3 C, 0 none of them yet, 7 not asked
+ *   bits 28-31            A's stall address as handed over last: 0 none, 1 its first word, 2 its word 8, 3 past its end
+ * In a sync cell BEFORE has only memory reads in front of the question, or sceGeListSync of the last list (-list). */
+enum {
+    GQH_W_FREED,          /* as GQH_P_FREED */
+    GQH_W_FIRST,          /* the free places before the first repeat, */
+    GQH_W_LAST,           /*   and after the last */
+    GQH_W_REPEATS,
+    GQH_W_LIMIT,          /* the repeat whose wait reached its limit, or GQH_UNSET */
+    GQH_W_OTHER,          /* repeats in which one of the other calls was refused, */
+    GQH_W_OTHER_ANSWER,   /*   its answer the first time, */
+    GQH_W_OTHER_AT,       /*   and that repeat; or GQH_UNSET */
+    GQH_W_ORDER,          /* the finish callbacks of the first repeat, from left to right: 0x312 is C, A, B */
+    GQH_W_ORDER_ODD,      /* repeats with another order */
+    GQH_W_ROWS,           /* how many different rows there were, 6 kept */
+    GQH_W_ROWS_LOST,      /* repeats whose row wasn't kept */
+    GQH_W_ROW,            /* each row: the answer (C's id reads 0x1D000003), BEFORE, AFTER, how many repeats gave just
+                           * these three, and the first of them in bits 0-15 and the last in bits 16-31 */
+    GQH_W_WORDS = GQH_W_ROW + 5 * (int)GQH_ROWS,
+    /* Only a sync cell. Its words marked * are times and differ in any run. Its rows, LATE and BACK count a race: they
+     * may differ too, so two runs agree when they lead to the same rule. In the other cells every word is an answer. */
+    GQH_W_RUN = GQH_W_WORDS,                                 /* * us from the release to the last finish callback: the
+                                                              *   least, the middle and the most */
+    GQH_W_ZERO = GQH_W_RUN + 3,                              /* * us from there to the first 0, in the same way;
+                                                              *   negative if the 0 came first */
+    GQH_W_LATE = GQH_W_ZERO + 3,                             /* answers other than 0 to a question put after that callback */
+    GQH_W_LATE_US,        /* * the latest of them, in us after it */
+    GQH_W_BACK,           /* answers other than 0 after a 0 */
+    GQH_W_SYNC_WORDS
+};
+
+static uint32_t s_gqh_list[GQH_LISTS][GQH_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gqh_many[GQH_MANY][GQH_WORDS] __attribute__((aligned(64)));
+static uint32_t s_gqh_long[GQH_LONG + GQH_WORDS] __attribute__((aligned(64)));
+static int s_gqh_cb = -1;
+static int s_gqh_id[GQH_LISTS];
+static uint32_t s_gqh_stamp;             /* this repeat's number in the colour words */
+static volatile uint32_t s_gqh_finishes;
+static volatile uint32_t s_gqh_signals;
+static volatile uint32_t s_gqh_order;
+static volatile uint32_t s_gqh_finish_at;
+static uint32_t s_gqh_refused;           /* the first refusal of this repeat's other calls, or 0 */
+static uint32_t s_gqh_taken;             /* the lists of this repeat that the driver took */
+
+static uint32_t gqh_time(void) { return (uint32_t)sceKernelGetSystemTimeLow(); }
+
+/* The finish callback. The id is the FINISH word's number: 1 to 3, or 0 in a list that only takes a place. */
+static void gqh_finish_cb(int id, void *arg, void *addr) {
+    (void)arg;
+    (void)addr;
+    s_gqh_finish_at = gqh_time();
+    if ((id & 15) != 0) s_gqh_order = s_gqh_order << 4 | ((uint32_t)id & 15u);
+    s_gqh_finishes = s_gqh_finishes + 1u;
+}
+
+static void gqh_signal_cb(int id, void *arg, void *addr) {
+    (void)id;
+    (void)arg;
+    (void)addr;
+    s_gqh_signals = s_gqh_signals + 1u;
+}
+
+static void gqh_end(uint32_t *w, uint32_t number) {
+    w[0] = 0x0F000000u | number;
+    w[1] = 0x0C000000u;
+}
+
+static void gqh_build(void) {
+    memset(s_gqh_list, 0, sizeof(s_gqh_list));                 /* NOP */
+    memset(s_gqh_many, 0, sizeof(s_gqh_many));
+    memset(s_gqh_long, 0, sizeof(s_gqh_long));
+    for (uint32_t k = 0; k < GQH_LISTS; k++) gqh_end(&s_gqh_list[k][12], k + 1u);
+    for (uint32_t k = 0; k < GQH_MANY; k++) gqh_end(&s_gqh_many[k][2], 0u);
+    for (uint32_t k = 0; k < GQH_LONG; k++) s_gqh_long[k] = GQH_MARK << 24;
+    gqh_end(&s_gqh_long[GQH_LONG], 1u);
+    sceKernelDcacheWritebackAll();
+}
+
+/* Waits until `finishes` callbacks have come and the GE is idle. Whether the limit was reached. */
+static uint32_t gqh_wait(uint32_t finishes, int fast, uint32_t limit) {
+    const uint32_t start = gqh_time();
+    for (uint32_t k = 0; k < GQH_SPIN_CAP; k++) {
+        if (sceGeDrawSync(1) == 0 && s_gqh_finishes >= finishes) return 0u;
+        if (gqh_time() - start >= limit) break;
+        if (!fast) sceKernelDelayThread(100u);
+    }
+    return 1u;
+}
+
+/* sceGeBreak(1) with a list in the queue: drops every list and, as uofw reads it, frees all places. */
+static uint32_t gqh_free_places(void) {
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
+    if (sceGeDrawSync(1) == 0) (void)sceGeListEnQueue(s_gqh_many[0], s_gqh_many[0], s_gqh_cb, NULL);
+    const uint32_t answer = (uint32_t)sceGeBreak(1, &param);
+    const GeIdleWait w = ge_wait_idle(-1, GQH_LIMIT_US);
+    sceKernelDelayThread(GQH_SETTLE_US);
+    if (!w.idle) s_gqh_restart_needed = 1;
+    return answer;
+}
+
+/* The queue must be empty. */
+static uint32_t gqh_count_places(void) {
+    int first = -1;
+    int id = 0;
+    uint32_t n = 0u;
+    s_gqh_finishes = 0u;
+    for (; n < GQH_MANY; n++) {
+        id = sceGeListEnQueue(s_gqh_many[n], n == 0u ? s_gqh_many[0] : NULL, s_gqh_cb, NULL);
+        if (id < 0) break;
+        if (n == 0u) first = id;
+    }
+    if (first >= 0) (void)sceGeListUpdateStallAddr(first, &s_gqh_many[0][GQH_WORDS]);
+    const uint32_t limit = gqh_wait(n, 0, GQH_LIMIT_US);
+    return n | (limit == 0u && (uint32_t)id == 0x80000022u ? 0u : 0x0BAD0000u);
+}
+
+static uint32_t gqh_state(int id, int answer) {
+    return id < 0 ? 7u : answer >= 0 && answer <= 4 ? (uint32_t)answer : (uint32_t)answer == 0x80000100u ? 5u : 6u;
+}
+
+static uint32_t gqh_list_state(uint32_t k) {
+    const int id = s_gqh_id[k];
+    return gqh_state(id, id < 0 ? 0 : sceGeListSync(id, 1)) << (4u * k);
+}
+
+/* The bits 16-31 that need no call, and 7 in the others. */
+static uint32_t gqh_memory(uint32_t stall) {
+    const uint32_t finishes = s_gqh_finishes;
+    const uint32_t signals = s_gqh_signals;
+    return stall << 28 | 0x07007777u | (finishes < 15u ? finishes : 15u) << 16 | (signals < 15u ? signals : 15u) << 20;
+}
+
+/* BEFORE and AFTER of a head cell. The colour isn't read while the GE draws. */
+static uint32_t gqh_look(const GqhCell *cell, uint32_t stall) {
+    uint32_t look = gqh_memory(stall) & 0xFFFF0000u;
+    look |= gqh_state(0, sceGeDrawSync(1)) << 12;
+    for (uint32_t k = 0; k < GQH_LISTS; k++) look |= gqh_list_state(k);
+    if ((cell->flags & GQH_F_LONG) != 0u) return look;
+    const uint32_t mark = (uint32_t)sceGeGetCmd((int)GQH_MARK) & 0x00ffffffu;
+    return (look & 0xF0FFFFFFu) | (mark >> 4 == s_gqh_stamp ? mark & 3u : 0u) << 24;
+}
+
+static void gqh_pause(uint32_t us) {
+    if (us != 0u) sceKernelDelayThread(us);
+}
+
+/* One of the calls around the one in question. */
+static int gqh_other(int answer) {
+    if (answer < 0 && s_gqh_refused == 0u) s_gqh_refused = (uint32_t)answer;
+    return answer;
+}
+
+static int gqh_enqueue(const uint32_t *words, const void *stall) {
+    const int id = gqh_other(sceGeListEnQueue(words, (void *)(uintptr_t)stall, s_gqh_cb, NULL));
+    if (id >= 0) s_gqh_taken++;
+    return id;
+}
+
+static void gqh_begin(void) {
+    for (uint32_t k = 0; k < GQH_LISTS; k++) s_gqh_id[k] = -1;
+    s_gqh_refused = s_gqh_taken = 0u;
+    s_gqh_finishes = s_gqh_signals = s_gqh_order = 0u;
+    s_gqh_stamp++;
+    for (uint32_t k = 0; k < GQH_LISTS; k++) {
+        s_gqh_list[k][1] = GQH_MARK << 24 | (s_gqh_stamp & 0xfffffu) << 4 | (k + 1u);
+    }
+    sceKernelDcacheWritebackRange(s_gqh_list, sizeof(s_gqh_list));
+}
+
+/* Notes one repeat of a head or sync cell. */
+static void gqh_note(uint32_t *run, uint32_t n, uint32_t answer, uint32_t before, uint32_t after) {
+    uint32_t r = 0u;
+    for (; r < run[GQH_W_ROWS]; r++) {
+        const uint32_t *const row = &run[GQH_W_ROW + 5u * r];
+        if (row[0] == answer && row[1] == before && row[2] == after) break;
+    }
+    if (r == GQH_ROWS) {
+        run[GQH_W_ROWS_LOST]++;
+        return;
+    }
+    uint32_t *const row = &run[GQH_W_ROW + 5u * r];
+    if (r == run[GQH_W_ROWS]) {
+        run[GQH_W_ROWS]++;
+        row[0] = answer;
+        row[1] = before;
+        row[2] = after;
+        row[3] = 0u;
+        row[4] = n;
+    }
+    row[3]++;
+    row[4] = (row[4] & 0xffffu) | n << 16;
+}
+
+/* What all repeats have at their end: the wait, the order and the refusals. Whether the next one may follow. */
+static int gqh_finish(uint32_t *run, uint32_t n, int fast, uint32_t settle) {
+    const uint32_t limit = gqh_wait(s_gqh_taken, fast, GQH_REPEAT_LIMIT_US);
+    gqh_pause(settle);
+    run[GQH_W_REPEATS] = n + 1u;
+    if (s_gqh_refused != 0u) {
+        if (run[GQH_W_OTHER]++ == 0u) {
+            run[GQH_W_OTHER_ANSWER] = s_gqh_refused;
+            run[GQH_W_OTHER_AT] = n;
+        }
+    }
+    if (n == 0u) run[GQH_W_ORDER] = s_gqh_order;
+    else if (run[GQH_W_ORDER] != s_gqh_order) run[GQH_W_ORDER_ODD]++;
+    if (limit != 0u) run[GQH_W_LIMIT] = n;
+    return limit == 0u;
+}
+
+/* sceGeListEnQueueHead of C, or of A's own address. */
+static uint32_t gqh_call(const GqhCell *cell) {
+    const uint32_t *const words = (cell->flags & GQH_F_SAME) != 0u ? s_gqh_list[0] : s_gqh_list[2];
+    const int id = sceGeListEnQueueHead(words, NULL, s_gqh_cb, NULL);
+    if (id < 0) return (uint32_t)id;
+    s_gqh_taken++;
+    s_gqh_id[2] = id;
+    return 0x1D000003u;
+}
+
+static void gqh_places(const GqhCell *cell, uint32_t *run) {
+    run[GQH_P_FIRST] = gqh_count_places();
+    for (uint32_t k = 0; k < 8u; k++) {
+        gqh_begin();
+        s_gqh_id[0] = gqh_enqueue(s_gqh_list[0], s_gqh_list[0]);
+        const uint32_t answer = gqh_call(cell);
+        run[GQH_P_STEPS + 2u * k] = answer;
+        if ((int)answer >= 0) (void)sceGeContinue();           /* it was taken, and waits in front of A */
+        (void)sceGeListUpdateStallAddr(s_gqh_id[0], &s_gqh_list[0][GQH_WORDS]);
+        if (gqh_wait(s_gqh_taken, 0, GQH_REPEAT_LIMIT_US) != 0u) return;
+        run[GQH_P_STEPS + 2u * k + 1u] = gqh_count_places();
+    }
+    run[GQH_P_AGAIN] = gqh_free_places();
+    if (!s_gqh_restart_needed) run[GQH_P_LAST] = gqh_count_places();
+}
+
+static int gqh_head_once(const GqhCell *cell, uint32_t n, uint32_t *run) {
+    const uint32_t flags = cell->flags;
+    const uint32_t *const a = (flags & GQH_F_LONG) != 0u ? s_gqh_long : s_gqh_list[0];
+    const uint32_t *const stall = (flags & GQH_F_LONG) != 0u ? NULL : (flags & GQH_F_MID) != 0u ? &a[GQH_MID] : a;
+    const uint32_t stalled = stall == NULL ? 0u : (flags & GQH_F_MID) != 0u ? 2u : 1u;
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
+    gqh_begin();
+    s_gqh_id[0] = gqh_enqueue(a, stall);
+    gqh_pause(cell->step_us);
+    if ((flags & GQH_F_EARLY) == 0u) s_gqh_id[1] = gqh_enqueue(s_gqh_list[1], NULL);
+    for (uint32_t k = 0; k < cell->held; k++) (void)gqh_enqueue(s_gqh_many[k], NULL);
+    gqh_pause(cell->step_us);
+    if ((flags & GQH_F_PAUSED) != 0u) (void)gqh_other(sceGeBreak(0, &param));
+    const uint32_t before = gqh_look(cell, stalled);
+    const uint32_t answer = gqh_call(cell);
+    const uint32_t after = gqh_look(cell, stalled);
+    gqh_note(run, n, answer, before, after);
+    if ((flags & GQH_F_PAUSED) != 0u || (int)answer >= 0) (void)gqh_other(sceGeContinue());
+    if ((flags & GQH_F_EARLY) != 0u) s_gqh_id[1] = gqh_enqueue(s_gqh_list[1], NULL);
+    gqh_pause(cell->step_us);
+    if (stall != NULL) (void)gqh_other(sceGeListUpdateStallAddr(s_gqh_id[0], &s_gqh_list[0][GQH_WORDS]));
+    const int fast = (flags & GQH_F_FAST) != 0u;
+    return gqh_finish(run, n, fast, fast ? 0u : cell->step_us != 0u ? cell->step_us : GQH_SETTLE_US);
+}
+
+static void gqh_sorted(uint32_t *times, uint32_t n, uint32_t now) {
+    uint32_t at;
+    for (at = n; at > 0u && (int)times[at - 1u] > (int)now; at--) times[at] = times[at - 1u];
+    times[at] = now;
+}
+
+static int gqh_sync_once(const GqhCell *cell, uint32_t n, uint32_t *run) {
+    static uint32_t times[2][GQH_REPEATS];
+    const uint32_t flags = cell->flags;
+    const uint32_t last = (flags & GQH_F_ONE) != 0u ? 0u : 1u;
+    const int is_long = (flags & GQH_F_LONG) != 0u;
+    const uint32_t *const a = is_long ? s_gqh_long : s_gqh_list[0];
+    gqh_begin();
+    s_gqh_id[0] = gqh_enqueue(a, a);
+    if (last == 1u) s_gqh_id[1] = gqh_enqueue(s_gqh_list[1], NULL);
+    sceKernelDelayThread(100u);
+    uint32_t zero = 0u;
+    uint32_t zeros = 0u;
+    const uint32_t start = gqh_time();
+    (void)gqh_other(sceGeListUpdateStallAddr(s_gqh_id[0], is_long ? &s_gqh_long[GQH_LONG + GQH_WORDS]
+                                                                 : &s_gqh_list[0][GQH_WORDS]));
+    for (uint32_t k = 0; cell->step_us != 0u && k < GQH_SPIN_CAP && gqh_time() - start < cell->step_us; k++) {}
+    const uint32_t state = (flags & GQH_F_LIST) != 0u ? gqh_list_state(last) : 7u << (4u * last);
+    const uint32_t before = (gqh_memory(3u) & ~(15u << (4u * last))) | state;
+    for (uint32_t k = 0; k < GQH_SPIN_CAP && zeros <= GQH_MORE; k++) {
+        const uint32_t came = s_gqh_finishes;
+        const int answer = sceGeDrawSync(1);
+        const uint32_t now = gqh_time();
+        if (k == 0u) {
+            const uint32_t after = gqh_memory(3u);
+            gqh_note(run, n, (uint32_t)answer, before, (after & ~(15u << (4u * last))) | gqh_list_state(last));
+        }
+        if (answer == 0) {
+            if (zeros++ == 0u) zero = now;
+        } else {
+            if (zeros != 0u) run[GQH_W_BACK]++;
+            if (came > last) {
+                const uint32_t late = now - s_gqh_finish_at;
+                run[GQH_W_LATE]++;
+                if (late > run[GQH_W_LATE_US]) run[GQH_W_LATE_US] = late;
+            }
+        }
+        if (now - start >= GQH_REPEAT_LIMIT_US) break;
+    }
+    if (!gqh_finish(run, n, 0, 0u) || zeros == 0u) return 0;
+    gqh_sorted(times[0], n, s_gqh_finish_at - start);
+    gqh_sorted(times[1], n, zero - s_gqh_finish_at);
+    for (uint32_t i = 0; i < 2u; i++) {
+        run[GQH_W_RUN + 3u * i] = times[i][0];
+        run[GQH_W_RUN + 3u * i + 1u] = times[i][n / 2u];
+        run[GQH_W_RUN + 3u * i + 2u] = times[i][n];
+    }
+    return 1;
+}
+
+static uint32_t gqh_words(const GqhCell *cell) {
+    static const uint8_t words[] = {GQH_P_WORDS, GQH_W_WORDS, GQH_W_SYNC_WORDS};
+    return words[cell->kind];
+}
+
+static void gqh_repeats(const GqhCell *cell, uint32_t *run) {
+    static const uint8_t counts[] = {GQH_W_REPEATS, GQH_W_OTHER, GQH_W_ORDER_ODD, GQH_W_ROWS, GQH_W_ROWS_LOST};
+    for (uint32_t k = 0; k < sizeof(counts); k++) run[counts[k]] = 0u;
+    if (cell->kind == GQH_SYNC) run[GQH_W_LATE] = run[GQH_W_LATE_US] = run[GQH_W_BACK] = 0u;
+    run[GQH_W_FIRST] = gqh_count_places();
+    for (uint32_t n = 0u; n < GQH_REPEATS; n++) {
+        if (!(cell->kind == GQH_SYNC ? gqh_sync_once(cell, n, run) : gqh_head_once(cell, n, run))) return;
+    }
+    run[GQH_W_LAST] = gqh_count_places();
+}
+
+static int gqh_callback(void) {
+    PspGeCallbackData cb;
+    cb.signal_func = (PspGeCallback)(uintptr_t)gqh_signal_cb;
+    cb.signal_arg = NULL;
+    cb.finish_func = (PspGeCallback)(uintptr_t)gqh_finish_cb;
+    cb.finish_arg = NULL;
+    const int callback = sceGeSetCallback(&cb);
+    if (callback < 0) s_gqh_restart_needed = 1;                /* somebody else holds all 16 */
+    return callback;
+}
+
+/* One pass of a cell, with a callback id of its own. Writes nothing to the host. */
+static void gqh_once(const GqhCell *cell, uint32_t *run) {
+    const int callback = gqh_callback();
+    s_gqh_cb = callback;
+    if (callback < 0) return;
+    run[GQH_W_FREED] = gqh_free_places();
+    if (!s_gqh_restart_needed) {
+        if (cell->kind == GQH_PLACES) gqh_places(cell, run);
+        else gqh_repeats(cell, run);
+        if (sceGeDrawSync(1) != 0) (void)gqh_free_places();    /* after a wait that reached its limit */
+    }
+    const GeIdleWait w = ge_wait_idle(-1, GQH_LIMIT_US);
+    sceGeUnsetCallback(callback);
+    if (!w.idle) s_gqh_restart_needed = 1;
+}
+
+/* The GE may still use this module: no teardown, and module_stop refuses (s_gqh_restart_needed). */
+static void gqh_park_for_restart(int emulated) {
+    static const char line[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+    probe_step(emulated, GQH_CASE, "restart-needed");
+    probe_emit_durable(emulated, line, sizeof(line) - 1u);
+    for (;;) sceKernelSleepThread();
+}
+
+/* Returns how many passes did not run. */
+static uint32_t gqh_cell(int emulated, const GqhCell *cell, int ready, uint32_t start) {
+    static uint32_t run[GQH_W_SYNC_WORDS];
+    uint32_t skipped = 0u;
+    for (uint32_t pass = 0; pass < GQH_PASSES; pass++) {
+        char name[40];
+        const int runs = ready && gqh_time() - start < GQH_LAST_START_US;
+        snprintf(name, sizeof(name), "gqh-%s-p%u", cell->name, (unsigned int)pass);
+        for (uint32_t k = 0; k < (uint32_t)GQH_W_SYNC_WORDS; k++) run[k] = GQH_UNSET;
+        if (runs) {
+            probe_step(emulated, GQH_CASE, &name[4]);
+            gqh_once(cell, run);
+        } else {
+            skipped++;
+        }
+        emit_record_extended(emulated, GQH_TEST_ID, name, runs ? "PASS" : "SKIP",
+                             run[cell->kind == GQH_PLACES ? (int)GQH_P_STEPS : (int)GQH_W_ROW], run, gqh_words(cell));
+        if (s_gqh_restart_needed) gqh_park_for_restart(emulated);
+    }
+    return skipped;
+}
+
+static void run_ge_queue_head(int emulated) {
+    uint32_t out[11];
+    probe_step(emulated, GQH_CASE, "setup");
+    const uint32_t start = gqh_time();
+    /* -setup: the SDK version 0 before, 1 the call that declares it, 2 after; 3 main's priority, 4 and 5 the CPU and
+     * bus clock in MHz, 6 the GE's state; calls that must fail: 7 sceGeBreak(0) with an idle GE, 8 sceGeListSync with
+     * an id that does not exist, 9 sceGeDrawSync(2); 10 the free places before this program called sceGeBreak(1). */
+    out[0] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[1] = (uint32_t)sceKernelSetCompiledSdkVersion606(GQH_SDK);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    out[3] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    out[4] = (uint32_t)scePowerGetCpuClockFrequencyInt();
+    out[5] = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const GeIdleWait first = ge_wait_idle(-1, GQH_LIMIT_US);
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
+    const uint32_t saved = (uint32_t)sceGeGetCmd((int)GQH_MARK) & 0x00ffffffu;
+    gqh_build();
+    out[6] = (uint32_t)first.draw_state;
+    out[7] = first.idle ? (uint32_t)sceGeBreak(0, &param) : GQH_UNSET;
+    out[8] = (uint32_t)sceGeListSync(GQH_BAD_ID, 1);
+    out[9] = (uint32_t)sceGeDrawSync(2);
+    out[10] = GQH_UNSET;
+    if (first.idle) {
+        s_gqh_cb = gqh_callback();
+        if (s_gqh_cb < 0) gqh_park_for_restart(emulated);
+        out[10] = gqh_count_places();
+        if (sceGeDrawSync(1) != 0) (void)gqh_free_places();
+        sceGeUnsetCallback(s_gqh_cb);
+        if (s_gqh_restart_needed) gqh_park_for_restart(emulated);
+    }
+    emit_record_extended(emulated, GQH_TEST_ID, "gqh-setup", first.idle ? "PASS" : "SKIP", out[2], out, 11);
+
+    uint32_t skipped = 0u;
+    for (uint32_t i = 0; i < GQH_CELLS; i++) skipped += gqh_cell(emulated, &s_gqh_cells[i], first.idle, start);
+
+    /* -teardown: 0 the sceGeBreak(1) that frees the places, 1 the free places it leaves, 2 the state of the list that
+     * writes the colour back (0 or 0x80000100), 3 the GE's, 4 whether the colour is not as it was, 5 passes that did
+     * not run, 6 * us since the start. */
+    probe_step(emulated, GQH_CASE, "teardown");
+    for (uint32_t k = 0; k < 5u; k++) out[k] = GQH_UNSET;
+    if (first.idle) {
+        s_gqh_cb = gqh_callback();
+        if (s_gqh_cb < 0) gqh_park_for_restart(emulated);
+        out[0] = gqh_free_places();
+        if (!s_gqh_restart_needed) out[1] = gqh_count_places();
+        sceGeUnsetCallback(s_gqh_cb);
+        if (s_gqh_restart_needed) gqh_park_for_restart(emulated);
+        s_gqh_list[0][1] = GQH_MARK << 24 | saved;
+        sceKernelDcacheWritebackAll();
+        const int id = sceGeListEnQueue(s_gqh_list[0], NULL, -1, NULL);
+        const GeIdleWait last = ge_wait_idle(id, GQH_LIMIT_US);
+        if (!last.idle) {
+            s_gqh_restart_needed = 1;
+            gqh_park_for_restart(emulated);
+        }
+        out[2] = (uint32_t)last.list_state;
+        out[3] = (uint32_t)last.draw_state;
+        out[4] = ((uint32_t)sceGeGetCmd((int)GQH_MARK) & 0x00ffffffu) != saved ? 1u : 0u;
+    }
+    out[5] = skipped;
+    out[6] = gqh_time() - start;
+    emit_record_extended(emulated, GQH_TEST_ID, "gqh-teardown", "PASS", skipped, out, 7);
+
+    uint32_t done = 2u + GQH_PASSES * (uint32_t)GQH_CELLS;     /* the records above */
+    emit_record_extended(emulated, GQH_TEST_ID, GQH_CASE "-done", "PASS", 0, &done, 1);
+}
+#endif /* PSP_ORACLE_CASE_GE_QUEUE_HEAD */
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SYSCLOCK_NULL
 /* sceKernelSysClock2USec (the pointer form) and sceKernelSysClock2USecWide: whole seconds and remaining
@@ -24973,6 +25551,8 @@ int main(int argc, char *argv[]) {
     run_ge_handler_calls(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_STATES
     run_ge_queue_states(emulated);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_GE_QUEUE_HEAD
+    run_ge_queue_head(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REFER_STATUS_SIZE
     run_refer_status_size(emulated);
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_REGISTRY_READONLY

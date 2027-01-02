@@ -1652,6 +1652,18 @@ _register_campaign_probe(
             for part, count in (("p0", 0), ("p1", 0), ("p2", 0), ("rep", 11), ("odd", 0)))
     + (("gqs-teardown", 5),),
 )
+# ge-queue-head (370, probe.c): #341, #2808, what 341 left open. Three records for each cell.
+GE_QUEUE_HEAD_CELLS = (
+    "places", "places-same", "head", "head-slow", "head-fast", "head-early", "head-held", "head-mid", "head-drawing",
+    "head-paused", "sync", "sync-list", "sync-one", "sync-5", "sync-20", "sync-100", "sync-long",
+)
+_register_campaign_probe(
+    "ge-queue-head", "PSP-GE-QUEUE-002",
+    (("gqh-setup", 11),)
+    + tuple((f"gqh-{cell}-p{k}", {"places": 20, "head": 42, "sync": 51}[cell.split("-")[0]])
+            for cell in GE_QUEUE_HEAD_CELLS for k in range(3))
+    + (("gqh-teardown", 7),),
+)
 # ge-ret-empty (337, probe.c): #6327, #6266, a RET without a CALL. Five records for each cell of a pass.
 GE_RET_EMPTY_CELLS = (
     "call", "call2", "nest3", "nest3-in", "call-offset", "pair2", "pair", "pair-offset", "ctx-pair",

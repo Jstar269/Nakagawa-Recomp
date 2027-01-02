@@ -4203,7 +4203,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {338}
                          | {339}
                          | {340}
-                         | {341}
+                         | {341, 370}
                          | {250, 251}
                          | {214, 237, 238},
                          set(ids))
@@ -4246,7 +4246,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("ge-list-in-handler"), "336")
         self.assertEqual(routes.get("ge-ret-empty"), "337")
         self.assertEqual(routes.get("ge-handler-calls"), "340")
-        self.assertEqual(routes.get("ge-queue-states"), "341")
+        self.assertEqual((routes.get("ge-queue-states"), routes.get("ge-queue-head")), ("341", "370"))
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
         self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "302"))
         self.assertEqual(routes.get("sas-generators"), "338")
@@ -15804,8 +15804,8 @@ typedef struct { uint32_t buf[4]; } PspGeBreakParam;
 typedef struct { int list_state, draw_state, idle; uint32_t elapsed_us; } GeIdleWait;
 static volatile int s_gqs_restart_needed;
 static const uint32_t *m_place(uintptr_t at, int bits);
-static uint32_t m_now, m_regs[256];
-static int m_sdk, m_breaks, m_cbs[16];
+static uint32_t m_now, m_ended, m_regs[256];
+static int m_sdk, m_breaks, m_in, m_cbs[16];
 static PspGeCallbackData m_cb[16];
 typedef struct { const uint32_t *pc, *stall, *at, *ret; int state, cb; } List;
 static List m_list[64];
@@ -15815,6 +15815,7 @@ static void drop(int at) { memmove(&m_queue[at], &m_queue[at + 1], sizeof(int) *
 static void tick(uint32_t us) {
     if (m_frees < 0) free_all();
     m_now += us;
+    if (m_in) return;                                          /* the GE waits for its handler */
     for (uint32_t left = us * 80u; left && m_n; left--) {
         List *l = &m_list[m_queue[0]];
         if (l->state == 1) l->state = 2;
@@ -15827,7 +15828,10 @@ static void tick(uint32_t us) {
             m_free[m_frees++] = m_queue[0];
             drop(0);
             l->state = 0;
+            m_ended = m_now;
+            m_in = 1;
             if (l->cb >= 0 && m_cbs[l->cb]) ((Callback)m_cb[l->cb].finish_func)((int)(w & 0xffff), NULL, NULL);
+            m_in = 0;
         } else if (w && c != 0x55 && c != 0x10 && c != 0x13 && (c < 0x63 || c > 0x7B)) { puts("BAD-WORD"); exit(3); }
     }
 }
@@ -15843,7 +15847,15 @@ static int enqueue(const void *list, void *stall, int cb, int head) {
     const uint32_t *at = m_place((uintptr_t)list, 30);
     for (int k = 0; k < m_n; k++) if (m_list[m_queue[k]].at == at) return (int)0x80000021;
     if (!m_frees) return (int)0x80000022;
-    if (head && m_n && m_list[m_queue[0]].state != 4) return (int)0x800001fe;
+    if (head && m_n && m_list[m_queue[0]].state != 4) {
+#ifdef LEAK
+        memmove(m_free, &m_free[1], sizeof(int) * (size_t)--m_frees);
+#endif
+#ifdef TIMED
+        if (m_now & 1) return (int)0x80000021;
+#endif
+        return (int)0x800001fe;
+    }
     const int s = m_free[0];
     memmove(m_free, &m_free[1], sizeof(int) * (size_t)--m_frees);
     m_list[s] = (List){at, stall, at, NULL, head ? 4 : 1, cb};
@@ -15883,6 +15895,9 @@ static int sceGeDrawSync(int how) {
     if (m_now > 30000) return 2;
 #endif
     if (how > 1) return (int)0x80000107;
+#ifdef LAG
+    if (!m_n && m_now - m_ended < LAG) return 2;
+#endif
     return !m_n ? 0 : m_list[m_queue[0]].state == 4 ? 2 : shown(&m_list[m_queue[0]]);
 }
 static int sceGeBreak(int mode, PspGeBreakParam *param) {
@@ -16043,6 +16058,172 @@ int main(void) { run_ge_queue_states(0); return 0; }
             lines = self._model(Path(tmp), "-DBUSY")
             self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
 
+
+
+
+class GeQueueHeadProbeTests(unittest.TestCase):
+    """CASE=ge-queue-head (370, PSP-GE-QUEUE-002, #341, #2808), on the model of a list queue that 341 has."""
+
+    probe: str
+    section: str
+    code: str
+
+    NAMES = ("P_FREED", "P_FIRST", "P_STEPS", "P_AGAIN", "P_LAST", "P_WORDS", "W_FREED", "W_FIRST", "W_LAST", "W_REPEATS",
+             "W_LIMIT", "W_OTHER", "W_OTHER_ANSWER", "W_OTHER_AT", "W_ORDER", "W_ORDER_ODD", "W_ROWS", "W_ROWS_LOST",
+             "W_ROW", "W_WORDS", "W_RUN", "W_ZERO", "W_LATE", "W_LATE_US", "W_BACK", "W_SYNC_WORDS")
+    UNSET, REFUSED, FULL, TAKEN = 0xC0DE0370, 0x800001FE, 0x80000022, 0x1D000003
+    TAIL = r"""
+static const uint32_t *m_place(uintptr_t at, int bits) {
+    const struct { uint32_t *from; size_t size; } known[3] = {{s_gqh_list[0], sizeof(s_gqh_list)},
+        {s_gqh_long, sizeof(s_gqh_long)}, {s_gqh_many[0], sizeof(s_gqh_many)}};
+    for (int k = 0; k < 3; k++) {
+        const uintptr_t from = (uintptr_t)known[k].from;
+        if (at >= from && at < from + known[k].size && !(at & 3)) return &known[k].from[(at - from) / 4];
+    }
+    puts("BAD-ADDRESS");
+    exit(3);
+}
+#define SHOW(name) printf("WORD %s %d\n", #name, (int)GQH_##name);
+int main(void) { NAMES run_ge_queue_head(0); printf("LEFT %d %d\n", m_frees, m_n); return 0; }
+"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(__file__).parents[1]
+        cls.probe = (root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        start = cls.probe.index("/* ge-queue-head (370")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* PSP_ORACLE_CASE_GE_QUEUE_HEAD */", start)]
+        cls.code = _c_code(cls.section)
+
+    def test_the_stream_is_registered(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-queue-head"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-GE-QUEUE-002", "ge-queue-head-done"))
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-queue-head"), "ge-queue-head").complete)
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "ge-queue-head").name, "ge_queue_head_log.txt")
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/ge_queue_head_log.txt"\n', self.probe)
+        # A record of 1023 characters at most, or emit_record_extended cuts it.
+        self.assertLessEqual(130 + 17 * max(counts.values()), 1023)
+        cells = re.findall(r'\{"([\w-]+)", GQH_', self.section)
+        self.assertEqual(tuple(cells), parse_golden.GE_QUEUE_HEAD_CELLS)
+
+    def test_nothing_blocks_and_a_busy_ge_keeps_the_program(self) -> None:
+        self.assertNotRegex(self.code, r"sceGe(?:List|Draw)Sync\((?:[^()]*, )?0\)")
+        self.assertNotRegex(self.code, r"\b(?:while|do)\b")
+        last_start = int(_matched(re.search(r"#define GQH_LAST_START_US (\d+)u", self.section)).group(1))
+        self.assertLessEqual(last_start // 1_000_000 + 60, CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-queue-head"])
+        stop = self.probe[self.probe.index("int module_stop("):]
+        self.assertLess(stop.index("if (s_gqh_restart_needed) return 1;"), stop.index("s_probe_stop_requested = 1;"))
+
+    def _model(self, folder: Path, *defines: str) -> tuple[list[str], dict[str, int], dict[str, list[int]]]:
+        program = folder / "gqh.exe"
+        host = GeQueueStatesProbeTests.HOST.replace("s_gqs_", "s_gqh_")
+        host += "static void sceKernelDcacheWritebackRange(const void *from, unsigned size) {}\n"
+        tail = self.TAIL.replace("NAMES", " ".join(f"SHOW({name})" for name in self.NAMES))
+        subprocess.run(["gcc", "-std=gnu11", "-O1", "-w", *defines, "-x", "c", "-", "-o", str(program)],
+                       input=(host + self.section + tail).encode(), check=True)
+        lines = subprocess.run([program], capture_output=True, text=True, timeout=120).stdout.splitlines()
+        at = {line.split()[1]: int(line.split()[2]) for line in lines if line.startswith("WORD ")}
+        lines = [line for line in lines if not line.startswith("WORD ")]
+        words = {line.split()[1]: [int(word, 16) for word in line.split()[4:]]
+                 for line in lines if line.startswith("NAKAGAWA_PSP_TEST ")}
+        return lines, at, words
+
+    @staticmethod
+    def _rows(words: list[int], at: dict[str, int]) -> list[tuple[int, int, int, int, int, int]]:
+        """Answer, BEFORE, AFTER, count, first and last repeat of each row kept."""
+        first = at["W_ROW"]
+        rows = [words[first + 5 * k:first + 5 * k + 5] for k in range(words[at["W_ROWS"]])]
+        return [(row[0], row[1], row[2], row[3], row[4] & 0xffff, row[4] >> 16) for row in rows]
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_a_driver_that_loses_a_place_shows_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lines, at, words = self._model(Path(tmp), "-DLEAK")
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-queue-head"]
+        self.assertEqual(lines[-1], "LEFT 64 0")
+        self.assertEqual(list(words), [*spec.semantic_cases, spec.terminal_case])
+        self.assertEqual([line for line in lines[:-1] if line.split()[2] != "PASS"], [])
+        self.assertEqual({name: len(row) for name, row in words.items()}, {**counts, spec.terminal_case: 1})
+        self.assertEqual(words[spec.terminal_case], [len(words) - 1])
+        self.assertEqual(words["gqh-setup"][6:], [0, 0x80000020, 0x80000100, 0x80000107, 64])
+        self.assertEqual(words["gqh-teardown"][:6], [0, 64, 0, 0, 0, 0])
+        for part in ("p0", "p1", "p2"):
+            places = words[f"gqh-places-{part}"]
+            self.assertEqual(places[:at["P_STEPS"]], [0, 64])
+            self.assertEqual(places[at["P_STEPS"]:at["P_AGAIN"]],
+                             [word for left in range(63, 55, -1) for word in (self.REFUSED, left)])
+            self.assertEqual(places[at["P_AGAIN"]:], [0, 64])
+            # The count itself, and a refusal for another reason, cost nothing.
+            self.assertEqual(words[f"gqh-places-same-{part}"][at["P_STEPS"]:at["P_AGAIN"]], [0x80000021, 64] * 8)
+            # The number of free places decides, not the pace: 64 less the lists that wait, and one that always stays.
+            for cell, refused, left, before, full in (
+                    ("head", 62, 2, 0x10003713, 0x10003713), ("head-slow", 62, 2, 0x10003713, 0x10003713),
+                    ("head-fast", 62, 2, 0x10003713, 0x10003713), ("head-early", 63, 1, 0x10003773, 0x10003773),
+                    ("head-held", 42, 22, 0x10003713, 0x10003713), ("head-mid", 62, 2, 0x21003713, 0x21003713),
+                    ("head-drawing", 62, 2, 0x07002712, 0x07002712)):
+                with self.subTest(cell=cell, part=part):
+                    run = words[f"gqh-{cell}-{part}"]
+                    self.assertEqual(self._rows(run, at), [(self.REFUSED, before, before, refused, 0, refused - 1),
+                                                          (self.FULL, full, full, 100 - refused, refused, 99)])
+                    self.assertEqual([run[at[name]] for name in ("W_FREED", "W_FIRST", "W_LAST", "W_REPEATS", "W_LIMIT",
+                                                                 "W_ROWS_LOST")], [0, 64, left, 100, self.UNSET, 0])
+                    early = cell == "head-early"      # B finds no place either, one repeat before C
+                    self.assertEqual([run[at[name]] for name in ("W_OTHER", "W_OTHER_ANSWER", "W_OTHER_AT", "W_ORDER",
+                                                                 "W_ORDER_ODD")],
+                                     [38, self.FULL, 62, 0x12, 38] if early else [0, self.UNSET, self.UNSET, 0x12, 0])
+            paused = words[f"gqh-head-paused-{part}"]
+            self.assertEqual(self._rows(paused, at), [(self.TAKEN, 0x10002714, 0x10002411, 100, 0, 99)])
+            self.assertEqual([paused[at[name]] for name in ("W_FIRST", "W_LAST", "W_ORDER", "W_ORDER_ODD", "W_OTHER")],
+                             [64, 64, 0x312, 0, 0])
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_other_drivers_give_other_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # One that gives the place back: no second answer and always 64 places.
+            _lines, at, words = self._model(Path(tmp))
+            self.assertEqual(words["gqh-places-p0"][at["P_STEPS"]:at["P_AGAIN"]], [self.REFUSED, 64] * 8)
+            for cell in ("head", "head-held", "head-early"):
+                run = words[f"gqh-{cell}-p0"]
+                self.assertEqual([(row[0], row[3]) for row in self._rows(run, at)], [(self.REFUSED, 100)])
+                self.assertEqual(run[at["W_LAST"]], 64)
+            # One whose answer hangs on the time: both answers from the start, and still 64 places.
+            _lines, at, words = self._model(Path(tmp), "-DTIMED")
+            run = words["gqh-head-slow-p0"]
+            self.assertEqual(run[at["W_LAST"]], 64)
+            places = words["gqh-places-p0"]
+            self.assertEqual(places[at["P_STEPS"] + 1:at["P_AGAIN"]:2], [64] * 8)
+            answers = {row[0] for name, each in words.items() if name.startswith("gqh-head-") and "paused" not in name
+                       for row in self._rows(each, at)}
+            self.assertEqual(answers, {self.REFUSED, 0x80000021})
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_sync_cells_tell_drawing_from_a_late_answer(self) -> None:
+        names = ("W_LIMIT", "W_ROWS_LOST", "W_BACK", "W_LATE", "W_LATE_US")
+        with tempfile.TemporaryDirectory() as tmp:
+            # A 2 only while the list runs.
+            _lines, at, words = self._model(Path(tmp))
+            for cell in ("sync", "sync-list", "sync-one", "sync-5", "sync-20", "sync-100", "sync-long"):
+                run = words[f"gqh-{cell}-p0"]
+                self.assertEqual([run[at[name]] for name in names], [self.UNSET, 0, 0, 0, 0], cell)
+                rows = self._rows(run, at)
+                self.assertEqual(sum(row[3] for row in rows), 100)
+                for answer, _before, after, *_rest in rows:
+                    self.assertEqual(answer == 0, after >> 16 & 15 == (1 if cell == "sync-one" else 2), cell)
+                self.assertEqual({row[0] for row in rows}, {2} if cell == "sync-long" else {0}, cell)
+                self.assertLessEqual(run[at["W_ZERO"]], run[at["W_ZERO"] + 1])
+            self.assertEqual(words["gqh-sync-list-p0"][at["W_ROW"] + 1], 0x37027707)
+            self.assertEqual(words["gqh-sync-p0"][at["W_ROW"] + 1:at["W_ROW"] + 3], [0x37007777, 0x37027707])
+            self.assertGreater(words["gqh-sync-long-p0"][at["W_RUN"]], 700)
+            # The GE still says 2 for 12 us after the last finish.
+            _lines, at, words = self._model(Path(tmp), "-DLAG=12u")
+            run = words["gqh-sync-p0"]
+            self.assertEqual([(row[0], row[2] >> 16 & 15) for row in self._rows(run, at)], [(2, 2)])
+            self.assertGreater(run[at["W_LATE"]], 100)
+            self.assertTrue(8 <= run[at["W_LATE_US"]] <= 13 and 11 <= run[at["W_ZERO"]] <= 15)
+            self.assertEqual({row[0] for row in self._rows(words["gqh-sync-20-p0"], at)}, {0})
+            # A GE that stays busy.
+            lines, at, words = self._model(Path(tmp), "-DBUSY")
+            self.assertEqual(lines[-2:], ["NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL", "PARKED"])
 
 
 class GeRetEmptyProbeTests(unittest.TestCase):
@@ -29189,6 +29370,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-ret-empty", "PSP-GE-RET-001", "NOT_RUN"),
             ("ge-handler-calls", "PSP-GE-SIGNAL-004", "NOT_RUN"),
             ("ge-queue-states", "PSP-GE-QUEUE-001", "NOT_RUN"),
+            ("ge-queue-head", "PSP-GE-QUEUE-002", "NOT_RUN"),
             ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("audio-calls", "PSP-HLE-AUDIO-CALLS-001", "CAPTURED"),
             ("sas-rev", "PSP-SAS-009", "MEASURED"),
