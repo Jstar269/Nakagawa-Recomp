@@ -182,6 +182,39 @@ static void read_list_frame(NkUiFocusGraph *g, float *scroll_y) {
     nk_ui_focus_end_frame(g);
 }
 
+/* A header (1), a list of ten rows (11 to 20, 40 px each) in a 200 px panel, and a footer (2). The
+   wheel or the stick scrolled the focused row out of the panel, or half out: a move goes on in the
+   list. It went to the header, which then lay under the row, or to the footer. */
+static int test_move_from_out_of_view(void) {
+    static const struct { NkUiId from; float scroll_y; NkUiNavDir dir; NkUiId to; const char *what; } moves[] = {
+        {12u, 110.0f, NK_UI_DIR_DOWN, 13u, "Down from a row above the panel"},
+        {12u, 70.0f, NK_UI_DIR_DOWN, 13u, "Down from a row half above it"},
+        {17u, 20.0f, NK_UI_DIR_UP, 16u, "Up from a row below the panel"},
+        {16u, 20.0f, NK_UI_DIR_UP, 15u, "Up from a row half below it"},
+        {11u, 0.0f, NK_UI_DIR_UP, 1u, "Up from the first row still reaches the header"},
+        {20u, 200.0f, NK_UI_DIR_DOWN, 2u, "Down from the last row still reaches the footer"}
+    };
+    size_t i, row;
+    for (i = 0u; i < sizeof(moves) / sizeof(moves[0]); ++i) {
+        NkUiFocusScroller list = {400u, {0.0f, 50.0f, 300.0f, 200.0f}, 0.0f, 0.0f, 300.0f, 400.0f, 0u};
+        NkUiFocusGraph *g = nk_ui_focus_graph_create();
+        CHECK(g != NULL, "create graph");
+        list.scroll_y = moves[i].scroll_y;
+        nk_ui_focus_begin_frame(g);
+        (void)nk_ui_focus_register_scroller(g, &list);
+        reg(g, 1u, 0.0f, 0.0f, 300.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+        for (row = 0u; row < 10u; ++row)
+            reg(g, 11u + (NkUiId)row, 0.0f, 50.0f + 40.0f * (float)row - list.scroll_y, 300.0f, 40.0f, 0u,
+                NK_UI_SCOPE_ROOT, 400u);
+        reg(g, 2u, 0.0f, 260.0f, 300.0f, 40.0f, 0u, NK_UI_SCOPE_ROOT, 0u);
+        CHECK(nk_ui_focus_set(g, moves[i].from), "focus the row");
+        nk_ui_focus_end_frame(g);
+        CHECK(nk_ui_focus_move(g, moves[i].dir) == moves[i].to, moves[i].what);
+        nk_ui_focus_graph_destroy(g);
+    }
+    return 1;
+}
+
 /* A list to read taller than its page (#5916): Down lands on its top, scrolls it a step at a
    time and rests at its end when nothing follows; Up reads back and leaves it at its top. No
    sideways move and no pointer press lands on it. */
@@ -3635,6 +3668,7 @@ int main(int argc, char **argv) {
     int nested = test_partly_visible_child();
     if (!test_grid() || !test_no_default_entry() || !test_owns_horizontal() ||
         !test_list_to_read() ||
+        !test_move_from_out_of_view() ||
         !test_pointer_only_and_named_neighbours() || !test_named_beside() ||
         !test_ragged_row() || !tall || !diagonal || !nested || !test_dialog_body_between_bars() ||
         !test_scroll_into_view() || !test_scroll_into_view_shows_the_ring() ||

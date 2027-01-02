@@ -487,8 +487,8 @@ void player_ui_collection_window(NkUi *ui, PlayerUiCollectionModel *m) {
         if (gone) at = m->count - 1;
         const size_t line = at / g.columns;
         const bool out = line < from || line >= to;
-        if (out && !gone && nk_ui_scrolled_by_player(ui, DISC_ID_COLLECTION + 128)) {
-            /* The player scrolled away from it: a row in the middle of the screen takes the focus. */
+        if (out && !gone && scr_scrolled_away(ui, DISC_ID_COLLECTION + 128, COLLECTION_ROW_ID(at))) {
+            /* A row in the middle of the screen takes the focus. */
             const float middle = scroll.offset - above + scroll.viewport / 2;
             size_t mid = from;
             while (mid + 1 < to && collection_top(tops, &g, mid + 1) <= middle) ++mid;

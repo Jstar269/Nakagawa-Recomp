@@ -423,6 +423,13 @@ static long nk_ui_focus_pick(const NkUiFocusEntry *entries, size_t count,
         }
         cut = nk_ui_focus_nearest(entries, count, current, dir, container, scrollers,
                                   scroller_count);
+        /* From an entry scrolled out of view behind the header, Down does not go to the header, nor
+           Up to the footer from one behind that. */
+        if (cut >= 0 && (dir == NK_UI_DIR_DOWN
+                ? entries[best].rect.y + entries[best].rect.h <= s->viewport.y + NK_UI_FOCUS_EPS
+                : entries[best].rect.y >= s->viewport.y + s->viewport.h - NK_UI_FOCUS_EPS)) {
+            return cut;
+        }
         if (cut >= 0 && (dir == NK_UI_DIR_UP
                 ? (entries[cut].scroller == container || nk_ui_focus_in_viewport(entries[cut].rect, s)) &&
                   entries[cut].rect.y < s->viewport.y - NK_UI_FOCUS_EPS

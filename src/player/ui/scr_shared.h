@@ -33,6 +33,14 @@ static inline bool player_ui_contains(const char *text, const char *query) {
     return length == 0u;
 }
 
+/* For a list that draws only the rows near the screen: whether the player scrolled away from control
+   `id`. Else it was in view in the last frame, or never drawn, and the list has to go to it. */
+static inline bool scr_scrolled_away(const NkUi *ui, NkUiId scroller, NkUiId id) {
+    NkUiRect view, at;
+    return nk_ui_element_rect(ui, scroller, &view) && nk_ui_element_rect(ui, id, &at) &&
+           (nk_ui_scrolled_by_player(ui, scroller) || at.y + at.h <= view.y || at.y >= view.y + view.h);
+}
+
 static inline NkUiSizing sizing_grow(void) {
     NkUiSizing sizing = {NK_UI_SIZE_GROW, 0.0f, 0.0f, 0.0f};
     return sizing;

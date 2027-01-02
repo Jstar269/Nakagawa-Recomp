@@ -33284,6 +33284,54 @@ static void test_collection_focus(void) {
     }
 }
 
+/* End, then single notches up. The rows above are drawn for the first time and measured in the waits
+   between: that moves the focused row, and must not bring the list back to it. The offset may grow by
+   what a row was measured taller. */
+static void test_collection_files_scrolled_back(void) {
+    enum { COUNT = 160 };
+    static const int sizes[][2] = {{1280, 720}, {1280, 780}, {1280, 820}, {1280, 900}, {3840, 2160}, {960, 544}, {412, 915}};
+    static PlayerUiCollectionRow files[COUNT];
+    static char paths[COUNT][160];
+    const NkUiId body = NK_UI_ID(NK_UI_ID_SCREEN_DISC, 0x003080u);
+    NkUiTextBackend text = screen_test_text_backend();
+    NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
+    for (size_t i = 0; i < COUNT; ++i) {
+        (void)snprintf(paths[i], sizeof(paths[i]),
+                       "Games/A long folder name/Another long folder name/One more long folder name/And the last one/Disc %03u.iso",
+                       (unsigned)i);
+        files[i] = (PlayerUiCollectionRow){.file = paths[i], .reason = NK_UI_STR(COLLECTION_UNREAD), .index = i};
+    }
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        PlayerUiCollectionModel model = {.line = "Couldn't read: 160.", .result = true, .details = true,
+            .has_details = true, .width = sizes[s][0], .height = sizes[s][1], .count = COUNT, .rows = files};
+        NkUi *ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a context for the files");
+        if (!ui) return;
+        set_test_viewport(ui, sizes[s][0], sizes[s][1]);
+        NkUiScrollState scroll = {0}, before = {0};
+        char message[160];
+        double now = 1;
+        for (int frame = 0; frame < 900; ++frame) {
+            NkUiEvent end = {.type = NK_UI_EV_EDGE, .dir = NK_UI_DIR_DOWN, .down = true};
+            NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
+                               .dir = NK_UI_DIR_UP, .down = true};
+            if (frame == 3) nk_ui_push_event(ui, &end);
+            if (frame >= 8 && frame % 4 == 0) nk_ui_push_event(ui, &wheel);
+            nk_ui_begin(ui, now += .016);
+            (void)player_ui_screen_collection(ui, &model);
+            CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the files");
+            (void)nk_ui_scroll_state(ui, body, &scroll);
+            (void)snprintf(message, sizeof(message), "%d x %d, frame %d: %.0f after %.0f, focus %08x", sizes[s][0],
+                           sizes[s][1], frame, scroll.offset, before.offset, (unsigned)nk_ui_focused(ui));
+            NkUiRect row = {0};
+            (void)nk_ui_element_rect(ui, nk_ui_focused(ui), &row);
+            if (frame > 8) CHECK(scroll.offset <= before.offset + row.h && collection_focus_near(ui, COUNT, model.height), message);
+            before = scroll;
+        }
+        nk_ui_destroy(ui);
+    }
+}
+
 /* Down from the Steam artwork key never lands on the button that removes it, and the question about
    old saves has a way out that takes its first focus. */
 static void test_no_focus_on_removal(void) {
@@ -33395,7 +33443,7 @@ static void test_library_scrolls_past_focus(void) {
     NkUiConfig config = {.host = NK_UI_HOST_LAUNCHER, .text = &text};
     for (size_t i = 0; i < GAMES; ++i) games[i] = k_titles[0];
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
-        for (int how = 0; how < 3; ++how) {
+        for (int how = 0; how < 4; ++how) {
             NkUi *ui = screen_ui_create(&config);
             CHECK(ui != NULL, "create a context for the scrolled library");
             if (!ui) return;
@@ -33419,10 +33467,13 @@ static void test_library_scrolls_past_focus(void) {
                 if (frames > 3 && how == 2)
                     push_layout_pointer(ui, sizes[s][0] * .5f, sizes[s][1] * (.7f - .08f * (float)(frames % 6)),
                                         frames % 6 < 5, true, false);
+                if (frames > 3 && how == 3) /* slowly, and from beside the games */
+                    push_layout_pointer(ui, 2, sizes[s][1] * .7f - 4 * (float)(frames % 12), frames % 12 < 11, true, false);
                 nk_ui_begin(ui, now += .016);
                 PlayerUiLibraryModel model = {.titles = games, .title_count = GAMES,
                     .logical_width = sizes[s][0], .logical_height = sizes[s][1]};
                 player_ui_library_window(ui, &model, false);
+                player_ui_library_window(ui, &model, false); /* as the launcher does */
                 (void)player_ui_screen_library(ui, &model);
                 CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the scrolled library");
                 if (frames < 3) continue;
@@ -33438,8 +33489,41 @@ static void test_library_scrolls_past_focus(void) {
                 before = scroll;
                 if (scroll.max_offset > 0 && scroll.offset >= scroll.max_offset - 1) break;
             }
-            CHECK(frames < 4000, "the library scrolls to its end");
+            CHECK(frames < 4000 || how == 3, "the library scrolls to its end");
             nk_ui_destroy(ui);
+        }
+        /* Down and Up from a game that the stick or the wheel left just out of view stay among the games. */
+        for (int notches = 1; notches < 24; ++notches) {
+            for (int up = 0; up < 2; ++up) {
+                NkUi *ui = screen_ui_create(&config);
+                CHECK(ui != NULL, "create a context for a move after a scroll");
+                if (!ui) return;
+                set_test_viewport(ui, sizes[s][0], sizes[s][1]);
+                double now = 1;
+                for (int frame = 0; frame < notches + 8; ++frame) {
+                    NkUiEvent wheel = {.type = NK_UI_EV_WHEEL, .x = sizes[s][0] * .5f, .y = sizes[s][1] * .5f,
+                                       .dir = up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN, .down = true};
+                    NkUiEvent move = {.type = NK_UI_EV_NAV, .dir = up ? NK_UI_DIR_UP : NK_UI_DIR_DOWN};
+                    if (frame >= 4 && frame < notches + 4) nk_ui_push_event(ui, &wheel);
+                    if (frame == notches + 5) nk_ui_push_event(ui, &move);
+                    nk_ui_begin(ui, now += .016);
+                    PlayerUiLibraryModel model = {.titles = games, .title_count = GAMES,
+                        .logical_width = sizes[s][0], .logical_height = sizes[s][1]};
+                    player_ui_library_window(ui, &model, false);
+                    if (!frame) {
+                        model.page_index = 150 / model.page_size;
+                        nk_ui_focus(ui, PLAYER_UI_ID_LIBRARY_ITEM(150));
+                        player_ui_library_window(ui, &model, true);
+                    }
+                    (void)player_ui_screen_library(ui, &model);
+                    CHECK(end_frame(ui) != NULL && g_ended_ok, "draw the library around a move");
+                }
+                char message[160];
+                (void)snprintf(message, sizeof(message), "%d x %d: %s after %d notches went to %08x", sizes[s][0],
+                               sizes[s][1], up ? "Up" : "Down", notches, (unsigned)nk_ui_focused(ui));
+                CHECK(nk_ui_focused(ui) - PLAYER_UI_ID_LIBRARY_ITEM(0) < GAMES, message);
+                nk_ui_destroy(ui);
+            }
         }
         /* Another window or text size. */
         for (size_t other = 0; other < 2 * sizeof(sizes) / sizeof(sizes[0]); ++other) {
@@ -33613,6 +33697,7 @@ int main(int argc, char **argv) {
         test_collection_screen();
         test_collection_list();
         test_collection_focus();
+        test_collection_files_scrolled_back();
         test_no_focus_on_removal();
         test_library_icons_grow();
         test_library_scrolls_past_focus();
@@ -33874,6 +33959,7 @@ int main(int argc, char **argv) {
     test_collection_screen();
     test_collection_list();
     test_collection_focus();
+    test_collection_files_scrolled_back();
     test_no_focus_on_removal();
     test_library_icons_grow();
     test_library_scrolls_past_focus();

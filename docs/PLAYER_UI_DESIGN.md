@@ -310,7 +310,8 @@ the screen's own: the library turns its page with it. Only the lines a long list
 for the rest, so its length costs nothing (`test_scroll_container` in `tests/native/test_nk_ui_core.c`).
 The library and the list of games to add draw only the rows near the screen. Scrolled further than that, by stick,
 wheel or finger, the focus goes to the game in the middle of the screen (`nk_ui_focus_scrolled`) and nothing scrolls
-back. Another window or text size keeps the focus on its game and scrolls to it.
+back. Another window or text size keeps the focus on its game and scrolls to it. Up and Down from a control that is
+scrolled out of view stay in its list, and do not go to the header or the footer that now lies under it.
 
 The library pages instead of scrolling. Its pager is the controller's way through a large library (a trigger is a page,
 and a page's cards are the D-pad's whole field), and only the page shown reads its disc icons and checks its packages,

@@ -401,7 +401,7 @@ static bool library_keep_focus(NkUi *ui, const PlayerUiLibraryModel *model, Shel
     const size_t games = player_ui_library_grid_count(model);
     size_t at = player_ui_library_grid_position(model, focus - PLAYER_UI_ID_LIBRARY_ITEM(0));
     if (at >= games || (at >= model->first && at - model->first < model->visible)) return false;
-    if (!nk_ui_scrolled_by_player(ui, LIBRARY_ID_BODY)) {
+    if (!scr_scrolled_away(ui, LIBRARY_ID_BODY, focus)) {
         *offset = entry[at / s.columns].top;
         nk_ui_scroll_to(ui, LIBRARY_ID_BODY, *offset);
         nk_ui_focus_on_page(ui, focus);
