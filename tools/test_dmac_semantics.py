@@ -310,18 +310,21 @@ class TestDmacGpuAliasBoundary(unittest.TestCase):
         )
         start = text.index("static void hook_vram_dirty")
         region = text[start : text.index("/* ---- GE block transfer", start)]
-        # The store and every cached range go through one canonical mapping: the store in
-        # hook_vram_dirty, each entry's levels once when tex_get creates it (#282). Each level's
-        # range comes from tex_source_range, which canonicalizes the address it is given (and,
-        # through a reordering VRAM view, takes the envelope in the canonical 0x04000000 aperture).
+        # Map every level in pieces. Partial reordered blocks use the pages
+        # of their endpoints, whole blocks take the canonical envelope.
         canon = text[text.index("static uint32_t tex_canonical"):]
         canon = canon[: canon.index("\n}\n")]
         self.assertIn("sr_vram_cpu_address(addr)", canon)
         self.assertIn("tex_canonical(addr)", region)
         ranges = text[text.index("static void tex_ent_set_ranges"):]
         ranges = ranges[: ranges.index("\n}\n")]
-        self.assertIn("tex_source_range(e->addr,", ranges)
-        self.assertIn("tex_source_range(e->mip.addr[l],", ranges)
+        self.assertIn("tex_level_ranges(e, e->addr, e->bytes)", ranges)
+        self.assertIn("tex_level_ranges(e, e->mip.addr[l], e->mip_bytes[l])", ranges)
+        level = text[text.index("static void tex_level_ranges"):]
+        level = level[: level.index("\n}\n")]
+        for term in ("tex_source_range(addr, bytes,", "tex_source_range(addr, len,",
+                     "tex_canonical(addr)", "tex_canonical(addr + len - 1u)", "bytes -= len;"):
+            self.assertIn(term, level)
         source = text[text.index("static void tex_source_range"):]
         source = source[: source.index("\n}\n")]
         self.assertIn("*lo = tex_canonical(addr);", source)

@@ -818,7 +818,7 @@ class PublicCiWiringTests(unittest.TestCase):
         makefile = read_makefile(ROOT)
         for target in ("gpu-coherence-pcache-mutant", "gpu-coherence-selftest-snapbar-mutants",
                        "gpu-coherence-twin-mutants", "gpu-coherence-selftest-movie-mutant",
-                       "gpu-stencil-once-mutants", "gpu-logic-op-mutants"):
+                       "gpu-stencil-once-mutants", "gpu-logic-op-mutants", "gpu-special-mutants"):
             with self.subTest(target=target):
                 start = makefile.index(f"\n{target}:")
                 recipe = makefile[start:makefile.index("\n\n", start)]
@@ -9427,6 +9427,21 @@ class MergeQueueCodeqlWiringTests(unittest.TestCase):
         self.assertEqual(len(calls), 5)
         self.assertTrue(all(calls), "an API call of the upload step is made without withRetry")
         self.assertIn("const API_TRIES = 5;", script)
+
+    def test_every_test_that_needs_node_may_skip_on_the_pool(self) -> None:
+        """The self-hosted pool has no Node.js. A test that the list leaves out fails every full run there, while the
+        runs on GitHub's machines, which have it, stay green."""
+        which = shutil.which
+        suite = unittest.TestSuite(type(self)(name) for name in unittest.defaultTestLoader.getTestCaseNames(type(self))
+                                   if name != self._testMethodName)
+        result = unittest.TestResult()
+        with mock.patch.object(
+                shutil, "which", lambda name, *args, **more: None if name == "node" else which(name, *args, **more)):
+            suite.run(result)
+        skips = [(ci_test_shards.skipped_name(test.id()), reason) for test, reason in result.skipped if "node" in reason]
+        self.assertGreaterEqual(len(skips), 4)
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            skips, ci_test_shards.load_weight_data().allowed_skips, job="python_tools", runner="self-hosted"), [])
 
     def test_the_retry_takes_only_5xx_and_fails_loudly_after_the_last_try(self) -> None:
         node = shutil.which("node")

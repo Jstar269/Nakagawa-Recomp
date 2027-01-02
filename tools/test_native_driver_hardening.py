@@ -27,21 +27,13 @@ CC = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang") or shuti
 @unittest.skipUnless(CC, "TOOLCHAIN_MISSING: no C compiler on PATH")
 class TestNativeDriverHardening(unittest.TestCase):
     def check_authentic_limits(self, exe, image, line):
-        # PSP-GE-RASTER-001 and PSP-GE-FAMILY-001 in HARDWARE_ORACLE.md. The player guide
-        # and the actual driver log must both name every window the Vulkan tests allow to differ.
-        header = (RT_DIR / "gpu_sdl3vk/ge_gpu.h").read_text(encoding="utf-8")
-        cells = []
+        # The raster, highlight and DXT windows now require exact PSP results.
         drawing = ["AUTHENTIC: Vulkan colours can differ by 1 or 2 steps per channel."]
-        for table, step in (("k_gr_vk_divergent", "Blending and texture colours"),
-                            ("k_gf_vk_near", "Highlights"), ("k_dxt_vk_near", "DXT alpha")):
-            block = header.split(f"{table}[] = {{", 1)[1].split("};", 1)[0]
-            names = re.findall(r'"([a-z0-9-]+)"', block)
-            cells.extend(names)
-            for i in range(0, len(names), 5):
-                drawing.append(f"AUTHENTIC: {step}: " + " ".join(names[i:i + 5]))
         page = (ROOT / "docs/YOUR_OWN_GAMES.md").read_text(encoding="utf-8")
         section = page.split("## Authentic limits", 1)[1].split("\n## ", 1)[0]
-        self.assertEqual(re.findall(r"`([a-z0-9-]+)`", section), cells)
+        self.assertIn(drawing[0].removeprefix("AUTHENTIC: "), section)
+        for heading in ("Blending and texture colours", "Highlights", "DXT alpha"):
+            self.assertNotIn(heading, section)
 
         for spec, timing in (("off", "0"), ("off", "1"), ("off", "10"),
                              (f"{line};tier=enhanced", "0"), (f"{line};tier=ace", "1")):
@@ -54,7 +46,7 @@ class TestNativeDriverHardening(unittest.TestCase):
                     self.assertIn("ACE_MODE: on", run.stderr)
                     self.assertEqual(notes, [])
                     continue
-                self.assertEqual(len(notes), 10)
+                self.assertEqual(len(notes), 4)
                 self.assertEqual(notes, drawing + [
                     "AUTHENTIC: The CPU follows host time.",
                     "AUTHENTIC: The GE uses the PSP timing model." if timing == "1" else
@@ -239,6 +231,9 @@ static int g_audio_init_calls_at_guest_start = -1;
 static int g_audio_init_calls_at_timer_start = -1;
 static int g_audio_init_calls_at_last_sched_run = -1;
 static int g_sched_runs = 0;
+/* The scheduler thread's end (sched_host_thread_end): how often it ran, and at which run. */
+static int g_thread_ends = 0;
+static int g_sched_runs_at_thread_end = -1;
 /* FCR31 of the first state each of the first two sched_run calls gets. */
 static uint32_t g_sched_run_fcr31[2];
 static void note_guest_start(void) {{
@@ -444,6 +439,11 @@ void sched_init(CpuState *cpu) {{ s_cpu = cpu; }}
 int sched_clock_deterministic(void) {{ return 0; }}
 /* The scheduler thread's priority raise (sched.c) happens here. */
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
+/* The thread leaves its MMCSS task here (#4275): once, after the last run, before the teardown. */
+void sched_host_thread_end(void) {{
+    g_thread_ends++;
+    g_sched_runs_at_thread_end = g_gui_shutdown_calls ? -1 : g_sched_runs;
+}}
 void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
 void sched_host_work_stop(void) {{ g_worker_stop_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
@@ -1077,6 +1077,12 @@ int main(int argc, char **argv) {{
         if (g_audio_init_calls != 1) {{
             fprintf(stderr, "audio opens by the driver: %d, expected 1\\n", g_audio_init_calls);
             return 121;
+        }}
+        if (g_thread_ends != 1 || g_sched_runs_at_thread_end != expected_runs) {{
+            fprintf(stderr, "sched_host_thread_end ran %d times, after run %d; expected once, after "
+                            "run %d and before the teardown\\n", g_thread_ends,
+                    g_sched_runs_at_thread_end, expected_runs);
+            return 137;
         }}
         return 0;
     }}

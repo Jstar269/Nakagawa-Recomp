@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import ctypes
 import datetime as dt
+import errno
+import io
 import json
 import os
 import re
@@ -17,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zipfile
@@ -390,6 +394,11 @@ class ExclusionTests(unittest.TestCase):
         self.assertFalse(rb.looks_like_text(b"a" * 500 + b"\x00" + b"b" * 500))
         # >1% non-whitespace control bytes with no NUL must also be refused.
         self.assertFalse(rb.looks_like_text(b"a" * 90 + b"\x07" * 5))
+
+
+def files_in(folder: Path) -> list[Path]:
+    """What stands in `folder`, which need not exist."""
+    return list(folder.iterdir()) if folder.is_dir() else []
 
 
 class Fixture:
@@ -1513,6 +1522,106 @@ class CliTests(unittest.TestCase):
              "--user-data-root", str(fx.data), "--logs-dir", str(fx.logs), "--config-dir", str(fx.config),
              "--title", "TEST00001", "--title-name", "Test Game", *extra],
             capture_output=True, text=True, env=env, cwd=str(ROOT), timeout=120, check=False)
+
+    def test_report_write_out_of_space(self) -> None:
+        # #6191: even the worker's output file can be on the full drive.
+        import nk_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
+            for code, expected in ((errno.ENOSPC, 28), (errno.EIO, 1)):
+                with (self.subTest(code=code), mock.patch.object(sys, "argv", args),
+                      mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(zipfile.ZipFile, "writestr", side_effect=OSError(code, "write")),
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stderr")):
+                    self.assertEqual(nk_cli.main(), expected)
+                    self.assertEqual(list((fx.data / "reports").iterdir()), [])
+                for fd in {call.args[0] for call in dup2.call_args_list}:
+                    os.close(fd)
+
+    def test_answer_out_of_space(self) -> None:
+        # #6191: the answer's own file is on the full drive, for the list and after a whole ZIP.
+        import nk_cli
+
+        class Full(io.StringIO):
+            def flush(self) -> None:
+                raise OSError(errno.ENOSPC, "write")
+
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data), *extra]
+                with (mock.patch.object(sys, "argv", args),
+                      mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", Full()),
+                      mock.patch.object(sys, "stderr")):
+                    self.assertEqual(nk_cli.main(), 28)
+                os.close(dup2.call_args.args[0])
+                self.assertEqual(dup2.call_args.args[1], 1)
+                self.assertEqual(files_in(fx.data / "reports"), [])
+
+    def test_no_report_without_its_answer(self) -> None:
+        # #6191: the player says that there is no report, so none may stand there, even while something
+        # else holds the file. A ZIP that can't get its name is no success either.
+        import nk_cli
+
+        class Full(io.StringIO):
+            def flush(self) -> None:
+                raise OSError(errno.ENOSPC, "write")
+
+        locked = PermissionError(errno.EACCES, "in use")
+        for name, out, held, expected in (("answer", Full(), ("unlink",), 28), ("name", io.StringIO(), ("replace",), 1),
+                                          ("both", io.StringIO(), ("replace", "unlink"), 1)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                args = ["nk_cli.py", "report", "--no-doctor", "--json", "--user-data-root", str(fx.data)]
+                with (mock.patch.object(sys, "argv", args), mock.patch.object(nk_cli, "_use_utf8_standard_streams"),
+                      mock.patch.object(nk_cli.os, "dup2") as dup2, mock.patch.object(sys, "stdout", out),
+                      mock.patch.object(sys, "stderr", io.StringIO()) as said, contextlib.ExitStack() as stack):
+                    for call in held:
+                        stack.enter_context(mock.patch.object(Path if call == "unlink" else os, call,
+                                                              side_effect=locked))
+                    self.assertEqual(nk_cli.main(), expected)
+                for fd in {call.args[0] for call in dup2.call_args_list}:
+                    os.close(fd)
+                # Nothing stands there but an unfinished file that something else holds, and that is said.
+                left = [path.name for path in (fx.data / "reports").iterdir()]
+                self.assertEqual([path.endswith(".zip.nakagawa-partial") for path in left], [True] * ("unlink" in held))
+                lines = said.getvalue().splitlines()
+                self.assertRegex(lines[0], r"^Report error: The report could not be written: [^\n]+\.$")
+                self.assertEqual(lines[1:], [f"An unfinished file was left in the reports folder: {path}"
+                                             for path in left])
+
+    def test_the_next_report_takes_an_unfinished_one_away(self) -> None:
+        # #6191: only a report's own, and not one that can still be in the making. The player may have
+        # chosen a folder that holds other programs' files.
+        names = {"20261231T120000Z-launcher.zip.nakagawa-partial": 3600,
+                 "20261231T120001Z-launcher.zip.nakagawa-partial": 0,
+                 "20261001T090000Z-my-work.zip.partial": 3600, "20261231T120000Z-launcher.zip": 3600}
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = Fixture(Path(tmp))
+            reports = fx.data / "reports"
+            reports.mkdir()
+            for name, age in names.items():
+                (reports / name).write_bytes(b"x")
+                os.utime(reports / name, (time.time() - age,) * 2)
+            written = rb.write_bundle(build(fx.inputs()), reports)
+            self.assertEqual({path.name for path in reports.iterdir()},
+                             {written.name, *list(names)[1:]})
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs a full device")
+    def test_answer_on_a_full_device(self) -> None:
+        for extra in (["--preview"], []):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as tmp:
+                fx = Fixture(Path(tmp))
+                with open("/dev/full", "w", encoding="utf-8") as full:
+                    done = subprocess.run(
+                        [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "report", "--no-doctor", "--json",
+                         "--user-data-root", str(fx.data), "--logs-dir", str(fx.logs), *extra],
+                        stdout=full, stderr=full, cwd=str(ROOT), timeout=120, check=False)
+                self.assertEqual(done.returncode, 28)
+                self.assertEqual(files_in(fx.data / "reports"), [])
 
     def test_preview_writes_nothing_and_report_writes_one_zip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

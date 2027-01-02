@@ -1685,7 +1685,7 @@ static void adhocctl_call_handlers(CpuState *s, uint32_t gen, uint32_t sp, uint3
         s->r[31] = SR_HOST_RETURN_PC;
         s->pc = fn;
         uint32_t fatal_target = 0u;
-        if (hle_dispatch_guest_scoped(s, fn, "sceNetAdhocctl handler", &fatal_target)) {
+        if (hle_dispatch_guest_scoped(s, fn, sp, "sceNetAdhocctl handler", &fatal_target)) {
             /* A fatal flow left on this thread's CpuState would be lost: the body returns,
              * the thread exits, and the next thread's context replaces s_cpu, so a game
              * waiting for what the handler should have done would wait forever. The run
@@ -4833,7 +4833,7 @@ static void match_deliver_event(CpuState *s, MatchContext *ctx, uint32_t sp, uin
     s->r[31] = SR_HOST_RETURN_PC;
     s->pc = cb_pc;
     uint32_t fatal_target = 0u;
-    const int faulted = hle_dispatch_guest_scoped(s, cb_pc, "sceNetAdhocMatching handler",
+    const int faulted = hle_dispatch_guest_scoped(s, cb_pc, sp, "sceNetAdhocMatching handler",
                                                   &fatal_target);
     if (tmp_uid) (void)free_block(tmp_uid);
     if (faulted) {

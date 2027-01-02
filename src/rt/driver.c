@@ -38,7 +38,6 @@
 #include "cheats.h"
 #include "nk_port.h"           /* a port's own code (#3400) */
 #include "ge_shared.h"
-#include "gpu_sdl3vk/ge_gpu.h"
 #include "videorec.h"
 #include "nested_frames.h"
 #include "state_direct.h"
@@ -141,22 +140,11 @@ static void sr_driver_boot_event(const char *format, ...) {
     va_end(args);
 }
 
-static void driver_log_cells(const char *step, const char *const *cells, size_t count) {
-    for (size_t i = 0; i < count; i++) {
-        if (i % 5 == 0) fprintf(stderr, "AUTHENTIC: %s:", step);
-        fprintf(stderr, " %s", cells[i]);
-        if (i % 5 == 4 || i + 1 == count) fputc('\n', stderr);
-    }
-}
-
 /* Once per run, after registration has identified any timing package and before the first draw. */
 static void driver_log_authentic_limits(void) {
     if (g_ace_on || g_timing_package_on) return;
     const char *timing = getenv("SR_GE_TIMING");
-    fprintf(stderr, "AUTHENTIC: Vulkan colours can differ by 1 or %u steps per channel.\n", GR_VK_DIVERGENT_MAX_DELTA);
-    driver_log_cells("Blending and texture colours", k_gr_vk_divergent, sizeof k_gr_vk_divergent / sizeof *k_gr_vk_divergent);
-    driver_log_cells("Highlights", k_gf_vk_near, sizeof k_gf_vk_near / sizeof *k_gf_vk_near);
-    driver_log_cells("DXT alpha", k_dxt_vk_near, sizeof k_dxt_vk_near / sizeof *k_dxt_vk_near);
+    fprintf(stderr, "AUTHENTIC: Vulkan colours can differ by 1 or 2 steps per channel.\n");
     fprintf(stderr, "AUTHENTIC: The CPU follows host time.\n");
     fprintf(stderr, "AUTHENTIC: %s\n", timing && strcmp(timing, "1") == 0
             ? "The GE uses the PSP timing model." : "The GE follows host time unless SR_GE_TIMING=1.");
@@ -1230,6 +1218,7 @@ have_image:;
         /* A port's own code (nk_port.h) starts here, once: every check of the start has passed and the
          * game's first thread runs next. A replacement program (LoadExec) doesn't start it again. */
         if (nk_port_run_start() != 0) {
+            sched_host_thread_end();   /* as after the loop: the start above joined (#4275) */
             driver_run_teardown();
             return driver_run_end(2, "the port's own code refused to start");
         }
@@ -1305,6 +1294,9 @@ have_image:;
             entry = next_entry;
             sr_hle_loadexec_release(&request);
         }
+        /* Every end of the loop comes here: what sched_preempt_timer_start joined, this same
+         * thread leaves before the teardown (#4275). */
+        sched_host_thread_end();
     } else {
 #ifdef NK_PORT_API
         /* A direct run would play the game without its port and say nothing. */

@@ -287,6 +287,11 @@ These tools run on the development host before the native compiler.
   something runs off (`_run_off_ends`), since that decides how a body of such padding ends
   ([below](#current-execution-contract)). The build of a guest module owns no code outside its named
   sections but its import stubs, so any other transfer out of them stops by name.
+- **Short methods in fixed program files (#6318).** Where code and data share one section,
+  a table can name a short return even without a stack frame. Two distinct known frame
+  entries must identify the table. The return, its delay slot and its position among the
+  functions must fit (`_seed_overlay_methods`). A capture has separate evidence from a run
+  and the [main program's slots](DEBUGGING.md) (#6296).
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -889,6 +894,11 @@ the next word executable and keeps any independently established entry there. An
 owned continuation uses the existing TAIL handoff. For a runtime-placed module's unrelocated
 JAL, generated code compares the actual target latched before the delay slot with the runtime
 link. Placement can make a link-space external call target equal that link.
+When a native return boundary sees a return to an executed PC read's link instead of its
+expected continuation, it stops at `AOT_RETURN_TARGET_MISMATCH`. A call without a resume PC
+remembers the link for this check alone. Neither the link nor live `$ra` supplies a resume PC.
+With both entries interpreted in #6332, the checked call returns 11. The unchecked jump
+reaches the host sentinel and stops at `target-not-executable`. #6332 remains open.
 The dispatcher's host-stack preflight stops a dispatched transfer at a named
 `host-fiber-stack-exhausted` boundary before the fiber is exhausted. A direct `jal` to a known
 body does not pass through the dispatcher, so every generated body that makes such a call opens
@@ -957,12 +967,14 @@ in, `sr_aot_return_boundary_run_live_frame`. That call's record stays on the bou
 meanwhile, so a landing pad that runs a destructor and calls `_Unwind_Resume` can return into a
 frame further out (#4301). When the continuation ends, the call's end check looks at the record
 again; a second landing in the same frame is another turn of that loop, so a guest that throws
-and catches in a loop uses no more host stack. No return, native or interpreted, lands in the code that
-a running callback or interrupt handler interrupted: that code goes on by itself after the handler, so a
-throw or a longjmp out of the handler stops the run by name. This check finds the interrupted code by its
-call records. The interpreter keeps none for a function the host enters or for a call it makes inline, so
-a longjmp into such a frame, further out than the outermost record, is not stopped there: the rest of
-that frame runs inside the handler. The exception to the loop is an
+and catches in a loop uses no more host stack.
+The handler scope records the interrupted `$sp` and the thread's stack top (#6254).
+Native return checks and interpreted `jr $ra` reject the tested returns into that range,
+including nested handlers and a `$sp` that the handler made from other registers. A matching
+inline return can stay in the handler. The interpreter keeps inline links on the fiber for
+module unload checks. A jump or branch to the newest call's link from its recorded stack ends
+that call even if the delay slot changes `$sp`.
+The exception to the loop is an
 `_Unwind_Resume` that runs in the
 interpreter: the catching frame's rest then runs inside the call it left, about 2.5 KB of host stack
 for each throw, and a loop of many thousands ends as `host-fiber-stack-exhausted`. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
@@ -1030,6 +1042,29 @@ registers (`sr_sp_may_be_away`). Generated code asks only at a write from which 
 hand on by a TAIL transfer: a return leaves `$sp` as the guest set it, whether the body came back or
 not.
 
+When a jump cuts a switch into pieces (#6201), the linked call keeps the bottom of the frame that
+the guest left. Every instruction but a jump whose destination register is `$sp` can start a switch,
+whatever it computes and whatever it reads: `ins $sp, $a1, 0, 32`, `wsbw $sp, $a1` and `lw $sp, 16($sp)`
+too. Where `$sp` was and where it landed then decide. Only these adjustments of a frame, by name, start none:
+
+- `addiu` and `addi` of `$sp`, `addu` and `add` with `$sp`, `subu` and `sub` from `$sp`;
+- the aligning forms: `and` with `$sp`, a shift of `$sp` by a constant (not a rotation), and an `ins` of
+  `$zero` into at most the 16 lowest bits.
+
+`sr_replaces_sp` in `src/rt/recomp.h` is this rule for the interpreter and `_replaces_sp` in
+`tools/codegen.py` for generated code. A test holds both to answers worked out by hand. A switch that one of
+these adjustments makes is not followed: a cut frame that arithmetic alone raises above the call's `$sp`
+(`addiu $sp, $sp, 512`) can still end at the wrong `$sp`. Bodies that the opt-in LLVM backend lowers note no
+switch at all.
+
+In the synthetic split-switch tests both tiers preserve the guest's return `$sp`. A piece that owes a
+restore may have made an alloca. A later replacement of `$sp`, or arithmetic that brings it back into the
+saved frame, distinguishes the tested switches.
+Generated code notes the return before restoring the body's entry `$sp` unless the body
+provably returns at its entry `$sp`. Each switch records its own frame bottom. A direct
+save that encounters an outstanding or split switch refuses it as `tail-chain-live`.
+The frame list cannot represent the saved range.
+
 A longjmp to an outer frame ends the frame instead, and the outer function's next frames take its
 addresses, so there such a write can read as a return to a frame that is gone. That changes no
 result. The outer function returns past this body's call, and that return gives its caller the
@@ -1041,10 +1076,11 @@ end at the same wrong `$sp` for:
 
 - a copy of `$sp` that points below where the body left (`addiu s3, sp, -0x300`) and is moved into
   `$sp` later: it may as well be a stack of its own in the free space there, so it is no way back;
-- a body that hands on while it is away, to one that comes back: that one has an entry `$sp` of its
-  own and cannot give the first one's back;
 - a translated piece that frees a frame which the body that switched for good left on the new stack:
-  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell).
+  it ends at the `$sp` it was entered at, as any callable body does (the `spleak` cell);
+- a translated piece that was entered on another stack, goes back to the first one and then leaves
+  for good to the same other stack, a little below where it was entered: that reads as a frame of
+  its own, and it ends at the `$sp` it was entered at.
 
 A switch for good that the body makes without a load looks like a frame adjustment, and there the
 tiers can also differ: one gives the entry `$sp` back where the other stays on the new stack. That
@@ -1380,7 +1416,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Display: scanout, pending latch, VCOUNT, what the program added to the line count, the mode after sleep | `s_display_active`, `s_hcount_offset` and `s_resume_mode`, `src/rt/hle_display.c`; `s_vcount`, `src/rt/hle_route.c` | held (`DISP`) |
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, the vertices a PRIM of type 7 goes on with, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end`, `s_region_end` and `s_prim_tail`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
-| Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest, short presses the next samples still carry | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn` and `s_ctrl_taps`, `src/rt/hle_input.c` | held (`CTRL`) |
+| Pad: sample ring, live sample, latch cursor, sampling mode and cycle, the buttons last handed to the guest, short presses the next samples still carry | `hle_ctrl_state_walk` in `src/rt/hle_input.c` | held (`CTRL`). The two bytes after the stick coordinates are always zero. |
 | Sound channels with the queue the guest sees, the chosen output, whether the microphone was started; the mixer's voices (SAS), each with its noise, the voices a new sound fades out, and the reverb | `s_audio_len`, `s_vq_frames`, `s_routing_mode`, `s_routing_volume`, `s_input_ready`, `s_sasv`, `s_sas_old` and `s_sas_reverb`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate, and while a voice plays an ATRAC track |
 | ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
 | MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
@@ -1816,9 +1852,10 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Shown-picture watch (`src/rt/gpu_sdl3vk/sdl3vk.c`, `nk-shown`, [#5856](https://github.com/Jstar269/nakagawa-recomp/issues/5856)) | One native thread, started with the graphics device of an Enhanced or Ace run with VSync on, where the driver has `VK_KHR_present_wait` | It waits for each presented picture to reach the screen and writes the host time to a list under its own lock. The runtime thread takes the list at a paced VBLANK and adjusts how much host time a VBLANK period takes, never what guest time counts. It touches no guest memory, leaves the swapchain before the presenter destroys it, and ends with the graphics device: when the presenter closes, and when the graphics restart, after which a new thread starts with the new device. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
 | Pipelines made ahead (`src/rt/gpu_sdl3vk/ge_gpu.c`, `nk-prewarm`, [#2578](https://github.com/Jstar269/nakagawa-recomp/issues/2578)) | One low-priority native thread, started by `gegpu_init` in a run with `SR_GPU_PREWARM=1` (off by default) whose saved key list names a pipeline to make; it ends with the list | It only calls `vkCreateGraphicsPipelines`. It reads the device, the pipeline cache, the shader modules, the layouts and the render passes `gegpu_init` made, none of which changes while it runs, and writes each pipeline into its own entry of the list. One atomic state per entry says who has it: a draw takes a finished pipeline or makes its own, and never waits for the thread, though the driver may let the two calls take turns. It touches no guest memory, and a pipeline made ahead draws what one made at the draw does, so a paused guest observes nothing while the thread goes on. `gegpu_shutdown` joins it before it destroys anything the thread reads, after a lost device too, and an exit handler joins it when the run ends by `exit()` (`pipeline-prewarm-exit` of `gpu-coherence-selftest`). Each waits for the one pipeline in the making at most. |
+| Special pipelines (`src/rt/gpu_sdl3vk/ge_gpu.c`, `nk-special`, [#4076](https://github.com/Jstar269/nakagawa-recomp/issues/4076)) | One low-priority native thread, started by `gegpu_init` unless `SR_GPU_SPECIAL_PIPELINES` is 0 or 2; it sleeps until a draw state comes for the first time | It only calls `vkCreateGraphicsPipelines`, with what the thread above reads and a pipeline cache of its own. It writes each pipeline into its own entry of a table and touches no guest memory. One atomic state per entry says who makes it and when it is ready. Such a pipeline draws the same pixels as the general one that draws until it is there, so a paused guest observes nothing while the thread goes on. The renderer waits for it only for a state that no pipeline draws yet, on a driver that makes a general one much more slowly. `gegpu_shutdown` joins it before it destroys anything the thread reads, after a lost device too, and an exit handler joins it when the run ends by `exit()` (`special-worker`, `special-first` and `special-exit` of `gpu-coherence-selftest`). Each waits for the one pipeline in the making at most. |
 | Side-by-side file opens (`src/core/nk_platform_win32.c` `nk_platform_run_slots`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813), [#4820](https://github.com/Jstar269/nakagawa-recomp/issues/4820)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` opens 32 or more archives or loose files at game start; joined before it returns. The launcher uses the same call for its source files, in its own process | In the runtime each opens a staged archive and reads its member table into host memory, or opens and closes a loose file, writing only its own result slot. The runtime thread joins them, then mounts the archives in sorted order or publishes the loose index, before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
-| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. On Linux and Android, when the runtime thread then reads its own nice value back as -10 or lower, it covers a paced wait with one long sleep and a short exact end, in place of SDL's 1 ms steps ([#4668](https://github.com/Jstar269/nakagawa-recomp/issues/4668)); without it the steps end on time more often on a busy host, so they stay. SDL's own answer does not decide: on Android it reports success whatever was granted. |
+| Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. On Windows the runtime thread also joins the Multimedia Class Scheduler Service task "Games" (`AvSetMmThreadCharacteristicsW`), the standard registration for a game's main thread: MMCSS raises it while its window is in the foreground and lowers it once it has used its share of the CPU, so other programs keep running. It needs no privilege, changes neither the process's priority class nor anything persistent, leaves the task while the game is paused and when the run ends, and does not join again when a stop ends the pause; a refusal is logged once, and a thread the system does not take out of the task never joins it a second time. `SR_MMCSS=0` turns it off ([#4275](https://github.com/Jstar269/nakagawa-recomp/issues/4275)). On Linux and Android, when the runtime thread then reads its own nice value back as -10 or lower, it covers a paced wait with one long sleep and a short exact end, in place of SDL's 1 ms steps ([#4668](https://github.com/Jstar269/nakagawa-recomp/issues/4668)); without it the steps end on time more often on a busy host, so they stay. SDL's own answer does not decide: on Android it reports success whatever was granted. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
 | SDL audio output (`src/rt/audio_sdl3.c`) | SDL's audio device thread consumes the bound channel streams | The guest reads only the queue depth, on its own calls. A pause stashes each queue and puts back exactly that depth on resume. If the stash fails, the device is paused, so nothing is consumed (`audio-selftest`). The device, and with it SDL's device thread, is opened on the runtime thread by the driver once, before the scheduler runs the guest's first instruction ([#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)): the open takes 45 to 92 ms, and no guest call waits on it. In a paced run it follows the scheduler thread's priority raise, so the device thread inherits it where the host passes priority on (Linux); the turbo and deterministic clocks raise nothing. The paced clock starts no later than that raise, so the open's time passes on it before the guest's first instruction: guest time, the VBLANK count and the VBLANK episodes owed start 45 to 92 ms in (3 to 5 VBLANKs), where they started near zero and the same time passed at the first audio call. Under the turbo and deterministic clocks no host time reaches the guest. `SR_AUDIO_DISABLED=1`, `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`), or `SR_HEADLESS=1` without `SR_AUDIO_BACKEND` opens no device. A run without the scheduler opens the device at its first audio call. |
 | Audio dump (`SR_AUDIODUMP`, postmix callback) | SDL's audio device thread | It writes the mixed output to a host WAV file and reads no guest memory. |
@@ -1830,7 +1867,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, game-starter, texture-scaling, GE-thread, pipeline-prewarm, shown-picture watch, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, game-starter, texture-scaling, GE-thread, pipeline-prewarm, shown-picture watch, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker), in the renderer's (the pipelines made ahead and the special ones) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.
@@ -1856,6 +1893,11 @@ and every value a sceGe call returns stay on the runtime thread (`src/rt/hle_ge.
   callbacks run in list order. A stall address for the list in flight joins a queue instead: the
   thread runs to each address in turn, as the synchronous calls would. The queue holds 64; a call that
   finds it full waits for room, and stronger guest threads run meanwhile.
+- **Signals during an interrupt (#6341).** SUSPEND and CONTINUE callbacks wait for the handler to
+  return. A list waiting only for its signal reads as drawing (2). A real stall reads as stalled (3).
+  SUSPEND holds the next command until the callback returns. CONTINUE can reach the next SIGNAL or
+  FINISH first. This applies the mask results in `PSP-GE-SIGNAL-002` and the non-nesting examples in
+  `PSP-HLE-INTR-002` to VBLANK. That combination still needs a PSP recording.
 - **What differs.** A finish callback runs after the call that enqueued its list, not inside it.
   Ordinary RAM loads and stores have no gate. Without a sync, a guest that rewrites a list's vertices,
   texels or commands or reads what a transfer writes to RAM races the GE, as it presumably does on a
@@ -1873,6 +1915,7 @@ the maintained references for exact behavior.
 
 | Variable | Values | Purpose |
 | --- | --- | --- |
+| `SR_MMCSS` | unset, empty, `1` / `0` | Windows, paced runs: unset, empty or `1` = the runtime thread joins the MMCSS task "Games" while the game runs. A game that needs more than three quarters of a core leaves it, and joins again after at least five seconds, once it needs less than two thirds; `0` = it does not. Any other value is logged once and leaves it out ([#4275](https://github.com/Jstar269/nakagawa-recomp/issues/4275)) |
 | `SR_NOVBPACE` | unset, empty, `0` / `1` | Vblank pacing mode: unset, empty, or `0` = paced (default); `1` = turbo. Other values fail closed |
 | `SR_DETERMINISTIC_CLOCK` | unset, empty, `0` / `1` | Deterministic guest clock: `1` = on; unset, empty or `0` = off (paced, or turbo with `SR_NOVBPACE=1`). `1` with `SR_NOVBPACE=0` and other values fail closed |
 | `SR_DETERMINISTIC_SLICE_US` | `1`..`100000` | Guest microseconds the deterministic clock charges per scheduler boundary (default 100). Other values fail closed |

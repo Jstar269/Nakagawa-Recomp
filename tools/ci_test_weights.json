@@ -446,6 +446,9 @@
     {
       "tests": [
         "test_ci_paths.CodeqlWorkflowCategoryTests.test_sarif_category_uniqueness_enforcement",
+        "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_a_pull_request_that_closed_or_moved_on_ends_the_run_before_the_analysis",
+        "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_a_target_that_is_not_stale_still_resolves_or_fails",
+        "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_a_target_that_moved_uploads_nothing_and_does_not_fail_the_run",
         "test_public_ci_wiring.MergeQueueCodeqlWiringTests.test_the_retry_takes_only_5xx_and_fails_loudly_after_the_last_try"
       ],
       "reason": "node is not installed",

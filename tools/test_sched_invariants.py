@@ -901,7 +901,7 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
     RetroAchievements frame service, Linux keep-awake request, side-by-side file opens,
     the launcher's game-output relay, game starter and file check, shown-picture watch,
-    texture-scaling workers, GE thread, pipeline-prewarm worker, host worker and preemption timer may
+    texture-scaling workers, GE thread, pipeline-prewarm and special-pipeline workers, host worker and preemption timer may
     create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
@@ -929,6 +929,7 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/rt/debug.c",
                        "src/rt/ge_thread.c",  # display lists, behind SR_GE_THREAD (#4276)
                        "src/rt/gpu_sdl3vk/ge_gpu.c",  # pipelines made ahead, nk-prewarm (#2578)
+                       "src/rt/gpu_sdl3vk/ge_gpu.c",  # a pipeline for each draw state, nk-special (#4076)
                        "src/rt/gpu_sdl3vk/sdl3vk.c",  # when each picture was shown (#5856)
                        "src/rt/gpu_sdl3vk/tex_scale.c",
                        "src/rt/osk_text_entry.c",
@@ -1099,6 +1100,14 @@ class PauseRuntimeAssertionTests(unittest.TestCase):
 
 class SchedSelftestExecutionGateTests(unittest.TestCase):
     """`make sched-selftest-one` runs the argv-only modes against the binary it just built."""
+
+    def test_two_runs_share_no_file(self):
+        source = (ROOT / "tests/native/sched_selftest.c").read_text(encoding="utf-8")
+        self.assertIn("getpid()", function_body(source, "own_file"))
+        for name in ("run_guest_lane_child", "test_deadlock_records_the_boot_event",
+                     "test_flight_recorder_thread_snapshot"):
+            with self.subTest(function=name):
+                self.assertIn("own_file(", source.split(f" {name}(", 1)[1].split("\n\n", 1)[0])
 
     def test_the_selftest_recipe_runs_the_execution_tests_on_its_own_binary(self):
         makefile = read_makefile(ROOT)

@@ -34,6 +34,11 @@
 #endif
 
 #include <assert.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <SDL3/SDL.h>
 #include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
@@ -55,6 +60,14 @@ static void sched_selftest_signal(SDL_Condition *cond);
 #define SDL_SignalCondition sched_selftest_signal
 #define atexit sched_selftest_atexit
 #define SR_SCHED_TEST_DISPLAY_MATH
+/* #4275: the MMCSS calls are recorded here, on every host, and never reach the system. */
+#define SR_SCHED_MMCSS_TEST
+static void *sched_selftest_mmcss_set(unsigned long *error);
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error);
+#define SCHED_MMCSS_SET sched_selftest_mmcss_set
+#define SCHED_MMCSS_REVERT sched_selftest_mmcss_revert
+static uint64_t g_mmcss_cpu_ns;
+#define SCHED_MMCSS_CPU_NS() g_mmcss_cpu_ns
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_ready_back, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
@@ -93,6 +106,29 @@ static int sched_selftest_atexit(void (*handler)(void)) {
     g_exit_handler = handler;
     g_exit_handlers++;
     return 0;
+}
+
+/* Every MMCSS join and leave sched.c makes (#4275): the joining thread, and the handle left. */
+static SDL_AtomicInt g_mmcss_sets;
+static SDL_ThreadID g_mmcss_set_thread;
+static int g_mmcss_refuse;
+static int g_mmcss_reverts;
+static int g_mmcss_revert_fails;
+static SDL_ThreadID g_mmcss_revert_thread;
+static void *g_mmcss_reverted;
+static char g_mmcss_token;
+static void *sched_selftest_mmcss_set(unsigned long *error) {
+    SDL_AddAtomicInt(&g_mmcss_sets, 1);
+    g_mmcss_set_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_refuse ? 5ul : 0ul;
+    return g_mmcss_refuse ? NULL : &g_mmcss_token;
+}
+static int sched_selftest_mmcss_revert(void *handle, unsigned long *error) {
+    g_mmcss_reverts++;
+    g_mmcss_reverted = handle;
+    g_mmcss_revert_thread = SDL_GetCurrentThreadID();
+    *error = g_mmcss_revert_fails ? 6ul : 0ul;
+    return !g_mmcss_revert_fails;
 }
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
@@ -245,7 +281,9 @@ int sr_aot_return_boundary_returns_into(const SrAotReturnBoundaryStack *stack, u
     (void)stack; (void)start; (void)end;
     return 0;
 }
-void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope) {
+void sr_aot_return_boundary_scope_begin(SrAotReturnBoundaryScope *scope, uint32_t interrupted_sp,
+                                        uint32_t handler_sp) {
+    (void)interrupted_sp; (void)handler_sp;
     if (scope) memset(scope, 0, sizeof(*scope));
 }
 int sr_aot_return_boundary_scope_end(CpuState *s,
@@ -868,7 +906,7 @@ static void liveness_callback_body(CpuState *s) {
 
 /* ---- pick_next() decision tests ---------------------------------------------------- */
 
-/* The chosen thread runs and goes behind its equals, as at the end of a slice or a rotation. */
+/* The chosen thread runs and explicitly rotates behind its equals. */
 static int pick_and_requeue(void) {
     const int idx = pick_next();
     if (idx >= 0) sched_ready_at_back(&s_tcb[idx]);
@@ -1446,10 +1484,11 @@ static void test_determinism(void) {
  * MUTANT: drop the sched_preempt_timer_arm() call at the switch-in in sched_run -- nothing
  *   is published, the slice runs to its count, and the stronger thread runs TIMESLICE
  *   yields late. MUTANT: compare priorities with <= in sched_preempt_timer_target_us() --
- *   the equal-priority waiter takes the CPU early and the second cell fails. */
+ *   the equal-priority waiter arms the timer. */
 enum {
     PT_WEAK_ENTRY = 0x09300000u,
     PT_WAITER_ENTRY = 0x09300100u,
+    PT_PEER_ENTRY = 0x09300200u,
     PT_YIELD_PC = 0x09300040u,
     PT_START_US = 1000u,
     PT_DELAY_US = 5000u,
@@ -1461,6 +1500,10 @@ static unsigned g_pt_yield, g_pt_waiter_ran_at, g_pt_done;
 static uint64_t g_pt_waiter_armed_ns;
 
 static void preempt_timer_body(CpuState *s) {
+    if (s_tcb[s_cur].entry == PT_PEER_ENTRY) {
+        expect(g_pt_yield == PT_YIELDS, "the interrupted spinner resumes before its equal");
+        return;
+    }
     if (s_tcb[s_cur].entry == PT_WAITER_ENTRY) {
         sched_delay_current(PT_DELAY_US);
         g_pt_waiter_ran_at = g_pt_yield;
@@ -1470,6 +1513,10 @@ static void preempt_timer_body(CpuState *s) {
     uint32_t waiter = sched_create_thread(PT_WAITER_ENTRY, g_pt_waiter_priority, 0);
     sched_start_thread(waiter, 0, 0);
     sched_yield_current_behind_peers();    /* the waiter runs first and parks in its delay */
+    if (g_pt_waiter_priority == 32)
+        expect(s_preempt_timer_at_ns == UINT64_MAX, "an equal waiter does not arm the timer");
+    else
+        sched_start_thread(sched_create_thread(PT_PEER_ENTRY, 32, 0), 0, 0);
     for (g_pt_yield = 0; g_pt_yield < PT_YIELDS; g_pt_yield++) {
         if (g_pt_yield == PT_DUE_AT_YIELD) {
             set_host_us(PT_START_US + PT_DELAY_US + 1u);   /* the delay has run out */
@@ -1483,6 +1530,9 @@ static void preempt_timer_body(CpuState *s) {
         }
         SR_YIELD(s, PT_YIELD_PC);
     }
+    /* pspautotests threads/scheduling/readyqueue.expected: only an explicit
+     * rotation should let the waiting equal run while the caller stays ready. */
+    sched_rotate_thread_ready_queue(0);
     g_pt_done = 1;
 }
 
@@ -1673,7 +1723,7 @@ static void test_stop_request_returns_a_lone_runner_to_the_scheduler(void) {
 /* The COSIM guest lane holds the scheduler (#2201). A cosim call's guest lane runs the game's
  * own export and refuses any import it reaches; its refusal and memory rollback are
  * process-wide, so no other thread or interrupt handler may run inside it. Here the lane's
- * thread has an equal-priority peer ready and VBLANK periods elapse at each yield. While held,
+ * thread has a stronger peer ready and VBLANK periods elapse at each yield. While held,
  * sr_yield switches to no other fiber and delivers no VBLANK, but guest time still follows the
  * host clock; the first yield after the lane switches to the peer and delivers what came due.
  *
@@ -1691,7 +1741,7 @@ static void guest_lane_body(CpuState *s) {
         g_gl_peer_ran++;
         return;
     }
-    const uint32_t peer = sched_create_thread(GL_PEER, 32, 0x4000u);
+    const uint32_t peer = sched_create_thread(GL_PEER, 16, 0x4000u);
     sched_start_thread(peer, 0u, 0u);
     const unsigned vblank_before = g_test_vblank_delivered;
     uint64_t host_us = GL_START_US;
@@ -1790,6 +1840,17 @@ static void guest_lane_spin_body(CpuState *s) {
 }
 static int guest_lane_spin_stop(void) { return g_glc_ran_on; }
 
+/* A file of this process alone: two runs of the test may share a folder. */
+static const char *own_file(char *out, size_t size, const char *name) {
+#ifdef _WIN32
+    const unsigned long pid = (unsigned long)_getpid();
+#else
+    const unsigned long pid = (unsigned long)getpid();
+#endif
+    snprintf(out, size, "sched_selftest_%lu_%s", pid, name);
+    return out;
+}
+
 static void non_cb_sleep_test_body(CpuState *s);
 static int guest_lane_child(const char *mode) {
     if (strcmp(mode, "switch") == 0) {
@@ -1840,6 +1901,11 @@ static int guest_lane_child(const char *mode) {
         sched_terminate_thread(tid);
         return 0;
     }
+    if (strcmp(mode, "file") == 0) {
+        char name[64];
+        fprintf(stderr, "%s", own_file(name, sizeof name, mode));
+        return 0;
+    }
     fprintf(stderr, "guest lane child: unknown mode %s\n", mode);
     return 2;
 }
@@ -1848,9 +1914,11 @@ static int guest_lane_child(const char *mode) {
 static int run_guest_lane_child(const char *mode, char *log, size_t log_size) {
     char out_path[512], command[2048];
     const char *tmp = getenv("TEMP") ? getenv("TEMP") : getenv("TMPDIR");
-    snprintf(out_path, sizeof out_path, "%s/nk_sched_guest_lane_%s_%lu.txt", tmp ? tmp : ".",
-             mode, (unsigned long)time(NULL));
     log[0] = '\0';
+    char name[64];
+    int n = snprintf(out_path, sizeof out_path, "%s/%s_guest_lane.txt", tmp ? tmp : ".",
+                     own_file(name, sizeof name, mode));
+    if (n < 0 || (size_t)n >= sizeof out_path) return -1;
 #ifdef _WIN32
     snprintf(command, sizeof command, "\"\"%s\" --guest-lane-child %s 2>\"%s\"\"", g_self_path,
              mode, out_path);
@@ -1884,7 +1952,11 @@ static void test_guest_lane_stops_by_name(void) {
     sched_destroy_thread_coro(&unused_slot);
     sr_guest_lane_hold.held = 0;
     expect(1, "guest lane: destroying a never-used slot under a threadless lane is no stop");
-    int code = run_guest_lane_child("switch", log, sizeof log);
+    char name[64];
+    int code = run_guest_lane_child("file", log, sizeof log);
+    expect(code == 0 && strstr(log, "_file") && strcmp(log, own_file(name, sizeof name, "file")) != 0,
+           "two processes write files of different names");
+    code = run_guest_lane_child("switch", log, sizeof log);
     expect(code == 1 && strstr(log, "SR_COSIM_FATAL: a fiber switch inside the COSIM guest lane"),
            "guest lane: a fiber switch inside the held lane stops the run by name");
     code = run_guest_lane_child("spin", log, sizeof log);
@@ -2643,7 +2715,8 @@ static void test_a_handler_may_resume_a_suspended_thread(void) {
 }
 
 static void test_deadlock_records_the_boot_event(void) {
-    const char *path = "sched_selftest_deadlock.events";
+    char name[64];
+    const char *path = own_file(name, sizeof(name), "deadlock.events");
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
     char *saved = NULL;
     if (prior) {
@@ -2692,8 +2765,8 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
     expect(preempt_timer_run(16, 0, 0) == PT_DUE_AT_YIELD,
            "a stronger thread whose delay ran out runs at the weak thread's next yield point");
     const unsigned equal = preempt_timer_run(32, 0, 0);
-    expect(equal != UINT32_MAX && equal > PT_DUE_AT_YIELD,
-           "an equal-priority waiter whose delay ran out does not take the CPU early");
+    expect(equal == PT_YIELDS,
+           "an equal-priority waiter runs at the rotation, even after three slices");
     /* The weak thread's slice ends by its count before the timer fires, and the stronger
      * thread it switches to has no stronger waiter of its own: the weak thread's deadline is
      * spent with the slice and must not stay armed to end the new thread's slices.
@@ -2708,6 +2781,295 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
      * MUTANT: drop the sr_preempt_due test in sr_slice_tick -- the waiter runs a slice late. */
     expect(preempt_timer_run(16, 0, 1) == PT_DUE_AT_YIELD,
            "a timer edge whose slice store a racing count overwrote still reaches the next yield point");
+}
+
+/* VBLANKs over this many milliseconds, a quarter of a second apart, in which the thread used this share
+ * of a core. The numbers are written out: a changed limit in sched.c has to fail here. */
+static void mmcss_play(unsigned ms, unsigned percent) {
+    for (; ms >= 250u; ms -= 250u) {
+        g_test_host_ns += 250000000u;
+        g_mmcss_cpu_ns += 2500000u * percent;
+        deliver_vblank();
+    }
+}
+
+/* A pause of half a second and its resume, which the system refuses to join or not. */
+static void mmcss_pause(int refuse) {
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 500000000u;
+    g_mmcss_refuse = refuse;
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    g_mmcss_refuse = 0;
+}
+
+static void mmcss_test_begin(void) {
+    pause_test_reset(1, 100000u);   /* the clock's first look comes half a second after it starts */
+    pause_test_set_env("SR_MMCSS", NULL);
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    s_mmcss_look_ns = s_mmcss_look_cpu_ns = 0;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
+    g_mmcss_refuse = g_mmcss_revert_fails = g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_cpu_ns = 420000000u;
+    sched_mmcss_join();
+}
+
+static void mmcss_test_end(void) {
+    mmcss_test_begin();
+    sched_mmcss_leave();
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_was_in = 0;
+    g_mmcss_cpu_ns = 0;
+    sr_sched_stop_requested = NULL;
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    reset_sched();
+}
+
+/* A heavy game leaves the task that would slow it down, and comes back when it is light again.
+ * MUTANT: drop the call in deliver_vblank -- the heavy thread stays.
+ * MUTANT: drop the s_mmcss_out test in sched_mmcss_join -- a resume joins a heavy thread.
+ * MUTANT: count elapsed time as CPU time -- the light thread leaves. */
+static void test_mmcss_heavy_game_stays_out(void) {
+    mmcss_test_begin();
+    mmcss_play(20000u, 74u);
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 0, "a thread at 75 % of a core stays in the task");
+    mmcss_play(250u, 100u);
+    expect(s_mmcss_handle != NULL, "a quarter of a second decides nothing");
+    mmcss_play(250u, 0u);
+    expect(s_mmcss_handle != NULL, "and half a second at 50 % is no load");
+    mmcss_play(500u, 76u);
+    expect(!s_mmcss_handle && g_mmcss_reverts == 1, "a thread at 76 % leaves the task");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(!s_mmcss_handle, "a resume does not bring a heavy thread back");
+    mmcss_play(20000u, 67u);
+    expect(!s_mmcss_handle, "67 % is not light enough to join again");
+    mmcss_play(500u, 66u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "at 66 % the thread joins again");
+    mmcss_play(500u, 93u);
+    mmcss_play(4500u, 40u);
+    expect(!s_mmcss_handle, "a thread that left stays out for five seconds");
+    mmcss_play(500u, 40u);
+    expect(s_mmcss_handle != NULL, "and joins after them");
+    mmcss_test_end();
+}
+
+/* What is no measurement of the load. MUTANT: drop the !before test in sched_mmcss_look -- the time the
+ * start took counts as load. MUTANT: drop cpu < before -- a time that runs back does. MUTANT: drop
+ * sched_mmcss_forget_look from sched_pause_exclude -- the pause's own work does. */
+static void test_mmcss_reads_the_load_of_play_only(void) {
+    mmcss_test_begin();
+    g_test_host_ns = 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "the CPU time of the start is not the game's load");
+    g_test_host_ns += 500000000u;
+    g_mmcss_cpu_ns -= 100000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "a CPU time that runs back says nothing");
+    const uint64_t cpu = g_mmcss_cpu_ns;
+    g_mmcss_cpu_ns = 0u;
+    g_test_host_ns += 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "without a CPU time the thread keeps its place");
+    g_mmcss_cpu_ns = cpu + 3000000000u;
+    g_test_host_ns += 500000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "and the first time after it is only a start");
+    g_mmcss_cpu_ns += 3000000000u;
+    g_test_host_ns += 3000000000u;
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL, "a long gap says nothing about the load");
+    mmcss_play(1000u, 40u);
+
+    const uint64_t t0 = sched_pause_begin();
+    g_test_host_ns += 500000000u;
+    g_mmcss_cpu_ns += 420000000u;   /* the presenter draws the pause menu */
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    deliver_vblank();
+    expect(s_mmcss_handle != NULL && g_mmcss_reverts == 1, "the work of a pause is not the game's load");
+    mmcss_play(1000u, 76u);
+    expect(!s_mmcss_handle, "the load after it counts");
+    mmcss_test_end();
+}
+
+/* The way back in. MUTANT: drop s_mmcss_was_in from sched_mmcss_join -- one refusal keeps the thread out
+ * for good. MUTANT: drop the stop test in sched_mmcss_look -- a run that ends registers again.
+ * MUTANT: ask for two thirds of a core after a refusal too -- the thread at 70 % stays out. MUTANT: set
+ * s_mmcss_out before the leave -- after a refused revert the resume doesn't join. MUTANT: keep
+ * s_mmcss_wanted after the first refusal -- the resume asks a second time. */
+static void test_mmcss_joins_again_only_in_a_running_game(void) {
+    mmcss_test_begin();
+    mmcss_play(1000u, 93u);
+    expect(!s_mmcss_handle, "the heavy thread is out");
+    g_mmcss_refuse = 1;
+    mmcss_play(5000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "the system refuses it once");
+    g_mmcss_refuse = 0;
+    mmcss_play(4500u, 40u);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "it does not ask at every look");
+    mmcss_play(500u, 70u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "and asks again five seconds later");
+
+    mmcss_play(500u, 93u);
+    mmcss_play(4500u, 40u);
+    sr_sched_stop_requested = pause_test_stop_requested;
+    g_pause_test_stop = 1;
+    mmcss_play(1000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "a run that ends does not join again");
+
+    /* A refused resume: the game was never too heavy, so 75 % is light enough. */
+    mmcss_test_begin();
+    mmcss_play(1000u, 70u);
+    mmcss_pause(1);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "the system refuses the resume");
+    mmcss_play(250u, 70u);    /* the first look after the pause only starts the clock */
+    mmcss_play(4500u, 70u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nothing is asked for five seconds");
+    mmcss_play(500u, 76u);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2, "nor while the game needs more than three quarters of a core");
+    mmcss_play(500u, 75u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 3, "then the thread at 75 % is back");
+
+    /* A refused leave: the thread is still in the task, so nothing waits. */
+    mmcss_test_begin();
+    g_mmcss_revert_fails = 1;
+    mmcss_play(1000u, 93u);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 1, "the system keeps the heavy thread in");
+    g_mmcss_revert_fails = 0;
+    mmcss_play(1000u, 70u);
+    mmcss_pause(0);
+    expect(s_mmcss_handle != NULL && SDL_GetAtomicInt(&g_mmcss_sets) == 2, "a pause leaves and the resume joins");
+
+    /* Refused at the start: never asked again, not even by a resume. */
+    mmcss_test_begin();
+    sched_mmcss_leave();
+    s_mmcss_wanted = -1;
+    s_mmcss_was_in = 0;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_refuse = 1;
+    sched_mmcss_join();
+    mmcss_pause(0);
+    mmcss_play(20000u, 40u);
+    expect(!s_mmcss_handle && SDL_GetAtomicInt(&g_mmcss_sets) == 1,
+           "a thread that was never in the task asks only at the start");
+    mmcss_test_end();
+}
+
+/* #4275: MMCSS "Games" for the scheduler's thread. SR_MMCSS=0 or any value other than 1 keeps it
+ * out; otherwise it joins once, a pause leaves the task with the handle it got and the resume
+ * joins again, and a refused join leaves nothing to revert. MUTANT: drop the leave in
+ * sched_pause_begin -- no revert. MUTANT: join whatever SR_MMCSS says -- a call under 0. The paced
+ * start's own join is checked in test_paced_host_threads_ask_for_high_priority. */
+static void test_mmcss_games_task_policy(void) {
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    pause_test_set_env("SR_MMCSS", "0");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "SR_MMCSS=0 makes no MMCSS call");
+    sched_mmcss_rejoin(SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0, "SR_MMCSS=0: a resume makes none either");
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", "2");
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 0 && s_mmcss_wanted == 0, "an unknown SR_MMCSS value makes no call");
+
+    s_mmcss_wanted = -1;
+    pause_test_set_env("SR_MMCSS", NULL);
+    sched_mmcss_join();
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "unset, the thread joins once and keeps the handle");
+    const uint64_t t0 = sched_pause_begin();
+    expect(g_mmcss_reverts == 1 && g_mmcss_reverted == &g_mmcss_token && s_mmcss_handle == NULL,
+           "a pause leaves the task with the handle it got");
+    sched_pause_end(t0, SR_PAUSE_EXIT_RESUME);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token, "the resume joins again");
+
+    sched_mmcss_leave();
+    g_mmcss_refuse = 1;
+    sched_mmcss_join();
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 3 && s_mmcss_handle == NULL, "a refused join keeps no handle");
+    sched_mmcss_leave();
+    expect(g_mmcss_reverts == 2, "and leaves nothing to revert");
+
+    g_mmcss_refuse = 0;
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    s_mmcss_out = s_mmcss_was_in = s_mmcss_heavy = 0;
+}
+
+/* Runs one pause through sched_pause_run with the thread in the task; the stop hook answers from
+ * the frame `stop_frame` on (0 = never), and the presenter resumes on the frame `resume_frame`. */
+static int mmcss_pause_run(int resume_frame, int stop_frame) {
+    pause_test_reset(1, 2000u);
+    g_pause_test_resume_after = resume_frame;
+    g_pause_test_stop_after_frame = stop_frame;
+    g_pause_test_frame_advance_ns = 1000000u;
+    sr_sched_stop_requested = pause_test_stop_requested;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    s_mmcss_wanted = -1;
+    s_mmcss_handle = NULL;
+    sched_mmcss_join();
+    expect(sched_pause_request(SR_PAUSE_SRC_SCRIPT) == SR_PAUSE_ACCEPTED, "mmcss: the pause is accepted");
+    return sched_pause_run();
+}
+
+/* #4275: how the thread leaves the task when the run ends. MUTANT: rejoin whatever the reason --
+ * a second set after a stop. MUTANT: drop the stop hook from sched_mmcss_rejoin -- a second set
+ * when the frame that resumes also stops. MUTANT: clear the handle when the revert fails -- a
+ * second registration. MUTANT: empty sched_host_thread_end -- no revert at the run's end. */
+static void test_mmcss_leaves_at_the_end_of_a_run(void) {
+    pause_test_set_env("SR_MMCSS", NULL);
+    const SDL_ThreadID self = SDL_GetCurrentThreadID();
+
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 2 && s_mmcss_handle == &g_mmcss_token,
+           "a resumed pause leaves the task once and joins it once more");
+    g_mmcss_revert_thread = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL && g_mmcss_set_thread == self &&
+               g_mmcss_revert_thread == self,
+           "the end of the run leaves the task on the thread that joined it");
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2, "a second end has nothing to leave");
+
+    expect(mmcss_pause_run(100, 3) == SR_PAUSE_EXIT_STOP && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "a pause that a stop ends does not join again");
+    expect(mmcss_pause_run(1, 1) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == NULL,
+           "nor does one resumed in the frame that asked for the stop");
+    sr_sched_stop_requested = NULL;   /* the reason alone decides, whatever the hook answers later */
+    sched_mmcss_join();
+    sched_pause_end(sched_pause_begin(), SR_PAUSE_EXIT_STOP);
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 2 && g_mmcss_reverts == 2 && s_mmcss_handle == NULL,
+           "a pause whose end is a stop does not join again once the hook is quiet");
+
+    g_mmcss_revert_fails = 1;
+    expect(mmcss_pause_run(1, 0) == SR_PAUSE_EXIT_RESUME && g_mmcss_reverts == 1 &&
+               SDL_GetAtomicInt(&g_mmcss_sets) == 1 && s_mmcss_handle == &g_mmcss_token,
+           "a failed revert keeps the handle, so the resume does not register a second time");
+    g_mmcss_revert_fails = 0;
+    sched_host_thread_end();
+    expect(g_mmcss_reverts == 2 && s_mmcss_handle == NULL, "and the end of the run tries again");
+
+    sr_sched_stop_requested = NULL;
+    sr_sched_pause_host = NULL;
+    s_host_ns_fn = NULL;
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);
+    g_mmcss_reverts = 0;
+    g_mmcss_reverted = NULL;
+    s_mmcss_wanted = -1;
 }
 
 /* A paced wait's host sleeps (#4668), counted at the system call: every nanosleep in the process,
@@ -2802,6 +3164,8 @@ static void test_long_sleep_needs_the_granted_priority(void) {
 #endif
     SDL_SetAtomicInt(&g_prio_high_calls, 0);   /* the next test counts its own requests */
     SDL_SetAtomicInt(&g_prio_recorded, 0);
+    SDL_SetAtomicInt(&g_mmcss_sets, 0);        /* and its own join of the MMCSS task (#4275) */
+    s_mmcss_handle = NULL;
     s_host_long_sleep = 0;
     s_pace_on = saved_pace;
 }
@@ -2832,6 +3196,8 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the scheduler's own thread asks for high priority");
     expect(g_prio_first_thread != g_prio_second_thread,
            "the preemption timer's thread asks for itself");
+    expect(SDL_GetAtomicInt(&g_mmcss_sets) == 1 && g_mmcss_set_thread == self && s_mmcss_handle == &g_mmcss_token,
+           "#4275: the paced scheduler's own thread joins MMCSS once; the timer's thread does not");
     expect(g_exit_handlers == handlers + 1 && g_exit_handler == sched_preempt_timer_stop,
            "a started timer registers its own end with atexit");
     SDL_LockMutex(s_preempt_timer_mutex);
@@ -5924,7 +6290,8 @@ static void flight_threads_body(CpuState *s) {
 }
 
 static void test_flight_recorder_thread_snapshot(void) {
-    const char *output = "flight_recorder_sched_threads_selftest.json";
+    char name[64];
+    const char *output = own_file(name, sizeof(name), "threads.json");
     static char bundle[16384];
     char needle[512];
     FILE *file;
@@ -12051,6 +12418,11 @@ int main(int argc, char **argv) {
     test_fixture_forgets_the_last_host_clock();
     test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
+    test_mmcss_games_task_policy();
+    test_mmcss_heavy_game_stays_out();
+    test_mmcss_reads_the_load_of_play_only();
+    test_mmcss_joins_again_only_in_a_running_game();
+    test_mmcss_leaves_at_the_end_of_a_run();
     test_long_sleep_needs_the_granted_priority();
     test_paced_host_threads_ask_for_high_priority();
     test_taking_turns_does_not_wake_the_timer_thread();   /* starts the timer thread again */

@@ -748,6 +748,8 @@ size_t player_library_status_text(bool has_runtime, bool checking, bool check_fa
         written = snprintf(out, out_size, "Status: Prepared");
     } else if (checking) {
         written = snprintf(out, out_size, "Status: Checking package…");
+    } else if (nk_android_disc_needs_picker(reason)) {
+        written = snprintf(out, out_size, "%s", reason);
     } else if (check_failed) {
         written = snprintf(out, out_size, "Check failed: %s",
                            first[0] ? first : "the package could not be checked");
@@ -2124,7 +2126,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
     /* Host presentation only (contract 10.21): the picture the window shows, never guest memory.
        Off by default and in every preset: it multiplies the GPU's work by 4 or 16. At a render
-       scale of 3x or 4x the row warns and plain 4x runs at 2x (player_ssaa_sentence). */
+       scale of 3x and above the row warns and plain 4x runs at 2x (player_ssaa_sentence). */
     {"ssaa", "Supersampling",
      "Smooths jagged edges. 2x takes 4 times the GPU work, 4x 16 times.",
      4, k_part_ssaa_values, k_part_ssaa_labels, k_part_ssaa_words, 0, false},
@@ -2202,7 +2204,7 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     /* A guest-visible item (contract 10.13 and 11.3.5): every present commits the frame, rebuilt glyphs
        included, to guest VRAM. Off by default and in no preset until its "nothing worse" runs exist
        (11.2 item 4), with its own off switch in the library and each title (item 2). The sentence says
-       what it needs (a render scale of 2x to 4x) and the soft art the rebuild can get wrong. */
+       what it needs (a render scale of 2x to 8x) and the soft art the rebuild can get wrong. */
     {"glyphs", "Sharp game text",
      "Sharper text when the render scale is above 1x. Some soft shapes may get double edges.",
      2, k_part_switch_values, k_part_switch_labels, k_part_switch_words, 0, false},
@@ -2386,11 +2388,8 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->font_note_hidden_count = 0;
 }
 
-static bool resolution_scale_valid(int scale) {
-    /* The GPU rasterizer supports at most 4x (ge_gpu MAX_SCALE); 8x was never
-       honoured by any consumer, so a persisted 8 falls back to the default
-       instead of pretending. */
-    return scale == 1 || scale == 2 || scale == 3 || scale == 4;
+static bool resolution_scale_valid(int64_t scale) {
+    return scale >= 1 && scale <= NK_RENDER_SCALE_MAX && nk_render_scale_choice((int)scale) >= 0;
 }
 
 static bool fps_cap_valid(int cap) {
@@ -2573,7 +2572,7 @@ static void play_settings_read_titles(PlayerSettings *settings, const NkJsonNode
             /* A value that is no render scale follows the library. */
             int64_t scale = 0;
             if (nk_json_get_int64(nk_json_obj_get(member->val, "render_scale"), &scale) &&
-                scale >= 1 && scale <= NK_RENDER_SCALE_MAX) {
+                resolution_scale_valid(scale)) {
                 entry.render_scale = (int)scale;
             }
         }
@@ -2667,7 +2666,7 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
 static int player_settings_library_render_scale(const PlayerSettings *settings);
 
 /* v0.1.0 drew Authentic at the Resolution row's scale; now Authentic is always 1x (#6091). Whoever
-   played it at 2x or more goes to Enhanced with that scale and every part off, so the picture stays
+   played it at 2x to 4x goes to Enhanced with that scale and every part off, so the picture stays
    as it was: the library, and each game that chose Authentic itself. A game in Enhanced or Ace
    keeps what it had from the library, now as its own values: the choices, also those that Performance
    mode holds. True when something moved. */
@@ -2675,7 +2674,8 @@ static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
     const int scale = settings->resolution_scale;
     const bool library = settings->enhanced.library != PLAYER_PLAY_ENHANCED;
     bool moved = library;
-    if (scale <= 1) return false;
+    /* Earlier players never drew Authentic at 8x. Keep that preference for Enhanced. */
+    if (scale <= 1 || scale > 4) return false;
     for (int i = 0; i < settings->title_play_count; i++) {
         PlayerTitlePlay *t = &settings->title_play[i];
         if (t->mode == PLAYER_PLAY_AUTHENTIC) {
@@ -3206,7 +3206,7 @@ static NkResult player_read_settings(PlayerApp *app, const char *file_path) {
 
     NkJsonNode *scale_node = nk_json_obj_get(root, "resolution_scale");
     int64_t scale_val = 0;
-    if (scale_node && nk_json_get_int64(scale_node, &scale_val) && resolution_scale_valid((int)scale_val)) {
+    if (scale_node && nk_json_get_int64(scale_node, &scale_val) && resolution_scale_valid(scale_val)) {
         app->settings.resolution_scale = (int)scale_val;
     }
 
@@ -4067,25 +4067,15 @@ void player_app_set_resolution_scale(PlayerApp *app, int scale) {
 
 void player_app_cycle_resolution_scale(PlayerApp *app, int direction) {
     if (!app) return;
-    /* UI offers 1/2/4: the GPU rasterizer caps at 4x (ge_gpu MAX_SCALE), so
-     * scale 8 is not selectable. Scale 3 stays accepted for forward compatibility
-     * (resolution_label knows it) but is skipped by the stepper. */
-    static const int kOrder[] = { 1, 2, 4 };
-    int current = app->settings.resolution_scale;
-    int at = 0;
-    for (int i = 0; i < 3; i++) {
-        if (kOrder[i] == current) {
-            at = i;
-            break;
-        }
-        if (kOrder[i] < current) at = i;
-    }
-    if (direction < 0) {
-        at = (at + 2) % 3;
-    } else {
-        at = (at + 1) % 3;
-    }
-    app->settings.resolution_scale = kOrder[at];
+    /* The row steps through the scales the player can pick, but for 3x: a settings file or a game's
+     * own choice may hold it (resolution_label knows it), and the row's steps leave it out. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT, current = nk_render_scale_choice(app->settings.resolution_scale);
+    int at = current < 0 ? 0 : current;
+    do {
+        at = (at + (direction < 0 ? count - 1 : 1)) % count;
+    } while (choices[at] == 3);
+    app->settings.resolution_scale = choices[at];
     graphics_preset_row_edited(app);
     maybe_persist_settings(app);
 }
@@ -4108,8 +4098,8 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
 
 /* The graphics presets (#2150), one row each. The values are the project's choice, and
    only FSR 1's cost is measured (an RTX 3080, docs/SETUP.md). Low draws at the PSP's own
-   480x272, Medium and Handheld at 2x, High and Ultra at 4x (the GPU renderer's largest
-   scale). Handheld keeps a battery-friendly 2x and starts games fullscreen.
+   480x272, Medium and Handheld at 2x, High and Ultra at 4x (the highest preset scale).
+   Handheld keeps a battery-friendly 2x and starts games fullscreen.
 
    A row also sets the Enhanced parts that suit it, and only presentation parts, which never
    reach the guest (docs/ENHANCEMENT_CONTRACT.md 2.2): Crisp system text is on in every
@@ -5772,7 +5762,7 @@ int player_settings_enhanced_render_scale(const PlayerSettings *settings) {
 
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own) {
     const PlayerTitlePlay *title = player_settings_title_play(settings, disc_id);
-    const bool has = title && title->render_scale >= 1 && title->render_scale <= NK_RENDER_SCALE_MAX;
+    const bool has = title && nk_render_scale_choice(title->render_scale) >= 0;
     if (own) *own = has;
     return has ? title->render_scale : player_settings_library_render_scale(settings);
 }
@@ -6787,9 +6777,12 @@ void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step) {
     const int title = player_app_enhanced_page_title(app);
     PlayerTitlePlay entry;
     if (title < 0 || !step || !title_play_entry(app, title, &entry)) return;
-    /* Library default, then 1x to 4x, then the library's again; the other way round for Left. */
-    const int count = NK_RENDER_SCALE_MAX + 1;
-    (void)title_render_scale_store(app, &entry, (entry.render_scale + (step > 0 ? 1 : count - 1)) % count);
+    /* Library default, then each scale the player can pick, then the library's again; the other way
+       round for Left. */
+    static const int choices[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    const int count = NK_RENDER_SCALE_CHOICE_COUNT + 1;
+    const int next = (nk_render_scale_choice(entry.render_scale) + 1 + (step > 0 ? 1 : count - 1)) % count;
+    (void)title_render_scale_store(app, &entry, next ? choices[next - 1] : 0);
 }
 
 /* A scale the player picked in the running game's pause menu: the game keeps it. The library's own
@@ -13174,6 +13167,7 @@ void player_launch_work_run(PlayerLaunchWork *work) {
     work->result = NK_OK;
     work->save_backup_error[0] = '\0';
     work->save_backup_unsure = 0u;
+    work->save_backup_originals[0] = '\0';
     work->save_backup_left_out[0] = '\0';
     work->save_backup_redirected = false;
     work->save_backup_worked = false;
@@ -13494,7 +13488,7 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
     if (!out || out_size == 0u) return;
     out[0] = '\0';
     if (!app) return;
-    const char *notices[] = {app->save_backup_notice,
+    const char *notices[] = {app->save_backup_notice, app->save_backup_originals_notice,
                              app->settings_save_failed ? NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED) : "",
                              app->data_folder_notice, app->library_notice, app->drop_notice,
                              app->cli_notice, app->kept_copies_notice, app->save_refused_notice,
@@ -13504,6 +13498,11 @@ void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out
         size_t used = strlen(out);
         snprintf(out + used, out_size - used, "%s%s", used ? " " : "", notices[i]);
     }
+}
+
+void player_app_say_saves_in_library(PlayerApp *app, const char *text) {
+    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                   (int)sizeof(app->library_notice) - 1, text);
 }
 
 void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size) {
@@ -13823,6 +13822,10 @@ static void player_app_note_save_backup_failed(PlayerApp *app, const GameRecord 
 
 /* A backup of the game worked, or it left the library: nothing is left to do about a failure. */
 static void player_app_settle_save_backup(PlayerApp *app, const GameRecord *game) {
+    if (strcmp(app->save_backup_originals_disc_id, game->disc_id) == 0) {
+        app->save_backup_originals_disc_id[0] = '\0';
+        app->save_backup_originals_notice[0] = '\0';
+    }
     if (strcmp(app->save_backup_disc_id, game->disc_id) != 0) return;
     app->save_backup_failed = false;
     app->save_backup_disc_id[0] = '\0';
@@ -13865,6 +13868,12 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
                            work->game.disc_id, work->save_backup_error);
     } else if (work->save_backup_worked) {
         player_app_settle_save_backup(app, &work->game);
+    }
+    if (work->save_backup_originals[0]) {
+        snprintf(app->save_backup_originals_disc_id, sizeof(app->save_backup_originals_disc_id),
+                 "%s", work->game.disc_id);
+        snprintf(app->save_backup_originals_notice, sizeof(app->save_backup_originals_notice), "%s: %s",
+                 work->game.title_name, work->save_backup_originals);
     }
     if (!work->save_backup_error[0] && work->save_backup_redirected) {
         player_dev_log_add(app, "saves", "SAVE_BACKUP_SKIPPED: %s: %s",
@@ -14811,6 +14820,30 @@ static bool player_startup_reason_line(const char *line, char *code, size_t capa
     return true;
 }
 
+/* Only whole lines are events. A NUL (including a punched hole in an Android
+   log) invalidates this line through its newline, never the next line. */
+static bool player_log_line(FILE *file, uint64_t *offset, uint64_t end, char *line,
+                            size_t size, bool final) {
+    size_t used = 0;
+    bool invalid = false;
+    while (*offset < end) {
+        int ch = fgetc(file);
+        if (ch == EOF) return false;
+        ++*offset;
+        if (ch == '\n') {
+            if (used && line[used - 1u] == '\r') --used;
+            line[invalid ? 0u : used] = '\0';
+            return true;
+        }
+        if (!ch && (!invalid || (*offset % 16384u) == 0u))
+            *offset = nk_platform_skip_file_hole(file, *offset, end);
+        if (!ch || used + 1u >= size) invalid = true;
+        else line[used++] = (char)ch;
+    }
+    line[used] = '\0';
+    return final && !invalid && used > 0u;
+}
+
 static bool player_read_semantic_stop(const char *path, char *boundary,
                                      size_t boundary_size,
                                      unsigned int *issue_number) {
@@ -14823,21 +14856,15 @@ static bool player_read_semantic_stop(const char *path, char *boundary,
     if (!events) return false;
     char line[512];
     bool found = false;
-    /* Only a line's start is read as an event: the guest's and the runtime's own
-       output share the file, and a later chunk of a long line is not a line
-       (audit 2026-11-17). */
-    bool at_line_start = true;
-    while (fgets(line, sizeof(line), events)) {
-        size_t chunk_len = strlen(line);
-        bool chunk_at_start = at_line_start;
-        at_line_start = chunk_len > 0 && line[chunk_len - 1u] == '\n';
-        if (!chunk_at_start) continue;
-        if (!at_line_start && !feof(events)) continue;
-        if (!player_semantic_stop_line(line, boundary, boundary_size, issue_number)) continue;
-        /* The first stop is the reason (#5913). Packages built before the runtime kept one
-           name per stop wrote a second line for the same stop on its way out. */
-        found = true;
-        break;
+    int64_t end = nk_fseek64(events, 0, SEEK_END) == 0 ? nk_ftell64(events) : -1;
+    if (end > 0 && nk_fseek64(events, 0, SEEK_SET) == 0) {
+        uint64_t offset = 0;
+        while (player_log_line(events, &offset, (uint64_t)end, line, sizeof(line), true)) {
+            if (player_semantic_stop_line(line, boundary, boundary_size, issue_number)) {
+                found = true; /* The first stop is the reason (#5913). */
+                break;
+            }
+        }
     }
     fclose(events);
     return found;
@@ -15842,25 +15869,9 @@ static void player_read_boot_events(PlayerApp *app, bool live) {
     uint64_t offset = app->boot_event_read_offset;
     const uint64_t snapshot_end = (uint64_t)file_end;
     char line[PLAYER_BOOT_EVENT_LINE_MAX];
-    size_t used = 0u;
-    bool overflow = false;
-    while (offset < snapshot_end) {
-        int ch = fgetc(events);
-        if (ch == EOF) break;
-        offset++;
-        if (ch == '\n') {
-            if (!overflow) {
-                if (used && line[used - 1u] == '\r') --used;
-                line[used] = '\0';
-                player_consume_boot_event_line(app, line, live);
-            }
-            app->boot_event_read_offset = offset;
-            used = 0u;
-            overflow = false;
-        } else {
-            if (ch && used + 1u < sizeof(line)) line[used++] = (char)ch;
-            else overflow = true;
-        }
+    while (player_log_line(events, &offset, snapshot_end, line, sizeof(line), false)) {
+        if (line[0]) player_consume_boot_event_line(app, line, live);
+        app->boot_event_read_offset = offset;
     }
     fclose(events);
 }
@@ -17509,7 +17520,17 @@ static void player_unpack_failed(PlayerApp *app, const char *code, const char *m
     PlayerOpenPage page = player_open_page_keep(app, !setup && app->active_view != VIEW_PREREQ_PROGRESS);
     player_unpack_end(app, PLAYER_PREREQ_IDLE, VIEW_LIBRARY);
     app->prerequisites.open_report = false;
-    if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
+    if (report && strcmp(code, "DISK_FULL") == 0) {
+        /* Keep the problem the player came to report. No preview job needs to run. */
+        memset(&app->report, 0, sizeof(app->report));
+        app->report.phase = PLAYER_REPORT_DISK_FULL;
+        /* The room was missing for the tools: no report file was tried. */
+        snprintf(app->report.message, sizeof(app->report.message), "%.*s",
+                 (int)sizeof(app->report.message) - 1, message);
+        app->report_next_waiting = false;
+        player_dev_log_add(app, "report", "%s: %s", code, message);
+        player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    } else if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
         (void)player_tools_bundle_invalid(app, message, report);
     } else {
         player_app_set_error(app, code, strcmp(code, "DISK_FULL") == 0
@@ -21419,6 +21440,7 @@ typedef struct PlayerStick {
     char **written;
     size_t written_count;
     size_t own_count;
+    char originals[400];
     char note[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 128u];
 } PlayerStick;
 
@@ -23733,7 +23755,7 @@ bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, si
     return false;
 }
 
-/* "A, B and 3 more" into a bounded note: the first six names, or fewer when no more fit whole. */
+/* "A, B and 3 more" into a bounded note: the first six names that fit whole. */
 typedef struct {
     size_t count;                  /* every name given */
     size_t named;                  /* those in the note */
@@ -23744,7 +23766,7 @@ typedef struct {
 static void player_saves_name_note(char *note, size_t note_size, PlayerSavesNamed *names,
                                    const char *name) {
     const size_t used = strlen(note);
-    if (names->named == names->count && names->named < 6u &&
+    if (names->named < 6u &&
         used + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX <= note_size) {
         (void)snprintf(note + used, note_size - used, "%s%s", names->named ? ", " : "", name);
         ++names->named;
@@ -23872,10 +23894,31 @@ static char **player_program_paths(const NkPbpHomebrewWritten *written, const ch
     return paths;
 }
 
+/* #6192: an old backup can use these files only while the same import is here. */
+static void player_program_omitted(const NkPbpHomebrewWritten *files, size_t kept,
+                                   char *out, size_t size) {
+    const size_t dropped = files->own_count - kept;
+    if (!files->omitted_count && !dropped) return;
+    char list[300] = "";
+    PlayerSavesNamed names = {0};
+    /* Name the large originals first, then the small ones displaced by the player's files. */
+    for (size_t i = 0; i < files->omitted_count + dropped; ++i) {
+        const char *name = i < files->omitted_count ? files->own[files->own_count + i]
+                                                    : files->own[kept + i - files->omitted_count];
+        const char *leaf = strrchr(name, '/');
+        if (leaf && strlen(list) + strlen(name) + sizeof(", ") + PLAYER_SAVES_NOTE_MORE_MAX > sizeof(list))
+            name = leaf + 1;
+        player_saves_name_note(list, sizeof(list), &names, name);
+    }
+    player_saves_name_note_end(list, sizeof(list), &names);
+    snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_PROGRAM_OMITTED), list);
+}
+
 /* A homebrew program keeps its saves in its own folder in PSP/GAME. What it wrote or changed there goes
    into a backup, and so do its small own files, as a save that came with the folder looks like them; the
    rest its import has (#5625). Where that can't be told, the folder stays one unit. */
-static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game) {
+static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const GameRecord *game,
+                                       NkPbpHomebrewWritten *files) {
     char folder[NK_PBP_HOMEBREW_FOLDER_NAME_MAX + 1u];
     char unit[sizeof(folder) + 16u];
     NkPbpHomebrewWritten written;
@@ -23893,11 +23936,13 @@ static void player_stick_split_program(PlayerApp *app, PlayerStick *stick, const
         stick->program = at;
         stick->written_count = written.count + written.own_count;
         stick->own_count = written.own_count;
+        *files = written;
         if (stick->written_count > 0u)
             snprintf(stick->note, sizeof(stick->note), PLAYER_BACKUP_PROGRAM "%s %s\n",
                      written.version, unit);
+    } else {
+        nk_pbp_homebrew_written_free(&written);
     }
-    nk_pbp_homebrew_written_free(&written);
 }
 
 /* The small files of a homebrew program in its import, which is laid out like a stick. They are what a
@@ -23907,6 +23952,7 @@ typedef struct {
     char root[NK_MAX_PATH];
     char **paths;
     size_t count;
+    char originals[400];
     char note[sizeof(((PlayerStick *)0)->note)];
 } PlayerImportFiles;
 
@@ -23930,6 +23976,7 @@ static bool player_import_files(PlayerApp *app, const GameRecord *game, PlayerIm
     snprintf(unit, sizeof(unit), "PSP/GAME/%s", folder);
     /* A file there that differs from the import's own list is damaged, and no save. */
     for (; files.count > 0u; --files.count) free(files.paths[files.count - 1u]);
+    player_program_omitted(&files, files.own_count, out->originals, sizeof(out->originals));
     if (files.own_count > 0u && (out->paths = player_program_paths(&files, unit)) != NULL) {
         out->count = files.own_count;
         snprintf(out->note, sizeof(out->note), PLAYER_BACKUP_PROGRAM "%s %s\n", files.version, unit);
@@ -23942,18 +23989,26 @@ static PlayerSavesResult player_saves_zip_import(PlayerApp *app, const GameRecor
                                                  const char *stamp, char *out_path, size_t out_size,
                                                  char *error, size_t error_size) {
     PlayerImportFiles files;
-    if (!player_import_files(app, game, &files))
-        return player_saves_go_on(app, 0u) ? PLAYER_SAVES_NOTHING : PLAYER_SAVES_STOPPED;
+    if (!player_import_files(app, game, &files)) {
+        if (!player_saves_go_on(app, 0u)) return PLAYER_SAVES_STOPPED;
+        if (!files.originals[0]) return PLAYER_SAVES_NOTHING;
+        player_saves_error(error, error_size, "%s", files.originals);
+        return PLAYER_SAVES_FAILED;
+    }
     const PlayerSavesResult result = player_saves_zip_into(
         app, game, files.root, (const char *const *)files.paths, files.count, files.note, stamp,
         PLAYER_SAVE_BACKUP_MANUAL, 1u, out_path, out_size, NULL, error, error_size);
+    if (result == PLAYER_SAVES_DONE && files.originals[0])
+        player_saves_error(error, error_size, "%s", files.originals);
     player_import_files_free(&files);
     return result;
 }
 
 static void player_save_backup_first_start(PlayerLaunchWork *work, bool on_stick) {
     PlayerImportFiles files;
-    if (!player_import_files(NULL, &work->game, &files)) return;
+    const bool have_files = player_import_files(NULL, &work->game, &files);
+    snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", files.originals);
+    if (!have_files) return;
     player_save_backup_snapshot(work, files.root, (const char *const *)files.paths, files.count, files.note,
                                 on_stick);
     player_import_files_free(&files);
@@ -24061,8 +24116,10 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
                                       size_t error_size) {
     const bool installs =
         kind != PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || player_homebrew_key_valid(game->disc_id);
+    NkPbpHomebrewWritten files = {0};
+    stick->originals[0] = '\0';
     if (kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH || kind == PLAYER_SAVE_BACKUP_MANUAL)
-        player_stick_split_program(app, stick, game);
+        player_stick_split_program(app, stick, game, &files);
     else
         player_stick_unsplit(stick);
     const char **paths = player_stick_paths_room(app, stick, game->iso_path);
@@ -24070,10 +24127,13 @@ static bool player_stick_backup_paths(PlayerApp *app, PlayerStick *stick, const 
     *out_paths = NULL;
     *out_count = 0u;
     if (!paths) {
+        nk_pbp_homebrew_written_free(&files);
         player_saves_error(error, error_size, "There was not enough memory to back up the saves.");
         return false;
     }
     (void)player_stick_mark_left_out(app, stick, installs, paths, &saves_fit);
+    player_program_omitted(&files, stick->own_count, stick->originals, sizeof(stick->originals));
+    nk_pbp_homebrew_written_free(&files);
     if (!saves_fit) {
         if (why) *why = PLAYER_NO_BACKUP_TOO_BIG;
         player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG,
@@ -24232,10 +24292,13 @@ static PlayerSavesResult player_saves_back_up_stick(PlayerApp *app, int game_ind
     if (result == PLAYER_SAVES_DONE || result == PLAYER_SAVES_NOTHING) {
         char note[400];
         player_stick_left_out_note(&stick, false, note, sizeof(note));
-        if (note[0]) {
-            player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
-                                   error, error_size);
-            /* Nothing but folders too big for it: no backup was made. */
+        if (note[0] || stick.originals[0]) {
+            char folders[PLAYER_SAVE_BACKUP_ERROR_MAX] = "";
+            if (note[0])
+                player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_LEFT_OUT, note,
+                                       folders, sizeof(folders));
+            player_saves_error(error, error_size, "%s%s%s", folders,
+                               folders[0] && stick.originals[0] ? " " : "", stick.originals);
             if (result == PLAYER_SAVES_NOTHING) result = PLAYER_SAVES_FAILED;
         }
     }
@@ -24256,6 +24319,7 @@ static void player_save_backup_before_launch_own(PlayerLaunchWork *work, const c
                                                PLAYER_SAVE_BACKUP_BEFORE_LAUNCH, &paths, &count);
     if (part) player_stick_left_out_note(&stick, false, work->save_backup_left_out,
                                          sizeof(work->save_backup_left_out));
+    if (part) snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", stick.originals);
     if (!part || count > 0u)
         player_save_backup_snapshot(work, folder, paths, count, part ? stick.note : "", false);
     free(paths);
@@ -24289,6 +24353,7 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
                                   &count, NULL, error, error_size)) {
         player_stick_left_out_note(&stick, false, work->save_backup_left_out,
                                    sizeof(work->save_backup_left_out));
+        snprintf(work->save_backup_originals, sizeof(work->save_backup_originals), "%s", stick.originals);
         if (count > 0u)
             player_save_backup_snapshot(work, stick.paths.stick, paths, count, stick.note, true);
         free(paths);
@@ -30314,7 +30379,7 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
     if (!nk_platform_path_missing(package->iso_path) &&
         player_psn_iso_from_package(package->iso_path, identity)) {
         nk_psp_ctx_init(&ctx, NULL);
-        if (nk_npumdimg_check_iso_file(&ctx, package->iso_path, package->disc_id) == NK_PSP_OK) {
+        if (nk_npumdimg_check_iso_file(&ctx, package->iso_path, package->disc_id, NULL) == NK_PSP_OK) {
             return true;
         }
     }
@@ -30370,6 +30435,11 @@ static bool player_psn_retail_convert(const PlayerPsnPackage *package,
         return false;
     }
     fprintf(stderr, "[PLAYER] PSN package conversion stopped: %s: %s\n", status, ctx.message);
+    if (info.disc_id_mismatch) {
+        player_psn_result(code, code_size, "PBP_DISC_ID_MISMATCH", message, message_size,
+                          "%s", NK_UI_STR(ERROR_PBP_DISC_ID_MISMATCH));
+        return false;
+    }
     player_psn_label(&info, label, sizeof(label));
     /* Past the identification, the image's only form refused by name is a block a packaging
        tool marked (nk_npumdimg_open, #5125). PPSSPP fails such a block, except a last one,

@@ -822,6 +822,48 @@ static bool mouse_button(float x, float y, bool touch, bool down) {
     return nk_overlay_host_event(g_host, &event, 0u);
 }
 
+/* The menu's Resume, its first button: the first height at which a click in the middle resumes. */
+static float resume_button_y(void) {
+    float found = 0.0f;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    (void)settle();
+    for (float y = 120.0f; y < 700.0f && found == 0.0f; y += 12.0f) {
+        (void)mouse_button(640.0f, y, false, true);
+        (void)draw();
+        (void)mouse_button(640.0f, y, false, false);
+        if (settle() && g_last.kind == NK_OVERLAY_ACT_RESUME) found = y + 6.0f;
+    }
+    nk_overlay_host_close(g_host);
+    return found;
+}
+
+/* #6353: the pause menu closes under a held click and never hears it let go. The next pause's first
+   click on Resume, without a move, counts. Failing before: the toolkit still held the button. */
+static void test_first_click_after_a_held_one(void) {
+    static const SDL_Keycode resume[] = { SDLK_ESCAPE, SDLK_F1 };
+    const float y = resume_button_y();
+    CHECK(y > 0.0f, "held click: the menu has a Resume to click");
+    for (int row = 0; row < 8; ++row) {
+        const bool touch = (row & 1) != 0;
+        nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+        CHECK(settle(), "held click: the menu draws");
+        (void)mouse_button(640.0f, y, touch, true);
+        /* Half of the rows close the menu before a frame has seen the press. */
+        if ((row & 4) != 0) CHECK(draw() && g_last.kind == NK_OVERLAY_ACT_NONE, "held click: no release, no choice");
+        CHECK(key(resume[(row >> 1) & 1]) && settle() && g_last.kind == NK_OVERLAY_ACT_RESUME,
+              "held click: the key resumes");
+        nk_overlay_host_close(g_host);
+        CHECK(!mouse_button(640.0f, y, touch, false), "held click: the game has the release");
+        nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+        CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_NONE, "held click: the next pause stays open");
+        (void)mouse_button(640.0f, y, touch, true);
+        CHECK(draw() && g_last.kind == NK_OVERLAY_ACT_NONE, "held click: the press alone chooses nothing");
+        (void)mouse_button(640.0f, y, touch, false);
+        CHECK(settle() && g_last.kind == NK_OVERLAY_ACT_RESUME, "held click: the next pause's first click resumes");
+        nk_overlay_host_close(g_host);
+    }
+}
+
 /* The presenter's passes for `ms` (gui_pause_frame): 60 a second, and the page is drawn only when
    it is due or `input` came. Returns the frames drawn, and stops at an action. */
 static unsigned presenter_passes(unsigned ms, bool input) {
@@ -1796,6 +1838,7 @@ int main(int argc, char **argv) {
     test_the_first_picture_of_a_page_has_its_focus();
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
+    test_first_click_after_a_held_one();
     test_touch_gets_buttons_to_tap();
     test_render_device_reset_drops_the_textures();
     test_a_stick_held_at_close_scrolls_no_later_pause();

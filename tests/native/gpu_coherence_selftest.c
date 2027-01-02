@@ -301,6 +301,11 @@ static int validation_clean(void) {
  * selftest never reads or writes the user's cache folder.
  * `--dst-read snapshot|interlock` sets SR_GPU_DST_READ (#2109), which sdl3vk_init reads before it
  * makes the device. `--kill-variants 1` sets SR_GPU_KILL_VARIANTS (the discard-free pipelines, #2578).
+ * `--dynamic-state 0|1|depth` sets SR_GPU_DYNAMIC_STATE: with 0 a pipeline per PSP state, as on a device without the
+ * extensions of the shared ones (#4076), with depth culling and depth alone, as on one that has only the first of them.
+ * `--special 0|1|2` sets SR_GPU_SPECIAL_PIPELINES: 2 draws every state with a pipeline of psp.frag made for it at once,
+ * 1 has a worker make them, as a game does. Without it the harness turns them off, so that no picture depends on when
+ * the worker was done. With `--special 2`, `--special-fault N` plants a fault in what such a pipeline is made for (gpu-special-mutants).
  * `--startup-check 1|fail` sets SR_GPU_STARTUP_CHECK; with fail the run checks only that the failed
  * check left it to the software renderer.
  * `--prewarm 1`, with `--pipeline-cache DIR`, sets SR_GPU_PREWARM (pipelines made ahead from DIR's list).
@@ -341,7 +346,7 @@ static int validation_clean(void) {
 int main(int argc, char **argv) {
     int twin_arg = 0, twin_key = 0, twin_key_on = 0, authentic = 0, repl_only = 0, pcache_arg = 0, depth_arg = 0;
     int ssaa_arg = 0, ssaa_expect = 0, scene_hash = 0, tex_scale_arg = 0, init_fail = 0, validation_arg = 0;
-    int twin_refusal = 0;
+    int twin_refusal = 0, special_fault = 0;
     const char *twin_event_path = NULL;
     char tex_scale_key[24] = "";   /* ";texscale=N" for the Ace line, or "" */
     unsigned long long ssaa_budget_mb = 0;
@@ -350,7 +355,7 @@ int main(int argc, char **argv) {
     const char *soft_mode = NULL, *lines_mode = NULL;
     /* Only `--ace LINE` names an Ace line here: one inherited from the shell (the player's
      * SR_ACE) must not change the configuration a cell expects. */
-    if (!set_env("SR_ACE", "unset")) return 2;
+    if (!set_env("SR_ACE", "unset") || !set_env("SR_GPU_SPECIAL_PIPELINES", "0")) return 2;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--twin-refusal") == 0) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
@@ -398,6 +403,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--authentic") == 0) { authentic = 1; continue; }
         if (strcmp(argv[i], "--validation") == 0) { validation_arg = 1; continue; }
         if (strcmp(argv[i], "--init-fail") == 0) { init_fail = 1; continue; }
+        if (strcmp(argv[i], "--special-fault") == 0 && i + 1 < argc) { special_fault = atoi(argv[++i]); continue; }
         if (strcmp(argv[i], "--scene-hash") == 0) { scene_hash = 1; continue; }
         if (strcmp(argv[i], "--glyphs") == 0) {
             if (i + 1 >= argc || (strcmp(argv[i + 1], "on") != 0 && strcmp(argv[i + 1], "off") != 0 &&
@@ -479,6 +485,8 @@ int main(int argc, char **argv) {
                          : strcmp(argv[i], "--live-scale-ref") == 0 ? "SR_GPU_LIVE_SCALE_REF"
                          : strcmp(argv[i], "--dst-read") == 0 ? "SR_GPU_DST_READ"
                          : strcmp(argv[i], "--kill-variants") == 0 ? "SR_GPU_KILL_VARIANTS"
+                         : strcmp(argv[i], "--dynamic-state") == 0 ? "SR_GPU_DYNAMIC_STATE"
+                         : strcmp(argv[i], "--special") == 0 ? "SR_GPU_SPECIAL_PIPELINES"
                          : strcmp(argv[i], "--startup-check") == 0 ? "SR_GPU_STARTUP_CHECK"
                          : strcmp(argv[i], "--prewarm") == 0 ? "SR_GPU_PREWARM"
                          : strcmp(argv[i], "--ace") == 0 ? "SR_ACE" : NULL;
@@ -573,6 +581,8 @@ int main(int argc, char **argv) {
          * live-scale is compared with, as an Enhanced run filters finer above 1x (psp_exact). */
         const int live_scale = only && (strcmp(only, "live-scale") == 0 ||
                                         strcmp(only, "live-scale-ref") == 0 ||
+                                        strcmp(only, "live-scale-fill") == 0 ||
+                                        strcmp(only, "live-scale-submit") == 0 ||
                                         strcmp(only, "live-scale-owed") == 0 ||
                                         strcmp(only, "live-scale-heavy") == 0 ||
                                         strcmp(only, "live-scale-slow") == 0 ||
@@ -635,6 +645,7 @@ int main(int argc, char **argv) {
 #endif
 
     gegpu_selftest_ssaa_limits(ssaa_budget_mb << 20, ssaa_dim, ssaa_expect);
+    gegpu_selftest_special_fault(special_fault);
     if (init_fail) {
         /* --init-fail (with --depth 32): gegpu_init fails after every part is set up, and a failed
          * init registers nothing (ge_gpu.h), so the Ace report's settle finds 32-bit depth never

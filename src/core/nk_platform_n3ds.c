@@ -51,6 +51,12 @@ int nk_fseek64(FILE *f, int64_t offset, int whence) {
     return fseeko(f, native, whence);
 }
 
+uint64_t nk_platform_skip_file_hole(FILE *file, uint64_t offset, uint64_t end) {
+    (void)file;
+    (void)end;
+    return offset;
+}
+
 int64_t nk_ftell64(FILE *f) {
     return ftello(f);
 }

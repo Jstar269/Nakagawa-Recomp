@@ -365,6 +365,30 @@ class TestProductionSmoke(unittest.TestCase):
         self.assertEqual(psp_header[:4], b"~PSP")
         self.assertEqual(sorted(settings), ["frames", "mode"])
 
+    def test_direct_state_recognises_only_the_module_staging_buffer(self):
+        # #6245: GNU ld keeps these hidden globals global. lld makes them local.
+        names = ("s_prx_stage_base", "s_prx_stage_len", "s_prx_stage_cap")
+        for kind in ("B", "b"):
+            rows = ["1000 D __data_start", "0000 a hle_kernel_module.c", "1000 8 b s_prx_stage"]
+            rows.extend(f"{0x1008 + i * 4:x} 4 {kind} {name}" for i, name in enumerate(names))
+            rows.extend(["1014 4 b s_prx_staging", "0000 a other.c", "1018 4 b s_prx_stage_len"])
+            with self.subTest(kind=kind), mock.patch.object(display_generator.subprocess, "run") as nm:
+                nm.return_value.stdout = "\n".join(rows)
+                self.assertEqual(display_generator._direct_image_symbols(Path("guest")),
+                                 [(20, 4, "hle_kernel_module.c:s_prx_staging"),
+                                  (24, 4, "other.c:s_prx_stage_len")])
+
+    def test_direct_state_matches_local_switches_in_their_own_file(self):
+        rows = ["1000 D __data_start", "0000 a hle.c", "1000 4 d enabled.12",
+                "1004 4 d hle_log_on.enabled", "1008 4 b read.counter", "0000 a other.c",
+                "100c 4 d hle_log_on.enabled", "0000 a hle.c", "1010 4 d guest_counter.enabled",
+                "1014 4 d hle_log_on.enabled.3"]
+        with mock.patch.object(display_generator.subprocess, "run") as nm:
+            nm.return_value.stdout = "\n".join(rows)
+            self.assertEqual(display_generator._direct_image_symbols(Path("guest")),
+                             [(8, 4, "hle.c:read.counter"), (12, 4, "other.c:hle_log_on.enabled"),
+                              (16, 4, "hle.c:guest_counter.enabled")])
+
     def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
         """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
         bytes whose last 8 are the host's, that number, a counter and an address."""

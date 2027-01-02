@@ -332,6 +332,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "ge-exact-steps": 300,              # the same limit
     "ge-depth-views": 300,              # the same limit
     "ge-region": 300,                   # the same limit
+    "ge-tall": 60,                      # stops starting draws at 45 s to leave time to restore VRAM
     # ge-time-*: up to 127 cells of ten lists each, with the same risk when stopped mid-list.
     **{case: 180 for case in _parse_golden.GE_TIME_CELLS},
     "ge-time-all": 300,                 # starts no cell after 240 s

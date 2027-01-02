@@ -1304,8 +1304,21 @@ then holds the start-up check's six pictures to `ge.c` and to the device on both
 pipeline cache (#2149) runs next, as three processes over one empty data root: cold, warm and reject.
 target-image-fail (#3783) then runs once more, under the validation layer (`--validation`): the case finds a Vulkan
 object left in a slot, but only the layer's count of objects left at device destroy finds an image a failed
-allocation did not free. Six
-mutant targets follow, and each broken variant must fail its case with its own message:
+allocation did not free. The legs over a pipeline cache or a list of keys draw with one pipeline for each PSP state
+(`--dynamic-state 0`, #4076), except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`; the others take the pipelines that all states share where the driver has them on, and
+`pipe-shared` draws every blend state both ways and compares the frames, then draws that each change one state and must
+be `ge.c`'s. A software driver compiles the shader again for every state it draws, so there the case takes one or two
+states of each kind. It and `kill-variants` run at 2x as well. `ge.c` draws at 1x, so there the measure is the device's own picture, with a
+pipeline for each state or with the switch off. Without `--special` the legs draw with the general pipelines. With `--special 2`, every state gets a pipeline
+made for it at its first draw: one whole suite runs so, and single cases above 1x, with `depth=32`, with the host twin and with the
+discard-free pipelines. `special-mixed`
+draws batches that mix kinds of primitives, checks what their keys name, and plants fifteen faults: fourteen must show in a
+picture, one of them only where the interlock is, and one in the key. `special-worker` holds the worker that makes these pipelines beside a
+game, also under the validation layer, and
+`special-exit` ends its process by `exit()` while it works. `special-first` draws states that no pipeline draws yet, and holds which one the
+game waits for. `general-dear` and `general-dear-warm` hold how two starts of the renderer find out what another general pipeline costs their
+driver, and that the second one takes what the first left in the cache. `special-cache` holds the
+file of a title's own pipelines. Seven mutant targets follow, and each broken variant must fail its case with its own message:
 `gpu-coherence-selftest-snapbar-mutants` breaks the destination-snapshot copy's barriers three ways
 (`SR_GPU_SNAPBAR_MUTANT`, the submit-batch case), `gpu-coherence-pcache-mutant` makes pipelines bypass the
 pipeline cache (pipeline-cache-cold), and `gpu-dst-read-mutants` breaks the destination-read paths sixteen ways
@@ -1326,12 +1339,15 @@ line, depth along the line, the major-axis choice, the footprint's filter pick, 
 batch placement of lines that read the destination on the snapshot route, the rule that keeps a line whose
 texture overlaps its own framebuffer on ge.c, that rule's framebuffer size and its overlap test, the integer
 texel path, the footprint's threshold at exactly one texel per pixel, an antialiased line's coverage alpha and
-its texel point, and clear-mode lines sent back to `ge.c`).
+its texel point, and clear-mode lines sent back to `ge.c`). `gpu-special-mutants` breaks the key of the pipelines made for one state
+in five more ways (`--special-fault`: a bound render target, a highlight, an edge clamp or the render scale left out, and the host twin's
+pass taking the authentic image's state), and makes these pipelines without the title's cache (`special-cache`).
 A mutant target that gets exit 77 (no Vulkan device) prints a SKIP line and fails with status 77, so a
 host without a device never counts a mutant killed; only an interlock leg on a device without the
 interlock is a SKIP that passes the target, and the hosted step fails on a dst-read mutant's.
 A further step runs `gpu-ace-selftest` (Ace Mode's texture filtering: through-mode draws keep the PSP's
-sample points, a transformed linear draw gets the anisotropic sampler) and `gpu-mips-selftest` (host-built
+sample points, a transformed linear draw gets the anisotropic sampler, and a slanted surface comes out
+smoother with it; lavapipe shows that only at 2x, so the run at 1x names it as skipped) and `gpu-mips-selftest` (host-built
 mip chains at render scales 4, 2 and 1, with 16x filtering and with mips off), then the mutants that must
 fail for their own reason: `gpu-mips-mutant`'s five, `tex-scale-gate-mutant` (texture scaling without its
 Ace gate) and `gpu-coherence-selftest-movie-mutant`'s three movie cells. A `SKIP` line in its log fails the
@@ -1353,8 +1369,8 @@ capture holds one PRIM of two overlapping translucent sprites on a 16-bit target
 find exactly its overlap as the first bad draw on the snapshot destination-read path (the known
 shader-blend batch-order difference, #2109), and report `NO_DIFFERENCE` on the interlock path. On a
 device that refuses the interlock, the interlock leg is a `SKIP`. Four more generated captures check that the
-tool fails closed: a scissor past 512 columns (both renderers draw up to the stride, 512 at most;
-a 512 scissor on a 512 stride is compared), 33 targets or a stride of
+tool fails closed: a scissor past 512 columns (the comparison covers columns through 511,
+including writes into later rows on a narrow stride), 33 targets or a stride of
 1088 are `INCOMPLETE`, and a capture with no draw is `NO_DRAWS`. The same step then runs
 `vram-view-identity-selftest` (#314): the sources and decode the pause menu's VRAM viewer runs,
 called at a paused VBLANK with the arguments `gui.c` passes, must name the expected surfaces and

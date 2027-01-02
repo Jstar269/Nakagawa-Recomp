@@ -392,6 +392,10 @@ static int dc_inputs(const char *name, uint32_t *words, int n, uint32_t crc) {
  * Both use the same clip intersections and screen positions. */
 static void dc_digest(DcTest *t, int group, uint32_t got, uint32_t psp) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
+    if (got == psp && !sdl3vk_uses_cpu()) {
+        dc_check(t, got, psp);
+        return;
+    }
     if (got != psp && !sdl3vk_uses_cpu()) {
         printf("DIFF %s[%d] on this card: got %08x, PSP %08x\n", t->name, t->cell, got, psp);
         t->checked++;
@@ -413,22 +417,20 @@ static void dc_digest(DcTest *t, int group, uint32_t got, uint32_t psp) {
         {0,13, 0xd8c3ebe6, 0xe77fe9dd, "Gouraud gradients"},
         {0,14, 0x58722d16, 0xb51c7f52, "device colour interpolation"},
         {0,15, 0x82bae3a4, 0x96ca6315, "Gouraud gradients"},
-        {1, 1, 0x391bd124, 0x65d4b812, "depth after clipping"},
-        {1, 3, 0xb59894bb, 0x227e1f15, "depth after clipping"},
-        {1, 5, 0x391bd124, 0x65d4b812, "rotated depth plane"},
-        {1, 7, 0x391bd124, 0x65d4b812, "rotated depth plane"},
-        {1, 9, 0x47c0ac7e, 0xc8b8a678, "strip depth after clipping"},
-        {1,11, 0x6e33b323, 0xb588c881, "culled strip depth"},
-        {1,12, 0x7b5faf2e, 0x7b5faf2e, "small triangle coverage after clipping"},
-        {1,13, 0x64b7bbbd, 0x1fc1c8d3, "small triangle coverage and depth"},
-        {1,14, 0xab639d28, 0xab639d28, "far corner coverage after clipping"},
-        {1,15, 0x75fc00ce, 0x79288cde, "far corner coverage and depth"},
+        {1, 1, 0xd89c8846, 0x29af336f, "depth after clipping"},
+        {1, 3, 0x8b8514d6, 0xa9d54234, "depth after clipping"},
+        {1, 5, 0xd89c8846, 0x29af336f, "rotated depth plane"},
+        {1, 7, 0xd89c8846, 0x29af336f, "rotated depth plane"},
+        {1, 9, 0x15dd8b01, 0xff37c237, "strip depth after clipping"},
+        {1,11, 0x28d8a1ad, 0xe435a654, "culled strip depth"},
+        {1,12, 0x2cf6b3ef, 0x2cf6b3ef, "small triangle coverage after clipping"},
+        {1,13, 0xed48950d, 0x26ddbe2c, "small triangle coverage and depth"},
+        {1,14, 0x6ec59c96, 0x6ec59c96, "far corner coverage after clipping"},
+        {1,15, 0xf0ed0cb2, 0x1cfe9210, "far corner coverage and depth"},
         {2, 1, 0x182f6214, 0x182f6214, "horizontal fog ramp"},
         {2, 2, 0x2f161c80, 0x2f161c80, "vertical fog ramp"},
         {2, 3, 0xfea013c9, 0xfea013c9, "sloping fog ramp"},
         {2, 4, 0x182f6214, 0x182f6214, "clamped fog ramp"},
-        {2, 5, 0xb60eda31, 0xb60eda31, "far plane corners one sixteenth out"},
-        {2, 8, 0xb60eda31, 0xb60eda31, "depth clamp corners one sixteenth out"},
         {2,11, 0x334fe2de, 0x752cd6bf, "perspective depth plane"},
     };
     for (size_t i = 0; i < sizeof differences / sizeof differences[0]; i++) {
@@ -543,8 +545,77 @@ static void dc_exact(DcTest *t) {
     }
 }
 
+/* PSP-3000, ge-depth-views (PSP-GE-DEPTHMAP-001), #6147. Each point writes its index plus one.
+ * Read the physical words, the CPU view and a 5650 texture drawn from that view. */
+static void dc_depth_views(DcTest *t) {
+    static const struct { int n, narrow, wide; } points[] = {
+        {0, 0x2040, 0x2040}, {1, 0x2042, 0x2042}, {16, 0x2060, 0x2000},
+        {32, 0x2000, 0x20c0}, {64, 0x20c0, 0x2140}, {128, 0x2140, 0x2240},
+        {256, 0x2240, 0x2060}, {512, 0x2440, 0x2440}, {4096, 0x0040, 0x0040},
+    };
+    enum { count = sizeof points / sizeof points[0], base = 0x04108000 };
+    for (int cell = 0; cell < 6; cell++) {
+        const int fmt = cell < 3 ? cell : 3;
+        const uint32_t zb = cell == 4 ? 0x04106000u : base;
+        dc_begin(t, "ge-depth-views", cell, 0, 240, -136, -32767.5f, 32767.5f, 0);
+        ge_zbuf_invalidate_guest_span(0x04104000u, 0x48000u);
+        memset(SR_HOST(0x04104000u), 0, 0x48000u);
+        dc_word(t, 0x9e, zb);
+        dc_word(t, 0xd2, fmt);
+        dc_word(t, 0x23, 1);
+        DcShort *v = (DcShort *)SR_HOST(DC_V);
+        for (int i = 0; i < count; i++) {
+            const int n = points[i].n;
+            v[i] = (DcShort){~0u, n % 512, n / 512, n + 1, 0};
+        }
+        dc_prim(t, 0x80011c, DC_V, 0, count);
+        if (cell == 5) {
+            /* Change only the picture format. 5650 pixel 32 shares 8888 pixel 16's word.
+             * Replace 17 by 16, then try to write 17 again with LEQUAL. */
+            v[count] = (DcShort){~0u, 32, 0, 16, 0};
+            dc_word(t, 0xd2, 0);
+            dc_word(t, 0xde, 5);
+            dc_prim(t, 0x80011c, DC_V + count * sizeof *v, 0, 1);
+            dc_word(t, 0xd2, 3);
+            dc_prim(t, 0x80011c, DC_V + 2 * sizeof *v, 0, 1);
+        }
+        if (cell == 3) {
+            const int16_t rect[] = {0,0,0,0,0, 480,9,480,9,0};
+            memcpy(SR_HOST(DC_TEX), rect, sizeof rect);
+            dc_word(t, 0x23, 0);
+            dc_word(t, 0x1e, 1);
+            dc_word(t, 0xa0, 0x04708000);
+            dc_word(t, 0xa8, 0x40200);
+            dc_word(t, 0xb8, 0x409);
+            dc_word(t, 0xc0, 0);
+            dc_word(t, 0xc2, 0);
+            dc_word(t, 0xc3, 0);
+            dc_word(t, 0xc6, 0);
+            dc_word(t, 0xc9, 3);
+            dc_word(t, 0xcb, 0);
+            dc_prim(t, 0x800102, DC_TEX, 6, 2);
+        }
+        dc_run(t, 0);
+        if (cell == 4) {
+            dc_check(t, MEM_R16(0x04104040u), 1);
+            continue;
+        }
+        for (int i = 0; i < count; i++) {
+            const int n = points[i].n;
+            const uint32_t z = cell == 5 && n == 16 ? 16 : n + 1;
+            dc_check(t, MEM_R16(base + (fmt == 3 ? points[i].wide : points[i].narrow)), z);
+            dc_check(t, MEM_R16((fmt == 3 ? 0x04708000u : 0x04308000u) + n * 2), z);
+            if (cell == 3) {
+                const uint32_t c = MEM_R32(DC_FB + n * 4);
+                dc_check(t, ((c >> 3) & 31) | ((c >> 5) & 0x7e0) | ((c >> 8) & 0xf800), z);
+            }
+        }
+    }
+}
+
 static int dc_recordings(void) {
     DcTest t = {0};
+    dc_depth_views(&t);
     dc_precision(&t);
     dc_indices(&t);
     dc_cull(&t);
@@ -953,31 +1024,6 @@ static void tr_lod(unsigned job) {
     tr_draw(0x19f, TR_VERT, job == 5 ? 0x40004 : 0x30024);
 }
 
-#ifdef SR_GPU_COHERENCE_SELFTEST
-/* The largest step between the Vulkan picture in the frame and the software one, or -1 when the
- * software picture is not the PSP's. Three jobs multiply or blend two colours, which every card
- * rounds its own way, so there the PSP's CRC is asked of the software renderer. */
-static int tr_software_steps(uint32_t psp) {
-    static uint8_t card[272][480 * 4];
-    for (unsigned y = 0; y < 272; y++) memcpy(card[y], SR_HOST(TR_FB + y*2048), sizeof card[y]);
-    memset(SR_HOST(TR_FB), 0, 512*272*4);
-    ge_set_gpu_hooks(NULL);
-    const int drawn = ge_run_list(TR_LIST, 0) == 0;
-    ge_set_gpu_hooks(&k_hooks);
-    uint32_t crc = ~0u;
-    int most = 0;
-    for (unsigned y = 0; y < 272; y++) {
-        const uint8_t *row = (const uint8_t *)SR_HOST(TR_FB + y*2048);
-        crc = pr_crc(crc, row, sizeof card[y]);
-        for (unsigned i = 0; i < sizeof card[y]; i++) {
-            const int step = abs((int)card[y][i] - row[i]);
-            if (step > most) most = step;
-        }
-    }
-    return drawn && ~crc == psp ? most : -1;
-}
-#endif
-
 static void tr_exact(void) {
     static const uint32_t psp[] = {
         0xd3aa2b0e,0x2fe0b8cc,0x1d8936e6,0x00689730,0x7dcddae7,0x5295accb,0x5fdcc11c,0x10448b49,
@@ -1034,21 +1080,9 @@ static void tr_exact(void) {
         unsigned rows = job == 6 || job == 7 ? 40 : 272, bpp = fmt ? 4 : 2;
         for (unsigned y = 0; y < rows; y++)
             crc = pr_crc(crc, (const uint8_t *)SR_HOST(TR_FB + y*512*bpp), 480*bpp);
-#ifdef SR_GPU_COHERENCE_SELFTEST
-        /* exp52, exp53 and exp114. */
-        if ((job == 0 || job == 4 || job == 13) && ~crc != psp[job]) {
-            const int steps = tr_software_steps(psp[job]);
-            printf("exact/texture row %u: at most %d steps per channel from the PSP\n", job, steps);
-            if (steps < 0 || steps > 2) {
-                fprintf(stderr, "exact/texture row %u: %d steps from the PSP, at most 2 allowed\n", job, steps);
-                tr_errors++;
-            }
-            continue;
-        }
-#endif
         /* exp93 gives one CRC for twelve triangles. It cannot separate
          * corner rounding from the choice of mip level across a span. */
-        uint32_t known = job == 8 ? 0x4413d502 : 0;
+        uint32_t known = job == 8 ? 0x38860954 : 0;
         if (known) printf("exact/texture row %u: known difference %08x, PSP %08x\n", job, ~crc, psp[job]);
         if (known && ~crc != known) {
             fprintf(stderr, "exact/texture row %u: expected %08x for the known difference\n", job, known);

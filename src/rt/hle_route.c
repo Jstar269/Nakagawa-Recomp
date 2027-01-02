@@ -226,8 +226,9 @@ void hle_exit_close_audio_dump(void) {
  * recording is finished with this exit status, the PSMF A/V and scene reports print, the
  * presenter is released (it writes the SR_PERF summary first, so the shutdown after it is a
  * no-op), the profile and verifier reports print, the SR_SAMPLE_OUT tail lands, and Ace Mode
- * writes its report. Each step is idempotent and a no-op when its feature is off. A stop keeps
- * its own leading lines (its message, the flight-recorder event) before the call.
+ * writes its report. The scheduler's thread leaves its MMCSS task right after the trace, so the
+ * finalizers do not run in it (#4275). Each step is idempotent and a no-op when its feature is
+ * off. A stop keeps its own leading lines (its message, the flight-recorder event) before the call.
  * label is one token ([a-z0-9_]+): it is the reason= value of the space-separated key=value
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
@@ -240,6 +241,7 @@ _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
     nk_lite_exit_reason(label, status != 0);
 #endif
     sr_trace_close();
+    sched_host_thread_end();
     hle_exit_audio_stats();
     hle_exit_close_audio_dump();
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
@@ -1812,7 +1814,7 @@ void sr_ctrl_sample(void) {
     /* With a sampling cycle the samples due before this VBLANK keep the previous input, and
      * the VBLANK itself latches none. */
     if (s_ctrl_sampling_cycle) ctrl_cycle_catch_up();
-    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, input_id };
+    s_ctrl_live = (CtrlSample){ buttons, 0u, lx, ly, 0u, input_id };
     s_ctrl_live_remapped = remapped;   /* counted when a guest sample takes it (hle_input.c) */
     /* Host-side only (late pad sampling, ace.h): when the host input behind this sample was
      * polled, whether the keyboard took it, and the buttons it carries from the pulses consumed
@@ -2730,7 +2732,7 @@ static void ge_call_guest(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, ui
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     uint32_t callback_fatal_target = 0u;
     int callback_fatal = hle_dispatch_guest_scoped(
-        s, fn, "GE guest callback", &callback_fatal_target);
+        s, fn, save.r[29], "GE guest callback", &callback_fatal_target);
     if (ge_log_on())
         fprintf(stderr, "GE_CALL_GUEST: fn=0x%08x returned, v0=0x%08x\n", fn, s->r[2]);
     memcpy(s, &save, sizeof(CpuState));

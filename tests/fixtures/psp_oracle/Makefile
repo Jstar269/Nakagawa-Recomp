@@ -456,6 +456,9 @@ CASE_ID = 294
 # 304: where a drawing region that does not start at 0 puts its pixels and their depth (PSP-GE-REGION-001).
 else ifeq ($(CASE),ge-region)
 CASE_ID = 304
+# 311: drawing below the screen's last row (PSP-GE-TALL-001).
+else ifeq ($(CASE),ge-tall)
+CASE_ID = 311
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -1316,7 +1319,7 @@ else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274, 289 and 1272.
-else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region,$(CASE)),)
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster ge-exact-rest ge-exact-steps ge-exact-prims ge-depth-views ge-region ge-tall,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.

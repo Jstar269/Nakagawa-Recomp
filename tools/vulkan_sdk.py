@@ -180,8 +180,9 @@ def discover_vulkan_sdk_source(
                 return macos_root, SOURCE_ENVIRONMENT
         if is_usable_vulkan_sdk(candidate):
             return candidate, SOURCE_ENVIRONMENT
+        missing = "That folder does not exist. " if not candidate.exists() else ""
         raise VulkanSdkError(
-            f"VULKAN_SDK points to an unusable Vulkan SDK: {environment_value}. "
+            f"VULKAN_SDK points to an unusable Vulkan SDK: {environment_value}. {missing}"
             "Clear it, correct it, or pass --vulkan-sdk with a current SDK."
         )
 

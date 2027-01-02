@@ -71,6 +71,7 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC,
     PLAYER_UI_TEST_ACTION_PICK_FILE,
     PLAYER_UI_TEST_ACTION_PICK_HOLD,
+    PLAYER_UI_TEST_ACTION_WITH_NEXT,
     PLAYER_UI_TEST_ACTION_PICK_HELD,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN,
@@ -91,8 +92,10 @@ enum {
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS,
     PLAYER_UI_TEST_ACTION_RELEASE_REMOVAL,
     PLAYER_UI_TEST_ACTION_RELEASE_BUILD_DISC,
+    PLAYER_UI_TEST_ACTION_RELEASE_HOLD,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK,
     PLAYER_UI_TEST_ACTION_WAIT_COVER_ART,
+    PLAYER_UI_TEST_ACTION_WAIT_SAVES_COPY,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK,
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK,
     PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD,
@@ -160,6 +163,8 @@ typedef struct PlayerUiTest {
     int frame;
     bool waiting_for_time;       /* WAIT_MS */
     bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    int wait_clock_frame;        /* WAIT_MS with NK_UI_TEST_CLOCK_STEP_MS: the frame that ends it on that clock */
+    int wait_time_frame;         /* the frame in which the last WAIT_MS ended */
     bool wait_deadline_seen;     /* WAIT_MS has latched wait_build_check_round */
     int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
     uint64_t wait_build_check_round; /* latest package-check round seen at WAIT_MS deadline */
@@ -187,6 +192,7 @@ typedef struct PlayerUiTest {
     bool waiting_for_disc_check;
     /* WAIT_COVER_ART: the same, and until no cover is fetched, read or measured either */
     bool waiting_for_cover_art;
+    bool waiting_for_saves_copy; /* WAIT_SAVES_COPY: until the script holds a copy of saves at its first block */
     /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
        after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
     bool waiting_for_online_check;
@@ -196,9 +202,13 @@ typedef struct PlayerUiTest {
     unsigned down_presses;       /* KEY_DOWN_TO: Down presses so far */
     uint64_t wait_deadline;
     uint64_t wait_view_mask;
+    uint64_t wait_view_ms;       /* WAIT_VIEW: its time, which starts again while the tools arrive */
+    uint64_t wait_view_received; /* and how many bytes of them it has seen */
     bool fake_game_running;
     bool modal_expose_before_render;
-    bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
+    bool window_minimized;   /* WINDOW_MINIMIZED or WINDOW_AWAY until WINDOW_RESTORED */
+    bool window_undrawn;     /* WINDOW_AWAY until WINDOW_RESTORED */
+    bool frames_refused;     /* PRESENT_FAILS above 0 until PRESENT_FAILS=0 */
     char *drop_data;         /* a scripted file drop's data, until its event is handled */
     SDL_Texture *render_target;
     uint64_t first_frame_started_ns;
@@ -230,6 +240,8 @@ static inline bool player_ui_test_game_faked(const PlayerUiTest *t) {
 static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t) {
     return t->mode && t->window_minimized ? SDL_WINDOW_MINIMIZED : 0;
 }
+/* Whether the run draws nothing now, as the launcher with a minimised window. */
+static inline bool player_ui_test_window_undrawn(const PlayerUiTest *t) { return t->mode && t->window_undrawn; }
 /* Puts a synthetic state onto a loaded app: card images, a fake running game, a
    synthetic error. */
 void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app);
@@ -253,14 +265,17 @@ const char *player_ui_test_report_data_root(void);
 /* True when the script asked the Problem report worker thread to fail to start. */
 bool player_ui_test_fail_report_thread_create(void);
 bool player_ui_test_fail_remove_thread_create(void);
-/* One frame's scripted step: the waits, the assertions and the next event. */
+/* One frame's scripted step: the waits, the assertions and the next event. A script confirms as a
+   person does, once `seen` says that the page is on the screen; WITH_NEXT's second press doesn't wait. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
-                                bool background_pending);
+                                bool background_pending, bool seen);
 /* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
 void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_check_round,
                               uint64_t package_status_round, bool player_count_runs);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
+/* The length of this frame, or NK_UI_TEST_CLOCK_STEP_MS. */
+uint32_t player_ui_test_frame_delta(const PlayerUiTest *t, uint32_t delta_ms);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
                               bool running, const char *invalid_disc_message);
 /* The launcher's factory reset restarts a new copy; a scripted run says it skipped it. */
@@ -398,6 +413,7 @@ static inline SDL_WindowFlags player_ui_test_window_flags(const PlayerUiTest *t)
     (void)t;
     return 0;
 }
+static inline bool player_ui_test_window_undrawn(const PlayerUiTest *t) { (void)t; return false; }
 static inline void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
     (void)t; (void)app;
 }
@@ -439,11 +455,15 @@ static inline void player_ui_test_note_work(PlayerUiTest *t, uint64_t build_chec
 }
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,
-                                              bool background_pending) {
-    (void)t; (void)app; (void)window; (void)running; (void)background_pending;
+                                              bool background_pending, bool seen) {
+    (void)t; (void)app; (void)window; (void)running; (void)background_pending; (void)seen;
 }
 static inline void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event) {
     (void)t; (void)event;
+}
+static inline uint32_t player_ui_test_frame_delta(const PlayerUiTest *t, uint32_t delta_ms) {
+    (void)t;
+    return delta_ms;
 }
 static inline void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
     (void)t; (void)window; (void)app;

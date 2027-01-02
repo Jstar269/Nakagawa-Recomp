@@ -202,6 +202,62 @@ static void hm_say(const char *cell, const HmRange *r) {
             r->n, r->lo[0], r->hi[0], r->lo[1], r->hi[1], r->lo[2], r->hi[2], s_scale);
 }
 
+/* #6049. Change only the smaller levels of this checkerboard. A minified
+ * control must see the red marker. At 4x the 32-pixel draw must not. */
+static int hm_paint_levels(TexEnt *e, uint32_t colour) {
+    uint32_t pixels[32 * 32];
+    for (unsigned i = 0; i < 32 * 32; i++) pixels[i] = colour;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    for (uint32_t l = 1; l < e->hm_levels; l++) {
+        const int side = 64 >> l;
+        if (!tex_upload_level(e->img, &layout, l, l + 1 == e->hm_levels, pixels, side, side)) return 0;
+    }
+    return 1;
+}
+
+static int hm_probe_levels(const uint32_t *chain, uint32_t *probe) {
+    TexEnt *e = s_tex_cur;
+    const VkDescriptorSet normal = e->hm_set;
+    const TexMipKey none = {0};
+    VkSamplerCreateInfo sci;
+    tex_sampler_info(1, e->hm_mag, e->hm_clamp_u, e->hm_clamp_v, &none, &sci);
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.maxLod = 0;
+    sci.anisotropyEnable = s_ace_af != 0;
+    sci.maxAnisotropy = (float)s_ace_af;
+    VkSampler zero;
+    if (vkCreateSampler(s_dev, &sci, NULL, &zero) != VK_SUCCESS) return 0;
+    VkDescriptorSet sets[] = { make_descriptor(e->hm_view, zero, s_dpool_tex),
+                               make_descriptor(e->view, e->hm_smp, s_dpool_tex) };
+    HmRange r;
+    uint32_t diff[2] = {0};
+    int ok = 1;
+    for (int i = 0; ok && i < 2; i++) {
+        e->hm_set = sets[i];
+        ok = sets[i] && hm_quad(40, 32, 64, 0) && s_tex_bound_hm && s_nbatch &&
+             s_batch[s_nbatch - 1].dset == sets[i] && hm_read(40, 32, probe, &r);
+        if (ok) diff[i] = hm_maxdiff(40, 32, chain, probe);
+    }
+    e->hm_set = normal;
+    for (int i = 0; i < 2; i++)
+        if (sets[i]) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &sets[i]);
+    vkDestroySampler(s_dev, zero, NULL);
+
+    const uint32_t red = hm_rgba(255, 0, 0, 255);
+    if (!ok || !hm_paint_levels(e, red) ||
+        !hm_quad(20, 5, 64, 0) || !s_tex_bound_hm || !hm_read(20, 5, probe, &r) || !hm_near(&r, red, 1) ||
+        !hm_quad(40, 32, 64, 0) || !s_tex_bound_hm || !hm_read(40, 32, probe, &r) ||
+        !hm_paint_levels(e, hm_rgba(188, 188, 188, 255))) {
+        fprintf(stderr, "gpu mips selftest [scale-aware]: level controls failed\n");
+        return 0;
+    }
+    const uint32_t changed = hm_maxdiff(40, 32, chain, probe);
+    printf("gpu mips selftest: 4x af=%d max differences from chain: maxLod=0 %u, single-level view %u, "
+           "red smaller levels %u\n", s_ace_af, diff[0], diff[1], changed);
+    if (changed) fprintf(stderr, "gpu mips selftest [scale-aware]: smaller levels changed the 4x picture\n");
+    return !changed;
+}
+
 /* movie (#2111): a decoded 8888 picture drawn over the whole frame as a transformed quad with a
    linear filter, minified (1024 x 544 texels over 480 x 272, repeating). The whole 512 x 512
    texture is opaque, so the chain's alpha rule does not keep level 0. Mips on, the draw binds the
@@ -321,10 +377,16 @@ int gegpu_mips_selftest(void) {
         ok = ok && hm_quad(40, 32, 64.0f, 0) && s_tex_bound_hm && s_hm_stats.bound == b1 + 1u &&
              hm_read(40, 32, dev, &r);
         const uint32_t diff = ok ? hm_maxdiff(40, 32, dev, ref) : 0u;
+        const int levels_ok = !ok || s_scale != 4 || hm_probe_levels(dev, ref);
+        /* With 16x filtering Mesa's software driver weighs the texels of an ellipse, and one just on its edge comes in or
+           stays out by the coordinate's last bits: up to 21 here, in the one-level view too. The runs without it keep 1. */
+        VkPhysicalDeviceProperties device;
+        vkGetPhysicalDeviceProperties(s_pdev, &device);
+        const uint32_t most = s_ace_af && device.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 32u : 1u;
         if (!ok) {
             fprintf(stderr, "gpu mips selftest [scale-aware]: a draw failed, or the reference bound the chain "
                             "or the draw did not\n");
-        } else if (s_scale >= 2 && diff > 1u) {
+        } else if (s_scale >= 2 && diff > most) {
             hm_say("scale-aware", &r);
             fprintf(stderr, "gpu mips selftest [scale-aware]: want level 0 alone from 2x: the chain-bound draw "
                             "differs from the one-level view by up to %u\n", diff);
@@ -336,6 +398,7 @@ int gegpu_mips_selftest(void) {
                             "(level 0 r %u-%u, max diff %u)\n", r0.lo[0], r0.hi[0], diff);
             ok = 0;
         }
+        ok = ok && levels_ok;
         if (ok) printf("gpu mips selftest: PASS scale-aware %s (r %u-%u, level 0 alone r %u-%u, max diff %u) "
                        "scale=%d\n", s_scale >= 2 ? "level 0" : "the chain's grey", r.lo[0], r.hi[0],
                        r0.lo[0], r0.hi[0], diff, s_scale);

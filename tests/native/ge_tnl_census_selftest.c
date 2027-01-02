@@ -276,6 +276,8 @@ static void st_matrix(void) {
     W(0x3A, 0);
     for (int i = 0; i < 12; i++) W(0x3B, f24(world43[i]));
 }
+/* A constant beside the z term of w, which a PSP adds with fewer bits than the vertex shader (translated_w). */
+static void st_translated_w(void) { W(0x3E, 15); W(0x3F, f24(1.0f)); }
 static void st_viewport(void) { W(0x42, f24(BIG)); }
 static void st_texcoord(void) { W(0x48, f24(BIG)); }
 static void st_fog(void) { W(0x1F, 1); W(0xCD, f24(BIG)); }
@@ -288,6 +290,7 @@ static const Scenario k_scenarios[] = {
     { "flat", GE_TNL_WHY_FLAT, st_flat, -0.4f, -5.0f, 0, 1u },
     { "texgen", GE_TNL_WHY_TEXGEN, st_texgen, -0.4f, -5.0f, 0, 1u },
     { "matrix", GE_TNL_WHY_MATRIX_RANGE, st_matrix, -0.4f, -5.0f, 0, 0u },
+    { "translated-w", GE_TNL_WHY_MATRIX_RANGE, st_translated_w, -0.4f, -5.0f, 0, 1u },
     { "viewport", GE_TNL_WHY_VIEWPORT_RANGE, st_viewport, -0.4f, -5.0f, 0, 0u },
     { "texcoord", GE_TNL_WHY_TEXCOORD_RANGE, st_texcoord, -0.4f, -5.0f, 0, 1u },
     { "fog", GE_TNL_WHY_FOG_RANGE, st_fog, -0.4f, -5.0f, 0, 1u },
@@ -605,7 +608,7 @@ int main(void) {
      * nothing from the PRIM drawn with the switch off. The second holds only its own two PRIMs. */
     ge_tnl_set_enabled(1);
     expect_window_line(60u, "window-1",
-        "GESTAT-TNL f=60 taken=2 cpu=11: clear=1 flat=1 diagnostic=0 texgen=1 matrix=1 viewport=1"
+        "GESTAT-TNL f=60 taken=2 cpu=12: clear=1 flat=1 diagnostic=0 texgen=1 matrix=2 viewport=1"
         " texcoord=1 fog=1 light=1 alloc=0 vertex=1 clip=1 backend=1");
     run_scenario(&k_scenarios[0], 0);   /* eligible */
     run_scenario(&k_scenarios[3], 1);   /* texgen */

@@ -2230,7 +2230,7 @@ static int32_t sas_reverb_step(uint32_t side, uint32_t step, const SasReverbTaps
     int16_t *const ring = s_sas_reverb.ring[side];
 #define RING(address) ring[(step + (address)) & (SAS_REVERB_RING - 1u)]
 #define LINE(from, before) \
-    sas_cut16((int32_t)(((((int64_t)in * 256 + RING(from) * t->wall) >> 15) - RING(before)) * t->iir >> 15) + RING(before))
+    sas_cut16((int32_t)(((((int64_t)in * 256 + (int64_t)RING(from) * t->wall) >> 15) - RING(before)) * t->iir >> 15) + RING(before))
     const int32_t same = LINE(t->same_from, t->before_same), diff = t->diff ? LINE(t->diff_from, t->before_diff) : 0;
     int64_t sum = 0;
     for (uint32_t i = 0; i < 4u; i++) sum += (int64_t)t->vcomb[i] * RING(t->comb[i]);

@@ -89,7 +89,7 @@
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
     X("SR_DEBUG_COMMANDS", "path", "unset (no commands are read)", "hle_route.c", "File of read-only debug commands, run as lines are added; results go to logs/debug_commands.txt.") \
     X("SR_DEBUG_THREAD_LOG", "flag-presence", "off", "hle_kernel_interrupt.c", "Diagnostic switch read in hle_kernel_interrupt.c for thread and interrupt logging.") \
-    X("SR_DELAYLOG", "flag-presence", "off", "sched.c", "Logs scheduler thread-delay events; read once per process.") \
+    X("SR_DELAYLOG", "flag-presence", "off", "sched.c,hle_kernel_thread.c", "Logs guest delay requests, scheduler delays and paced idle waits.") \
     X("SR_DETERMINISTIC_CLOCK", "string", "empty (off)", "sched.c", "1 makes guest time follow the guest work, not the host clock; empty or 0 keeps the paced or turbo clock. 1 with SR_NOVBPACE=0 is rejected.") \
     X("SR_DETERMINISTIC_SLICE_US", "number", "100", "sched.c", "Guest microseconds the deterministic clock charges per scheduler boundary; a value outside 1..100000 or not a number is rejected.") \
     X("SR_DEVELOPER_MODE", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Marks a hand-started run as a developer run in the SDL3 Vulkan presenter.") \
@@ -166,6 +166,7 @@
     X("SR_GPU_CPU_PROFILE", "flag-nonzero", "off", "ge.c,ge_replay.c,gpu_sdl3vk/ge_gpu.c", "Enables CPU-side profiling of GPU and GE replay paths, with wall-phase stats in replay.") \
     X("SR_GPU_DEPTH_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's host-depth case: a depth=32-off run writes its depth readback hash, a depth=32 run at the same scale checks it.") \
     X("SR_GPU_DST_READ", "string", "unset (the interlock where the device has it, else the snapshot)", "gpu_sdl3vk/sdl3vk.c", "Destination-read path (snapshot or interlock) of shader blends and stencil; a path the device lacks is refused, an unknown value gets the default.") \
+    X("SR_GPU_DYNAMIC_STATE", "string", "on for NVIDIA's own, Intel's Windows and Mesa's software driver", "gpu_sdl3vk/sdl3vk.c", "1 sets blend, culling and depth while recording as far as a device can, so states share pipelines; depth: culling and depth alone; 0: one per state (#4076).") \
     X("SR_GPU_GE", "flag-nonzero", "off (software GE)", "gui.c", "Enables the GPU GE renderer when set to a non-empty value other than 0.") \
     X("SR_GPU_KILL_VARIANTS", "string", "off", "gpu_sdl3vk/ge_gpu.c", "Set to exactly 1 to draw a batch whose PSP state can drop no pixel with a pipeline whose shader has no discard (#2578).") \
     X("SR_GPU_LIVE_SCALE_REF", "path", "unset (the live-scale cases fail)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Prefix of the coherence self-test's live-scale reference files: live-scale-ref writes PREFIX.sN at fixed scale N, live-scale checks against them.") \
@@ -178,6 +179,7 @@
     X("SR_GPU_READBACK_FULL", "flag-nonzero", "off (only the rows guest memory keeps are copied)", "gpu_sdl3vk/ge_gpu.c", "When enabled, a readback to guest memory copies the whole scaled target, the reference path for the narrowed copy.") \
     X("SR_GPU_SCALE", "number", "1 (falls back to SR_RESOLUTION_SCALE)", "gpu_sdl3vk/ge_gpu.c", "Internal render scale multiplier for the GPU GE renderer.") \
     X("SR_GPU_SOFT_SHADOW_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's soft-shadow case: the run without the key writes it, the runs with it at the same scale and xBRZ factor check it.") \
+    X("SR_GPU_SPECIAL_PIPELINES", "string", "on", "gpu_sdl3vk/ge_gpu.c", "Makes a pipeline of psp.frag for each draw state: 1 or unset on a worker while the general one draws, 2 at the first draw (self-tests), 0 none.") \
     X("SR_GPU_SSAA_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test ssaa-edge case: a run without supersampling writes it, a supersampled run at that scale checks it.") \
     X("SR_GPU_STARTUP_CHECK", "string", "off", "gpu_sdl3vk/ge_gpu.c", "1 compares six small GPU draws with ge.c's result before the first frame; a wrong one leaves the run to the software renderer. fail pretends one.") \
     X("SR_GPU_STATS", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c,gui.c", "Prints Vulkan GE backend statistics, with a line for each accepted present that handed primitives to the software rasterizer and their totals at shutdown.") \
@@ -216,6 +218,7 @@
     X("SR_MASTER_VOLUME", "number", "100", "audio_sdl3.c", "Master audio volume as a percentage, converted to a gain by the audio backend.") \
     X("SR_MEMSTICK", "path", "memstick", "hle_thread_selftest.c,vfs_path.h", "Host directory that serves as the guest ms0: memory stick root.") \
     X("SR_MISS_SEEDS", "path", "unset (no file written)", "perf.c", "File to which the run's distinct dispatch-miss targets are written at exit, one guest address per line, for tools/miss_seeds.py.") \
+    X("SR_MMCSS", "string", "empty or 1 (on)", "sched.c", "Windows, paced runs: empty or 1 puts the scheduler thread in the MMCSS task Games, except while it needs most of a core; anything else keeps it out.") \
     X("SR_MODS", "string", "unset (no mods)", "hle_io.c,iso_mods.c", "The mods that are on, by folder name below SR_MODS_DIR, separated by a slash, the uppermost first; their files are read in place of the disc's (#6047).") \
     X("SR_MODS_DIR", "path", "unset (no mods)", "iso_mods.c", "Folder that holds the game's mods, each a folder with files under the disc's own paths.") \
     X("SR_MODULE_DIR", "path", "place_game_here/EXTRACTED/decrypted", "hle_kernel_module.c,hle_thread_selftest.c", "Directory holding the decrypted guest modules the runtime loads.") \
@@ -346,7 +349,7 @@
     X("SR_VRAMDUMP_DIR", "path", "unset (VRAM dump refused)", "hle_display.c", "Existing output directory required when SR_VRAMDUMP selects VRAM dumps.") \
     X("SR_VSYNC", "number", "1 (vsync on)", "gpu_sdl3vk/sdl3vk.c", "Set to 0 to request presenting without vsync; unset or non-zero keeps vsync.") \
     X("SR_VULKAN_VALIDATION", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Enables Vulkan validation layers when the value parses as a nonzero integer.") \
-    X("SR_WAIT_TIMING", "string", "off (enabled only when exactly \"1\")", "hle_kernel_thread.c", "Use fitted DelayThread and timed WaitSema deadlines in any mode.") \
+    X("SR_WAIT_TIMING", "string", "off (enabled only when exactly \"1\")", "hle_kernel_thread.c", "Fit the four delays and plain semaphore, event flag, mailbox and thread end timeouts to PSP measurements.") \
     X("SR_WAKELOG", "flag-presence", "off", "debug.h,hle.c,sched.c", "When set, logs thread wakeups to stderr and enables the misc debug category.") \
     X("SR_WATCH", "string", "unset (no watch)", "flight_recorder.c", "Memory watch region given as ADDR:LEN.") \
     X("SR_WATCHDOG_EXIT", "number", "0 (disabled)", "hle_display.c", "Aborts after this many vblanks with no new frame when above zero.") \

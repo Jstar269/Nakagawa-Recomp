@@ -27,6 +27,7 @@ from collections.abc import Iterable, Mapping
 import contextlib
 import functools
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -52,6 +53,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android_test_runner as runner  # noqa: E402
+import ci_test_shards  # noqa: E402
 from makefile_text import read_makefile  # noqa: E402
 import stage_install  # noqa: E402
 from test_release_notes_download_checks import POWERSHELL_7, find_shell, shell_env  # noqa: E402
@@ -4064,7 +4066,6 @@ static void *SDL_GetAndroidJNIEnv(void) { return s_env; }
 static void *SDL_GetAndroidActivity(void) { return (*s_env)->NewLocalRef(s_env, s_activity); }
 
 static PlayerApp *s_app;
-// STATUS_LEAD
 #define player_ui_saves_job_step NULL
 typedef struct {
     bool bring_in;
@@ -4085,8 +4086,8 @@ struct PlayerUiNk {
     PlayerSavesPlace saves_place;
     PlayerUiSavesJob *saves_job;
     bool saves_unsure, saves_list_due, saves_room_due;
-    char saves_status[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
-    char saves_status_now[PLAYER_UI_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    char saves_status_now[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
     PlayerUiNoteKind saves_status_kind;
 };
 
@@ -4259,7 +4260,6 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(ui, "bool player_ui_nk_save_pick_waits("),
             function(ui, "void player_ui_nk_cancel_save_pick("),
             function(ui, "static int player_ui_saves_page_of("),
-            function(ui, "static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {"),
             function(ui, "static void player_ui_saves_done_line("),
             function(ui, "static void player_ui_saves_work_show("),
             # Run the real add and completion on this thread before Java takes its snapshot.
@@ -4278,9 +4278,7 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             function(main, "static void player_poll_save_tree("),
         ))
         code = _SAVE_ROUTE_C
-        code = _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX", "\n") + "\n" + code
         for marker, text in {
-            "// STATUS_LEAD": _between(ui, "#define PLAYER_UI_SAVES_STATUS_LEAD_MAX ", "\n"),
             "// TYPES": _between(header, "typedef enum {\n    PLAYER_SAVE_POLL", "\n\n"),
             "// LAUNCHER": launcher,
             "// REQUESTS": _between(main, "    static unsigned s_test_save_serial;\n", "\n    player_poll_save_copy("),
@@ -5576,6 +5574,11 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertIn(f'-L"{(self.sdl / "lib").as_posix()}"', link_words)
         # The entry point TitleActivity calls is compiled and linked.
         self.assertRegex(out, r"-c android/app/src/main/cpp/nk_android_title\.c -o \S+/nk_android_title\.o")
+
+    def test_a_windows_pc_needs_no_vulkan_sdk_for_an_android_title(self) -> None:
+        proc = self._dry_run("compile", *self._android_overrides(), "OS=Windows_NT", "VULKAN_SDK=")
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        self.assertIn(f"-o {self.build_dir.as_posix()}/libdemo.so", proc.stdout)
 
     def test_the_in_game_ui_text_is_built_in_with_the_pinned_sdl3_ttf_headers(self) -> None:
         """A title built without the SDL3_ttf headers logged "this runtime was built without the
@@ -7583,6 +7586,28 @@ int main(int argc, char **argv) {
 """
 
 
+class MissingJdkSkipTests(unittest.TestCase):
+    """The self-hosted pool has no JDK, and its full runs pass only when each class says so as the list expects."""
+
+    def test_a_class_that_finds_no_jdk_says_so_in_the_words_the_pool_may_skip_for(self) -> None:
+        """Failing before: AndroidRunLogBoundTests named jni.h instead, which failed every full run on the pool,
+        while the runs on GitHub's machines, which have a JDK, stayed green (#6424)."""
+        which = shutil.which
+        said: list[tuple[str, str]] = []
+        with mock.patch.dict(os.environ), mock.patch.object(
+                shutil, "which", lambda name, *args, **more: None if name == "javac" else which(name, *args, **more)):
+            os.environ.pop("JAVA_HOME", None)
+            for name, case in list(globals().items()):
+                if (isinstance(case, type) and issubclass(case, unittest.TestCase) and "setUpClass" in vars(case)
+                        and "javac" in inspect.getsource(case.setUpClass)):
+                    with self.assertRaises(unittest.SkipTest, msg=name) as skipped:
+                        case.setUpClass()
+                    said.append((f"test_android_build.{name}", str(skipped.exception)))
+        self.assertIn("test_android_build.AndroidRunLogBoundTests", dict(said))
+        self.assertEqual(ci_test_shards.unexpected_skips(
+            said, ci_test_shards.load_weight_data().allowed_skips, job="python_tools", runner="self-hosted"), [])
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
 class AndroidRunLogBoundTests(unittest.TestCase):
     """A title's run log takes a bounded part of the disk (#3750): the output pump as shipped,
@@ -7594,7 +7619,9 @@ class AndroidRunLogBoundTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         home = os.environ.get("JAVA_HOME", "")
         javac = shutil.which("javac") or (shutil.which("javac", path=str(Path(home) / "bin")) if home else None)
-        headers = Path(javac).resolve().parents[1] / "include" if javac else Path()
+        if not javac:
+            raise unittest.SkipTest("a JDK (javac) is required")
+        headers = Path(javac).resolve().parents[1] / "include"
         if not (headers / "jni.h").is_file():
             raise unittest.SkipTest("the JDK's jni.h is required")
         scratch = tempfile.TemporaryDirectory(prefix="nk-run-log-")

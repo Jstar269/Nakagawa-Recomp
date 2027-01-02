@@ -1855,6 +1855,8 @@ static uint32_t refuse_guest_module_load(LoadedModule *mod, const char *api, con
     return error;
 }
 
+static ModuleBrings module_file_brings(const char *path);
+
 /* A module `api` loaded gets its UID, and its record the path later calls name it by. */
 static uint32_t admit_loaded_module(LoadedModule *mod, const char *api, const char *path,
                                     const char *file) {
@@ -1863,6 +1865,7 @@ static uint32_t admit_loaded_module(LoadedModule *mod, const char *api, const ch
     mod->uid = uid;
     snprintf(mod->path, sizeof(mod->path), "%s", path);
     mod->state = MODULE_STATE_LOADED;
+    if (!mod->image_base) mod->brings = module_file_brings(path);
     if (mod->code) {
         fprintf(stderr, "GUEST_MODULE_PLACED: %s uid=0x%x image=[0x%08x,0x%08x) gp=0x%08x "
                         "start=0x%08x stop=0x%08x%s\n",
@@ -2010,6 +2013,7 @@ static uint32_t h_ExitGame(CpuState *s) {
     fputc('\n', stderr);
     fflush(stderr);
     sr_flight_exit(0u);
+    sched_host_thread_end();    /* as sr_run_end: the finalizers run outside the MMCSS task (#4275) */
     sr_cheats_run_end();        /* the counts behind the cheats' hold lines (cheats.h) */
     sr_texdump_exit_finish();   /* the texture dump's files land and its exit line prints */
     (void)sr_videorec_finish_status("the game exited (sceKernelExitGame)", code);
@@ -2426,25 +2430,81 @@ void module_entry_caller_gone(uint32_t thread_uid) {
     }
 }
 
-/* Whether `mod` is the title's copy of the scePsmfPlayer library: its image exports the library's Create, or,
- * for a module without an image here, the file on the disc has the library's module name (in the clear in a ~PSP
- * header, also behind a ~SCE one) or the SDK's file name. */
+/* A library that a title brings on its disc and whose handles live in the library's own data. */
+typedef struct {
+    ModuleBrings brings;
+    uint32_t nid;       /* a function that only this library exports */
+    int (*named)(const char name[SR_PRX_MODNAME_LEN]);
+    const char *file;   /* the SDK's file name */
+} DiscLibrary;
 #define PSMF_PLAYER_CREATE_NID 0x235d8787u
+static const DiscLibrary k_psmf_player = {MODULE_BRINGS_PSMF_PLAYER, PSMF_PLAYER_CREATE_NID, is_psmfplayer_module_name,
+                                          "libpsmfplayer.prx"};
+/* The name is the one PPSSPP knows the library by (hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
+ * Core/HLE/sceKernelModule.cpp). */
+static int is_mpeg_module_name(const char name[SR_PRX_MODNAME_LEN]) {
+    return strncmp(name, "sceMpeg_library", SR_PRX_MODNAME_LEN) == 0;
+}
+static const DiscLibrary k_mpeg = {MODULE_BRINGS_MPEG, NID_SCE_MPEG_INIT, is_mpeg_module_name, "mpeg.prx"};
+
+/* The file that `path` names is `name`, without regard to ASCII case. A folder of that name doesn't count. */
+static int module_file_is(const char *path, const char *name) {
+    const char *file = path;
+    for (const char *c = path; *c; c++)
+        if (*c == '/' || *c == '\\') file = c + 1;
+    return nk_ascii_casecmp(file, name) == 0;
+}
+
+/* What the module at `path` brings: the file on the disc has the library's module name (in the clear in a ~PSP
+ * header, also behind a ~SCE one) or, without such a header (a plain ELF, or a file that isn't on the disc), the
+ * SDK's file name. UNKNOWN when the lookup fails or the file's header can't be read. */
 #define PSP_HEADER_MODNAME_OFFSET 0x0au
-static int module_brings_psmf_player(const LoadedModule *mod) {
-    if (mod->image_base) {
-        const uint32_t create = sr_hle_resolve_late_import(PSMF_PLAYER_CREATE_NID);
-        return create >= mod->image_base && create < mod->image_end;
+static ModuleBrings module_file_brings(const char *path) {
+    uint8_t h[PSP_HEADER_MODNAME_OFFSET + SR_PRX_MODNAME_LEN];
+    uint32_t lba, size, at = 0;
+    const char *name = NULL;
+    const int missed = iso_lookup(path, &lba, &size);
+    if (missed == ISO_LOOKUP_FAILED) return MODULE_BRINGS_UNKNOWN;
+    while (!missed) {
+        if (size - at < sizeof(h) || iso_read(lba, at, h, sizeof(h)) != (int)sizeof(h)) return MODULE_BRINGS_UNKNOWN;
+        if (memcmp(h, "~SCE", 4) != 0) {
+            if (memcmp(h, "~PSP", 4) == 0) name = (const char *)h + PSP_HEADER_MODNAME_OFFSET;
+            else if (memcmp(h, "\177ELF", 4) != 0) return MODULE_BRINGS_UNKNOWN;
+            break;
+        }
+        const uint32_t skip = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
+        if (skip < 8u || skip >= size - at) return MODULE_BRINGS_UNKNOWN;
+        at += skip;
     }
-    uint8_t h[0x80];
-    uint32_t lba = 0, size = 0, at = 0;
-    if (iso_lookup(mod->path, &lba, &size) == 0 && size >= sizeof(h) &&
-        iso_read(lba, 0, h, sizeof(h)) == (int)sizeof(h)) {
-        if (memcmp(h, "~SCE", 4) == 0) at = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
-        if (at <= sizeof(h) - PSP_HEADER_MODNAME_OFFSET - SR_PRX_MODNAME_LEN && memcmp(h + at, "~PSP", 4) == 0)
-            return is_psmfplayer_module_name((const char *)h + at + PSP_HEADER_MODNAME_OFFSET);
+    const DiscLibrary *const libraries[] = {&k_mpeg, &k_psmf_player};
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); i++)
+        if (name ? libraries[i]->named(name) : module_file_is(path, libraries[i]->file)) return libraries[i]->brings;
+    return MODULE_BRINGS_NONE;
+}
+
+/* Whether `mod` is a copy of `library`: its image exports the function, or, for a module without an image here, its
+ * file said so when it was loaded. -1 when that is unknown, also now: then nothing is reset, whether `mod` goes or
+ * stays. */
+static int module_brings(const LoadedModule *mod, const DiscLibrary *library) {
+    if (mod->image_base) return hle_image_exports(mod->image_base, mod->image_end, library->nid);
+    const ModuleBrings brings = mod->brings ? mod->brings : module_file_brings(mod->path);
+    return brings ? brings == library->brings : -1;
+}
+
+/* Whether the library's data goes with `mod`: no other copy that has been started stays. */
+static int library_goes_with(const LoadedModule *mod, const DiscLibrary *library) {
+    if (mod && module_brings(mod, library) != 1) return 0;
+    for (int i = 0; i < s_nloaded_modules; i++) {
+        const LoadedModule *other = &s_loaded_modules[i];
+        if (other != mod && other->in_use && other->state > MODULE_STATE_LOADED &&
+            other->state < MODULE_STATE_UNLOADED && module_brings(other, library)) return 0;
     }
-    return module_path_is(mod->path, "libpsmfplayer.prx");
+    return 1;
+}
+
+/* NULL means the utility copy. Only the last owner releases the handles (inferred). */
+void hle_mpeg_module_unloaded(const LoadedModule *mod) {
+    if (!hle_utility_mpeg_loaded() && library_goes_with(mod, &k_mpeg)) mpeg_reset();
 }
 
 /* The player lives in the library's own data, which goes with the module.  Without this, a title that loads the
@@ -2452,7 +2512,7 @@ static int module_brings_psmf_player(const LoadedModule *mod) {
  * one at a time (#6094).  Unmeasured on a PSP. */
 static void close_psmf_players_with_module(const LoadedModule *mod) {
     const unsigned live = psmf_live_players();
-    if (live == 0u || !module_brings_psmf_player(mod)) return;
+    if (live == 0u || !library_goes_with(mod, &k_psmf_player)) return;
     fprintf(stderr, "PSMF_PLAYER: the module with the movie player was unloaded; %u player(s) it left are closed\n", live);
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++)
         psmf_player_release(&s_psmf_players[i]);
@@ -2472,6 +2532,7 @@ int hle_module_release(LoadedModule *mod) {
     mod->state = MODULE_STATE_UNLOADED;
     if (!mod->image_base || !another_record_references_image(mod)) {
         close_psmf_players_with_module(mod);   /* before the exports go */
+        hle_mpeg_module_unloaded(mod);
         /* Stop leaves the image resident. Only the last unload retires its exports. */
         if (mod->image_base) {
             unload_prx_image(mod->image_base);
@@ -3010,8 +3071,9 @@ void hle_module_state_walk(SrStateIo *io) {
         module_code_state(io, &code);
         if (io->failed) return;
         if ((uint32_t)v.state > MODULE_STATE_UNLOADED || memchr(v.path, 0, sizeof v.path) == NULL ||
-            memchr(v.info.name, 0, sizeof v.info.name) == NULL || v.info.nsegment > 4u) {
-            sr_state_fail(io, "a loaded module's state, path or name is not one's");
+            memchr(v.info.name, 0, sizeof v.info.name) == NULL || v.info.nsegment > 4u ||
+            (uint32_t)v.brings > MODULE_BRINGS_PSMF_PLAYER) {
+            sr_state_fail(io, "a loaded module's state, path, name or library is not one's");
             return;
         }
         v.code = code;

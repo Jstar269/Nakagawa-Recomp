@@ -642,7 +642,7 @@ static uint32_t call_guest3(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, 
     s->pc = fn;   /* the callback's first pc is its entry */
     atomic_store_explicit(&sr_timeslice, 20000, memory_order_relaxed);
     SrAotReturnBoundaryScope boundary_scope;
-    sr_aot_return_boundary_scope_begin(&boundary_scope);
+    sr_aot_return_boundary_scope_begin(&boundary_scope, save.r[29], frame_sp);
     dispatch_from_host(s, fn);
     uint32_t ret = s->r[2];
     int boundary_scope_failed = sr_aot_return_boundary_scope_end(
@@ -772,14 +772,40 @@ static uint32_t h264_demux_error(Mpeg *ctx, uint32_t auAddr) {
 /* ================= exported handlers (called from hle.c) ================= */
 /* Each returns the v0 value; out-params are written to guest memory directly. */
 
-uint32_t mpeg_init(void) { s_mpegInit = 1; return 0; }
+/* PSP-HLE-MPEG-LIFECYCLE-001, case 260. A refused Finish changes nothing. */
+int hle_mpeg_ready(void);
+unsigned psmf_live_players(void);
+static uint32_t mpeg_not_ready(const char *api, const char *why) {
+    fprintf(stderr, "%s: %s (0x80618009)\n", api, why);
+    return SCE_MPEG_ERROR_NOT_YET_INIT;
+}
+
+uint32_t mpeg_init(void) {
+    if (s_mpegInit) {
+        fprintf(stderr, "sceMpegInit: already initialised (0x80618005)\n");
+        return 0x80618005u;
+    }
+    s_mpegInit = 1;
+    return 0;
+}
 int mpeg_is_init(void) { return s_mpegInit; }
-static void mpeg_release(Mpeg *ctx, const char *reason);
+
 uint32_t mpeg_finish(void) {
-    for (int i = 0; i < 8; i++) if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "finish");
-    memset(s_mpeg, 0, sizeof(s_mpeg));
+    if (!s_mpegInit) return mpeg_not_ready("sceMpegFinish", "not initialised");
+    for (int i = 0; i < 8; i++)
+        if (s_mpeg[i].used) return mpeg_not_ready("sceMpegFinish", "live handle");
+    /* Inferred from PSP-HLE-PSMF-PLAYER-001. The host player has no separate MPEG handle. */
+    if (psmf_live_players()) return mpeg_not_ready("sceMpegFinish", "live player");
     s_mpegInit = 0;
     return 0;
+}
+
+/* LoadExec and module unload discard the library even with handles still open. */
+static void mpeg_release(Mpeg *ctx, const char *reason);
+void mpeg_reset(void) {
+    for (int i = 0; i < 8; i++) if (s_mpeg[i].used) mpeg_release(&s_mpeg[i], "reset");
+    memset(s_mpeg, 0, sizeof(s_mpeg));
+    s_mpegInit = 0;
 }
 
 uint32_t mpeg_query_mem_size(uint32_t outAddr) {
@@ -825,7 +851,7 @@ static void mpeg_pictures_report_all(const char *reason);
 void sr_psmf_av_set_pictures_report(void (*report)(const char *reason));
 static void mpeg_pictures_report(const Mpeg *ctx, const char *reason);
 
-/* Tear a live context down and free its slot (sceMpegDelete, sceMpegFinish, or a create
+/* Tear a live context down and free its slot (sceMpegDelete, reset, or a create
  * over its handle). */
 static void mpeg_release(Mpeg *ctx, const char *reason) {
     mpeg_pictures_report(ctx, reason);
@@ -845,6 +871,7 @@ static void mpeg_release(Mpeg *ctx, const char *reason) {
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
                      uint32_t frameWidth, uint32_t mode, uint32_t ddrTop) {
     (void)mode; (void)ddrTop;
+    if (!hle_mpeg_ready()) return mpeg_not_ready("sceMpegCreate", "not initialised");
     if (!mpegAddr) return (uint32_t)-1;
     if (size < MPEG_MEMSIZE_0105) return SCE_MPEG_ERROR_NO_MEMORY;
 

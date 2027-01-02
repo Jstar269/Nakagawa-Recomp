@@ -55,8 +55,10 @@
  *    identical to ge.c pack_fb/unpack_color) and applies the GE's 4x4 ordered dither,
  *    so the RGBA8 target image round-trips guest VRAM bit-exactly — no color or
  *    depth drift across consecutive frames.
- *  - Blending: simple states map to Vulkan fixed function (min/max are exact because
- *    both the PSP and Vulkan ignore the factors). Everything fixed function cannot
+ *  - Blending: min/max map exactly to Vulkan because both ignore the factors.
+ *    Ordinary 8888 sums and differences cut each product in the shader where
+ *    blend_exact says so, and split overlapping primitives on the snapshot path.
+ *    Elsewhere the pipeline blends them, within two steps. Everything fixed function cannot
  *    express — every doubled alpha factor, absdiff, equations 6 and 7, two distinct FIX
  *    constants, and any blend onto a 16-bit target
  *    (the hardware quantizes/dithers the blend RESULT on store) — runs as SHADER
@@ -91,8 +93,8 @@
  *    An 8888 state whose test always passes and whose stored stencil is the old one or a
  *    constant (stencil_fixed_alpha) reads no destination: the colour mask keeps the
  *    stencil, the shader writes the constant as alpha, or, blended, the alpha blend factors
- *    store 0, with no snapshot; a blended colour is then the fixed-function blend's, within
- *    blend-parity-ff's bound of ge.c, as for a draw without the stencil test.
+ *    store 0, with no snapshot. The pipeline can round a blended colour up to two
+ *    steps away from ge.c per channel.
  *  - Write masks: a channel whose native bits are all masked or all written maps to the
  *    colour write mask. Any other mask (and in clear mode an alpha mask that is not) is merged
  *    per bit in psp.frag from the destination it reads (BL_WMASK, #3294).
@@ -101,7 +103,7 @@
  *    one-pixel quad with ge.c's values (hook_point). Lines textured from
  *    the framebuffer they draw and mip-textured lines and points fall back to ge.c.
  *  - Render scale (default 1): SR_RESOLUTION_SCALE carries the player's Settings >
- *    Internal Render Resolution choice (1..4); SR_GPU_SCALE overrides it as an
+ *    Internal Render Resolution choice (1, 2, 3, 4 or 8); SR_GPU_SCALE overrides it as an
  *    explicit diagnostic (sr_parse_render_scale in ge_gpu.h). Targets/depth/snapshot images are
  *    allocated at scale x the 512x272 canvas and the viewport/scissor scale with them;
  *    vertices map through the same NDC transform, so higher scales are pure
@@ -160,6 +162,7 @@
 #include "../fbcap.h"    /* sr_png_encode_rgba, sr_file_publish_new: the texture dump's files */
 
 #include <vulkan/vulkan.h>
+#include <SDL3/SDL_mutex.h>
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <stdio.h>
@@ -176,6 +179,7 @@
 #define MOVIE_HALF_PIXELS (DRAW_W * FB_H / 2)
 #define MAX_SCALE GEGPU_RENDER_SCALE_MAX
 static int s_scale = 1;     /* integer render scale (SR_GPU_SCALE), 1..MAX_SCALE; only gegpu_set_render_scale changes it */
+static uint32_t s_image_limit, s_storage_range;
 static int s_scale_picked;  /* the scale it was last given in this run, for a graphics restart (#5857); 0: none */
 #define PICKED_SCALE_TRIES (SDL3VK_RESTART_TRIES - 2u)   /* the tries that come back at it whatever happened */
 #define SCL_W ((uint32_t)(FB_W * s_scale))   /* device-pixel canvas */
@@ -190,7 +194,7 @@ static int s_tscale = 1;
  * chain keeps s_scale, so guest VRAM, every readback and every GE decision are those of a run
  * without it. 1 is off. */
 static int s_ssaa = 1;
-static int s_ssaa4_kept = 0;   /* the run started with 4x at a render scale of 3x or 4x (gegpu_set_render_scale) */
+static int s_ssaa4_kept = 0;   /* the launch requested 4x at a render scale of 3x or above */
 #define TSCL_W ((uint32_t)(FB_W * s_tscale))
 #define TSCL_H ((uint32_t)(FB_H * s_tscale))
 #define MAX_VERTS  131072
@@ -305,6 +309,8 @@ typedef struct {
                                               passing, 1 up (GEQUAL), 2 down (LEQUAL); 0 otherwise */
     uint8_t nokill;                        /* 1: the fragment module without a discard (#2578); set as the
                                               batch is recorded (kill_variant_key), never in Batch.key */
+    uint8_t dyn;                           /* what the pipeline leaves to the command buffer (#4076): 1 culling and depth, 2 blending
+                                              and the write mask too; only in pipe_shared_key's keys */
 } PipeKey;
 
 typedef struct {
@@ -321,6 +327,7 @@ typedef struct {
     /* 1: a write-once stencil state (stencil_write_once). Primitives that overlap share the batch,
      * and the snapshot path draws its triangles last to first (submit_range). */
     uint8_t once;
+    uint8_t ordered_blend;  /* keep primitive order when moving a pipeline blend into the shader */
     /* 1: primitives whose boxes meet, or the triangles of one T&L primitive, share this stencil batch
      * that reads its own writes, because the interlock orders its fragments (interlock_orders). Its
      * op must take the interlock (submit_list). */
@@ -365,6 +372,7 @@ typedef struct {
 typedef struct {
     uint64_t key, hash;                    /* state key + content hash; 0,0 = empty */
     VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
+    VkImageView words;                     /* the same levels as words (psp.frag u_words); a sheet has none */
     VkDescriptorSet set;
     /* Ace Mode's texture filtering (ace.h): the same sampler with anisotropy, and its set,
      * made the first time a qualifying draw binds this entry. Never made in an authentic run. */
@@ -376,7 +384,7 @@ typedef struct {
     uint32_t bufw;                         /* level 0's buffer width: compared on lookup with addr */
     TexMipKey mip;                         /* compared exactly on lookup, with key */
     uint32_t mip_bytes[7];                 /* source range of each level 1..mip.max_level */
-    uint64_t range_lo[8], range_hi[8];     /* canonical source ranges, level 0 first (#282) */
+    uint64_t range_lo[8 * 5], range_hi[8 * 5];  /* tex_level_ranges, level 0 first */
     int range_n;
     int content_valid;
     uint64_t gen;                          /* content generation: new on every decode-upload (glyph tiles are keyed on it) */
@@ -417,7 +425,7 @@ typedef struct {
         uint64_t last_bound;               /* the present the copy was last bound or stored in */
         int min_linear, mag_linear, clamp_u, clamp_v;   /* the entry's sampler, for the copy's */
         uint64_t bytes;                    /* budget the scaled image holds */
-        VkImage img; VkDeviceMemory mem; VkImageView view; VkSampler smp;
+        VkImage img; VkDeviceMemory mem; VkImageView view, words; VkSampler smp;
         VkDescriptorSet set;
         VkSampler smp_af; VkDescriptorSet set_af;
     } xs;
@@ -470,7 +478,8 @@ typedef struct { int x0, y0, x1, y1; } SnapRect;   /* guest pixels, half-open; x
 /* shared depth buffer, keyed by guest zbuf placement */
 typedef struct {
     int used;
-    uint32_t zba, zstride;                 /* key: zbp & 0x1FFFFF, stride */
+    uint32_t zba, zstride;
+    int depth_8888;                        /* key: zbp & 0x1FFFFF, stride, picture layout */
     uint32_t first, end;                   /* the guest bytes it covers, [first, end), set with the key:
                                             * every CPU access to VRAM is compared with them (#4664) */
     VkImage img; VkDeviceMemory mem; VkImageView view;
@@ -754,9 +763,8 @@ static int target_drawn_hit(const Target *t, uint64_t off0, uint64_t off1) {
     return !t->drawn.n;
 }
 
-/* The VRAM offsets [*lo, *hi) that hold the depth pixels `r` of `d`, empty for none. The CPU sees a depth
- * value 0x2040 away from its place (ge.c ge_zbuf_guest_address), inside the same 16 KiB, so rows count by
- * whole blocks of that size. */
+/* The VRAM offsets [*lo, *hi) that hold the depth pixels `r` of `d`, empty for none. Both depth layouts
+ * keep a word in the same 16 KiB block, so count rows by whole blocks. */
 static void depth_guest_span(const DepthEnt *d, const SnapRect *r, uint64_t *lo, uint64_t *hi) {
     const uint64_t row = (uint64_t)d->zstride * 2u, block = 0x3FFFu;
     *lo = *hi = 0;
@@ -868,6 +876,8 @@ static uint64_t s_tex_gen = 0;             /* texture cache content generations 
 static uint64_t s_xs_serial = 0;          /* content generations handed out */
 static int s_tex_bound_scale = 1;          /* factor of the set tex_get last returned */
 static int s_tex_bound_cover[2];           /* the guest texels its image stands for; 0, 0: the texture's size */
+static int s_tex_words[2];                 /* the size of the image a draw reads as words (psp.frag whole_level) when it binds
+                                            * neither a scaled copy nor a host chain; 0, 0: none */
 static TexEnt *s_tex_cur;                  /* the cache entry tex_bind_set last handled (glyph_apply checks its set) */
 static int s_glyphs = 0;                   /* sharp game text is on and the render scale is above 1 (#2110) */
 static int s_glyphs_asked = 0;             /* glyphs=on was on this Ace run's line: the exit lines print */
@@ -942,7 +952,7 @@ static unsigned long s_cnt_tnl_prims, s_cnt_tnl_tris;
 static TexEnt  s_tex[MAX_TEX];
 static int     s_tex_n = 0;
 
-/* CPU-store page index (#282). hook_vram_dirty runs for every guest store into VRAM, and
+/* CPU-store page index (#282). hook_vram_dirty used to run for every guest store into VRAM, and
  * comparing each store with every cache entry was the largest single host cost of titles whose
  * CPU writes VRAM. Two facts about 4 KiB pages of the canonical physical space SR_PHYS covers
  * let a store skip that scan:
@@ -991,14 +1001,46 @@ static void tex_source_range(uint32_t addr, uint32_t bytes, uint64_t *lo, uint64
     *hi = *lo + bytes;
 }
 
-/* Cache the canonical source range of level 0, then of each level 1..mip.max_level (#1373). */
+/* PSP-VRAM-MIRROR-001. A level can cross a 2 MiB view. In the reordered views
+ * bit 13 swaps the two 8 KiB halves and the other changes stay within a page.
+ * Keep whole 16 KiB blocks together and map each partial end a half at a time.
+ * At most five ranges per level (two ends and a middle). */
+static void tex_level_ranges(TexEnt *e, uint32_t addr, uint32_t bytes) {
+    if (!sr_vram_cpu_aperture(addr)) {
+        const int n = e->range_n++;
+        tex_source_range(addr, bytes, &e->range_lo[n], &e->range_hi[n]);
+        return;
+    }
+    addr = SR_PHYS(addr);
+    const uint32_t tail = GEGPU_VRAM_BYTES - (addr & (GEGPU_VRAM_BYTES - 1u));
+    if (bytes > SR_VRAM_CPU_END - addr || bytes >= tail + GEGPU_VRAM_BYTES) {
+        addr = SR_VRAM_CPU_BASE;
+        bytes = GEGPU_VRAM_BYTES;
+    }
+    while (bytes) {
+        uint32_t len = GEGPU_VRAM_BYTES - (addr & (GEGPU_VRAM_BYTES - 1u));
+        if (len > bytes) len = bytes;
+        const int n = e->range_n++;
+        const int reordered = (addr & 0x00200000u) != 0;
+        if (reordered && ((addr & 0x3fffu) || len < 0x4000u)) {
+            const uint32_t half = 0x2000u - (addr & 0x1fffu);
+            if (len > half) len = half;
+            e->range_lo[n] = tex_canonical(addr) & ~0xfffu;
+            e->range_hi[n] = (tex_canonical(addr + len - 1u) | 0xfffu) + 1u;
+        } else {
+            if (reordered) len &= ~0x3fffu;
+            tex_source_range(addr, len, &e->range_lo[n], &e->range_hi[n]);
+        }
+        addr += len;
+        bytes -= len;
+    }
+}
+
 static void tex_ent_set_ranges(TexEnt *e) {
-    int n = 0;
-    tex_source_range(e->addr, e->bytes, &e->range_lo[n], &e->range_hi[n]);
-    n++;
-    for (uint32_t l = 0; l < e->mip.max_level && l < 7u; l++, n++)
-        tex_source_range(e->mip.addr[l], e->mip_bytes[l], &e->range_lo[n], &e->range_hi[n]);
-    e->range_n = n;
+    e->range_n = 0;
+    tex_level_ranges(e, e->addr, e->bytes);
+    for (uint32_t l = 0; l < e->mip.max_level && l < 7u; l++)
+        tex_level_ranges(e, e->mip.addr[l], e->mip_bytes[l]);
 }
 
 static int tex_ent_overlaps(const TexEnt *e, uint64_t a0, uint64_t a1) {
@@ -1067,7 +1109,7 @@ static void tex_clean_forget(const TexEnt *e) {
                           (e->range_hi[i] - 1u) >> TEX_CLEAN_PAGE_SHIFT, 0);
 }
 static VkImage s_white; static VkDeviceMemory s_white_mem;
-static VkImageView s_white_view; static VkSampler s_white_smp;
+static VkImageView s_white_view, s_white_words; static VkSampler s_white_smp;
 static VkDescriptorSet s_white_set;
 
 /* snapshot copy of a target for self-sampling (feedback) draws and the shader-blend dst read */
@@ -1179,7 +1221,7 @@ static int twin_depth_make(DepthEnt *d);
 static void twin_note_write(uint64_t *wgen, uint64_t *tgen, int mirrored, const char *site);
 static void twin_blit(VkImage src, VkImageLayout *src_layout, VkImage dst, VkImageLayout *dst_layout,
                       VkImageAspectFlags aspect, VkImageLayout rest, uint32_t n,
-                      const VkOffset2D *off, const VkExtent2D *ext);
+                      const VkOffset2D *off, const VkExtent2D *ext, int32_t k);
 static int twin_seed_target(struct Target *t, int seeding);
 static void ssaa_resolve(struct Target *t);
 static int twin_seed_depth(DepthEnt *d, int seeding);
@@ -1346,6 +1388,7 @@ static void tex_invalidate_span(uint64_t a0, uint64_t a1) {
 }
 static uint64_t s_cnt_tex_clean_skips = 0;   /* CPU stores that skipped the texture scan (#282): */
 static uint64_t s_cnt_tex_quiet_skips = 0;   /* clean pages, and quiet pages */
+static uint64_t s_cnt_word_clean, s_cnt_word_quiet;   /* VRAM words that skipped both hooks */
 static uint64_t s_cnt_shadow_checks = 0, s_cnt_shadow_hits = 0, s_cnt_shadow_misses = 0;
 static uint64_t s_cnt_shadow_bytes = 0, s_cnt_shadow_avoided = 0, s_cnt_shadow_required = 0;
 static GeGpuReplayStats s_replay_stats;
@@ -1397,9 +1440,13 @@ static int ge_vk_failed(VkResult vr, const char *call) {
 enum { LOSE_NOWHERE, LOSE_SUBMIT, LOSE_SLOT_WAIT, LOSE_DRAIN_WAIT, LOSE_PRESENT_SUBMIT,
        LOSE_READBACK_WAIT, LOSE_READBACK_POLL, LOSE_IMAGE_MEMORY };
 #ifdef SR_GPU_COHERENCE_SELFTEST
-static int s_selftest_lose = LOSE_NOWHERE;
+static int s_selftest_lose = LOSE_NOWHERE, s_selftest_skip_submits;
 static int selftest_loses(int at) {
     if (s_selftest_lose != at) return 0;
+    if (at == LOSE_SUBMIT && s_selftest_skip_submits > 0) {
+        s_selftest_skip_submits--;
+        return 0;
+    }
     s_selftest_lose = LOSE_NOWHERE;
     sdl3vk_device_lost_made_up();
     return 1;
@@ -1540,6 +1587,12 @@ static int make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer *bu
 /* Why make_image_quiet failed: the call that failed and its result. */
 typedef struct { const char *call; VkResult vr; } ImageFail;
 
+/* Can psp.frag read the image's texels as 32-bit words too (u_words)? One that is only uploaded and sampled: a texture. A render
+ * target can't, because a second format costs some GPUs its colour compression. */
+static int image_has_words(VkFormat fmt, VkImageUsageFlags usage) {
+    return fmt == VK_FORMAT_R8G8B8A8_UNORM && usage == (VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+}
+
 /* An image with memory of its own, bound. A failure frees what was made, leaves no handle behind
  * (a failed vkAllocateMemory's output is undefined, so it is never freed) and says nothing: its
  * caller says it from `fail` (make_image_levels, target_image_failed) and counts it. */
@@ -1551,11 +1604,13 @@ static int make_image_quiet(uint32_t w, uint32_t h, uint32_t levels, VkFormat fm
     ici.mipLevels = levels; ici.arrayLayers = 1;
     ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    const VkResult vr_create = vkCreateImage(s_dev, &ici, NULL, img);
+    if (image_has_words(fmt, usage)) ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    const int too_large = w > s_image_limit || h > s_image_limit;
+    const VkResult vr_create = too_large ? VK_ERROR_FORMAT_NOT_SUPPORTED : vkCreateImage(s_dev, &ici, NULL, img);
     if (vr_create != VK_SUCCESS) {
         *img = VK_NULL_HANDLE;
         *mem = VK_NULL_HANDLE;
-        fail->call = "vkCreateImage";
+        fail->call = too_large ? "maxImageDimension2D" : "vkCreateImage";
         fail->vr = vr_create;
         return 0;
     }
@@ -2395,6 +2450,26 @@ static uint32_t vram_pages_build(uint32_t *page) {
 /* A slot of s_tgts or s_deps was keyed, keyed anew or cleared. */
 static void vram_pages_update(void) { s_slots_used = vram_pages_build(s_vram_page); }
 
+static uint32_t s_depth_shared;   /* slots whose bytes another depth surface may own */
+static uint32_t depth_shared_build(void) {
+    uint32_t shared = 0;
+    for (int i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used) continue;
+        for (int j = 0; j < i; j++) {
+            const DepthEnt *other = &s_deps[j];
+            if (other->used && d->first < other->end && other->first < d->end) shared |= (1u << i) | (1u << j);
+        }
+    }
+    return shared;
+}
+
+/* A slot of s_deps was keyed or cleared. A colour target's change never comes here: it shares no depth. */
+static void depth_slots_update(void) {
+    vram_pages_update();
+    s_depth_shared = depth_shared_build();
+}
+
 #ifdef SR_GPU_COHERENCE_SELFTEST
 /* The table against every slot, at the call `where` names. */
 static void vram_pages_check(const char *where) {
@@ -2402,6 +2477,12 @@ static void vram_pages_check(const char *where) {
     const uint32_t used = vram_pages_build(want);
     uint32_t p = 0;
     while (p < VRAM_PAGES && want[p] == s_vram_page[p]) p++;
+    const uint32_t shared = depth_shared_build();
+    if (shared != s_depth_shared) {
+        fprintf(stderr, "gpu coherence selftest: FAIL %s: a depth slot changed without depth_slots_update "
+                "(shared slots %x, kept %x)\n", where, shared, s_depth_shared);
+        exit(EXIT_FAILURE);
+    }
     if (p == VRAM_PAGES && used == s_slots_used) return;
     fprintf(stderr, "gpu coherence selftest: FAIL %s: a slot changed its key without vram_pages_update "
             "(used slots %05x, the table has %05x", where, used, s_slots_used);
@@ -2809,6 +2890,18 @@ static void pcache_open(VkPhysicalDevice pdev) {
     free(buf);
 }
 
+/* How much of the driver's data the file at `path` holds now, when it passes every check of this run; else 0. Two runs may end one after the
+ * other, and the shorter one must not replace what the longer one wrote. */
+static size_t pcache_file_holds(const char *path) {
+    uint8_t *buf = NULL;
+    const uint8_t *data = NULL;
+    size_t n = 0, dn = 0;
+    const char *why = NULL;
+    if (!nk_pcache_read_file(path, &buf, &n, &why) || !nk_pcache_check(buf, n, &s_pcache_key, &data, &dn, &why)) dn = 0;
+    free(buf);
+    return dn;
+}
+
 /* Writes the cache back when `save` and the driver's data changed, prints the exit line and
  * destroys the cache. The device must be idle. */
 static void pcache_close(int save) {
@@ -2824,6 +2917,7 @@ static void pcache_close(int save) {
             r = data ? vkGetPipelineCacheData(s_dev, s_pcache, &sz, data) : VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         const char *why = NULL;
+        size_t there = 0;
         if (r != VK_SUCCESS || !data) {
             snprintf(result, sizeof result, "not saved: the driver returned no data (%d)", (int)r);
         } else if (s_pcache_loaded && sz == s_pcache_loaded_n &&
@@ -2833,6 +2927,8 @@ static void pcache_close(int save) {
             /* Never replace a file with less data than it held: the driver ignored the file, or
              * this run made no more than it had, and a short run must not shrink a good cache. */
             snprintf(result, sizeof result, "kept the file's %zu bytes over this run's %zu", s_pcache_file_n, sz);
+        } else if ((there = pcache_file_holds(s_pcache_path)) > sz) {
+            snprintf(result, sizeof result, "kept another run's %zu bytes over this run's %zu", there, sz);
         } else {
             size_t fn = 0;
             uint8_t *file = nk_pcache_pack(&s_pcache_key, data, sz, &fn);
@@ -3030,39 +3126,155 @@ static PipeKey kill_variant_key(const PipeKey *key, const PushPC *pc) {
     return k;
 }
 
-/* `rmw`: the RMW variant (#2109): psp_frag_rmw with the write mask as its specialization
- * constant, no colour attachment, the depth-only pass and the storage-image set 2. 1 tests depth
- * in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's depth test off and gives
- * the shader the depth function and write as specialization constants. This one only calls the
+/* What the interlock's shader takes from the batch's key with the push constants, in the half of cfg.z the depth
+ * range leaves free (psp.frag): the write mask, since its pass has no colour attachment, and for a shader-depth
+ * run the depth function and write, since that run's pipeline tests no depth. */
+static void rmw_pc(PushPC *pc, const PipeKey *k) {
+    uint32_t cmask = k->cmask, zfunc = k->zfunc, zwrite = k->zwrite != 0;
+#if SR_GPU_DSTREAD_MUTANT == 1
+    cmask = 0;
+#elif SR_GPU_DSTREAD_MUTANT == 13
+    zfunc = VK_COMPARE_OP_ALWAYS;
+#elif SR_GPU_DSTREAD_MUTANT == 17
+    zwrite = 1;
+#endif
+    pc->cfg[2] = (int32_t)(((uint32_t)pc->cfg[2] & 0xFFFFu) | cmask << 16 | zfunc << 20 | zwrite << 23);
+}
+
+/* A key's depth and blend state. The pipeline is made with it, or the command buffer gets it
+ * (dyn_state_record): one place, so both ways draw the same. */
+static VkPipelineDepthStencilStateCreateInfo key_depth(const PipeKey *k, int rmw) {
+    VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    ds.depthTestEnable = k->ztest && rmw != 2;
+#if SR_GPU_DSTREAD_MUTANT == 5
+    if (rmw) ds.depthTestEnable = VK_FALSE;
+#endif
+    ds.depthWriteEnable = k->zwrite && rmw != 2;
+    ds.depthCompareOp = (VkCompareOp)k->zfunc;
+    return ds;
+}
+
+static VkPipelineColorBlendAttachmentState key_blend(const PipeKey *k) {
+    VkPipelineColorBlendAttachmentState ba = {0};
+    ba.blendEnable = k->blend_on;
+    ba.srcColorBlendFactor = (VkBlendFactor)k->srcf;
+    ba.dstColorBlendFactor = (VkBlendFactor)k->dstf;
+    ba.colorBlendOp = (VkBlendOp)k->eq;
+    /* PSP: dst alpha = clamp(sa + da); a constant stencil of 0 (stencil_fixed_alpha) stores 0 */
+    ba.srcAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+    ba.dstAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+    ba.alphaBlendOp = VK_BLEND_OP_ADD;
+    ba.colorWriteMask = k->cmask;
+    return ba;
+}
+
+/* ---- blend, culling and depth set while recording (#4076) ----------------------------------------
+ *
+ * A pipeline that no cache holds takes the driver a few hundred milliseconds, and the guest waits for
+ * it at the first draw that needs it. With VK_EXT_extended_dynamic_state and _state3 (sdl3vk.c says when
+ * the device has them on) most of a key is no part of the pipeline: every batch that takes one shader pair
+ * shares one pipeline, gegpu_init makes the ones a game can need before it starts, and dyn_state_record
+ * gives each batch its state. What stays in the key: the shader modules (tnl, nokill) and whether depth is
+ * biased. A device with the first extension alone (s_dyn_state 1) keeps the blending and the write mask in the key too, and what
+ * such a pipeline costs at a state's first draw is special_first's business. SR_GPU_DYNAMIC_STATE=0 keeps a pipeline per state. */
+static int s_dyn_state = 0;
+static PFN_vkCmdSetCullModeEXT s_set_cull;
+static PFN_vkCmdSetDepthTestEnableEXT s_set_ztest;
+static PFN_vkCmdSetDepthWriteEnableEXT s_set_zwrite;
+static PFN_vkCmdSetDepthCompareOpEXT s_set_zfunc;
+static PFN_vkCmdSetColorBlendEnableEXT s_set_blend_on;
+static PFN_vkCmdSetColorBlendEquationEXT s_set_blend;
+static PFN_vkCmdSetColorWriteMaskEXT s_set_cmask;
+
+static void dyn_state_init(int device_sets) {
+    s_set_cull     = (PFN_vkCmdSetCullModeEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullModeEXT");
+    s_set_ztest    = (PFN_vkCmdSetDepthTestEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthTestEnableEXT");
+    s_set_zwrite   = (PFN_vkCmdSetDepthWriteEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthWriteEnableEXT");
+    s_set_zfunc    = (PFN_vkCmdSetDepthCompareOpEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthCompareOpEXT");
+    s_set_blend_on = (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEnableEXT");
+    s_set_blend    = (PFN_vkCmdSetColorBlendEquationEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorBlendEquationEXT");
+    s_set_cmask    = (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(s_dev, "vkCmdSetColorWriteMaskEXT");
+    s_dyn_state = !(s_set_cull && s_set_ztest && s_set_zwrite && s_set_zfunc) ? 0
+                  : device_sets == 2 && !(s_set_blend_on && s_set_blend && s_set_cmask) ? 1 : device_sets;
+    fprintf(stderr, "gegpu: pipelines: %s\n", s_dyn_state == 2 ? "one per shader (blend, culling and depth are set while recording)"
+                    : s_dyn_state ? "one per way to blend (culling and depth are set while recording)" : "one per PSP state");
+}
+
+/* The key of the pipeline that draws `k`. `rmw` is pipe_make's. What rmw_pc hands over is in none of them. Fixed-function
+ * MIN and MAX ignore both RGB factors, so those draws share a pipeline; alpha still uses the separate ADD state. */
+static PipeKey pipe_shared_key(const PipeKey *k, int rmw) {
+    /* The interlock's shader has no discard-free form (kill_variant_key never sets it for one). */
+    if (s_dyn_state == 2) return (PipeKey){ .tnl = k->tnl, .zbias = k->zbias != 0, .nokill = rmw ? 0 : k->nokill, .dyn = 2 };
+    PipeKey d = *k;
+    if (rmw) d.nokill = 0;
+    if (d.blend_on && (d.eq == VK_BLEND_OP_MIN || d.eq == VK_BLEND_OP_MAX)) d.srcf = d.dstf = VK_BLEND_FACTOR_ONE;
+    if (rmw) d.cmask = 0;
+    if (rmw == 2 || s_dyn_state) d.ztest = d.zwrite = d.zfunc = 0;
+    if (s_dyn_state) {
+        if (!d.blend_on) d.srcf = d.dstf = d.eq = 0;
+        d.cull = 0;
+        d.zbias = k->zbias != 0;
+        d.dyn = 1;
+    }
+    return d;
+}
+
+/* What the command buffer holds of it. A new render pass starts unknown, as BatchCommandState does. */
+typedef struct { PipeKey key; int known; } DynState;
+
+/* Sets what batch state `k` needs and `s` doesn't hold yet, after the pipeline is bound. The passes never mix the
+ * three kinds of `rmw`, so no bind takes a value back that was set here. */
+static void dyn_state_record(VkCommandBuffer cmd, DynState *s, const PipeKey *k, int rmw) {
+    const PipeKey *o = &s->key;
+    const int all = !s->known;
+    if (all || o->cull != k->cull) s_set_cull(cmd, k->cull);
+    if (rmw != 2) {
+        const VkPipelineDepthStencilStateCreateInfo ds = key_depth(k, rmw);
+        if (all || o->ztest != k->ztest) s_set_ztest(cmd, ds.depthTestEnable);
+        if (all || o->zwrite != k->zwrite) s_set_zwrite(cmd, ds.depthWriteEnable);
+        if (all || o->zfunc != k->zfunc) s_set_zfunc(cmd, ds.depthCompareOp);
+    }
+    if (!rmw && s_dyn_state == 2) {
+        const VkPipelineColorBlendAttachmentState ba = key_blend(k);
+        if (all || o->blend_on != k->blend_on) s_set_blend_on(cmd, 0, 1, &ba.blendEnable);
+        if (all || o->srcf != k->srcf || o->dstf != k->dstf || o->eq != k->eq || o->azero != k->azero) {
+            const VkColorBlendEquationEXT eq = { ba.srcColorBlendFactor, ba.dstColorBlendFactor, ba.colorBlendOp,
+                                                 ba.srcAlphaBlendFactor, ba.dstAlphaBlendFactor, ba.alphaBlendOp };
+            s_set_blend(cmd, 0, 1, &eq);
+        }
+        if (all || o->cmask != k->cmask) s_set_cmask(cmd, 0, 1, &ba.colorWriteMask);
+    }
+    s->key = *k;
+    s->known = 1;
+}
+
+/* The words a special pipeline holds as constants, in the order of psp.frag's constant_id 4 to 11 (special_key). */
+enum { SPW_CFG_X, SPW_CFG_Y, SPW_BL_X, SPW_BL_Y, SPW_BL_Z, SPW_BL_W, SPW_NEED, SPW_CFG_Z, SPECIAL_WORDS };
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_selftest_pipe_flagged;   /* how often the driver was told not to compile (pipe_from_caches) */
+#endif
+
+/* `rmw`: the RMW variant (#2109): psp_frag_rmw, no colour attachment, the depth-only pass and the
+ * storage-image set 2. 1 tests depth in the pipeline, early; 2 (a shader-depth run) leaves the pipeline's
+ * depth test off and has the shader test it (k_ztest, its specialization constant). `special`: the SPECIAL_WORDS
+ * of a special pipeline, NULL for a general one. This one only calls the
  * driver: it reads objects gegpu_init made and writes no renderer state, so the start-up check may use
  * it beside the renderer's caches and counters. */
-static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPipeline *out) {
+static VkResult pipe_make(const PipeKey *k, int rmw, const int32_t *special, VkPipelineCache cache, int ask, VkPipeline *out) {
     VkPipelineShaderStageCreateInfo st[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : k->nokill ? s_fs_nokill : s_fs; st[1].pName = "main";
-    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
-    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
-    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
-#if SR_GPU_DSTREAD_MUTANT == 1
-    rmw_consts.cmask = 0;
-#endif
-    if (rmw == 2) {
-        rmw_consts.zfunc = (int32_t)k->zfunc;
-#if SR_GPU_DSTREAD_MUTANT == 13
-        rmw_consts.zfunc = VK_COMPARE_OP_ALWAYS;
-#endif
-        rmw_consts.zwrite = k->zwrite || SR_GPU_DSTREAD_MUTANT == 17 ? VK_TRUE : VK_FALSE;
-    }
-    const VkSpecializationMapEntry rmw_entries[3] = {
-        { 0, (uint32_t)offsetof(RmwConsts, cmask), sizeof(int32_t) },
-        { 1, (uint32_t)offsetof(RmwConsts, zfunc), sizeof(int32_t) },
-        { 2, (uint32_t)offsetof(RmwConsts, zwrite), sizeof(VkBool32) },
-    };
-    VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
-    if (rmw) st[1].pSpecializationInfo = &rmw_spec;
+    int32_t consts[2 + SPECIAL_WORDS] = { rmw == 2, special != NULL };   /* psp.frag constant_id 0 k_ztest, 3 k_special, ... */
+    VkSpecializationMapEntry entries[2 + SPECIAL_WORDS];
+    for (uint32_t i = 0; i < 2u + SPECIAL_WORDS; i++)
+        entries[i] = (VkSpecializationMapEntry){ i ? i + 2u : 0u, i * (uint32_t)sizeof consts[0], sizeof consts[0] };
+    if (special) memcpy(consts + 2, special, SPECIAL_WORDS * sizeof consts[0]);
+    const VkSpecializationInfo spec = { special ? 2u + SPECIAL_WORDS : 1u, entries, sizeof consts, consts };
+    if (rmw || special) st[1].pSpecializationInfo = &spec;
 
     VkVertexInputBindingDescription bind[3];
     for (uint32_t i = 0; i < 3; i++)
@@ -3113,31 +3325,26 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
-    VkPipelineDepthStencilStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-    ds.depthTestEnable = k->ztest && rmw != 2;
-#if SR_GPU_DSTREAD_MUTANT == 5
-    if (rmw) ds.depthTestEnable = VK_FALSE;
-#endif
-    ds.depthWriteEnable = k->zwrite && rmw != 2;
-    ds.depthCompareOp = (VkCompareOp)k->zfunc;
-
-    VkPipelineColorBlendAttachmentState ba = {0};
-    ba.blendEnable = k->blend_on;
-    ba.srcColorBlendFactor = (VkBlendFactor)k->srcf;
-    ba.dstColorBlendFactor = (VkBlendFactor)k->dstf;
-    ba.colorBlendOp = (VkBlendOp)k->eq;
-    /* PSP: dst alpha = clamp(sa + da); a constant stencil of 0 (stencil_fixed_alpha) stores 0 */
-    ba.srcAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-    ba.dstAlphaBlendFactor = k->azero ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-    ba.alphaBlendOp = VK_BLEND_OP_ADD;
-    ba.colorWriteMask = k->cmask;
+    const VkPipelineDepthStencilStateCreateInfo ds = key_depth(k, rmw);
+    const VkPipelineColorBlendAttachmentState ba = key_blend(k);
     VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     cb.attachmentCount = rmw ? 0u : 1u; cb.pAttachments = rmw ? NULL : &ba;
 
-    VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                             VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BIAS };
+    VkDynamicState dyn[11] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
     VkPipelineDynamicStateCreateInfo dn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dn.dynamicStateCount = k->zbias ? 4 : 3; dn.pDynamicStates = dyn;
+    dn.dynamicStateCount = 3; dn.pDynamicStates = dyn;
+    if (k->zbias) dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
+    if (k->dyn) dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_CULL_MODE_EXT;   /* what dyn_state_record sets */
+    if (k->dyn && rmw != 2) {
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+    }
+    if (k->dyn == 2 && !rmw) {
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+        dyn[dn.dynamicStateCount++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+    }
 
     VkGraphicsPipelineCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     pci.stageCount = 2; pci.pStages = st;
@@ -3146,15 +3353,119 @@ static VkResult pipe_make(const PipeKey *k, int rmw, VkPipelineCache cache, VkPi
     pci.pMultisampleState = &ms; pci.pDepthStencilState = &ds;
     pci.pColorBlendState = &cb; pci.pDynamicState = &dn;
     pci.layout = rmw ? s_playout_rmw : s_playout; pci.renderPass = rmw ? s_rp_rmw : s_rp;
+    if (ask) pci.flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (pci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT) s_selftest_pipe_flagged++;
+#endif
 
     return vkCreateGraphicsPipelines(s_dev, cache, 1, &pci, NULL, out);
 }
 
-/* pipe_make through the open cache, counted and timed. */
+/* What one more general pipeline costs this driver, when it has compiled the shader before. Qualcomm's keeps the compiled shader: a
+ * millisecond. Intel's compiles the whole shader again, about a second (s_general_dear): then a new state starts with a pipeline of its own
+ * (special_first). A quick creation proves nothing, because a cache may have answered; a slow one does, unless a worker was inside the
+ * driver, which may let the two take turns, or the system let the game wait. Two slow ones in a row settle it, and a file beside the pipeline
+ * cache keeps that for later starts, whose caches would hide it. A new driver or another shader makes the file void, as it does the caches. */
+static int s_general_dear = 0;
+static int s_general_known = 0;            /* an earlier start found that out */
+static atomic_int s_general_quick;         /* quick ones in a row that the worker had to compile (general_made) */
+static int s_cache_control = 0;            /* the driver can be asked for a pipeline that needs no compiling (sdl3vk.h cache_control) */
+static uint64_t s_general_ns = 0;          /* how long one takes, when dear */
+static uint64_t s_general_slow_ns = 0;     /* the last one, if it was slow */
+static atomic_int s_pipe_workers;          /* workers inside the driver now, */
+static atomic_uint s_pipe_worker_jobs;     /* and how often one went in */
+static int s_special_due = 0;              /* entries the worker has not been told of (special_wake) */
+#define GENERAL_DEAR_NS 50000000u
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_general_still;       /* the times settle nothing: a busy computer must not change what a case has set */
+#endif
+
+static void pipe_worker_enters(void) { atomic_fetch_add(&s_pipe_worker_jobs, 1u); atomic_fetch_add(&s_pipe_workers, 1); }
+static void pipe_worker_leaves(void) { atomic_fetch_sub(&s_pipe_workers, 1); }
+
+static int pipe_shader_known(const PipeKey *k, int rmw) {
+    if (rmw) return s_rmw_pipe_n[rmw - 1] > 0;
+    for (int i = 0; i < s_pipe_n; i++)
+        if (s_pipes[i].key.tnl == k->tnl && s_pipes[i].key.nokill == k->nokill) return 1;
+    return 0;
+}
+
+static int general_file(char *path, size_t n) {
+    const size_t dir = strlen(s_pcache_path) - strlen(s_pcache_name);
+    return s_pcache && snprintf(path, n, "%.*sgegpu-%08x-%08x.vkpd", (int)dir, s_pcache_path, (unsigned)s_pcache_key.vendor_id,
+                                (unsigned)s_pcache_key.device_id) < (int)n;
+}
+
+/* What an earlier start found out. Before gegpu_init makes its first pipeline. */
+static void general_load(void) {
+    char path[4200];
+    uint8_t *buf = NULL;
+    size_t n = 0;
+    const char *why = NULL;
+    s_general_dear = 0;
+    s_general_ns = s_general_slow_ns = 0;
+    atomic_store(&s_general_quick, 0);
+    if (general_file(path, sizeof path) && nk_pcache_read_file_max(path, &buf, &n, &why, NK_PCACHE_HEADER + 4u))
+        s_general_ns = (uint64_t)nk_pdear_check(buf, n, &s_pcache_key) * 1000000u;
+    s_general_dear = s_general_known = s_general_ns != 0;
+    free(buf);
+}
+
+static void general_save(void) {   /* where this fails, a later start finds out again */
+    char path[4200];
+    size_t n = 0;
+    const char *why = NULL;
+    uint8_t *file = nk_pdear_pack(&s_pcache_key, (uint32_t)(s_general_ns / 1000000u), &n);
+    if (file && general_file(path, sizeof path)) (void)nk_pcache_write_file(path, file, n, &why);
+    free(file);
+}
+
+/* A general pipeline took `ns`. `known`: the driver had compiled its shader before. `alone`: no worker was in the driver when it began, and
+ * `jobs` had gone in until then. Nobody asks where one pipeline serves all states. */
+static void general_timed(uint64_t ns, int known, int alone, unsigned jobs) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_general_still) return;
+#endif
+    if (s_general_dear || s_dyn_state == 2 || !known || !alone || jobs != atomic_load(&s_pipe_worker_jobs)) return;
+    const uint64_t last = s_general_slow_ns;
+    s_general_slow_ns = ns > GENERAL_DEAR_NS ? ns : 0;
+    if (!last || !s_general_slow_ns) return;
+    s_general_dear = 1;
+    s_general_ns = ns < last ? ns : last;
+    general_save();
+}
+
+/* The worker made a general pipeline in `ns`. special_general_awaited had asked the driver, and no cache held it, so its time does prove
+ * something: two quick ones in a row show that the slow ones were the system's doing. general_dear, on the game's thread, then takes the
+ * verdict back, in the file too. */
+static void general_made(uint64_t ns) {
+    if (ns >= GENERAL_DEAR_NS) atomic_store(&s_general_quick, 0);
+    else if (s_cache_control) atomic_fetch_add(&s_general_quick, 1);
+}
+static int general_dear(void) {
+    if (!s_general_dear || atomic_load(&s_general_quick) < 2) return s_general_dear;
+    atomic_store(&s_general_quick, 0);
+    s_general_dear = 0;
+    s_general_ns = s_general_slow_ns = 0;
+    general_save();
+    return 0;
+}
+
+static int s_pipe_ask = 0;                 /* pipe_from_caches is asking */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static int s_selftest_pipe_ask;            /* what the caches answer: 0 the driver says, 1 they hold every pipeline, -1 none */
+static unsigned s_selftest_pipe_asked, s_selftest_pipe_had;   /* how often they were asked, and had it */
+static int s_selftest_create_due;          /* entries held back from the worker while the last pipeline was made (special_wake) */
+#endif
+
+/* pipe_make through the open cache, counted and timed. VK_NULL_HANDLE without a word where pipe_from_caches asks and the driver would
+ * have to compile. */
 static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     uint64_t profile_started = cpu_profile_now();
     VkPipeline p = VK_NULL_HANDLE;
     uint64_t perf_started = sr_perf_now_ns();
+    const unsigned jobs = atomic_load(&s_pipe_worker_jobs);
+    const int alone = !atomic_load(&s_pipe_workers);
     const uint64_t create_started = SDL_GetTicksNS();
 #ifdef SR_PCACHE_SELFTEST_NULL_MUTANT
     /* gpu-coherence-pcache-mutant: pipelines bypass the cache; pipeline-cache-cold must fail. */
@@ -3162,16 +3473,26 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #else
     const VkPipelineCache cache = s_pcache;
 #endif
+    int ask = s_pipe_ask;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_pipe_asked += ask != 0;
+    if (ask && s_selftest_pipe_ask < 0) return VK_NULL_HANDLE;
+    if (s_selftest_pipe_ask > 0) ask = 0;
+    s_selftest_create_due = s_special_due;
+#endif
     VkResult r =
 #ifdef SR_GPU_COHERENCE_SELFTEST
-        s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
+        !s_pipe_ask && s_selftest_pipeline_create_fail ? (s_selftest_pipeline_create_fail = 0, VK_ERROR_OUT_OF_HOST_MEMORY) :
 #endif
-        pipe_make(k, rmw, cache, &p);
+        pipe_make(k, rmw, NULL, cache, ask, &p);
+    if (r == VK_PIPELINE_COMPILE_REQUIRED_EXT) return VK_NULL_HANDLE;
     uint64_t create_ns = SDL_GetTicksNS() - create_started;
 #ifdef SR_GPU_COHERENCE_SELFTEST
-    if (s_selftest_pipeline_create_ns) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+    if (s_selftest_pipeline_create_ns && !s_pipe_ask) { create_ns = s_selftest_pipeline_create_ns; s_selftest_pipeline_create_ns = 0; }
+    s_selftest_pipe_had += s_pipe_ask != 0 && r == VK_SUCCESS;
 #endif
     pipe_note_create(k, rmw, create_ns);
+    if (r == VK_SUCCESS) general_timed(create_ns, pipe_shader_known(k, rmw), alone, jobs);
     if (r == VK_SUCCESS) {
         s_pcache_creates++;
         if (cache != VK_NULL_HANDLE && cache == s_pcache) s_pcache_through++;   /* the handle the call took */
@@ -3266,7 +3587,7 @@ enum { PREWARM_QUEUED, PREWARM_MAKING, PREWARM_DONE, PREWARM_FAILED, PREWARM_TAK
 /* One record of the list. `rmw` is pipe_make's: 0 the ordinary pipeline, 1 and 2 the interlock's. */
 typedef struct { PipeKey key; uint8_t rmw; } PrewarmRec;
 _Static_assert(sizeof(PrewarmRec) == sizeof(PipeKey) + 1u, "a record has no padding: it is written as bytes");
-_Static_assert(sizeof(PipeKey) == 13u, "a new PipeKey field needs its range in prewarm_rec_valid");
+_Static_assert(sizeof(PipeKey) == 14u, "a new PipeKey field needs its range in prewarm_rec_valid");
 typedef struct { PrewarmRec rec; atomic_int state; VkPipeline pipe; } PrewarmJob;
 static int s_prewarm = 0;                      /* on: the list is written at shutdown */
 static PrewarmJob *s_prewarm_jobs = NULL;      /* the loaded list, in its order */
@@ -3288,12 +3609,16 @@ static int prewarm_rec_valid(const PrewarmRec *r) {
     if (k->blend_on > 1u || k->ztest > 1u || k->zwrite > 1u || k->tnl > 1u || k->azero > 1u || k->nokill > 1u) return 0;
     if (k->srcf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE || k->dstf > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return 0;
     if (k->eq > VK_BLEND_OP_MAX || k->zfunc > VK_COMPARE_OP_ALWAYS || k->cull > VK_CULL_MODE_FRONT_AND_BACK) return 0;
-    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u) return 0;
+    if (k->cmask > 15u || k->zbias > 2u || (k->zbias && k->zwrite) || r->rmw > 2u || k->dyn > 2u) return 0;
+    if (k->dyn && (k->cull || k->ztest || k->zwrite || k->zfunc || k->zbias > 1u)) return 0;        /* pipe_shared_key */
+    if (k->dyn == 2u && (k->blend_on || k->srcf || k->dstf || k->eq || k->cmask || k->azero)) return 0;
+    if (r->rmw && (k->cmask || (r->rmw == 2u && (k->ztest || k->zwrite || k->zfunc)))) return 0;    /* the same */
     return !r->rmw || (!k->blend_on && !k->nokill);     /* rmw_refuses, kill_variant_key */
 }
 
 /* Can this run draw with the pipeline? What pipe_make would need is there, and a draw may ask for it. */
 static int prewarm_rec_useful(const PrewarmRec *r) {
+    if (r->key.dyn != s_dyn_state) return 0;
     if (r->rmw && (!s_dst_interlock || (r->rmw == 2 && s_depth32))) return 0;
     if (r->key.tnl && !s_vs_tnl) return 0;
     if (r->key.nokill && !s_kill_variants) return 0;
@@ -3314,7 +3639,9 @@ static int SDLCALL prewarm_worker(void *unused) {
             while (atomic_load(&s_selftest_prewarm_hold) == 2) SDL_Delay(1);
         }
 #endif
-        const int ok = pipe_make(&j->rec.key, j->rec.rmw, s_pcache, &j->pipe) == VK_SUCCESS;
+        pipe_worker_enters();
+        const int ok = pipe_make(&j->rec.key, j->rec.rmw, NULL, s_pcache, 0, &j->pipe) == VK_SUCCESS;
+        pipe_worker_leaves();
         if (!ok) j->pipe = VK_NULL_HANDLE;
         s_prewarm_made += ok;
         atomic_store_explicit(&j->state, ok ? PREWARM_DONE : PREWARM_FAILED, memory_order_release);
@@ -3342,6 +3669,14 @@ static VkPipeline prewarm_take(const PipeKey *k, int rmw) {
         return p;
     }
     return VK_NULL_HANDLE;
+}
+
+/* Is the pipeline for this key made ahead and not taken yet? */
+static int prewarm_ready(const PipeKey *k, int rmw) {
+    for (int i = 0; i < s_prewarm_n; i++)
+        if (s_prewarm_jobs[i].rec.rmw == rmw && !memcmp(&s_prewarm_jobs[i].rec.key, k, sizeof *k))
+            return atomic_load_explicit(&s_prewarm_jobs[i].state, memory_order_acquire) == PREWARM_DONE;
+    return 0;
 }
 
 /* Joins the worker: at most the one pipeline it is making is waited for. Also an atexit handler
@@ -3481,16 +3816,485 @@ static void prewarm_close(int save) {
     s_prewarm = 0;
 }
 
+/* ---- special pipelines: psp.frag for one draw state ------------------------------------------------
+ *
+ * psp.frag chooses between everything a PSP can draw while it draws, and every pixel pays for that, most of all on a phone
+ * or a chip inside the processor. A special pipeline gets the words those choices read as constants, with a word that says what
+ * the batch's primitives use (psp.frag k_special and need), so the driver leaves out what the state never runs. The
+ * pixels are the general pipeline's.
+ *
+ * Nothing waits for one. The first draw of a state enters it here and goes on with the general pipeline. A worker makes the
+ * special one, the most drawn state first, and the draws after that take it.
+ *
+ * Where the device doesn't set the blending while recording, a state may have no general pipeline yet, and then the game has to wait for one,
+ * whichever (#4076). Where a general one is quick to make, the game makes it, as always, and the worker the special one. Where it is dear
+ * (s_general_dear) the game makes the state's own pipeline first (special_first), which takes about a fifth of the time, and the worker the
+ * general one, which later states that blend alike start with.
+ *
+ *   SR_GPU_SPECIAL_PIPELINES  0: none. Unset or 1: as above. 2: the first draw makes it and waits (the self-tests, so that a
+ *                             run doesn't depend on the worker's speed).
+ *
+ * They have a pipeline cache of their own, one file for each title (vkps, beside the renderer's file and in its format): a title
+ * uses a few hundred, at up to 50 KB each, and the one file that all titles share would carry every title's through every start.
+ *
+ * The hand-over: the recording thread fills an entry, publishes it by the count (release) and posts the semaphore once for it. Whoever
+ * takes the entry from QUEUED to MAKING makes its pipeline, writes it and then the state (release). A state whose pipeline cannot be
+ * made keeps the general one. What the worker reads of the driver's objects, and why it is joined before they go: prewarm_worker. */
+typedef struct {
+    PipeKey key;                           /* pipe_shared_key's */
+    uint8_t rmw;                           /* pipe_make's rmw */
+    uint8_t general;                       /* 1: the general pipeline for `key`; its words are 0 */
+    int32_t word[SPECIAL_WORDS];
+} SpecialKey;
+_Static_assert(sizeof(SpecialKey) == 16u + SPECIAL_WORDS * 4u, "no padding: keys are compared and hashed as bytes");
+enum { SPECIAL_QUEUED, SPECIAL_MAKING, SPECIAL_READY, SPECIAL_FAILED, SPECIAL_TAKEN };   /* TAKEN: a general one, now in s_pipes */
+typedef struct {
+    SpecialKey key;
+    atomic_uint draws;
+    atomic_int state;
+    VkPipeline pipe;
+    atomic_uint began_ms;                  /* when somebody began to make it, SDL_GetTicks + 1; 0 before */
+} SpecialPipe;
+#define SPECIAL_MAX 1024                   /* states in one run; the ones after them keep the general pipeline */
+static SpecialPipe s_special[SPECIAL_MAX];
+static atomic_int s_special_n;
+static uint16_t s_special_slot[2 * SPECIAL_MAX];   /* open addressing over special_hash: entry number + 1, 0 empty */
+static int s_special_mode = 0;             /* SR_GPU_SPECIAL_PIPELINES */
+static int s_special_last = 0;             /* the entry of the batch before */
+static int s_special_full = 0;
+static int s_special_states = 0, s_special_made = 0;   /* what the table has held, for the exit line (special_drop) */
+static SDL_Thread *s_special_thread = NULL;
+static SDL_Semaphore *s_special_wake = NULL;   /* one post for each queued entry, and one to stop */
+static atomic_int s_special_stop;
+static uint64_t s_special_ns = 0;          /* the worker's: read after the join */
+static unsigned long s_special_draws = 0, s_special_early = 0;   /* batches that took theirs, and that came before it */
+static VkPipelineCache s_special_cache = VK_NULL_HANDLE;
+static char s_special_path[4096];          /* its file; "" without one */
+static size_t s_special_loaded_n = 0;      /* the data it started from */
+static unsigned long s_special_waits = 0;  /* states the game waited for (special_first), */
+static uint64_t s_special_wait_ns = 0;     /* and how long */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static atomic_int s_selftest_special_hold; /* 1: the worker stands before its next pipeline and answers with 2. 3: it stands while it makes a
+                                              general one, and answers with 4. For half a minute at most, so that a lost wake-up shows as a failure */
+static int s_selftest_special_fail;        /* the next one cannot be made */
+static int s_selftest_special_fault;       /* a planted fault (special-mixed, gpu-special-mutants, special-cache): 1 to 10 leaves that NEED_ bit out of every key,
+                                              12 to 19 a word (SPW_CFG_X first), 20 takes the state from the authentic image's
+                                              constants in the twin's pass too, 21 asks the batch's first triangle alone, 22 gives the
+                                              driver no cache */
+static atomic_uint s_selftest_special_through;   /* pipelines made with the title's cache */
+static unsigned s_selftest_special_shared;       /* first draws whose wait ended with the general pipeline */
+#endif
+
+/* psp.frag's NEED_ bits, the same values. The three that say where a texel's place comes from are NEED_SPRITE << the kind tri_uvq
+ * writes into a triangle's third vertex. */
+enum { NEED_BIND = 1, NEED_ZRANGE = 2, NEED_LIGHT = 4, NEED_CLAMP = 8, NEED_SPAN = 16, NEED_FOOT = 32, NEED_CUT_OFF = 64,
+       NEED_SPRITE = 128, NEED_CUT = 256, NEED_PLANES = 512 };
+
+/* What the primitives of `b` use, from their vertices (`verts`: the array the pass reads). `spans`: a triangle's level of detail may
+ * stand in the box (tri_lod_box). psp_tnl.vert leaves the box free and makes no planes. */
+static uint32_t special_primitives(const Batch *b, const GpuVert *verts, int spans) {
+    if (b->key.tnl) return NEED_LIGHT | NEED_FOOT | NEED_CUT;
+    uint32_t need = 0, light = 0, count = b->count;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_special_fault == 21) count = 3u;
+#endif
+    for (const GpuVert *v = verts + b->first, *end = v + count; v < end; v += 3) {
+        uint32_t mark = 0;
+        light |= v[0].highlight | v[1].highlight | v[2].highlight;
+        need |= (uint32_t)NEED_SPRITE << v[2].plane[3];
+        if (spans) memcpy(&mark, &v[0].box[1], sizeof mark);
+        if (mark >> 31) need |= NEED_SPAN | (mark >> 30 & 1u ? NEED_CUT_OFF : 0u);
+        else need |= NEED_FOOT | (v[0].box[0] <= v[0].box[2] || v[0].box[1] <= v[0].box[3] ? NEED_CLAMP : 0u);
+    }
+    return need | (light & 0xFFFFFFu ? NEED_LIGHT : 0u);
+}
+
+/* The key of the special pipeline for `b` drawn with the constants `pc` and the pipeline state `key`. It holds what psp.frag reads as a
+ * choice. What the shader reads as data (references, masks, colours) comes from the push constants there too, and a word this state
+ * never reads is 0 here, so that one pipeline serves all the states that draw alike. */
+static void special_key(SpecialKey *k, const Batch *b, const PushPC *pc, const PipeKey *key, int rmw, const GpuVert *verts) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s_selftest_special_fault == 20 && !rmw) pc = &b->pc;
+#endif
+    const uint32_t x = (uint32_t)pc->cfg[0], y = (uint32_t)pc->cfg[1], z = (uint32_t)pc->cfg[2], flags = x >> 8;
+    const uint32_t bl = (uint32_t)pc->bl[0], scale = (uint32_t)pc->bl[1] & 0xFFu;
+    const int shade = !(flags & F_CLEAR), tex = shade && (flags & F_TEX), lod = tex && (flags & F_LODFRAG);
+    const int spans = lod && (flags & F_PERSP), bind = tex && !lod && pc->texenv[3] > 0.0f, finer = (bl >> 30 & 1u) != 0u;
+    const uint32_t used = special_primitives(b, verts, spans);
+    uint32_t need = (shade ? used & NEED_LIGHT : 0u) | (tex ? used & NEED_CLAMP : 0u) | (bind ? NEED_BIND : 0u);
+    if ((flags & F_PERSP) && ((z & 0xFFFFu) > 0u || pc->cfg[3] < 65535 || b->key.zbias)) need |= NEED_ZRANGE;
+    if (spans) need |= used & (NEED_SPAN | NEED_FOOT | (scale <= 1u ? NEED_CUT_OFF : 0u));
+    /* Above 1x every triangle's place comes from its interpolated coordinate, and a finer picture gives all of them to the sampler. */
+    const uint32_t planes = used & (NEED_CUT | NEED_PLANES);
+    if (tex && !finer) need |= (used & NEED_SPRITE) | (scale <= 1u ? planes : planes ? NEED_CUT : 0u);
+
+    memset(k, 0, sizeof *k);
+    k->key = pipe_shared_key(key, rmw);
+    k->rmw = (uint8_t)rmw;
+    k->word[SPW_NEED] = (int32_t)need;
+    k->word[SPW_CFG_X] = (int32_t)(tex ? x : x & ~(0xFFu | (uint32_t)(F_RGBA | F_DBL | F_NEAREST | F_LODFRAG | F_HOSTMIP |
+                                                                     7 << F_TSCALE_SHIFT) << 8));
+    k->word[SPW_CFG_Y] = (int32_t)((shade ? y & 7u : 0u) | (tex && (lod || bind || (flags & F_CTEST)) ? y & 0xFF000000u : 0u));
+    k->word[SPW_CFG_Z] = (int32_t)(rmw ? z >> 16 & (rmw == 2 ? 0xFFu : 0xFu) : 0u);
+    k->word[SPW_BL_X] = (int32_t)((bl & 0x60000000u) | (flags & F_SHBLEND ? bl & 0x7FFFFu : 0u) |
+                                  (bl >> 28 & 1u ? bl & 0x1F000000u : 0u));
+    k->word[SPW_BL_Y] = (int32_t)scale;
+    if (flags & F_STENCIL) {
+        k->word[SPW_BL_Z] = pc->bl[2] & 7;
+        k->word[SPW_BL_W] = pc->bl[3] & 0x70007;
+    }
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    const int fault = s_selftest_special_fault;
+    if (fault >= 1 && fault <= 10) k->word[SPW_NEED] &= ~(1 << (fault - 1));
+    if (fault >= 12 && fault < 12 + SPECIAL_WORDS) k->word[fault - 12] = 0;
+#endif
+}
+
+static uint32_t special_hash(const SpecialKey *k) {
+    uint32_t w[sizeof *k / sizeof(uint32_t)];
+    memcpy(w, k, sizeof w);
+    uint64_t h = 0;
+    for (size_t i = 0; i < sizeof w / sizeof w[0]; i++) {
+        h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+    }
+    return (uint32_t)h;
+}
+
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static void special_stand(int answer) {
+    for (int ms = 0; atomic_load(&s_selftest_special_hold) == answer && ms < 30000; ms++) SDL_Delay(1);
+}
+#endif
+
+/* Makes the pipeline of entry `s` and hands it over, unless somebody else has. Returns the time it took. */
+static uint64_t special_make(SpecialPipe *s) {
+    int want = SPECIAL_QUEUED;
+    if (!atomic_compare_exchange_strong(&s->state, &want, SPECIAL_MAKING)) return 0;
+    atomic_store(&s->began_ms, (unsigned)SDL_GetTicks() + 1u);
+    const uint64_t started = SDL_GetTicksNS();
+    VkPipelineCache cache = s->key.general ? s_pcache : s_special_cache;
+    VkPipeline p = VK_NULL_HANDLE;
+    int ok = 1;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (s->key.general && atomic_load(&s_selftest_special_hold) == 3) {
+        atomic_store(&s_selftest_special_hold, 4);
+        special_stand(4);
+    }
+    if (s_selftest_special_fail) ok = s_selftest_special_fail = 0;
+    if (s_selftest_special_fault == 22) cache = VK_NULL_HANDLE;
+    if (ok && cache != VK_NULL_HANDLE && cache == s_special_cache) s_selftest_special_through++;
+#endif
+    ok = ok && pipe_make(&s->key.key, s->key.rmw, s->key.general ? NULL : s->key.word, cache, 0, &p) == VK_SUCCESS;
+    s->pipe = ok ? p : VK_NULL_HANDLE;
+    atomic_store_explicit(&s->state, ok ? SPECIAL_READY : SPECIAL_FAILED, memory_order_release);
+    return SDL_GetTicksNS() - started;
+}
+
+static int SDLCALL special_worker(void *unused) {
+    (void)unused;
+    (void)SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+    for (;;) {
+        SDL_WaitSemaphore(s_special_wake);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        if (atomic_load(&s_selftest_special_hold) == 1) {
+            atomic_store(&s_selftest_special_hold, 2);
+            special_stand(2);
+        }
+#endif
+        if (atomic_load_explicit(&s_special_stop, memory_order_acquire)) return 0;
+        SpecialPipe *most = NULL;
+        unsigned most_draws = 0;
+        for (int i = 0, n = atomic_load_explicit(&s_special_n, memory_order_acquire); i < n; i++) {
+            const unsigned draws = atomic_load_explicit(&s_special[i].draws, memory_order_relaxed);
+            if (atomic_load_explicit(&s_special[i].state, memory_order_relaxed) != SPECIAL_QUEUED) continue;
+            if (!most || draws > most_draws) { most = &s_special[i]; most_draws = draws; }
+        }
+        if (!most) continue;
+        pipe_worker_enters();
+        const uint64_t ns = special_make(most);
+        pipe_worker_leaves();
+        s_special_ns += ns;
+        /* One that failed says nothing of the time. Nor does one beside SR_GPU_PREWARM's worker, which may have put the same one into the
+         * cache since the driver was asked. */
+        if (ns && most->key.general && !s_prewarm_n && atomic_load_explicit(&most->state, memory_order_relaxed) != SPECIAL_FAILED)
+            general_made(ns);
+    }
+}
+
+/* The slot that names the entry of `k`, or the free one where it belongs. */
+static uint32_t special_slot(const SpecialKey *k) {
+    uint32_t at = special_hash(k) % (2u * SPECIAL_MAX);
+    while (s_special_slot[at] && memcmp(&s_special[s_special_slot[at] - 1].key, k, sizeof *k) != 0) at = (at + 1u) % (2u * SPECIAL_MAX);
+    return at;
+}
+
+/* The entry of `k`, entered when it is new; NULL when the table is full. */
+static SpecialPipe *special_entry(const SpecialKey *k) {
+    const int n = atomic_load_explicit(&s_special_n, memory_order_relaxed);   /* this thread's own count */
+    if (s_special_last < n && !memcmp(&s_special[s_special_last].key, k, sizeof *k)) return &s_special[s_special_last];
+    const uint32_t at = special_slot(k);
+    if (s_special_slot[at]) return &s_special[s_special_last = s_special_slot[at] - 1];
+    if (n == SPECIAL_MAX) {
+        if (!s_special_full++)
+            fprintf(stderr, "gegpu: special pipelines: %d states have one, the states after them keep the general pipeline\n", n);
+        return NULL;
+    }
+    SpecialPipe *s = &s_special[s_special_last = n];
+    s->key = *k;
+    s->pipe = VK_NULL_HANDLE;
+    atomic_store_explicit(&s->began_ms, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s->draws, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s->state, SPECIAL_QUEUED, memory_order_relaxed);
+    s_special_slot[at] = (uint16_t)(n + 1);
+    atomic_store_explicit(&s_special_n, n + 1, memory_order_release);
+    if (s_special_mode == 2) s_special_ns += special_make(s);
+    else s_special_due++;
+    return s;
+}
+
+/* Tells the worker of the entries made since the last call. A new state's draw does it when its general pipeline is there: with a worker in
+ * the driver beside it, that creation's time would say nothing (general_timed). */
+static void special_wake(void) {
+    for (; s_special_due; s_special_due--) SDL_SignalSemaphore(s_special_wake);
+}
+
+static int special_state(const SpecialPipe *s) { return atomic_load_explicit(&s->state, memory_order_acquire); }
+static void special_drawn(SpecialPipe *s, unsigned weight) {
+    atomic_store_explicit(&s->draws, atomic_load_explicit(&s->draws, memory_order_relaxed) + weight, memory_order_relaxed);
+}
+static SpecialKey special_general_key(const PipeKey *key, int rmw) {
+    SpecialKey k;
+    memset(&k, 0, sizeof k);
+    k.key = *key;
+    k.rmw = (uint8_t)rmw;
+    k.general = 1;
+    return k;
+}
+
+/* The general pipeline that the worker made for `key` (pipe_shared_key's), now the caller's, or VK_NULL_HANDLE. */
+static VkPipeline special_take_general(const PipeKey *key, int rmw) {
+    const SpecialKey k = special_general_key(key, rmw);
+    const uint32_t at = special_slot(&k);
+    SpecialPipe *s = s_special_slot[at] ? &s_special[s_special_slot[at] - 1] : NULL;
+    if (!s || special_state(s) != SPECIAL_READY) return VK_NULL_HANDLE;
+    const VkPipeline p = s->pipe;
+    s->pipe = VK_NULL_HANDLE;
+    atomic_store_explicit(&s->state, SPECIAL_TAKEN, memory_order_relaxed);
+    return p;
+}
+
+static VkPipeline pipe_get(const PipeKey *k);
+static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader);
+
+/* Takes the general pipeline for `key` (pipe_shared_key's) from a cache, the renderer's or the driver's own, if one of them holds it: 1, and
+ * pipe_get has it from now on. Never compiles. */
+static int pipe_from_caches(const PipeKey *key, int rmw) {
+    s_pipe_ask = 1;
+    const VkPipeline p = rmw ? pipe_get_rmw(key, rmw - 1) : pipe_get(key);
+    s_pipe_ask = 0;
+    return p != VK_NULL_HANDLE;
+}
+
+/* The general pipeline that a draw with `key` would have to wait for, asked for from the worker ahead of all special ones. NULL where
+ * the draw can go on: this driver makes one at once, one is there or in a cache, or the table is full and pipe_get makes it. */
+static SpecialPipe *special_general_awaited(const PipeKey *key, int rmw) {
+    if (!general_dear()) return NULL;
+    if (rmw ? pipe_index_find(&s_rmw_pipe_idx[rmw - 1], s_rmw_pipes[rmw - 1], s_rmw_pipe_n[rmw - 1], key) >= 0
+            : pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, key) >= 0) return NULL;
+    if (prewarm_ready(key, rmw)) return NULL;
+    const SpecialKey k = special_general_key(key, rmw);
+    int asks = s_cache_control;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    asks |= s_selftest_pipe_ask;
+#endif
+    if (asks && !s_special_slot[special_slot(&k)] && pipe_from_caches(key, rmw)) return NULL;   /* asked once: then it or the entry is there */
+    SpecialPipe *g = special_entry(&k);
+    if (!g || special_state(g) > SPECIAL_MAKING) return NULL;
+    special_drawn(g, 1u << 20);
+    return g;
+}
+
+/* No pipeline draws this state yet, so the game waits for the state's own, which it makes here unless the worker is at it. Once the worker
+ * has been at this one general pipeline `g` for the time that one takes, the game makes nothing more itself and goes on with whichever is
+ * ready first. For a `g` that stands in the queue behind others it doesn't wait: the state's own takes a fifth of the time.
+ * Returns the state of `s`. */
+static int special_first(SpecialPipe *s, SpecialPipe *g) {
+    const uint64_t started = SDL_GetTicksNS();
+    special_wake();
+    const unsigned began = atomic_load(&g->began_ms);
+    const uint64_t at_it = (uint64_t)((unsigned)SDL_GetTicks() + 1u - began) * 1000000u;
+    if (!s_special_thread || !began || at_it < s_general_ns) (void)special_make(s);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    else if (atomic_load(&s_selftest_special_hold) == 4) atomic_store(&s_selftest_special_hold, 1);   /* the worker finishes `g`, and stands again */
+#endif
+    while (s_special_thread && special_state(s) <= SPECIAL_MAKING && special_state(g) <= SPECIAL_MAKING) SDL_Delay(1);
+    const uint64_t ns = SDL_GetTicksNS() - started;
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_selftest_special_shared += special_state(s) <= SPECIAL_MAKING;
+#endif
+    s_special_waits++;
+    s_special_wait_ns += ns;
+    pipe_note_create(&s->key.key, s->key.rmw, ns);
+    return special_state(s);
+}
+
+/* The special pipeline for a batch, or VK_NULL_HANDLE where it has none (yet): the general one draws it then. The arguments
+ * are special_key's. */
+static VkPipeline special_get(const Batch *b, const PushPC *pc, const PipeKey *key, int rmw, const GpuVert *verts) {
+    if (!s_special_mode) return VK_NULL_HANDLE;
+    SpecialKey k;
+    special_key(&k, b, pc, key, rmw, verts);
+    SpecialPipe *s = special_entry(&k);
+    if (!s) return VK_NULL_HANDLE;
+    special_drawn(s, 1u);
+    int state = special_state(s);
+    SpecialPipe *g = state <= SPECIAL_MAKING ? special_general_awaited(&k.key, rmw) : NULL;
+    if (g) state = special_first(s, g);
+    if (state != SPECIAL_READY) {
+        s_special_early++;
+        return VK_NULL_HANDLE;
+    }
+    s_special_draws++;
+    return s->pipe;
+}
+
+/* Joins the worker: at most the one pipeline it is making is waited for. */
+static void special_stop(void) {
+    if (!s_special_thread) return;
+    atomic_store_explicit(&s_special_stop, 1, memory_order_release);
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    atomic_store(&s_selftest_special_hold, 0);
+#endif
+    SDL_SignalSemaphore(s_special_wake);
+    SDL_WaitThread(s_special_thread, NULL);
+    s_special_thread = NULL;
+}
+
+/* Opens the title's cache, from its file where that passes the checks of the renderer's own (pcache_open). */
+static void special_cache_open(void) {
+    char name[96];
+    s_special_path[0] = 0;
+    s_special_loaded_n = 0;
+    if (!s_pcache) return;   /* the switch is off, or there is no folder */
+    const size_t dir = strlen(s_pcache_path) - strlen(s_pcache_name);
+    if (!nk_pcache_title_file_name(&s_pcache_key, getenv("SR_DISC_ID"), "vkps", name, sizeof name) ||
+        snprintf(s_special_path, sizeof s_special_path, "%.*s%s", (int)dir, s_pcache_path, name) >= (int)sizeof s_special_path)
+        s_special_path[0] = 0;
+    uint8_t *buf = NULL;
+    const uint8_t *data = NULL;
+    size_t n = 0, dn = 0;
+    const char *why = "its path is too long";
+    int have = s_special_path[0] && nk_pcache_read_file(s_special_path, &buf, &n, &why) &&
+               nk_pcache_check(buf, n, &s_pcache_key, &data, &dn, &why);
+    VkPipelineCacheCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = dn, .pInitialData = data };
+    if (have && vkCreatePipelineCache(s_dev, &ci, NULL, &s_special_cache) != VK_SUCCESS) {
+        s_special_cache = VK_NULL_HANDLE;
+        have = 0;
+        why = "the driver refused its data";
+    }
+    if (have) {
+        s_special_loaded_n = dn;
+        fprintf(stderr, "gegpu: special pipelines: loaded %zu bytes (%s)\n", dn, name);
+    } else {
+        ci.initialDataSize = 0; ci.pInitialData = NULL;
+        if (vkCreatePipelineCache(s_dev, &ci, NULL, &s_special_cache) != VK_SUCCESS) s_special_cache = VK_NULL_HANDLE;
+        if (strcmp(why, "none yet") == 0) fprintf(stderr, "gegpu: special pipelines: none yet (%s): starting empty\n", name);
+        else fprintf(stderr, "gegpu: special pipelines: discarded %s (%s): starting empty\n", name, why);
+    }
+    free(buf);
+}
+
+/* Writes the cache back when `save` and it holds more than its file, and destroys it. `said` gets the exit line's words. */
+static void special_cache_close(int save, char *said, size_t said_n) {
+    snprintf(said, said_n, "%s", s_special_cache ? "cache not saved" : "no cache");
+    if (!s_special_cache) return;
+    size_t sz = 0, fn = 0;
+    void *data = NULL;
+    if (save && s_special_path[0] && vkGetPipelineCacheData(s_dev, s_special_cache, &sz, NULL) == VK_SUCCESS && sz) data = malloc(sz);
+    if (data && vkGetPipelineCacheData(s_dev, s_special_cache, &sz, data) == VK_SUCCESS) {
+        const char *why = "out of memory or too large";
+        uint8_t *file = NULL;
+        if (sz <= s_special_loaded_n)   /* nothing new; Intel's driver gives the same pipelines in another order each time */
+            snprintf(said, said_n, "cache unchanged, %zu bytes", s_special_loaded_n);
+        else if ((fn = pcache_file_holds(s_special_path)) > sz)
+            snprintf(said, said_n, "cache kept: another run's %zu bytes over this run's %zu", fn, sz);
+        else if ((file = nk_pcache_pack(&s_pcache_key, data, sz, &fn)) != NULL && nk_pcache_write_file(s_special_path, file, fn, &why))
+            snprintf(said, said_n, "cache saved, %zu bytes", sz);
+        else
+            snprintf(said, said_n, "cache not saved: %s", why);
+        free(file);
+    }
+    free(data);
+    vkDestroyPipelineCache(s_dev, s_special_cache, NULL);
+    s_special_cache = VK_NULL_HANDLE;
+}
+
+static void special_open(void) {
+    const char *mode = getenv("SR_GPU_SPECIAL_PIPELINES");
+    s_special_mode = mode && strcmp(mode, "0") == 0 ? 0 : mode && strcmp(mode, "2") == 0 ? 2 : 1;
+    s_special_last = s_special_full = 0;
+    s_special_states = s_special_made = 0;
+    s_special_ns = s_special_wait_ns = 0;
+    s_special_draws = s_special_early = s_special_waits = 0;
+    if (s_special_mode) special_cache_open();
+    if (s_special_mode != 1) return;
+    if (s_dyn_state != 2) {
+        /* A second pipeline with gegpu_init's shader, for a state that nearly every game draws with; and a third when that was slow. */
+        const uint64_t started = SDL_GetTicksNS();
+        PipeKey blend = { .blend_on = 1, .srcf = VK_BLEND_FACTOR_SRC_ALPHA, .dstf = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, .eq = VK_BLEND_OP_ADD,
+                          .zfunc = VK_COMPARE_OP_ALWAYS, .cmask = 7, .nokill = (uint8_t)s_kill_variants };
+        if (!s_general_dear) (void)pipe_get(&blend);
+        const uint64_t ns = SDL_GetTicksNS() - started;
+        blend.dstf = VK_BLEND_FACTOR_ONE;
+        if (!s_general_dear && s_general_slow_ns) (void)pipe_get(&blend);
+        fprintf(stderr, "gegpu: special pipelines: another general one takes %.1f ms%s, so a new state starts with %s\n",
+                (double)(s_general_dear ? s_general_ns : ns) / 1e6, s_general_known ? " (measured at an earlier start)" : "",
+                s_general_dear ? "its own" : "a general one");
+    }
+    /* exit() without gegpu_shutdown: see prewarm_open. */
+    static int s_exit_joins;
+    if (!s_exit_joins) s_exit_joins = atexit(special_stop) == 0;
+    atomic_store(&s_special_stop, 0);
+    s_special_wake = s_exit_joins ? SDL_CreateSemaphore(0) : NULL;
+    if (s_special_wake) s_special_thread = SDL_CreateThread(special_worker, "nk-special", NULL);
+    if (s_special_thread) return;
+    fprintf(stderr, "gegpu: special pipelines: none (no thread to make them)\n");
+    s_special_mode = 0;
+}
+
+/* Empties the table and counts what it held. The device must be idle, and no worker at work. */
+static void special_drop(void) {
+    for (int i = 0, n = atomic_load(&s_special_n); i < n; i++) {
+        s_special_states += !s_special[i].key.general;
+        s_special_made += !s_special[i].key.general && s_special[i].pipe;
+        if (s_special[i].pipe) vkDestroyPipeline(s_dev, s_special[i].pipe, NULL);
+        s_special[i].pipe = VK_NULL_HANDLE;
+    }
+    atomic_store(&s_special_n, 0);
+    s_special_last = s_special_due = 0;
+    memset(s_special_slot, 0, sizeof s_special_slot);
+}
+
+/* Joins the worker, writes the cache back when `save`, prints the exit line and frees the pipelines. The device must be idle. */
+static void special_close(int save) {
+    char cache[160];
+    special_stop();
+    special_cache_close(save, cache, sizeof cache);
+    if (s_special_wake) SDL_DestroySemaphore(s_special_wake);
+    s_special_wake = NULL;
+    special_drop();
+    if (s_special_mode)
+        fprintf(stderr, "gegpu: special pipelines: exit (%d of %d states got one; %.1f ms of making beside the game, which waited %.1f ms "
+                "for %lu first ones; %lu batches took theirs, %lu came before it; %s)\n", s_special_made, s_special_states, (double)s_special_ns / 1e6,
+                (double)s_special_wait_ns / 1e6, s_special_waits, s_special_draws, s_special_early, cache);
+    s_special_mode = 0;
+}
+
 static VkPipeline pipe_get(const PipeKey *k) {
     uint64_t profile_started = cpu_profile_now();
-    /* Fixed-function MIN and MAX ignore both RGB factors. Share the Vulkan
-     * object across those draws; alpha still uses the separate ADD state. */
-    PipeKey minmax_key;
-    if (k->blend_on && (k->eq == VK_BLEND_OP_MIN || k->eq == VK_BLEND_OP_MAX)) {
-        minmax_key = *k;
-        minmax_key.srcf = minmax_key.dstf = VK_BLEND_FACTOR_ONE;
-        k = &minmax_key;
-    }
+    const PipeKey shared = pipe_shared_key(k, 0);
+    k = &shared;
     const int hit = pipe_index_find(&s_pipe_idx, s_pipes, s_pipe_n, k);
     if (hit >= 0) {
         if (s_cpu_profile) {
@@ -3514,6 +4318,7 @@ static VkPipeline pipe_get(const PipeKey *k) {
     }
     if (!pipe_index_reserve(&s_pipe_idx, s_pipes, s_pipe_n)) return VK_NULL_HANDLE;
     VkPipeline p = prewarm_take(k, 0);
+    if (!p) p = special_take_general(k, 0);
     if (!p) p = pipe_create(k, 0);
     if (!p) return VK_NULL_HANDLE;
     s_cnt_nokill_pipes += k->nokill;
@@ -3527,6 +4332,8 @@ static VkPipeline pipe_get(const PipeKey *k) {
  * the shader tests and writes depth, record_rmw_range). */
 static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
     const int m = zshader ? 1 : 0;
+    const PipeKey shared = pipe_shared_key(k, 1 + m);
+    k = &shared;
     const int hit = pipe_index_find(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m], k);
     if (hit >= 0) return s_rmw_pipes[m][hit].pipe;
     if (s_rmw_pipe_n[m] == s_rmw_pipe_cap[m]) {
@@ -3538,6 +4345,7 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
     }
     if (!pipe_index_reserve(&s_rmw_pipe_idx[m], s_rmw_pipes[m], s_rmw_pipe_n[m])) return VK_NULL_HANDLE;
     VkPipeline p = prewarm_take(k, 1 + m);
+    if (!p) p = special_take_general(k, 1 + m);
     if (!p) p = pipe_create(k, 1 + m);
     if (!p) return VK_NULL_HANDLE;
     s_rmw_pipes[m][s_rmw_pipe_n[m]].key = *k; s_rmw_pipes[m][s_rmw_pipe_n[m]].pipe = p;
@@ -3548,20 +4356,25 @@ static VkPipeline pipe_get_rmw(const PipeKey *k, int zshader) {
 
 /* ---- descriptors ------------------------------------------------------------------------ */
 
-/* Point a set's one binding at `view` through `smp`. Nothing the GPU has yet to run names the set. */
-static void descriptor_point(VkDescriptorSet set, VkImageView view, VkSampler smp) {
+/* Point a set's sampled binding `at` at `view` through `smp`. Nothing the GPU has yet to run names the set. */
+static void descriptor_point(VkDescriptorSet set, uint32_t at, VkImageView view, VkSampler smp) {
     VkDescriptorImageInfo dii = { smp, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     VkWriteDescriptorSet wr = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    wr.dstSet = set; wr.dstBinding = 0; wr.descriptorCount = 1;
+    wr.dstSet = set; wr.dstBinding = at; wr.descriptorCount = 1;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     wr.pImageInfo = &dii;
     vkUpdateDescriptorSets(s_dev, 1, &wr, 0, NULL);
 }
 
-/* Every set carries two bindings: 0 = the texture this set is for, 1 = the shared
- * destination-snapshot image (shader blending reads it; refreshed before such draws).
- * s_snap_view is created before the first make_descriptor call in gegpu_init. */
-static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescriptorPool pool) {
+/* The words' samplers (psp.frag whole_quad), by wrap mode: bit 0 clamps U, bit 1 V. */
+static VkSampler s_words_smp[4];
+static VkSampler words_sampler(int clamp_u, int clamp_v) { return s_words_smp[(clamp_u ? 1 : 0) | (clamp_v ? 2 : 0)]; }
+
+/* A set 0 (or 3, a palette): binding 0 is the image, binding 1 its texels as words for psp.frag's whole-number filter. No draw
+ * reads the words of any other image (build_state), so there the white texture's stand in: s_white_words is made before the first
+ * such set (gegpu_init). */
+static VkDescriptorSet make_texture_descriptor(VkImageView view, VkSampler smp, VkImageView words, VkSampler words_smp,
+                                               VkDescriptorPool pool) {
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dlayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -3573,12 +4386,16 @@ static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescri
     }
     if (alloc_result != VK_SUCCESS) return VK_NULL_HANDLE;
     uint64_t update_started = cpu_profile_now();
-    descriptor_point(set, view, smp);
+    descriptor_point(set, 0u, view, smp);
+    descriptor_point(set, 1u, words, words_smp);
     if (s_cpu_profile) {
         cpu_profile_add(GEGPU_CPU_DESCRIPTOR_UPDATE, update_started);
         s_cpu_profile_stats.descriptor_updates += 1;
     }
     return set;
+}
+static VkDescriptorSet make_descriptor(VkImageView view, VkSampler smp, VkDescriptorPool pool) {
+    return make_texture_descriptor(view, smp, s_white_words, s_words_smp[3], pool);
 }
 
 /* A set-2 (u_dst) set holding `view`. */
@@ -3587,7 +4404,7 @@ static VkDescriptorSet make_dst_descriptor(VkImageView view, VkDescriptorPool po
     dai.descriptorPool = pool; dai.descriptorSetCount = 1; dai.pSetLayouts = &s_dst_dlayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(s_dev, &dai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
-    descriptor_point(set, view, s_smp[0]);
+    descriptor_point(set, 0u, view, s_smp[0]);
     return set;
 }
 
@@ -3810,7 +4627,14 @@ static SnapRect pending_box(void) {
  * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
  * a PSP's, and above it as fine as the card filters. */
 static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
-/* psp.frag's own texel reads (exact_level, ct_place) wrap at a power of two, as every side of a texture is. An image a
+/* Are ordinary 8888 sums and differences a PSP's own, which cuts each product before it adds (PSP-GE-EXACT-001)? The shader
+ * needs the pixel below for that, one overlapping primitive after another. Authentic does it where the card orders those reads
+ * by itself. On any other card every overlap would cost a copy of the picture, for one or two steps of a colour. */
+static int s_exact_blend = -1;   /* -1: that rule. 0 or 1: a selftest's choice */
+static int blend_exact(void) {
+    return s_exact_blend >= 0 ? s_exact_blend : !g_ace_on && !g_timing_package_on && s_dst_interlock;
+}
+/* psp.frag's own texel reads (whole_index, ct_place) wrap at a power of two, as every side of a texture is. An image a
  * texture pack draws over part of a texture (s_tex_bound_cover) can have any side: such a draw keeps the sampler. */
 static int pc_tex_wraps(const PushPC *pc) {
     const int w = (int)pc->texsize[0], h = (int)pc->texsize[1];
@@ -4372,14 +5196,22 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
     VkDescriptorSet cur_pal = s_white_set;
     vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 3, 1, &cur_pal, 0, NULL);
 
+    const int zmode = rmw ? 1 + (r->zshader != 0) : 0;   /* pipe_make's rmw */
+    const GpuVert *verts = twin && s_tvcpu ? s_tvcpu : s_vcpu;
     VkPipeline cur = VK_NULL_HANDLE;
     /* Dynamic state and set 0 belong to this command buffer and this compatible layout. A fresh
      * render pass starts unknown; no remembered values cross a pass or command-buffer begin. */
     BatchCommandState batch_state = {0};
+    DynState dyn_state = {0};
     for (uint32_t i = b0; i < b1; i++) {
         const Batch *b = &r->arr[i];
         const PipeKey pkey = rmw ? b->key : kill_variant_key(&b->key, &b->pc);
-        VkPipeline p = rmw ? pipe_get_rmw(&pkey, r->zshader) : pipe_get(&pkey);
+        PushPC pc = b->pc;
+        if (twin) twin_pc(b, &pc);
+        if (rmw) rmw_pc(&pc, &b->key);
+        VkPipeline p = special_get(b, &pc, &pkey, zmode, verts);
+        if (!p) p = rmw ? pipe_get_rmw(&pkey, r->zshader) : pipe_get(&pkey);
+        if (s_special_due) special_wake();
         if (!p) {
             /* Not expected once the cache grows; say so rather than dropping silently. */
             static int pipe_drop_reported = 0;
@@ -4400,6 +5232,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
         } else if (s_cpu_profile) {
             s_cpu_profile_stats.pipeline_bind_redundant++;
         }
+        if (s_dyn_state) dyn_state_record(s_cmd, &dyn_state, &b->key, zmode);
         if (lean != (int)b->key.zbias) depth_lean(lean = (int)b->key.zbias, scale, (float)cw, (float)ch);
         VkRect2D sc = { { b->sx * scale, b->sy * scale },
                         { (uint32_t)(b->sw * scale), (uint32_t)(b->sh * scale) } };
@@ -4421,10 +5254,7 @@ static void record_range(Target *t, const RangeRec *r, int twin) {
             s_selftest_record_commands.blend_constants++;
 #endif
         }
-        PushPC tpc;
-        if (twin) twin_pc(b, &tpc);
-        vkCmdPushConstants(s_cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(b->pc),
-                           twin ? &tpc : &b->pc);
+        vkCmdPushConstants(s_cmd, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         uint64_t bind_started = cpu_profile_now();
         if (emit.descriptor) {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &dset, 0, NULL);
@@ -4836,6 +5666,9 @@ static void stats_emit(int final) {
             (unsigned long long)s_cnt_shadow_avoided, (unsigned long long)s_cnt_shadow_required,
             s_cnt_movie_tex, s_cnt_movie_present_tex, s_cnt_movie_present_target, s_cnt_movie_present_ge,
             (unsigned long long)sr_movie_dropped(), final);
+    fprintf(stderr, "GEGPU stores: scan_skipped[clean=%llu quiet=%llu] direct_words[clean=%llu quiet=%llu] final=%d\n",
+            (unsigned long long)s_cnt_tex_clean_skips, (unsigned long long)s_cnt_tex_quiet_skips,
+            (unsigned long long)s_cnt_word_clean, (unsigned long long)s_cnt_word_quiet, final);
     char depth[512];
     if (depth_readbacks_line(depth, sizeof depth)) fprintf(stderr, "%s final=%d\n", depth, final);
     if (s_stats_texcache) {
@@ -5293,7 +6126,7 @@ static int target_patch_vram_dirty(Target *t, const BoxSpan *dirty) {
                 ext[i] = (VkExtent2D){ copies[i].imageExtent.width, copies[i].imageExtent.height };
             }
             twin_blit(t->img, &t->layout, t->timg, &t->tlayout, VK_IMAGE_ASPECT_COLOR_BIT,
-                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ci, off, ext);
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ci, off, ext, s_ssaa);
         }
         twin_note_write(&t->wgen, &t->tgen, mirrored, "a CPU-write patch");
     }
@@ -5761,9 +6594,8 @@ static void twin_note_write(uint64_t *wgen, uint64_t *tgen, int mirrored, const 
  * Records into the open command buffer. Both images end in `rest`. */
 static void twin_blit(VkImage src, VkImageLayout *src_layout, VkImage dst, VkImageLayout *dst_layout,
                       VkImageAspectFlags aspect, VkImageLayout rest, uint32_t n,
-                      const VkOffset2D *off, const VkExtent2D *ext) {
+                      const VkOffset2D *off, const VkExtent2D *ext, int32_t k) {
     static VkImageBlit blits[PATCH_PARTS];
-    const int32_t k = s_tscale / s_scale;
     if (n > PATCH_PARTS) n = PATCH_PARTS;
     for (uint32_t i = 0; i < n; i++) {
         VkImageBlit *b = &blits[i];
@@ -5830,7 +6662,7 @@ static int twin_seed_target(Target *t, int seeding) {
     VkOffset2D o = { 0, 0 };
     VkExtent2D e = { SCL_W, SCL_H };
     twin_blit(t->img, &t->layout, t->timg, &t->tlayout, VK_IMAGE_ASPECT_COLOR_BIT,
-              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1u, &o, &e);
+              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1u, &o, &e, s_ssaa);
     t->tgen = t->wgen;
     t->tseed++;
     if (!seeding) {
@@ -5846,7 +6678,7 @@ static int twin_seed_depth(DepthEnt *d, int seeding) {
     VkOffset2D o = { 0, 0 };
     VkExtent2D e = { SCL_W, SCL_H };
     twin_blit(d->img, &d->layout, d->timg, &d->tlayout, VK_IMAGE_ASPECT_DEPTH_BIT,
-              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1u, &o, &e);
+              VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 1u, &o, &e, s_ssaa);
     d->tgen = d->wgen;
     if (!seeding) {
         if (!s_cnt_twin_reseed++)
@@ -6206,11 +7038,15 @@ static void depth_guest_rewritten(const DepthEnt *by, uint32_t first, uint32_t b
         if (&s_deps[i] != by) depth_note_moved(&s_deps[i], first, bytes);
 }
 
-/* ge.c wrote its depth of the surface (base, stride) to the guest bytes [first, first + bytes). The image
- * of that surface is the one ge.c's copy came from; every other depth image over them no longer matches. */
-static void hook_depth_written(uint32_t base, uint32_t stride, uint32_t first, uint32_t bytes) {
+static int depth_matches(const DepthEnt *d, uint32_t zba, uint32_t stride, int depth_8888) {
+    return d && d->used && d->zba == zba && d->zstride == stride && d->depth_8888 == depth_8888;
+}
+
+/* ge.c wrote its depth to VRAM. Every other depth image over those bytes may now be stale. */
+static void hook_depth_written(uint32_t base, uint32_t stride, int depth_8888, uint32_t first, uint32_t bytes) {
     for (int i = 0; s_ready && i < MAX_DEP; i++)
-        if (s_deps[i].zba != vram_off(base) || s_deps[i].zstride != stride) depth_note_moved(&s_deps[i], first, bytes);
+        if (!depth_matches(&s_deps[i], vram_off(base), stride, depth_8888))
+            depth_note_moved(&s_deps[i], first, bytes);
 }
 
 /* Bring the image's stale rows up to date from s_zbuf: every row for a surface just made, whose
@@ -6298,7 +7134,7 @@ static int depth_to_cpu(DepthEnt *d) {
               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     if (!cmd_submit_wait(SR_PERF_GE_DEPTH_READBACK)) return 0;
     for (uint32_t y = 0; y < FB_H; y++)
-        for (uint32_t x = 0; !depth_row_stale(d, (int)y) && x < FB_W; x++)   /* a stale row: s_zbuf has it */
+        for (uint32_t x = 0; !depth_row_stale(d, (int)y) && x < d->zstride; x++)   /* a stale row: s_zbuf has it */
             s_zbuf[y * d->zstride + x] =
                 depth_texel(s_xfer_map, (size_t)y * readback_row_step() * SCL_W + (size_t)x * (size_t)s_scale);
     depth_readback_note(DEPTH_RB_FALLBACK, 0u, (uint32_t)readback_bytes(DEPTH_BPP));
@@ -6312,17 +7148,16 @@ static int depth_to_cpu(DepthEnt *d) {
 
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
 
-/* Whether depth newer than everything `t` drew was drawn over the pixels `t` drew. The CPU sees depth 0x2040
- * from its place, 32 pixels and 8 KiB aside in the same 16 KiB (ge_zbuf_guest_address): with a row of 1024 bytes
- * a box counts by 64 columns and 16 rows, with any other row by whole blocks (depth_guest_span). A box no
- * longer kept counts as drawn over. */
+/* Whether depth newer than everything `t` drew was drawn over the pixels `t` drew. For aligned
+ * 1024-byte rows the 16-bit layout moves pixels within 64 columns and 16 rows. The 8888
+ * rotation can reach any column, so count whole blocks. A lost box counts as drawn over. */
 static int depth_drawn_over(const DepthEnt *d, const Target *t) {
     const uint64_t row = (uint64_t)d->zstride * 2u;
     if (d->last_lost > t->cseq) return 1;
     for (int i = 0; i < DEPTH_BOXES; i++) {
         const SnapRect *b = &d->last[i].box;
         if (d->last[i].seq <= t->cseq) continue;
-        if (row != 1024u || (d->zba & 0x3FFFu)) {
+        if (d->depth_8888 || row != 1024u || (d->zba & 0x3FFFu)) {
             uint64_t lo, hi;
             depth_guest_span(d, b, &lo, &hi);
             if (vram_read_meets_drawn(t, lo, hi)) return 1;
@@ -6398,7 +7233,7 @@ static int depth_readback_rows(DepthEnt *d, int y0, int y1, int cause, uint32_t 
         const uint32_t x1 = (uint32_t)d->owed[y].x1 < width ? (uint32_t)d->owed[y].x1 : width;
         for (uint32_t x = (uint32_t)d->owed[y].x0; x < x1; x++) {
             uint32_t linear = ((uint32_t)y * d->zstride + x) * 2u;
-            uint32_t addr = 0x04000000u + ((d->zba + linear) ^ 0x2040u);
+            uint32_t addr = ge_zbuf_guest_address(0x04000000u + d->zba + linear, d->depth_8888);
             uint16_t value = depth_texel(s_xfer_map, (size_t)(y - y0) * readback_row_step() * SCL_W +
                                                      (size_t)x * (size_t)s_scale);
             if (!sr_inrange_n(addr, 2u)) return 0;
@@ -6438,7 +7273,7 @@ static int depth_readback_for(DepthEnt *d, int cause) {
     return depth_readback_rows(d, 0, FB_H, cause, 0u);
 }
 
-/* The rows of `d` that a VRAM access inside its span can touch. The GE's address XOR keeps every
+/* The rows of `d` that a VRAM access inside its span can touch. Each depth layout keeps every
  * 16 KiB-aligned block of VRAM in itself, so they are the rows in the blocks around the access. */
 static void depth_access_rows(const DepthEnt *d, uint32_t addr, uint32_t bytes, int *y0, int *y1) {
     const uint64_t base = 0x04000000u + (uint64_t)d->zba, row = (uint64_t)d->zstride * 2u;
@@ -6482,7 +7317,7 @@ static int depth_finish_under_software(DepthEnt *own) {
     uint32_t first, end;
     DepthEnt *order[MAX_DEP];
     int n = 0, others = 0;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, &first, &end)) return 1;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + vram_off(s_ge->zbp), stride, s_ge->fbfmt == 3u, &first, &end)) return 1;
     if (own && !depth_all_stale(own) && !ge_zbuf_materialize_current()) return 0;
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
@@ -6549,7 +7384,7 @@ static int depth_slot_free(DepthEnt *d) {
             h->dep = NULL;
         }
     memset(d, 0, sizeof(*d));
-    vram_pages_update();
+    depth_slots_update();
     return 1;
 }
 
@@ -6566,15 +7401,40 @@ static void depth_slots_release(void) {
         twin_depth_free(d);
         memset(d, 0, sizeof(*d));
     }
-    vram_pages_update();
+    depth_slots_update();
+}
+
+/* Whether the next primitive tests or writes depth. */
+static int draw_uses_depth(void) {
+    return s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable != 0;
+}
+
+/* The image in the other picture layout, for a draw that leaves depth alone. It only fills the attachment:
+ * changing its layout would write the whole buffer to guest VRAM and load it again at 1x, each time a game
+ * draws an effect into a 16-bit picture between two 8888 ones. */
+static int depth_only_attached(const DepthEnt *d, uint32_t zba, uint32_t zstride) {
+    return !draw_uses_depth() && depth_matches(d, zba, zstride, s_ge->fbfmt != 3u);
+}
+
+static DepthEnt *depth_find_attached(uint32_t zba, uint32_t zstride) {
+    for (int i = 0; i < MAX_DEP; i++)
+        if (depth_only_attached(&s_deps[i], zba, zstride)) return &s_deps[i];
+    return NULL;
 }
 
 static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].zba == zba && s_deps[i].zstride == zstride) {
-            if (s_deps[i].cpu_dirty && !depth_from_cpu(&s_deps[i])) return NULL;
-            return &s_deps[i];
+    const int depth_8888 = s_ge->fbfmt == 3u;
+    for (int i = 0; i < MAX_DEP; i++) {
+        DepthEnt *d = &s_deps[i];
+        if (!d->used || d->zba != zba || d->zstride != zstride) continue;
+        if (d->depth_8888 != depth_8888) {
+            /* Write the old layout before loading these same bytes in the new order. */
+            if (!submit_pending() || !depth_readback_for(d, DEPTH_RB_REST) || !depth_slot_free(d)) return NULL;
+            break;
         }
+        if (d->cpu_dirty && !depth_from_cpu(d)) return NULL;
+        return d;
+    }
     DepthEnt *d = NULL;
     for (int i = 0; i < MAX_DEP; i++) if (!s_deps[i].used) { d = &s_deps[i]; break; }
     if (!d) {   /* evict slot 0 */
@@ -6594,6 +7454,7 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
      * frees what was made, and no later lookup finds an unseeded image. The stride is set first,
      * as depth_from_cpu reads it. */
     d->zstride = zstride;
+    d->depth_8888 = depth_8888;
     ImageFail made;
     if (!make_image_quiet(SCL_W, SCL_H, 1u, s_depth_fmt,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -6606,18 +7467,16 @@ static DepthEnt *depth_acquire(uint32_t zba, uint32_t zstride) {
     d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (s_twin && !twin_depth_make(d)) { twin_depth_free(d); twin_off_for_run("a depth buffer's twin"); }
     uint32_t first, end;
-    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, &first, &end)) goto fail;
+    if (!ge_zbuf_guest_span_bounds(0x04000000u + zba, zstride, depth_8888, &first, &end)) goto fail;
     if (__builtin_expect(g_sr_vram_read_pending, 0)) {
         sr_ge_vram_read_prepare(first, end - first);
-        if (!ge_zbuf_prepare_current()) goto fail;
-        s_zbuf = ge_zbuf_ptr();
-        if (!s_zbuf) goto fail;
     }
+    if (!(s_zbuf = ge_zbuf_ptr())) goto fail;
     /* initialize from the (CPU) software z-buffer once — games clear depth before use,
      * this just avoids garbage on the very first frame */
     if (!depth_from_cpu(d)) goto fail;
     d->zba = zba; d->first = first; d->end = end; d->used = 1;
-    vram_pages_update();
+    depth_slots_update();
     return d;
 fail:
     (void)depth_slot_free(d);   /* else its images stay, freed before the slot is next made */
@@ -6666,18 +7525,16 @@ static Target *target_acquire(void) {
     if (!target_place_supported(s_ge->fbp, stride, fmt)) return NULL;
     uint32_t zba = vram_off(s_ge->zbp);      /* depth is VRAM-only on the GE */
     uint32_t zstride = s_ge->zbw ? s_ge->zbw : stride;
-    if (zstride > 512u || !ge_zbuf_prepare_current()) return NULL;
-    s_zbuf = ge_zbuf_ptr();
-    if (!s_zbuf) return NULL;
+    if (zstride > 512u) return NULL;
+    if (!depth_find_attached(zba, zstride) && (s_zbuf = ge_zbuf_ptr()) == NULL) return NULL;
 
     Target *t = target_color_acquire(fba, stride, fmt, 1);
     if (!t) return NULL;
 
     /* Taking the colour from guest VRAM can write another picture back over the depth surface, and ge.c's
      * copy of it, loaded above, is then no longer valid. */
-    if (!ge_zbuf_prepare_current() || (s_zbuf = ge_zbuf_ptr()) == NULL) return NULL;
-    DepthEnt *d = depth_acquire(zba, zstride);
-    if (!d) return NULL;
+    DepthEnt *d = depth_find_attached(zba, zstride);
+    if (!d && ((s_zbuf = ge_zbuf_ptr()) == NULL || (d = depth_acquire(zba, zstride)) == NULL)) return NULL;
     if (t->dep != d || !t->fb || (s_twin && !t->tfb && t->timg && d->timg)) {
         if (!target_framebuffers_retire(t)) return NULL;
         VkImageView views[2] = { t->view, d->view };
@@ -6722,13 +7579,15 @@ static Target *target_acquire(void) {
     return t;
 }
 
-/* A colour draw, display or copy needs the depth words in its rows first.
- * Include queued depth even when the batch draws its colour elsewhere. */
-static int depth_before_colour(const VramBox *b) {
-    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
-    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
-    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
-    if (s_nbatch && s_cur && depth_span_overlaps(s_cur->dep, first, bytes)) {
+/* Write older depth before colour or another depth surface takes these bytes. */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_depth_walks;
+#endif
+static int depth_before_span(uint32_t first, uint32_t bytes, const DepthEnt *own) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    if (own) s_depth_walks++;
+#endif
+    if (s_nbatch && s_cur && s_cur->dep != own && depth_span_overlaps(s_cur->dep, first, bytes)) {
         for (uint32_t i = 0; i < s_nbatch; i++)
             if (batch_moves_depth(&s_batch[i])) {
                 if (!submit_pending()) return 0;
@@ -6737,9 +7596,16 @@ static int depth_before_colour(const VramBox *b) {
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
+        if (d != own && depth_owes_span(d, first, bytes) && !depth_readback_rows(d, 0, FB_H, DEPTH_RB_REST, 0u)) return 0;
     }
     return 1;
+}
+
+static int depth_before_colour(const VramBox *b) {
+    if (b->x0 >= b->x1 || b->y0 >= b->y1 || key_is_ram(b->fba)) return 1;
+    const uint32_t first = key_addr((uint32_t)b->fba) + (uint32_t)(b->y0 * b->row + b->x0 * b->bpp);
+    const uint32_t bytes = (uint32_t)((b->y1 - b->y0 - 1) * b->row + (b->x1 - b->x0) * b->bpp);
+    return depth_before_span(first, bytes, NULL);
 }
 
 /* A new depth image reads guest VRAM in depth_acquire. A reused one also
@@ -6747,8 +7613,9 @@ static int depth_before_colour(const VramBox *b) {
 static int colour_before_depth(uint32_t zba, uint32_t stride) {
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
-        if (!d->used || d->zba != zba || d->zstride != stride) continue;
+        if (!depth_matches(d, zba, stride, s_ge->fbfmt == 3u)) continue;
         const uint32_t lo = d->first - 0x04000000u, hi = d->end - 0x04000000u;
+        if ((s_depth_shared & (1u << i)) && !depth_before_span(d->first, hi - lo, d)) return 0;
         if (s_nbatch && s_cur && s_cur->fba < hi && lo < s_cur->fba + tgt_span_bytes(s_cur) &&
             !submit_pending()) return 0;
         for (int j = 0; j < MAX_TGT; j++)
@@ -6786,20 +7653,21 @@ static int begin_target(void) {
     }
     const VramBox colour = vram_box(fba, stride, s_ge->fbfmt, 0, 0, FB_W, FB_H);
     if (!depth_before_colour(&colour)) return 0;
-    if ((s_ge->clear ? (s_ge->clear_mode & 0x400u) != 0 : s_ge->ztest_enable) &&
-        !colour_before_depth(zba, zstride)) return 0;
-    /* A depth buffer about to be loaded from guest VRAM needs what another one owes its bytes. */
-    for (int i = 0; i < MAX_DEP; i++)
-        if (s_deps[i].used && s_deps[i].cpu_dirty && s_deps[i].zba == zba && s_deps[i].zstride == zstride &&
-            !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
+    if (draw_uses_depth()) {
+        if (!colour_before_depth(zba, zstride)) return 0;
+    } else {
+        /* Even an unused attachment can need a reload. */
+        for (int i = 0; i < MAX_DEP; i++)
+            if (s_deps[i].cpu_dirty && depth_matches(&s_deps[i], zba, zstride, s_ge->fbfmt == 3u) &&
+                !depth_finish_partial(s_deps[i].first, s_deps[i].end - s_deps[i].first, &s_deps[i])) return 0;
+    }
+    const int attached = s_cur && depth_only_attached(s_cur->dep, zba, zstride);
     if (s_cur && s_cur->used && s_cur->fba == fba &&
         s_cur->fmt == (s_ge->fbfmt & 3) && s_cur->stride == stride && s_cur->gpu_valid &&
-        s_cur->dep && s_cur->dep->zba == zba && s_cur->dep->zstride == zstride) {
+        (attached || depth_matches(s_cur->dep, zba, zstride, s_ge->fbfmt == 3u))) {
         if (!target_sync_cpu_writes(s_cur)) return 0;
-        if (!ge_zbuf_prepare_current()) return 0;
-        s_zbuf = ge_zbuf_ptr();
-        if (!s_zbuf || (s_cur->dep && s_cur->dep->cpu_dirty &&
-                        !depth_from_cpu(s_cur->dep))) return 0;
+        if (!attached && ((s_zbuf = ge_zbuf_ptr()) == NULL ||
+                          (s_cur->dep->cpu_dirty && !depth_from_cpu(s_cur->dep)))) return 0;
         s_cur->lru = s_lru++;
         if (s_cpu_profile) s_cpu_profile_stats.target_fast_hits++;
         return 1;
@@ -7131,6 +7999,7 @@ static void tex_xs_free(TexEnt *e) {
     if (e->xs.smp_af) vkDestroySampler(s_dev, e->xs.smp_af, NULL);
     if (e->xs.set) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->xs.set);
     if (e->xs.smp) vkDestroySampler(s_dev, e->xs.smp, NULL);
+    if (e->xs.words) vkDestroyImageView(s_dev, e->xs.words, NULL);
     if (e->xs.view) vkDestroyImageView(s_dev, e->xs.view, NULL);
     if (e->xs.img) vkDestroyImage(s_dev, e->xs.img, NULL);
     if (e->xs.mem) vkFreeMemory(s_dev, e->xs.mem, NULL);
@@ -7146,7 +8015,7 @@ static void tex_xs_free(TexEnt *e) {
  * (s_xs_retired_bytes) is gone a few submissions later. */
 typedef struct {
     uint64_t after, bytes;
-    VkImage img; VkDeviceMemory mem; VkImageView view;
+    VkImage img; VkDeviceMemory mem; VkImageView view, words;
     VkSampler smp, smp_af;
     VkDescriptorSet set, set_af;
 } XsRetired;
@@ -7163,6 +8032,7 @@ static void xs_retired_destroy(const XsRetired *r) {
     if (r->smp_af) vkDestroySampler(s_dev, r->smp_af, NULL);
     if (r->set) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &r->set);
     if (r->smp) vkDestroySampler(s_dev, r->smp, NULL);
+    if (r->words) vkDestroyImageView(s_dev, r->words, NULL);
     if (r->view) vkDestroyImageView(s_dev, r->view, NULL);
     if (r->img) vkDestroyImage(s_dev, r->img, NULL);
     if (r->mem) vkFreeMemory(s_dev, r->mem, NULL);
@@ -7200,7 +8070,7 @@ static int tex_xs_retire(TexEnt *e) {
     XsRetired *r = &s_xs_retired[s_xs_retired_n++];
     r->after = s_submit_serial + (s_cmd_slot ? 1u : 0u);   /* the open recording is submitted next */
     r->bytes = e->xs.bytes;
-    r->img = e->xs.img; r->mem = e->xs.mem; r->view = e->xs.view;
+    r->img = e->xs.img; r->mem = e->xs.mem; r->view = e->xs.view; r->words = e->xs.words;
     r->smp = e->xs.smp; r->smp_af = e->xs.smp_af;
     r->set = e->xs.set; r->set_af = e->xs.set_af;
     s_xs_retired_bytes += r->bytes;
@@ -7398,6 +8268,7 @@ static void tex_entry_free(TexEnt *e) {
     if (e->set_af) vkFreeDescriptorSets(s_dev, s_dpool_tex, 1, &e->set_af);
     if (e->smp_af) vkDestroySampler(s_dev, e->smp_af, NULL);
     tex_hm_free(e);
+    if (e->words) vkDestroyImageView(s_dev, e->words, NULL);
     if (e->view) vkDestroyImageView(s_dev, e->view, NULL);
     if (e->img) vkDestroyImage(s_dev, e->img, NULL);
     if (e->mem) vkFreeMemory(s_dev, e->mem, NULL);
@@ -7943,10 +8814,11 @@ static void tex_sampler_info(int min_linear, int mag_linear, int clamp_u, int cl
     sci->addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 }
 
-/* `img_levels`: the image's levels, above `levels` (the view's) only for a host chain. */
+/* `img_levels`: the image's levels, above `levels` (the view's) only for a host chain. `words` gets the view of the same levels
+ * as words, or is NULL. */
 static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_linear, int mag_linear,
                     int clamp_u, int clamp_v, const TexMipKey *mip,
-                    VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkSampler *smp) {
+                    VkImage *img, VkDeviceMemory *mem, VkImageView *view, VkImageView *words, VkSampler *smp) {
     if (!make_image_levels((uint32_t)w, (uint32_t)h, img_levels > levels ? img_levels : levels,
                            VK_FORMAT_R8G8B8A8_UNORM,
                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, img, mem))
@@ -7954,9 +8826,16 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
     /* Nothing the GPU uses yet: a failure frees what was made, and leaves no handle behind. */
     VkSamplerCreateInfo sci;
     tex_sampler_info(min_linear, mag_linear, clamp_u, clamp_v, mip, &sci);
+    VkImageView worded = VK_NULL_HANDLE;
     const int viewed = make_view_levels(*img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels, view);
-    if (viewed && vkCreateSampler(s_dev, &sci, NULL, smp) == VK_SUCCESS) return 1;
-    fprintf(stderr, "gegpu: a texture's %s could not be made\n", viewed ? "sampler" : "view");
+    const int both = viewed && (!words || make_view_levels(*img, VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, levels, &worded));
+    if (words) *words = VK_NULL_HANDLE;
+    if (both && vkCreateSampler(s_dev, &sci, NULL, smp) == VK_SUCCESS) {
+        if (words) *words = worded;
+        return 1;
+    }
+    fprintf(stderr, "gegpu: a texture's %s could not be made\n", both ? "sampler" : "view");
+    if (both && words) vkDestroyImageView(s_dev, worded, NULL);
     if (viewed) vkDestroyImageView(s_dev, *view, NULL);
     vkDestroyImage(s_dev, *img, NULL);
     vkFreeMemory(s_dev, *mem, NULL);
@@ -9207,8 +10086,10 @@ static int tex_xs_store(TexEnt *e, const NkTexScaleResult *r) {
                                &e->xs.img, &e->xs.mem) ||
             !make_view_levels(e->xs.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, levels,
                               &e->xs.view) ||
+            !make_view_levels(e->xs.img, VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, levels, &e->xs.words) ||
             vkCreateSampler(s_dev, &sci, NULL, &e->xs.smp) != VK_SUCCESS ||
-            !(e->xs.set = make_descriptor(e->xs.view, e->xs.smp, s_dpool_tex))) {
+            !(e->xs.set = make_texture_descriptor(e->xs.view, e->xs.smp, e->xs.words,
+                                                  words_sampler(e->xs.clamp_u, e->xs.clamp_v), s_dpool_tex))) {
             /* Nothing recorded references the half-made image yet. */
             tex_xs_free(e);
             return 0;
@@ -9492,6 +10373,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = e;
+    s_tex_words[0] = e->words ? e->w : 0; s_tex_words[1] = e->words ? e->h : 0;
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
         return tex_hm_or_entry_set(e);
     VkDescriptorSet set = e->xs.set;
@@ -9523,6 +10405,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
         s_tex_bound_cover[0] = e->xs.repl.cover_w;
         s_tex_bound_cover[1] = e->xs.repl.cover_h;
         s_tex_bound_hm = e->xs.repl.chain;
+        s_tex_words[0] = e->xs.repl.w; s_tex_words[1] = e->xs.repl.h;
     }
     e->xs.last_bound = xs_now();
     s_cnt_xs_bound++;
@@ -9733,13 +10616,16 @@ void gegpu_movie_counts(unsigned long *tex_matches, unsigned long *tex_frames, u
  * clears and eviction overwrites, until a drain succeeds (tex_left_retire, at the next miss) or
  * the device is idle (gegpu_release). tex_get retires them before it makes a texture, so this
  * holds one texture's objects at most. */
-static struct { VkSampler smp; VkImageView view; VkImage img; VkDeviceMemory mem; } s_tex_left;
+static struct { VkSampler smp; VkImageView view, words; VkImage img; VkDeviceMemory mem; } s_tex_left;
 
-static int tex_left_held(void) { return s_tex_left.smp || s_tex_left.view || s_tex_left.img || s_tex_left.mem; }
+static int tex_left_held(void) {
+    return s_tex_left.smp || s_tex_left.view || s_tex_left.words || s_tex_left.img || s_tex_left.mem;
+}
 
 /* Frees what s_tex_left holds, with no drain: the caller has retired the GPU's work. */
 static void tex_left_destroy(void) {
     if (s_tex_left.smp) vkDestroySampler(s_dev, s_tex_left.smp, NULL);
+    if (s_tex_left.words) vkDestroyImageView(s_dev, s_tex_left.words, NULL);
     if (s_tex_left.view) vkDestroyImageView(s_dev, s_tex_left.view, NULL);
     if (s_tex_left.img) vkDestroyImage(s_dev, s_tex_left.img, NULL);
     if (s_tex_left.mem) vkFreeMemory(s_dev, s_tex_left.mem, NULL);
@@ -9761,13 +10647,15 @@ static int tex_left_retire(void) {
 static void tex_slot_unmake(TexEnt *e) {
     if (slot_drain()) {
         if (e->smp) vkDestroySampler(s_dev, e->smp, NULL);
+        if (e->words) vkDestroyImageView(s_dev, e->words, NULL);
         if (e->view) vkDestroyImageView(s_dev, e->view, NULL);
         if (e->img) vkDestroyImage(s_dev, e->img, NULL);
         if (e->mem) vkFreeMemory(s_dev, e->mem, NULL);
     } else {
-        s_tex_left.smp = e->smp; s_tex_left.view = e->view; s_tex_left.img = e->img; s_tex_left.mem = e->mem;
+        s_tex_left.smp = e->smp; s_tex_left.words = e->words; s_tex_left.view = e->view; s_tex_left.img = e->img;
+        s_tex_left.mem = e->mem;
     }
-    e->smp = VK_NULL_HANDLE; e->view = VK_NULL_HANDLE; e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE;
+    e->smp = VK_NULL_HANDLE; e->words = VK_NULL_HANDLE; e->view = VK_NULL_HANDLE; e->img = VK_NULL_HANDLE; e->mem = VK_NULL_HANDLE;
 }
 
 static const char *tex_capture_cached_source(const TexEnt *e) {
@@ -9815,6 +10703,7 @@ static VkDescriptorSet tex_get(void) {
     s_tex_bound_cover[0] = s_tex_bound_cover[1] = 0;
     s_tex_bound_hm = 0;
     s_tex_cur = NULL;
+    s_tex_words[0] = s_tex_words[1] = 0;
     s_hm_scratch = NULL;
     tex_xs_collect();
     /* A side declared above 512 holds its first 512 texels, sampled with the declared size's
@@ -9925,12 +10814,13 @@ static VkDescriptorSet tex_get(void) {
     int iw = w, ih = h;
     if (e->sheet) tex_sheet_size(levels, &iw, &ih);
     if (!tex_make(iw, ih, e->sheet ? 1u : levels, e->hm_levels, min_linear, mag_linear, clamp_u, clamp_v, &mip,
-                  &e->img, &e->mem, &e->view, &e->smp))
+                  &e->img, &e->mem, &e->view, e->sheet ? NULL : &e->words, &e->smp))
         return s_white_set;
     e->w = w; e->h = h;
     if (e->hm_levels > 1u) tex_hm_note(e, mag_linear, clamp_u, clamp_v);
     if (!tex_decode_upload(e->img, w, h, levels, e)) { tex_hm_free(e); tex_slot_unmake(e); return s_white_set; }
-    e->set = make_descriptor(e->view, e->smp, s_dpool_tex);
+    e->set = e->words ? make_texture_descriptor(e->view, e->smp, e->words, words_sampler(clamp_u, clamp_v), s_dpool_tex)
+                      : make_descriptor(e->view, e->smp, s_dpool_tex);
     if (!e->set) { tex_hm_free(e); tex_slot_unmake(e); return s_white_set; }
     e->key = key; e->hash = hash;
     e->gen = ++s_tex_gen;
@@ -10031,7 +10921,7 @@ static void tri_uv_edge_box(const GeVtx *A, const GeVtx *B, const GeVtx *C) {
  *
  * Transform mode draws no edge clamp, so the whole box is free. It holds, as integers:
  *   box[0]  B.x (17 bits, 1/16 pixel) | the numerator's logarithm << 17 (12 bits, ge_lod_log16 + 2032)
- *   box[1]  B.y (17 bits) | the scissor's first column << 17 (9 bits) | C.y's top 2 bits << 26 | 1 << 31
+ *   box[1]  B.y (17 bits) | the scissor's first column << 17 (9 bits) | C.y's top 2 bits << 26 | past the target << 30 | 1 << 31
  *   box[2]  C.x (17 bits) | C.y's low 15 bits << 17
  *   box[3]  the change of 1/w per pixel along a row, a float
  * Bit 31 of box[1] marks it: a free box has that bit clear. A is the provoking vertex, whose position
@@ -10075,7 +10965,13 @@ static void tri_lod_box(const GeVtx *A, const GeVtx *B, const GeVtx *C, int pers
     const float q_dx = w0_dx * (A->rw - C->rw) + w1_dx * (B->rw - C->rw);
     uint32_t w[4];
     w[0] = pbx | (uint32_t)(ge_lod_log16(rho) + 127 * 16) << 17;
-    w[1] = pby | (uint32_t)(scissor_x & 0x1FF) << 17 | (pcy >> 15) << 26 | 1u << 31;
+    /* A GPU may clip one that reaches past the target or the depth range, and round the corners that makes. psp.frag checks such a
+     * triangle's pixels against its own edges. */
+    const long long right = 16ll * FB_W, low = 16ll * FB_H;
+    const int past = ax < 0 || bx < 0 || cx < 0 || ay < 0 || by < 0 || cy < 0 || ax > right || bx > right || cx > right ||
+                     ay > low || by > low || cy > low || !(A->z >= 0.0f && A->z <= 65535.0f) ||
+                     !(B->z >= 0.0f && B->z <= 65535.0f) || !(C->z >= 0.0f && C->z <= 65535.0f);
+    w[1] = pby | (uint32_t)(scissor_x & 0x1FF) << 17 | (pcy >> 15) << 26 | (uint32_t)past << 30 | 1u << 31;
     w[2] = pcx | (pcy & 0x7FFFu) << 17;
     memcpy(&w[3], &q_dx, 4);
     memcpy(s_uv_box, w, sizeof w);
@@ -10197,8 +11093,7 @@ static int blend_needs_shader(uint32_t sfp, uint32_t dfp, uint32_t eq, uint32_t 
  *    the shader stores it as its alpha (F_SALPHA). Blended, the alpha blend factors ZERO and
  *    ZERO store 0 (PipeKey.azero), while the colour factors still read the source alpha; no
  *    blend factor stores another constant, so those keep the shader.
- * The colour is what the same draw without the stencil test gives: the source colour, or the
- * fixed-function blend, which is within blend-parity-ff's bound of ge.c. A blend that needs
+ * This path can use the pipeline blend, within two steps of ge.c per channel. A blend that needs
  * the shader, dither, the stencil-reading ops (INVERT, INCR, DECR), a test that compares, a
  * partial alpha mask and a 16-bit target keep the shader's stencil (SFIX_NONE), which reads a
  * destination snapshot and splits overlapping primitives. In a title that tags its blended
@@ -10395,7 +11290,7 @@ static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, u
 /* The box of guest VRAM that the box `b` of depth takes, as the CPU sees it (depth_drawn_over). */
 static VramBox depth_vram_box(const DepthEnt *d, const SnapRect *b) {
     const uint64_t row = (uint64_t)d->zstride * 2u;
-    if (row == 1024u && !(d->zba & 0x3FFFu))
+    if (!d->depth_8888 && row == 1024u && !(d->zba & 0x3FFFu))
         return (VramBox){ d->zba, row, 2u, b->x0 & ~63, b->y0 & ~15, (b->x1 + 63) & ~63, (b->y1 + 15) & ~15 };
     uint64_t lo, hi;
     depth_guest_span(d, b, &lo, &hi);
@@ -10723,7 +11618,7 @@ static VkDescriptorSet pal_get(const GeState *g) {
         memcpy(&table[v], &g->clutram[(((v & mask) | start) & 0xFFu) * 4u], 4);
     if (!e->img) {
         static const TexMipKey no_mip;
-        if (!tex_make(256, 1, 1u, 0u, 0, 0, 1, 1, &no_mip, &e->img, &e->mem, &e->view, &e->smp)) return VK_NULL_HANDLE;
+        if (!tex_make(256, 1, 1u, 0u, 0, 0, 1, 1, &no_mip, &e->img, &e->mem, &e->view, NULL, &e->smp)) return VK_NULL_HANDLE;
         e->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         e->set = make_descriptor(e->view, e->smp, s_dpool_fix);
         if (!e->set) {
@@ -10972,12 +11867,9 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
     int clear = g->clear;
     int premul = 0;
 
-    /* scissor: the GE state drives the rect; only clamp to the target image bounds
-     * (512-wide render targets legitimately draw in columns 480..511 — the 480-pixel
-     * crop is a PRESENTATION property, not a rasterization limit). A narrower stride bounds
-     * the rect too, as ge.c's raster_columns does: a column past it is not the target's
-     * (#2193), and the guest sync never copies it. */
-    const int last_col = g->fbw && g->fbw < (uint32_t)FB_W ? (int)g->fbw - 1 : FB_W - 1;
+    /* The hooks hand a draw past either active stride to ge.c. A depth-only
+     * clear can use the full depth image even when the colour stride is smaller. */
+    const int last_col = FB_W - 1;
     int sx1 = g->scis_x1 > 0 ? g->scis_x1 : 0, sy1 = g->scis_y1 > 0 ? g->scis_y1 : 0;
     int sx2 = (int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col;
     int sy2 = g->scis_y2 < FB_H - 1 ? g->scis_y2 : FB_H - 1;
@@ -11003,8 +11895,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (g->stencil_enable && stencil_fixed_alpha(g) != SFIX_KEEP) k->cmask |= VK_COLOR_COMPONENT_A_BIT;
     }
     /* A stencil state that cannot read the destination (stencil_fixed_alpha) needs no shader
-     * stencil test: the colour takes the path of a draw without the stencil test (blended, the
-     * fixed-function blend, within blend-parity-ff's bound of ge.c), and the stored stencil is
+     * stencil test. The pipeline can blend the colour, and the stored stencil is
      * the write mask above, F_SALPHA's value or, blended, PipeKey.azero's 0. */
     const int sfix = !clear && g->stencil_enable ? stencil_fixed_alpha(g) : SFIX_NONE;
     const int stencil = !clear && g->stencil_enable && sfix == SFIX_NONE;
@@ -11012,7 +11903,7 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
      * blends there too. */
     const int logic = ge_logic_active(g);
 
-    /* blending: fixed-function VK when it maps exactly, shader blend otherwise */
+    /* Blending: the integer products for add and subtract where blend_exact asks for them. */
     int shblend = 0;
     b->bconst[3] = 1.0f;
     if (!clear && g->blend_enable) {
@@ -11030,6 +11921,13 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
 #endif
                   wmask ||
                   blend_needs_shader(sfp, dfp, eq, g->blend_fixa, g->blend_fixb);
+        /* PSP-GE-EXACT-001 cuts both products before add or subtract. Keep the
+         * fixed stencil path above and preserve primitive order for the blends
+         * that move from the pipeline to the shader. */
+        if (!shblend && sfix == SFIX_NONE && eq <= 2u && blend_exact()) {
+            b->ordered_blend = 1;
+            shblend = 1;
+        }
         if (shblend) {
             if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SHBLEND_STATE, 1);
             if ((g->fbfmt & 3) != 3) {
@@ -11438,11 +12336,13 @@ static int build_state(int persp, int sprite, const TexPrim *prim, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
-     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. Texture filtering (tex_entry_set) is the
-     * sampler's work, so such a draw keeps the sampler. A sheet has the same bits (cfgx_mid) and a filter of its own. */
+    /* A texture from the cache whose image has the size psp.frag addresses: it is read and filtered in whole numbers there, which wraps
+     * or clamps and picks the filter itself (whole_level). A direct bind has its texture's size in texenv.a, and its bits elsewhere.
+     * Texture filtering (tex_entry_set) is the sampler's work, so such a draw keeps the sampler. A sheet has the same bits
+     * (cfgx_mid) and a filter of its own. */
     uint32_t exact = 0u;
     if (textured && !(lodcfg & LODCFG_SHEET) && !tex_af_applies() && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f) &&
+        s_tex_words[0] == (int)fminf(b->pc.texsize[0], 512.0f) && s_tex_words[1] == (int)fminf(b->pc.texsize[1], 512.0f) &&
         pc_tex_wraps(&b->pc))
         exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
                 ((g->tex_filter >> 8) & 1u) << 6;
@@ -11582,8 +12482,8 @@ static int state_get(int persp, int sprite, const TexPrim *prim, Batch *out) {
  * does when it blends (the shader blends every stencil state), or when the stencil it
  * stores depends on the old one through the test or the op. Only the ops that can run
  * count: the stencil-fail op unless the test always passes, the depth-fail op only under
- * the depth test, and the depth-pass op unless the test never passes. Non-stencil shader
- * blending keeps its documented intra-batch hazard (header). A logic-op state that reads the
+ * the depth test, and the depth-pass op unless the test never passes. Ordered blends
+ * need the same split without stencil. A logic-op state that reads the
  * destination, through its operation or its blend, reads its own writes too (#3285): its primitives
  * split where they meet on the snapshot path, as a stencil state's do, so each one's operation sees
  * the pixels the one before it stored, as in ge.c. So does a blended state with a partial write
@@ -11595,6 +12495,8 @@ static int stencil_reads_own_writes(const Batch *b) {
 #if SR_GPU_LOGIC_MUTANT != 1
     if (((uint32_t)b->pc.bl[0] & BL_LOGIC) && batch_reads_dst(b)) return 1;
 #endif
+    /* A later add or subtract must see the previous primitive's result. */
+    if (b->ordered_blend) return 1;
     if (!(flags & F_STENCIL)) return 0;
     if (flags & F_SHBLEND) return 1;
     const uint32_t func = (uint32_t)b->pc.bl[2] & 7u, ops = (uint32_t)b->pc.bl[3];
@@ -12137,9 +13039,9 @@ static int software_fallback_handover(int reason, int cause) {
         return software_fallback_refused("a target in main RAM could not be written back to guest memory");
     const uint32_t zba=vram_off(s_ge->zbp);
     const uint32_t zs=s_ge->zbw?s_ge->zbw:(s_ge->fbw?s_ge->fbw:512);
-    DepthEnt *d=t&&t->dep&&t->dep->zba==zba&&t->dep->zstride==zs?t->dep:NULL;
-    for(int i=0;!d&&i<MAX_DEP;i++)
-        if(s_deps[i].used&&s_deps[i].zba==zba&&s_deps[i].zstride==zs) d=&s_deps[i];
+    DepthEnt *d = NULL;
+    for (int i = 0; !d && i < MAX_DEP; i++)
+        if (depth_matches(&s_deps[i], zba, zs, s_ge->fbfmt == 3u)) d = &s_deps[i];
     if (s_cur==t) s_cur=NULL;
     s_tmpl_ok=0;
     /* depth_to_cpu fills ge.c's buffer for the current surface: one it held for another is
@@ -12224,6 +13126,115 @@ static int hook_finite(const GeVtx *const *v, int n) {
     return 1;
 }
 
+/* PSP-GE-RASTER-002 and -004: x at or past a stride belongs to a later row.
+ * The images cannot alias those pixels. Only check coverage when the scissor
+ * reaches such a column in a buffer the draw uses, including read-only depth. */
+#ifdef SR_GPU_COHERENCE_SELFTEST
+static unsigned s_spill_checks, s_spill_steps;
+#endif
+static inline int spill_column(void) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+    s_spill_checks++;
+#endif
+    const GeState *g = s_ge;
+    if (g->fbw >= FB_W && g->zbw >= FB_W) return FB_W;
+    const uint32_t fbw = g->fbw ? g->fbw : FB_W;
+    const uint32_t zbw = g->zbw ? g->zbw : fbw;
+    uint32_t x = g->clear && !(g->clear_mode & 0x300u) ? FB_W : fbw;
+    if (zbw < x && (g->clear ? (g->clear_mode & 0x400u) != 0 : g->ztest_enable)) x = zbw;
+    if (x >= FB_W || (int)x > g->scis_x2) return FB_W;
+    return (int)x > g->scis_x1 ? (int)x : g->scis_x1;
+}
+
+static int spill_pixel(int x, int y, int first) {
+    return x >= first && x < FB_W && x <= s_ge->scis_x2 &&
+           y >= 0 && y < FB_H && y >= s_ge->scis_y1 && y <= s_ge->scis_y2;
+}
+
+/* How many pixel centres from column `first` to `right` lie left of an edge that runs down from (x0, y0) to (x1, y1),
+ * in its rows from `start` to `end`. The corners are in sixteenths. A centre on the edge is not left of it, and the
+ * edge has the row of a centre level with its upper end, not with its lower one: raster_tri's top-left rule. The sum
+ * over the rows is exact and takes Euclid's few steps, not a look at each row. */
+static int64_t edge_centres(int64_t x0, int64_t y0, int64_t x1, int64_t y1, int first, int right, int start, int end) {
+    int64_t row = ge_line_floordiv(y0 + 7, 16), past = ge_line_floordiv(y1 + 7, 16);
+    if (row < start) row = start;
+    if (past > end + 1) past = end + 1;
+    if (row >= past) return 0;
+    /* The i-th of these rows has (a * i + b) / m of the centres, rounded down, kept within 0 and `all`. */
+    int64_t rows = past - row, m = 16 * (y1 - y0), a = 16 * (x1 - x0), sum = 0;
+    int64_t b = (x0 - 8) * (y1 - y0) + (x1 - x0) * (16 * row + 8 - y0) + m - 1 - first * m;
+    const int64_t all = right + 1 - first;
+    if (a < 0) {   /* from the last row up: the sum is the same */
+        b += a * (rows - 1);
+        a = -a;
+    }
+    if (b + a * (rows - 1) < m) return 0;
+    if (b >= all * m) return all * rows;
+    if (b < m) {
+        const int64_t none = (m - b + a - 1) / a;
+        b += a * none;
+        rows -= none;
+    }
+    if (b + a * (rows - 1) >= all * m) {
+        const int64_t some = b >= all * m ? 0 : (all * m - b + a - 1) / a;
+        sum = all * (rows - some);
+        rows = some;
+    }
+    while (rows > 0) {
+#ifdef SR_GPU_COHERENCE_SELFTEST
+        s_spill_steps++;
+#endif
+        sum += rows * (rows - 1) / 2 * (a / m) + rows * (b / m);
+        a %= m;
+        const int64_t rest = a * rows + b % m;
+        rows = rest / m;
+        b = rest % m;
+        const int64_t swap = a;
+        a = m;
+        m = swap;
+    }
+    return sum;
+}
+
+/* A corner outside the stride is not enough: count the covered centres there. In every row they lie left of the
+ * triangle's right edge and not left of its left one, and of those two one runs down and the other one up. */
+static int tri_spills(const GeVtx *a, const GeVtx *b, const GeVtx *c, int first) {
+    if (a->x <= first && b->x <= first && c->x <= first) return 0;
+    const GeVtx *v[3] = { a, b, c };
+    int64_t x[3], y[3];
+    for (int i = 0; i < 3; i++) {
+        x[i] = (int64_t)ge_corner16(v[i]->x, v[i]->rw);
+        y[i] = (int64_t)ge_corner16(v[i]->y, v[i]->rw);
+    }
+    /* The centres of the first and the last column asked for. A triangle's rightmost edge and corner are
+     * never covered, so one that ends on the first centre stays outside. */
+    const int right = s_ge->scis_x2 < FB_W ? s_ge->scis_x2 : FB_W - 1;
+    const int64_t side[2] = { first * 16 + 8, right * 16 + 8 };
+    if (first > right) return 0;   /* the scissor leaves no column */
+    if (x[0] <= side[0] && x[1] <= side[0] && x[2] <= side[0]) return 0;
+    if (x[0] > side[1] && x[1] > side[1] && x[2] > side[1]) return 0;
+    int64_t top = y[0], bottom = y[0];
+    for (int i = 1; i < 3; i++) {
+        if (y[i] < top) top = y[i];
+        if (y[i] > bottom) bottom = y[i];
+    }
+    int start = s_ge->scis_y1 > 0 ? s_ge->scis_y1 : 0;
+    int end = s_ge->scis_y2 < FB_H ? s_ge->scis_y2 : FB_H - 1;
+    if (top > end * 16 + 8 || bottom <= start * 16 + 8) return 0;
+    /* raster_tri culls by the corners as the game gave them: rounding can turn a sliver around. */
+    const float given = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+    if (given == 0.0f || (given < 0.0f && s_ge->cull_enable && !s_ge->clear && !getenv("SR_NOCULL"))) return 0;
+    const int64_t area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    if (!area) return 0;
+    int64_t covered = 0;
+    for (int i = 0; i < 3; i++) {
+        const int j = (i + 1) % 3;
+        if (y[i] < y[j]) covered += edge_centres(x[i], y[i], x[j], y[j], first, right, start, end);
+        if (y[i] > y[j]) covered -= edge_centres(x[j], y[j], x[i], y[i], first, right, start, end);
+    }
+    return covered != 0;
+}
+
 /* The triangles of one PRIM share its state: the fallback verdict, the batch state and the
  * bound target depend only on GE state, which a GE command changes (the state serial), and
  * on the backend's own submissions and target changes. hook_tri keeps the verdict of the
@@ -12235,6 +13246,7 @@ static struct {
     uint32_t flushgen;
     const Target *target;
     Batch batch;
+    int spill;
 } s_tri_state;
 
 /* ---- a texture over the pixels the draw writes (#5780) -----------------------------------------
@@ -12358,7 +13370,7 @@ static int tex_own_forced(int persp, int sprite, float x0, float y0, float x1, f
     const GeState *g = s_ge;
     if (gpu_state_unsupported_reason() >= 0) return -1;
     const uint32_t fba = vram_off(g->fbp);
-    const int last_col = g->fbw && g->fbw < (uint32_t)FB_W ? (int)g->fbw - 1 : FB_W - 1;
+    const int last_col = FB_W - 1;
     SnapRect px;
     verts_span(x0, x1, g->scis_x1 > 0 ? (int)g->scis_x1 : 0,
                ((int)g->scis_x2 < last_col ? (int)g->scis_x2 : last_col) + 1, &px.x0, &px.x1);
@@ -12825,8 +13837,10 @@ static int highlight_mask_partial(void) {
 
 /* Flat attributes come from the first vertex. Inside the triangle the signed 15-bit values
  * plus 15 fractional bits fit in a word, so the shader can do the plane arithmetic modulo 2^32. */
-static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int use_planes) {
+static void tri_uvq(GpuVert *out, const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp, int scaled) {
     out[2].plane[3] = 1u;   /* cut to sixteenths, even in through mode */
+    if (s_scale != 1 && !(s_tvcpu && s_tscale == 1)) return;   /* only a picture at 1x reads the planes (texel_place) */
+    const int use_planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, a, b, c));
     if (!use_planes || !ge_uvq_measured(a, b, c, (float)s_ge->tex_w, (float)s_ge->tex_h)) return;
     const long long ax = (long long)(out[0].x * 16), ay = (long long)(out[0].y * 16);
     const long long bx = (long long)(out[1].x * 16), by = (long long)(out[1].y * 16);
@@ -12942,10 +13956,12 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     const int ctest_cause = !ctest_on ? -1 : s_wing_dst ? color_test_colour_inexact(vary, fog_varies, rw_varies)
                                                         : color_test_soft(vary, fog_varies, rw_varies);
     const int soft_ctest = ctest_cause >= 0;
-    int own = -1;
+    int own = -1, spill = FB_W;
     if (!soft_ctest && proj_reason < 0 && !s_wing_dst) {
         const int varying = A->highlight != C->highlight || B->highlight != C->highlight;
-        own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
+        spill = s_tri_state.valid && s_tri_state.serial == ge_state_serial() ? s_tri_state.spill : spill_column();
+        if (spill < FB_W && tri_spills(A, B, C, spill)) own = GEGPU_FALLBACK_WIDE_STRIDE;
+        else own = varying && highlight_mask_partial() ? GEGPU_FALLBACK_WRITE_MASK : tri_own_forced(A, B, C, persp);
     }
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 0, soft_ctest ? GEGPU_FALLBACK_COLOR_TEST : proj_reason, &prim, &b)) return cpu_profile_hook_leave(1);
@@ -12968,6 +13984,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
         s_tri_state.flushgen = s_flushgen;
         s_tri_state.target = s_cur;
         s_tri_state.batch = b;
+        s_tri_state.spill = spill;
     }
     if (b.tsrc || b.tsnap) {   /* a render target bound directly */
         double lo, hi;
@@ -13013,8 +14030,7 @@ static int hook_tri(const GeVtx *A, const GeVtx *B, const GeVtx *C, int persp) {
     }
     if (!projected && (((uint32_t)b.pc.cfg[0] >> 8) & F_TEX)) {
         const int scaled = ((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u;
-        const int planes = persp || (s_scale == 1 && !scaled && ge_picture_triangle(s_ge, A, B, C));
-        tri_uvq(&s_vcpu[first], A, B, C, planes);
+        tri_uvq(&s_vcpu[first], A, B, C, persp, scaled);
         if (s_tvcpu)
             for (uint32_t i = first; i < first + 3u; i++)
                 memcpy(s_tvcpu[i].plane, s_vcpu[i].plane, sizeof s_vcpu[i].plane);
@@ -13080,6 +14096,8 @@ static int tnl_prim_declined(const Batch *b, uint32_t ntri) {
  * own T&L and hook_tri would give them; the fragment state and batching are hook_tri's. */
 static int hook_tnl_prim(const GeTnlPrim *p) {
     if (!s_ready) return 0;
+    const int spill = spill_column();
+    if (spill < FB_W && p->box[2] > spill) return 0;   /* let hook_tri check each projected triangle */
     if (!s_vs_tnl) {
         static int device_reported;
         if (!device_reported) {
@@ -13157,9 +14175,16 @@ static float line_clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : 
  * (PSP-GE-SAMPLE-001). Moving the origin to T + 0.5 - 0.5 * w puts every device sample of
  * pixel k inside that texel, so each guest pixel shows its PSP texel as a whole block and the
  * readback (the top-left device sample) returns it. An origin already on a texel edge does not
- * move. Any other mapping keeps its coordinates: its device samples fall where they are. */
+ * move. Any other mapping keeps its coordinates: its device samples fall where they are.
+ * A transform-mode corner lies on the sixteenth the PSP cuts it to (ge_corner_axis), so with a w other than 1 the sprite can be
+ * an eighth of a pixel wider or narrower than its texels. It counts as one texel per pixel when its last pixel shows it too. */
 static void sprite_nearest_axis(float *a, float *b, float span) {
-    const float w = (*b - *a) / span;
+    const float w = (*b - *a) / span, one = w < 0.0f ? -1.0f : 1.0f, texel = floorf(*a + 0.5f * w);
+    if (fabsf(w - one) * span <= 0.125f && floorf(*b - 0.5f * w) == texel + one * (span - 1.0f)) {
+        *a = w < 0.0f ? texel + 1.0f : texel;
+        *b = *a + one * span;
+        return;
+    }
     if (fabsf(fabsf(w) - 1.0f) > 1.0f / 1024.0f) return;
     const float origin = floorf(*a + 0.5f * w) + 0.5f - 0.5f * w;
     *b = origin + (*b - *a);
@@ -13173,6 +14198,31 @@ static void put_sprite_vert(float x, float y, float z, float across, float down,
     put_vert(x, y, z, 1.0f, turned ? down : across, turned ? across : down, fog, r, g, b, a, highlight);
 }
 
+/* The extra column's centre is on the quad's edge. Keep the original slope. */
+static void sprite_left(const GeSprite *s, float *x, float *u) {
+    const float centre = (float)s->x.first + 0.5f;
+    if (s->x.end > s->x.first && *x > centre) {
+        *u -= (s->x.to - *u) * (*x - centre) / (s->x.hi - *x);
+        *x = centre;
+    }
+}
+
+/* A sprite has no triangle planes. Use the same slots for its two steps at 1x.
+ * put_vert leaves the denominator zero on the ordinary path. */
+static void sprite_planes(GpuVert *out, const GeSprite *s, int persp) {
+    GeSpriteStep step[2];
+    if (!ge_sprite_steps(s_ge, s, persp, step)) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t *plane = out[i].plane;
+        plane[0] = (uint32_t)step[i].first;
+        plane[1] = (uint32_t)step[i].delta;
+        plane[2] = (uint32_t)(i ? s->y.first : s->x.first);
+        plane[3] = (uint32_t)step[i].span;
+    }
+    out[2].plane[0] = (uint32_t)s->turned;
+    out[2].plane[1] = (uint32_t)step[0].unit;
+}
+
 static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
     if (!s_ready) return 0;
     cpu_profile_hook_enter();
@@ -13180,58 +14230,29 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     Batch b;
     const TexPrim prim = { { p0, p1, NULL }, 2, persp };
+    const GeSprite s = ge_sprite_prepare(p0, p1, persp);
+    const int turned = s.turned, ixa = s.x.first, ixb = s.x.end, iya = s.y.first, iyb = s.y.end;
+    const float ul = s.x.left, ur = s.x.right, vt = s.y.left, vbm = s.y.right;
     if (__builtin_expect(s_wing_dst != NULL, 0)) {
         if (!wing_state(persp, 1, color_test_colour_inexact(0, 0, 0) >= 0 ? GEGPU_FALLBACK_COLOR_TEST : -1, &prim, &b)) return cpu_profile_hook_leave(1);
     } else {
         const int ctest_cause = color_test_soft(0, 0, 0);
-        const int own = ctest_cause >= 0 ? -1 : sprite_own_forced(p0, p1, persp);
+        const int first = spill_column();
+        int own = -1;
+        if (first < FB_W && ixb > first && ixb > ixa && iyb > iya && iyb > s_ge->scis_y1 &&
+            spill_pixel(ixa > first ? ixa : first, iya > s_ge->scis_y1 ? iya : s_ge->scis_y1, first))
+            own = GEGPU_FALLBACK_WIDE_STRIDE;
+        else if (ctest_cause < 0) own = sprite_own_forced(prim.v[0], prim.v[1], persp);
         const int fb = fallback_hook_result(software_fallback_begin_ctest(ctest_cause, own));
         if (fb >= 0) return cpu_profile_hook_leave(fb);
         if (!state_get(persp, 1, &prim, &b)) return cpu_profile_hook_leave(target_failed_fallback());
         if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
     }
-    /* As in ge.c's fill_sprite, from here on u is the coordinate that runs across the sprite and v
-     * the one that runs down it. A turned sprite (ge_sprite_turned) swaps the two. Every rule below
-     * (smart 2D, a 1:1 draw, texel alignment) treats its two axes alike, so only the glyph's texel
-     * rectangle, the edge range and the vertices swap them back. */
-    const int turned = ge_sprite_turned(p0, p1);
-    GeVtx turn[2];
-    if (turned) {
-        turn[0] = *p0; turn[0].u = p0->v; turn[0].v = p0->u;
-        turn[1] = *p1; turn[1].u = p1->v; turn[1].v = p1->u;
-        p0 = &turn[0]; p1 = &turn[1];
-    }
-    float u0 = p0->u, v0 = p0->v, u1 = p1->u, v1 = p1->v;
-    if (persp) {   /* stored over w; recover the texel coordinates */
-        const float d0 = ge_vtx_corner_div(p0), d1 = ge_vtx_corner_div(p1);
-        u0 = p0->u / d0; v0 = p0->v / d0;
-        u1 = p1->u / d1; v1 = p1->v / d1;
-    }
-    /* A sprite covers the pixel centres inside its 28.4 corners, with the coordinates at those
-     * pixels' edges, in either mode (ge_sprite_span, shared with ge.c, #1300, #5832, #5938). Above 1x its quad is that
-     * rectangle, also when a corner lies between two pixels (#5937): a quad on the corners themselves
-     * would leave its first pixel's top-left device sample, which the guest reads back, to what is
-     * below it. Only an edge matched by sprite_neighbours can reach out past this rectangle.
-     * At 1x a sprite with a corner off the pixel grid (frac) keeps its quad on the snapped corners,
-     * with their own coordinates: the pixel-centre, top-left coverage gives the same pixels. A transform-mode
-     * one with w 1 always uses the rectangle. On a shrinking axis ge_sprite_span adjusts
-     * the texture coordinates at its edges to keep the corner offset. */
-    int ixa, ixb, iya, iyb;
-    float ul, ur, vt, vbm;
-    ge_sprite_span(p0->x, p0->rw, p1->x, p1->rw, persp, 1, u0, u1, &ixa, &ixb, &ul, &ur);
-    ge_sprite_span(p0->y, p0->rw, p1->y, p1->rw, persp, 0, v0, v1, &iya, &iyb, &vt, &vbm);
     const float xa = (float)ixa, xb = (float)ixb, ya = (float)iya, yb = (float)iyb;
-    const int xl = p0->x <= p1->x, yt = p0->y <= p1->y;   /* p0 on the left, on the top */
-    const float r0 = persp ? p0->rw : 1.0f, r1 = persp ? p1->rw : 1.0f;
-    const float x0 = ge_corner_snap(p0->x, r0), x1 = ge_corner_snap(p1->x, r1);
-    const float y0 = ge_corner_snap(p0->y, r0), y1 = ge_corner_snap(p1->y, r1);
-    float qx[2] = { xl ? x0 : x1, xl ? x1 : x0 }, qu[2] = { xl ? u0 : u1, xl ? u1 : u0 };
-    const float qy[2] = { yt ? y0 : y1, yt ? y1 : y0 }, qv[2] = { yt ? v0 : v1, yt ? v1 : v0 };
-    if (ixb > ixa && qx[0] > xa + 0.5f) {   /* the extra column: its centre is on the quad's edge */
-        qu[0] -= (qu[1] - qu[0]) * (qx[0] - (xa + 0.5f)) / (qx[1] - qx[0]);
-        qx[0] = xa + 0.5f;
-    }
-    const int frac = !(persp && ge_sprite_on_grid(p0, p1)) &&
+    float qx[2] = { s.x.lo, s.x.hi }, qu[2] = { s.x.from, s.x.to };
+    const float qy[2] = { s.y.lo, s.y.hi }, qv[2] = { s.y.from, s.y.to };
+    sprite_left(&s, &qx[0], &qu[0]);
+    const int frac = !(persp && s.grid) &&
                      (qx[0] != xa || qx[1] != xb || qy[0] != ya || qy[1] != yb);
     if (xb <= xa || yb <= ya) return cpu_profile_hook_leave(1);   /* no pixel centre inside: nothing drawn */
     const int corners = frac && s_scale == 1;                     /* the quad lies on the snapped corners */
@@ -13309,19 +14330,18 @@ static int hook_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
         uv_edge_axis(ya, yb, va, vb, &s_uv_box[by], &s_uv_box[by + 2]);
     }
     if (corners) { ua = qu[0]; ub = qu[1]; va = qv[0]; vb = qv[1]; }
-    /* Off a texel border, as the PSP steps (#6088). An image with more texels than the guest's texture (a pack's, a
-     * scaled copy) has finer borders of its own, which this would cross. */
-    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
-        const float du = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 1).bias;
-        const float dv = ge_sprite_step(s_ge, p0, p1, persp, ixb-ixa, iyb-iya, ul, ur, vt, vbm, 0).bias;
-        ua += du; ub += du; va += dv; vb += dv;
-    }
     put_sprite_vert(sx0, sy0, z, ua, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy0, z, ub, va, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx1, sy1, z, ub, vb, turned, fog, r, g, bb_, a, p1->highlight);
     put_sprite_vert(sx0, sy1, z, ua, vb, turned, fog, r, g, bb_, a, p1->highlight);
+    if (s_scale == 1 && !glyph_bound && !(((uint32_t)b.pc.cfg[0] >> (8 + F_TSCALE_SHIFT)) & 7u)) {
+        sprite_planes(&s_vcpu[first], &s, persp);
+        if (s_vcpu[first].plane[3])
+            for (int i = 0; i < 3; i++)
+                memcpy(s_vcpu[first + 3 + i].plane, s_vcpu[first + i].plane, sizeof s_vcpu[first].plane);
+    }
     memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     if (s_tvcpu) {   /* the twin's vertices draw above 1x: its rectangle, alignment and range */
         float tua = ul, tub = ur, tva = vt, tvb = vbm, box[4];
@@ -13924,15 +14944,26 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
     { const GeVtx *vv[2] = { A, B };
       if (!hook_finite(vv, 2)) return cpu_profile_hook_leave(1); }
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int fb = fallback_hook_result(software_fallback_begin(line_forced()));
+    LineDda d;
+    line_dda(A, B, &d);
+    const int spill = spill_column();
+    int forced = line_forced();
+    if (forced < 0 && spill < FB_W && (A->x >= spill - 0.5f || B->x >= spill - 0.5f)) {
+        for (int i = 0; i < d.steps; i++) {
+            const int p = d.p0 + i * d.dir;
+            const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
+            if (spill_pixel(d.xmajor ? p : q, d.xmajor ? q : p, spill)) {
+                forced = GEGPU_FALLBACK_WIDE_STRIDE;
+                break;
+            }
+        }
+    }
+    const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
     if (!state_get(persp, 1, NULL, &b)) return cpu_profile_hook_leave(target_failed_fallback());
     if (!begin_target()) return cpu_profile_hook_leave(target_failed_fallback());
 
-    /* ge.c draw_line_vtx, expression for expression. */
-    LineDda d;
-    line_dda(A, B, &d);
     if (textured && (b.tsrc || b.tsnap)) {   /* a render target bound directly: the rows between the ends */
         float u, va, vb;
         (void)line_texel(A, B, persp, 0.0f, d.len, &u, &va);
@@ -14144,7 +15175,9 @@ static int hook_point(const GeVtx *A, int persp) {
     /* ge.c zrange_ok, checked after a declining hook: the point draws nothing on either side. */
     if (persp && ((int)A->z < (int)s_ge->minz || (int)A->z > (int)s_ge->maxz)) return cpu_profile_hook_leave(1);
     const int textured = s_ge->tex_enable && !s_ge->clear && s_ge->tex_addr;
-    const int forced = textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
+    const int spill = spill_column();
+    const int forced = spill < FB_W && spill_pixel((int)A->x, (int)A->y, spill) ? GEGPU_FALLBACK_WIDE_STRIDE :
+                       textured && ge_tex_mip_active(s_ge) ? GEGPU_FALLBACK_POINT : point_own_forced(A, persp);
     const int fb = fallback_hook_result(software_fallback_begin(forced));
     if (fb >= 0) return cpu_profile_hook_leave(fb);
     Batch b;
@@ -14185,6 +15218,23 @@ static int hook_point(const GeVtx *A, int persp) {
 }
 
 /* ---- CPU writes: invalidate overlapping textures; merge bytes into overlapping targets ---- */
+
+/* Use the live indices. A new slot, upload or revalidation must affect the very next word. */
+static int hook_vram_word_direct(uint32_t addr) {
+    if (!s_ready || s_nbatch || g_ace_on) return 0;
+    vram_pages_check("a word store");
+    if (s_vram_page[vram_off(addr) >> VRAM_PAGE_SHIFT]) return 0;
+    const uint32_t page = addr >> TEX_CLEAN_PAGE_SHIFT;
+    if (tex_clean_pages(page, page)) {
+        tex_pages_check(page, page, 1);
+        s_cnt_word_clean++;
+    } else if (s_tex_quiet[page] == s_tex_valid_gen) {
+        tex_pages_check(page, page, 0);
+        s_tmpl_ok = 0;
+        s_cnt_word_quiet++;
+    } else return 0;
+    return 1;
+}
 
 static void hook_vram_dirty(uint32_t addr, uint32_t bytes) {
     if (!s_ready || !bytes) return;
@@ -14685,6 +15735,13 @@ static VkImage        s_wide_img;
 static VkDeviceMemory s_wide_mem;
 static VkImageLayout  s_wide_layout;
 static uint32_t       s_wide_w, s_wide_h;
+static int            s_wide_limited;
+
+/* Both wings have the same width, in groups of four guest pixels (ge_wide_set_wing). */
+static int wide_wing_limit(int scale) {
+    const uint32_t cols = s_image_limit / (uint32_t)scale;
+    return cols > DRAW_W ? (int)((cols - DRAW_W) / 2u & ~3u) : 0;
+}
 static unsigned long  s_cnt_wide_present = 0, s_cnt_wide_black = 0;
 
 static void wide_image_free(int wait_presents) {
@@ -14716,9 +15773,16 @@ static void wide_blit(VkImage src, int32_t sx0, int32_t sx1, int32_t dx0, int32_
  * TRANSFER_SRC_OPTIMAL on the GE chain (submitted ahead of the presenter's work), or NULL when
  * Fill is off or the picture cannot be made: the frame is then presented alone. */
 static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h) {
-    const int d = ge_wide_wing();
-    if (d <= 0) return VK_NULL_HANDLE;
-    const int sc = present_scale(t);
+    const int wing = ge_wide_wing();
+    if (wing <= 0) return VK_NULL_HANDLE;
+    const int sc = present_scale(t), limit = wide_wing_limit(sc);
+    const int d = wing < limit ? wing : limit;
+    if (d < wing && !s_wide_limited) {
+        fprintf(stderr, "gegpu: Fill width limited to %d pixels (device limit %u)\n", (DRAW_W + 2 * d) * sc,
+                s_image_limit);
+        s_wide_limited = 1;
+    }
+    if (!d) return VK_NULL_HANDLE;
     const uint32_t w = (uint32_t)(DRAW_W + 2 * d) * (uint32_t)sc, h = (uint32_t)FB_H * (uint32_t)sc;
     if (!s_wide_img || s_wide_w != w || s_wide_h != h) {
         wide_image_free(1);
@@ -14756,8 +15820,10 @@ static VkImage wide_compose(Target *t, uint32_t fbaddr, int *out_w, int *out_h) 
     if (wg) {
         to_layout(s_cmd, wg->t.img, VK_IMAGE_ASPECT_COLOR_BIT, &wg->t.layout,
                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        wide_blit(wg->t.img, 0, dw, 0, (int32_t)h);
-        wide_blit(wg->t.img, dw, 2 * dw, dw + cw, (int32_t)h);
+        /* The two wings meet at the original width. Keep the columns nearest the frame. */
+        const int32_t mid = wing * sc;
+        wide_blit(wg->t.img, mid - dw, mid, 0, (int32_t)h);
+        wide_blit(wg->t.img, mid, mid + dw, dw + cw, (int32_t)h);
     } else {
         /* The centre is blitted after the clear: order the two writes. */
         VkClearColorValue black = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -15020,7 +16086,7 @@ static const GeGpuHooks k_hooks = {
     gegpu_capture_materialize, hook_vram_read, hook_vram_write_prepare, hook_vram_pending,
     hook_tnl_prim, hook_wing_tri, hook_wing_sprite, hook_vram_read_quiet,
     hook_depth_written,
-    hook_ram_prepare, hook_ram_release,
+    hook_ram_prepare, hook_ram_release, hook_vram_word_direct,
 };
 
 /* Supersampling's size check (ENHANCEMENT_CONTRACT.md 10.21). SSAA_EST_TARGETS is the render
@@ -15037,11 +16103,11 @@ static uint64_t ssaa_bytes(int scale, int f, unsigned depth_bpp) {
     return bytes;
 }
 
-/* The largest factor of `want` (4, then 2) whose twin fits: each side at most `max_dim`, and
- * ssaa_bytes within `budget`. 1 when neither fits. `why` gets the reason the request did not fit
+/* The largest factor of `want` (4, then 2) whose twin fits: sides within `max_dim`, shader depth
+ * within `range`, ssaa_bytes within `budget`. 1 when neither fits. `why` gets the reason it did not fit
  * (empty when it did) and, when nothing fits, the reason the last factor tried did not. */
 static int ssaa_choose(int want, int scale, uint32_t max_dim, uint64_t budget, unsigned depth_bpp,
-                       char *why, size_t cap) {
+                       uint64_t range, char *why, size_t cap) {
     if (cap) why[0] = '\0';
     char last[160] = "";
     for (int f = want; f > 1; f /= 2) {
@@ -15052,6 +16118,11 @@ static int ssaa_choose(int want, int scale, uint32_t max_dim, uint64_t budget, u
         if (w > max_dim || h > max_dim) {
             snprintf(buf, sizeof(buf), "%dx at render scale %dx needs %ux%u images, and this GPU's "
                      "largest is %u", f, scale, w, h, max_dim);
+            no = buf;
+        } else if ((uint64_t)w * h * 2u > range) {
+            snprintf(buf, sizeof(buf), "%dx at render scale %dx needs %llu bytes for shader depth, "
+                     "over the %llu byte range", f, scale, (unsigned long long)w * h * 2u,
+                     (unsigned long long)range);
             no = buf;
         } else if (need > budget) {
             snprintf(buf, sizeof(buf), "%dx at render scale %dx needs about %llu MB of GPU memory, "
@@ -15102,7 +16173,8 @@ static int ssaa_fit(int want, int scale, char *why, size_t cap) {
     if (s_ssaa_test_budget) budget = s_ssaa_test_budget;
     if (s_ssaa_test_dim) max_dim = s_ssaa_test_dim;
 #endif
-    return ssaa_choose(want, scale, max_dim, budget, DEPTH_BPP, why, cap);   /* D16, D32: depth=32 */
+    return ssaa_choose(want, scale, max_dim, budget, DEPTH_BPP,
+                       s_dst_interlock ? s_storage_range : UINT64_MAX, why, cap);
 }
 
 /* ---- the render scale, changed while the game runs (#3391) -------------------------------------
@@ -15346,6 +16418,25 @@ static int scale_set_copy(ScaleSet *n) {
     if (!rescale_step() || !cmd_begin()) return 0;
     to_layout(s_cmd, n->snap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->snap.layout, cr);
     if (n->tsnap.img) to_layout(s_cmd, n->tsnap.img, VK_IMAGE_ASPECT_COLOR_BIT, &n->tsnap.layout, cr);
+    if (!cmd_submit_wait(SR_PERF_GE_INIT)) return 0;
+    if (!s_twin) return 1;
+
+    /* Seed the new twins before touching the live views or their generations. */
+    if (!rescale_step() || !cmd_begin()) return 0;
+    const VkOffset2D origin = { 0, 0 };
+    const VkExtent2D extent = { (uint32_t)(FB_W * n->scale), (uint32_t)(FB_H * n->scale) };
+    for (int i = 0; i < MAX_TGT; i++) {
+        ScaleImage *src = &n->color[i], *dst = &n->tcolor[i];
+        if (dst->img && src->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            twin_blit(src->img, &src->layout, dst->img, &dst->layout, VK_IMAGE_ASPECT_COLOR_BIT,
+                      cr, 1u, &origin, &extent, n->ssaa);
+    }
+    for (int i = 0; i < MAX_DEP; i++) {
+        ScaleImage *src = &n->depth[i], *dst = &n->tdepth[i];
+        if (dst->img && src->layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            twin_blit(src->img, &src->layout, dst->img, &dst->layout, VK_IMAGE_ASPECT_DEPTH_BIT,
+                      zr, 1u, &origin, &extent, n->ssaa);
+    }
     return cmd_submit_wait(SR_PERF_GE_INIT);
 }
 
@@ -15380,19 +16471,23 @@ static void scale_set_exchange(ScaleSet *n) {
         r->map = (uint32_t *)map;
     }
     SCALE_SWAP_IMAGE(n->snap, s_snapimg, s_snapimg_mem, s_snap_view, s_snap_layout);
-    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_snap_set[v], s_snap_view, s_smp[v]);
-    descriptor_point(s_dst_set, s_snap_view, s_smp[0]);
+    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_snap_set[v], 0u, s_snap_view, s_smp[v]);
+    descriptor_point(s_dst_set, 0u, s_snap_view, s_smp[0]);
     if (s_twin) {
         SCALE_SWAP_IMAGE(n->tsnap, s_tsnapimg, s_tsnapimg_mem, s_tsnap_view, s_tsnap_layout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_tsnap_set[v], s_tsnap_view, s_smp[v]);
-        descriptor_point(s_tdst_set, s_tsnap_view, s_smp[0]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(s_tsnap_set[v], 0u, s_tsnap_view, s_smp[v]);
+        descriptor_point(s_tdst_set, 0u, s_tsnap_view, s_smp[0]);
         SCALE_SWAP_IMAGE(n->ssmid, s_ssmid, s_ssmid_mem, no_view, s_ssmid_layout);
     }
     for (int i = 0; i < MAX_DEP; i++) {
         DepthEnt *d = &s_deps[i];
         if (!d->used) continue;
         SCALE_SWAP_IMAGE(n->depth[i], d->img, d->mem, d->view, d->layout);
-        if (d->timg) SCALE_SWAP_IMAGE(n->tdepth[i], d->timg, d->tmem, d->tview, d->tlayout);
+        if (d->timg) {
+            SCALE_SWAP_IMAGE(n->tdepth[i], d->timg, d->tmem, d->tview, d->tlayout);
+            d->wgen++;
+            if (d->tlayout != VK_IMAGE_LAYOUT_UNDEFINED) d->tgen = d->wgen;
+        }
     }
     for (int i = 0; i < MAX_TGT; i++) {
         Target *t = &s_tgts[i];
@@ -15404,12 +16499,17 @@ static void scale_set_exchange(ScaleSet *n) {
         t->fb = t->tfb = t->fb_rmw = t->tfb_rmw = VK_NULL_HANDLE;
         t->tshow = 0;
         SCALE_SWAP_IMAGE(n->color[i], t->img, t->mem, t->view, t->layout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->set[v], t->view, s_smp[v]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->set[v], 0u, t->view, s_smp[v]);
         if (t->rmw_set) rmw_descriptor_point(t->rmw_set, t->view);
         if (!t->timg) continue;
         SCALE_SWAP_IMAGE(n->tcolor[i], t->timg, t->tmem, t->tview, t->tlayout);
+        t->wgen++;
+        if (t->tlayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            t->tgen = t->wgen;
+            t->tseed++;
+        }
         SCALE_SWAP_IMAGE(n->resolve[i], t->rimg, t->rmem, no_view, t->rlayout);
-        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], t->tview, s_smp[v]);
+        for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++) descriptor_point(t->tset[v], 0u, t->tview, s_smp[v]);
         if (t->trmw_set) rmw_descriptor_point(t->trmw_set, t->tview);
     }
     for (int i = 0; i < MAX_WING; i++) {
@@ -15457,13 +16557,15 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
     ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ready) return rescale_refused(err, err_cap, GEGPU_RESCALE_NOT_RUNNING);
     if (!g_ace_on) return rescale_refused(err, err_cap, GEGPU_RESCALE_AUTHENTIC);
-    if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 4x");
+    if (scale < 1 || scale > MAX_SCALE) return rescale_refused(err, err_cap, "the scales are 1x to 8x");
     if (scale == s_scale) { s_scale_picked = scale; return 1; }
+    if (ge_wide_wing() > wide_wing_limit(scale))
+        return rescale_refused(err, err_cap, "the Fill picture exceeds this GPU's image limit");
 #ifdef SR_GPU_COHERENCE_SELFTEST
     s_selftest_rescale_steps = 0;
 #endif
     /* Supersampling keeps what the run asked for where it fits at the new scale, else the largest
-     * factor that does. 4x at 3x and 4x is what the launcher itself lowers to 2x (its
+     * factor that does. 4x at 3x and above is what the launcher itself lowers to 2x (its
      * PLAYER_SSAA_GUARD_SCALE) unless the player chose "4x anyway". The launch line has only the
      * factor, so a run started below 3x is lowered with either choice. Where not even 2x fits, the
      * change is refused: it would turn a part of the run off for good. */
@@ -15509,21 +16611,7 @@ int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
         for (int i = 0; i < s_tex_n; i++) tex_gl_free(&s_tex[i]);
         s_glyphs = s_scale >= NK_GLYPH_MIN_FACTOR;
     }
-    /* Each twin starts from its authentic image. A failure leaves them behind it, as a write they
-     * missed does: the next pass seeds them again. */
-    if (s_twin) {
-        for (int i = 0; i < MAX_TGT; i++) s_tgts[i].wgen++;
-        for (int i = 0; i < MAX_DEP; i++) s_deps[i].wgen++;
-        if (cmd_begin()) {
-            for (int i = 0; i < MAX_TGT; i++)
-                if (s_tgts[i].used && s_tgts[i].gpu_valid && s_tgts[i].layout != VK_IMAGE_LAYOUT_UNDEFINED)
-                    (void)twin_seed_target(&s_tgts[i], 1);
-            for (int i = 0; i < MAX_DEP; i++)
-                if (s_deps[i].used && s_deps[i].layout != VK_IMAGE_LAYOUT_UNDEFINED) (void)twin_seed_depth(&s_deps[i], 1);
-            (void)cmd_submit_wait(SR_PERF_GE_INIT);
-        }
-        if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
-    }
+    if (s_ssaa > 1) ace_set_ssaa_effective(s_ssaa, why);
     if (s_smooth_lines) ace_set_lines_scale(s_scale);
     fprintf(stderr, "gegpu: render scale %dx -> %dx (%ux%u internal) in %.1f ms\n", from, s_scale, SCL_W, SCL_H,
             (double)(SDL_GetTicksNS() - started) / 1e6);
@@ -15552,7 +16640,7 @@ enum { START_W = 16, START_H = 4, START_ROWS = START_H * START_CELLS, START_PX =
 #define START_STEST (7u | (0x80u << 8) | (0xFFu << 16))      /* reference 0x80 GEQUAL the stencil */
 #define START_SOP   (3u << 16)                               /* keep on a fail, invert on a pass */
 #define START_Z     32768.0f
-#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates: blend-parity-ff's bound */
+#define START_BLEND_BOUND 2   /* fixed-function blending rounds, ge.c truncates */
 static const char *const k_start_names[START_CELLS] = {
     "texture", "dither", "alpha test", "depth test", "blend", "stencil test"
 };
@@ -15656,16 +16744,22 @@ typedef struct {
     VkCommandBuffer cmd; VkFence fence;
 } StartObjs;
 
+/* The interlock's pipeline draws the cell that reads the destination (pipe_make's `rmw`). */
+static int start_rmw(int cell) { return cell == START_STENCIL && s_dst_interlock; }
+
 static void start_draw(const StartObjs *o, int cell, VkPipelineLayout layout) {
     PipeKey k; PushPC pc;
     start_state(cell, &k, &pc);
     vkCmdBindPipeline(o->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, o->pipe[cell]);
+    DynState unknown = {0};
+    if (s_dyn_state) dyn_state_record(o->cmd, &unknown, &k, start_rmw(cell));
+    if (start_rmw(cell)) rmw_pc(&pc, &k);
     vkCmdPushConstants(o->cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     vkCmdDraw(o->cmd, 6, 1, (uint32_t)cell * 6u, 0);
 }
 
 /* What both passes set: the PSP canvas as the viewport, the picture as the scissor, the vertices and
- * the sets. Sets 0 and 3 (texture, palette) and the snapshot's 2 are identically defined layouts. */
+ * the sets. Sets 0 and 3 (texture, palette) have one layout, which holds a texture's words too. */
 static void start_pass(const StartObjs *o, int rmw) {
     const VkPipelineLayout layout = rmw ? s_playout_rmw : s_playout;
     VkRenderPassBeginInfo rbi = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
@@ -15705,7 +16799,7 @@ static int start_render(StartObjs *o) {
         !make_buffer(START_PX * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &o->back, &o->back_m, &o->back_p))
         return 0;
     /* These sets go back to their pools before a target or a palette asks for one. */
-    o->tex_set = make_dst_descriptor(o->tex_v, s_dpool_fix);   /* a nearest, clamping sampler */
+    o->tex_set = make_descriptor(o->tex_v, s_smp[0], s_dpool_fix);   /* a nearest, clamping sampler */
     o->snap_set = make_dst_descriptor(o->snap_v, s_dpool_fix);
     if (s_dst_interlock) o->rmw_set = make_rmw_descriptor(o->col_v);
     if (!o->tex_set || !o->snap_set || (s_dst_interlock && !o->rmw_set)) return 0;
@@ -15722,13 +16816,14 @@ static int start_render(StartObjs *o) {
     for (int cell = 0; cell < START_CELLS; cell++) {
         PipeKey k; PushPC pc;
         start_state(cell, &k, &pc);
+        k = pipe_shared_key(&k, start_rmw(cell));
         for (int c = 0; c < cell && !o->pipe[cell]; c++) {   /* cells of one key share a pipeline */
             PipeKey kc;
             start_state(c, &kc, &pc);
-            if (!memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
+            kc = pipe_shared_key(&kc, start_rmw(c));
+            if (start_rmw(c) == start_rmw(cell) && !memcmp(&k, &kc, sizeof k)) o->pipe[cell] = o->pipe[c];
         }
-        if (!o->pipe[cell])
-            VKC(pipe_make(&k, cell == START_STENCIL && s_dst_interlock, VK_NULL_HANDLE, &o->pipe[cell]));
+        if (!o->pipe[cell]) VKC(pipe_make(&k, start_rmw(cell), NULL, VK_NULL_HANDLE, 0, &o->pipe[cell]));
         static const uint8_t corner[6][2] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
         for (int i = 0; i < 6; i++) {
             const float u = (float)(corner[i][0] * START_W), w = (float)(corner[i][1] * START_H);
@@ -15899,10 +16994,10 @@ static int twin_init(int color) {
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_twin_refusal == 2) return 0;
 #endif
-    VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u };
+    const uint32_t twin_sets = TEX_FILTER_VARIANTS * (MAX_TGT + 1u) + 1u;
+    VkDescriptorPoolSize dpst = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, twin_sets * 2u };
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpc.maxSets = dpst.descriptorCount; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dpst;
+    dpc.maxSets = twin_sets; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dpst;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     if (vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_twin) != VK_SUCCESS) return 0;
     if (!make_image(TSCL_W, TSCL_H, VK_FORMAT_R8G8B8A8_UNORM,
@@ -16025,6 +17120,10 @@ static int gegpu_init_parts(void) {
 
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(s_pdev, &props);
+    s_image_limit = props.limits.maxImageDimension2D;
+    s_storage_range = props.limits.maxStorageBufferRange;
+    s_dst_interlock = vi.dst_read == SDL3VK_DST_READ_INTERLOCK;
+    s_wide_limited = 0;
     /* The host depth buffer (s_depth_fmt): D32_SFLOAT for an Enhanced or Ace run whose line carries
      * depth=32 on a device that can render to it and copy it, else the PSP's D16. */
     s_depth_fmt = VK_FORMAT_D16_UNORM;
@@ -16105,7 +17204,7 @@ static int gegpu_init_parts(void) {
         }
     }
     s_tscale = s_scale * s_ssaa;
-    s_ssaa4_kept = s_ssaa == 4 && s_scale >= 3;
+    s_ssaa4_kept = ace_requested()->ssaa == 4 && s_scale >= 3;
     if (twin_req) {
         const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
         VkFormatProperties cf, df;
@@ -16186,7 +17285,6 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateRenderPass(s_dev, &rpc, NULL, &s_rp));
     /* The interlock path (#2109, sdl3vk.h): the depth-only pass of the RMW runs, the same depth
      * attachment and no colour. The snapshot path creates nothing here. */
-    s_dst_interlock = vi.dst_read == SDL3VK_DST_READ_INTERLOCK;
     if (s_dst_interlock) {
         VkAttachmentReference zref0 = { 0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
         VkSubpassDescription zsub = sub;
@@ -16212,14 +17310,16 @@ static int gegpu_init_parts(void) {
 
     /* Set 0: the draw's own texture. Set 2: the destination snapshot (shader blending and the
      * stencil read), bound once per render op, so that the host twin's pass can bind its own. */
-    VkDescriptorSetLayoutBinding db = {0};
-    db.binding = 0; db.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    db.descriptorCount = 1; db.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutBinding db[2] = { {0}, {0} };
+    for (uint32_t i = 0; i < 2u; i++) {
+        db[i].binding = i; db[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        db[i].descriptorCount = 1; db[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
     VkDescriptorSetLayoutCreateInfo dlc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dlc.bindingCount = 1; dlc.pBindings = &db;
+    dlc.bindingCount = 2; dlc.pBindings = db;   /* the image, and its texels as words */
     VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dlayout));
+    dlc.bindingCount = 1;
     VKC(vkCreateDescriptorSetLayout(s_dev, &dlc, NULL, &s_dst_dlayout));
-
 
     /* Ace Mode's texture filtering (ace.h) can give every entry a second, anisotropic set; the
      * pool doubles for it then, and only then. */
@@ -16279,15 +17379,15 @@ static int gegpu_init_parts(void) {
                                (s_hm ? 1u : 0u);
     const uint32_t tex_sets = (MAX_TEX + TEX_RETIRE_MAX) * per_entry + (xs_enabled() ? XS_RETIRE_MAX * (s_ace_af ? 2u : 1u) : 0u);
     s_tex_pool_sets = tex_sets;
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex_sets };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, tex_sets * 2u };   /* a set has two */
     VkDescriptorPoolCreateInfo dpc = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpc.maxSets = tex_sets; dpc.poolSizeCount = 1; dpc.pPoolSizes = &dps;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* LRU eviction */
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_tex));
     /* the targets' and snapshot's sets, the white set, s_dst_set, and the palettes' sets */
-    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS + SPAN_IMAGES * TEX_FILTER_VARIANTS };
-    dpc.maxSets = dpsf.descriptorCount; dpc.pPoolSizes = &dpsf;
+    const uint32_t fixed_sets = FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS + SPAN_IMAGES * TEX_FILTER_VARIANTS;
+    VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, fixed_sets * 2u };
+    dpc.maxSets = fixed_sets; dpc.pPoolSizes = &dpsf;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
@@ -16340,6 +17440,8 @@ static int gegpu_init_parts(void) {
     smc.codeSize = sizeof(k_frag_spv); smc.pCode = k_frag_spv;
     VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs));
     kill_variants_init();
+    dyn_state_init(vi.dynamic_state);
+    s_cache_control = vi.cache_control;
     if (s_dst_interlock) {
         smc.codeSize = sizeof(k_frag_rmw_spv); smc.pCode = k_frag_rmw_spv;
         VKC(vkCreateShaderModule(s_dev, &smc, NULL, &s_fs_rmw));
@@ -16369,6 +17471,28 @@ static int gegpu_init_parts(void) {
             sci.minFilter = (i & 2u) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
             VKC(vkCreateSampler(s_dev, &sci, NULL, &s_smp[i]));
         }
+    }
+
+    /* 1x1 white texture for untextured draws. Its words stand in every set whose image is not read as words, so it comes before the
+     * first of them. */
+    {
+        VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };   /* nearest: a whole number has no other filter */
+        sci.maxLod = VK_LOD_CLAMP_NONE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        for (unsigned i = 0; i < 4u; i++) {
+            sci.addressModeU = (i & 1u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sci.addressModeV = (i & 2u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            VKC(vkCreateSampler(s_dev, &sci, NULL, &s_words_smp[i]));
+        }
+        uint32_t white = 0xFFFFFFFFu;
+        static const TexMipKey no_mip;
+        VkImageLayout white_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!tex_make(1, 1, 1u, 0u, 0, 0, 1, 1, &no_mip,
+                      &s_white, &s_white_mem, &s_white_view, &s_white_words, &s_white_smp) ||
+            !tex_upload_level(s_white, &white_layout, 0u, 1, &white, 1, 1))
+            return 0;
+        s_white_set = make_descriptor(s_white_view, s_white_smp, s_dpool_fix);
+        if (!s_white_set) return 0;
     }
 
     /* snapshot image for feedback (self-sampling) draws and the shader-blend dst read (set 2,
@@ -16431,19 +17555,6 @@ static int gegpu_init_parts(void) {
 #endif
     }
 
-    /* 1x1 white texture for untextured draws */
-    {
-        uint32_t white = 0xFFFFFFFFu;
-        static const TexMipKey no_mip;
-        VkImageLayout white_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (!tex_make(1, 1, 1u, 0u, 0, 0, 1, 1, &no_mip,
-                      &s_white, &s_white_mem, &s_white_view, &s_white_smp) ||
-            !tex_upload_level(s_white, &white_layout, 0u, 1, &white, 1, 1))
-            return 0;
-        s_white_set = make_descriptor(s_white_view, s_white_smp, s_dpool_fix);
-        if (!s_white_set) return 0;
-    }
-
 #ifdef SR_GPU_COHERENCE_SELFTEST
     if (s_selftest_init_fail) {   /* init-fail: a failure after every part's set-up */
         fprintf(stderr, "gegpu: init failure injected (selftest)\n");
@@ -16456,6 +17567,7 @@ static int gegpu_init_parts(void) {
     if (sr_perf_gpu_timestamps_requested()) (void)ts_setup(vi.queue_family);
     /* Open the driver cache before creating any pipelines. */
     pcache_open((VkPhysicalDevice)vi.physical);
+    general_load();
     /* The unmasked color, alpha and depth clear uses this regular pipeline (#2361).
      * Create it before guest lists run so their first clear need not compile it. */
     PipeKey clear_key = pipe_clear_key(0x701u,
@@ -16463,6 +17575,16 @@ static int gegpu_init_parts(void) {
     clear_key.nokill = (uint8_t)s_kill_variants;   /* a clear sprite passes no test (kill_variant_key) */
     if (!pipe_get(&clear_key))
         fprintf(stderr, "gegpu: clear pipeline warmup failed; first use will retry\n");
+    /* Where that one serves every ordinary draw, the interlock's two are the only others a game can ask for (#4076). They hold no
+     * blending, so they serve a device that sets culling and depth alone as well. With depth=32 a leaning depth test (PipeKey.zbias) is a
+     * second kind of each. */
+    for (int lean = 0; s_dyn_state && lean <= s_depth32; lean++) {
+        PipeKey key = clear_key;
+        key.zbias = (uint8_t)lean;
+        int made = !lean || s_dyn_state != 2 || pipe_get(&key);
+        for (int zshader = 0; s_dst_interlock && zshader < (s_depth32 ? 1 : 2); zshader++) made = pipe_get_rmw(&key, zshader) && made;
+        if (!made) fprintf(stderr, "gegpu: pipeline warmup failed; first use will retry\n");
+    }
     s_readback_commit_failures = 0;
     /* Registered only now, after the last step that can fail: a failed init registers nothing
      * (ge_gpu.h), so the Ace report never confirms a part the software rasterizer stood in for. */
@@ -16476,6 +17598,7 @@ static int gegpu_init_parts(void) {
     if (s_depth32) ace_confirm(ACE_FEATURE_DEPTH);   /* ... and the one that tests at 32 bits */
     s_ready = 1;
     prewarm_open();
+    special_open();
     ge_set_gpu_hooks(&k_hooks);
     fprintf(stderr, "gegpu: full GPU GE active (persistent targets, %s, states it cannot draw go to the "
                     "software rasterizer, counted by reason)\n",
@@ -16557,7 +17680,8 @@ void gegpu_shutdown(void) {
                 (unsigned long long)sr_movie_dropped());
     /* The device is idle: every pipeline this run made is in the cache. A lost device's cache and key
      * list are not kept, as the pipelines that lost it may be in them; the files stay as they were. */
-    prewarm_close(!lost);  /* first: its worker uses the cache */
+    special_close(!lost);  /* first: the workers use the caches */
+    prewarm_close(!lost);
     pcache_close(!lost);
     if (s_ts_on) {
         /* The device is idle: the recordings still marked in flight have their times too. */
@@ -16656,6 +17780,9 @@ static void gegpu_release(void) {
     twin_release();
 
     if (s_white_smp) vkDestroySampler(s_dev, s_white_smp, NULL);
+    for (unsigned i = 0; i < 4u; i++)
+        if (s_words_smp[i]) vkDestroySampler(s_dev, s_words_smp[i], NULL);
+    if (s_white_words) vkDestroyImageView(s_dev, s_white_words, NULL);
     if (s_white_view) vkDestroyImageView(s_dev, s_white_view, NULL);
     if (s_white) vkDestroyImage(s_dev, s_white, NULL);
     if (s_white_mem) vkFreeMemory(s_dev, s_white_mem, NULL);
@@ -16724,7 +17851,8 @@ static void gegpu_release(void) {
     s_dpool_tex = VK_NULL_HANDLE; s_dpool_fix = VK_NULL_HANDLE; s_white_set = VK_NULL_HANDLE;
     memset(s_snap_set, 0, sizeof s_snap_set);
     s_vs = VK_NULL_HANDLE; s_fs = VK_NULL_HANDLE;
-    s_white_smp = VK_NULL_HANDLE; s_white_view = VK_NULL_HANDLE; s_white = VK_NULL_HANDLE;
+    memset(s_words_smp, 0, sizeof s_words_smp);
+    s_white_smp = VK_NULL_HANDLE; s_white_view = VK_NULL_HANDLE; s_white_words = VK_NULL_HANDLE; s_white = VK_NULL_HANDLE;
     s_white_mem = VK_NULL_HANDLE;
     s_snap_view = VK_NULL_HANDLE; s_snapimg = VK_NULL_HANDLE; s_snapimg_mem = VK_NULL_HANDLE;
     memset(s_smp, 0, sizeof s_smp);

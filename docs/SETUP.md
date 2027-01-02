@@ -100,12 +100,13 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   texture pack rows are the last rows of Picture. Android has no folder picker for a pack, so of the two only Remove is
   there, once a pack is set.
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
-  **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
-  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. The game keeps the
-  scale you picked: it starts with it next time, and its Enhanced options page shows it as **Render scale**, where
+  **Render scale** changes the internal resolution, 1x to 4x or 8x, with no restart. You see it when you resume: the paused
+  picture stays as it was. In a room, where the game goes on behind the menu, you see it at once. On Android the choice
+  lasts until you close the game. On other systems the game keeps it under **Render scale** in Enhanced options, where
   **Library** goes back to the Resolution row's or the graphics preset's. With **Performance mode** on, a game starts at
   1x and a scale you pick while you play lasts until you close the game. If the graphics card cannot make the larger
-  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row
+  pictures, the scale stays as it was and the row says to try a lower one. An Authentic game has no such row, and
+  neither has a session you record with **Record the next session**
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Enhanced and Ace speed up disc loading while the game is silent. Authentic keeps the PSP's
   loading times. To keep normal speed, choose **Off** under **Settings > Enhanced > Advanced** or on a game's page.
@@ -152,13 +153,15 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   carries it as `glyphs=on`. It changes the frames the game can read back, so save pictures show the sharp text too,
   and a soft shape drawn like text can get double edges, so it stays off by default
   ([section 11.3.5](ENHANCEMENT_CONTRACT.md#1135-sharp-game-text-glyphs-not-yet-admitted)). It needs an internal
-  resolution of 2x to 4x; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
+  resolution of 2x or more; at 1x there is nothing to sharpen, and the log says so. There, a small sprite that maps one
   texel to one pixel over a page of anti-aliased text is redrawn from a version of just that rectangle rebuilt at the
   render scale, checked against the game's own bytes. A page with a rebuilt rectangle
-  costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB), taken from the
-  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 rectangles are checked or rebuilt per
-  frame, on the game's thread. Text drawn as triangles, or from a page in VRAM, is drawn as the game made it. The
-  rules are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
+  costs the page's GPU memory times the render scale squared (a 256x256 page at 4x is 4 MB, at 8x 16 MB), taken from the
+  same budget as texture scaling (`SR_TEX_SCALE_BUDGET_MB`). At most 48 draws of new or changed text per present
+  can start a check or rebuild on the game's thread. Text that gets no memory can stay as the game drew it until the
+  text or the resolution changes, or its page leaves the texture cache.
+  One check can cover a page. Text drawn as triangles or from a page in VRAM stays as the game made it. The rules
+  are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1013-sharp-game-text).
 - **Finer Bezier and spline patches (Finer patches).** A part of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers it as **Finer patches** (2x, 3x, 4x or Off), for the library or for one game,
   and the launch line carries it as `tess=`. It is not on by choosing Enhanced or Ace, because it changes the frames
@@ -173,15 +176,16 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1014-finer-bezier-and-spline-patches).
 - **Supersampling.** A part of Enhanced and Ace, off by default and in no graphics preset: Settings > Enhanced
   offers it as **Supersampling** (2x, 4x, 4x anyway or Off), for the library or for one game, and the launch line
-  carries it as `ssaa=`. At a render scale of 3x or 4x (the Resolution row's, or the graphics preset's), 4x runs at
+  carries it as `ssaa=`. At a render scale of 3x or more (the Resolution row's, or the graphics preset's), 4x runs at
   2x and the row says why: "About 16 times the graphics work at this resolution; may stutter. Runs at 2x; pick 4x
-  anyway." **4x anyway** keeps 4x at any render scale. A settings file from before this choice existed that has 4x
-  runs at 2x at those render scales until 4x anyway is picked. It draws every frame at 2 or 4 times the render scale
+  anyway." **4x anyway** asks for 4x where the GPU can fit it. If you start below 3x and switch to 3x or
+  higher while playing, both 4x choices run at 2x there until the next start, if 2x fits. Older settings files
+  with 4x use plain 4x. Supersampling draws every frame at 2 or 4 times the render scale
   on each axis and shows each pixel as the average of
   its samples, which smooths jagged edges; the frames the game can read back do not change. It costs the GPU 4
   times (2x) or 16 times (4x) the drawing work of the render scale alone, on top of it, and GPU memory for the
   larger images: by the renderer's estimate about 17 MB (2x) or 64 MB (4x) at render scale 1, 68 or 255 MB at 2,
-  and 272 or 1020 MB at 4. At start the renderer checks that the images fit the GPU; when 4x does not, the run
+  and 272 or 1020 MB at 4; at 8, where 2x already draws as much as 4x does at 4, about four times that. At start the renderer checks that the images fit the GPU; when 4x does not, the run
   uses 2x, and when neither does, it runs without supersampling, and the log says why in either case. The rules
   are in [`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1021-supersampling-ssaa).
 - **Full 32-bit colour.** A part of Enhanced and Ace, off for a new library and turned on by the Ultra graphics
@@ -623,6 +627,9 @@ more, none of its files are restored, and the message names the folder; add the 
 it once, and restore then. When Nakagawa can't tell the files apart, because its copy is gone or another
 version is in the folder, the backup holds the whole folder. A big file that came with the program is only in
 Nakagawa's copy, so a backup from before you removed or updated the program can't bring it back.
+The backup result names the files left out by these limits. It shows up to six names and a count of the
+rest. For a backup before play, look in the library. Keep a copy of the original folder before you update
+or remove the program.
 A backup holds up to 512 MB and 4,096 files. **Back up saves** also takes the game's installed data
 when it fits beside the saves; a folder that doesn't is left out and named. **Remove from library**
 never deletes a folder on the shared stick that is left out like this, also when you chose **Delete
@@ -733,6 +740,10 @@ Put CPython 3.14 or 3.15 on your PATH before starting the player. The PPA above 
 On Fedora, the project's Fedora 45 CI job installs these under the names `gcc`, `make`, `python3` (3.15 there),
 `vulkan-loader-devel` and `vulkan-headers`; the archive itself has not been tried on Fedora. Arch Linux and other
 distributions have not been tried, so their package names are not listed here.
+
+From the source folder, run `python tools/nk_doctor.py --scope build`. Windows 11 x64 is supported.
+Linux x64 is Experimental. On Linux, `build`, `run` and `all` check GCC, GNU Make, Python 3.14 or 3.15,
+SDL3 and Vulkan development files. See [Linux development](LINUX_DEVELOPMENT.md#prerequisites).
 
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
@@ -1048,7 +1059,7 @@ The supported and tested core development environment is:
 - A current Vulkan SDK and Vulkan-capable GPU.
 
 PowerShell 7.6 is the current floor: it is the LTS line Microsoft supports until 2028-11-14,
-and Microsoft ends support for both 7.4 and 7.5 on 2026-11-10.
+and Microsoft ended support for both 7.4 and 7.5 on 2026-11-10.
 [Issue #337](https://github.com/Jstar269/nakagawa-recomp/issues/337) records the
 source inventory and the cross-version test evidence (every PowerShell-backed test passed on
 7.4, 7.5 and 7.6). Scripts treat empty and absent environment values alike. The doctor and each
@@ -1343,6 +1354,9 @@ ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KE
 The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `UNSUPPORTED_SCHEME` (an encryption form Nakagawa does not cover), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `OUTPUT_EXISTS` (a file is already where the decrypted copy would go), `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR` ([all codes](FAILURE_CODES.md)). An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
 A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read. The conversion uses only the key the package itself carries and never asks for a value bound to a console. EDAT data files and a package whose program is encrypted are covered in the paragraphs below.
+
+If the two disc IDs differ, the player stops with `PBP_DISC_ID_MISMATCH` and explains why.
+The log and `nk_decrypt` report `INTEGRITY_FAILURE` with both IDs. Add the game's disc image instead.
 
 For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name. A console-bound file also needs [your PSP's Fuse ID](#console-bound-content-your-psps-fuse-id).
 
@@ -1667,7 +1681,8 @@ with no options it opens the launcher window and your usual library.
 - **Everything in one folder:** RecompLauncher passes its own data folder (`recompdata` in the game's folder) as
   `--user-data-root`, so the library, builds, settings (`config\settings.json`), saves (`saves\`), logs (`logs\`)
   and cheats (`cheats\UCUS98701.ini`) stay there, separate from the library of a Nakagawa you start yourself.
-- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x, in Enhanced and Ace), picture scaling,
+- **Settings in RecompLauncher:** The player's settings file accepts internal resolutions of 1x, 2x, 3x, 4x and 8x
+  for Enhanced and Ace. The window, picture scaling,
   V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
   player's own settings, written into that `settings.json`; the player reads them when the game starts.
   RecompLauncher also turns off the player's update check at start, since it brings each release itself. It keeps the
@@ -1874,7 +1889,7 @@ Doctor reports a missing, incomplete, or stale cache entry and names the changed
 
 Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. The project fonts every built game gets a copy of, the build's SDL3 lookup, and the small tools the Python commands build to decrypt or expand a disc are in `<user data>/cache/build-shared/`, so a game builds when the program's own folder can't be written. You can delete `build-shared` while no build runs; the next build makes it again. (Python keeps compiled copies of the tools in `__pycache__` folders beside them where it can write, and goes on without them where it can't.) [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
 
-The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. It changes start-up time only, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it held, so a short run, or a driver that ignores the file, cannot shrink the cache. The log says on one line at start which of these happened. The file is safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
+The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. Beside it, each game has a `gegpu-<vendor>-<device>-<disc ID>.vkps` file with the small shaders made for its own draw states; what follows holds for it too. Where a graphics driver takes long to build a draw state, a file of a few bytes that ends in `.vkpd` remembers that. All of this changes only how long the game waits for the driver, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it holds, so a short run, a second game that ends later, or a driver that ignores the file cannot shrink the cache. For the `.vkpc` and the `.vkps` file the log says on one line at start which of these happened. The files are safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
 
 Alternatively, to build a local AOT package directly from a validated title manifest and plaintext executable ELF, use
 the planner's package action. It runs the same two-phase Make pipeline and writes the executable,
@@ -2073,8 +2088,9 @@ new library. It shows the game's normal picture on an HDR display with white at 
 **400 nits**. Nothing in the picture is brighter than that, and the pause menu and the in-game UI have the same white.
 `SR_HDR` takes any whole number from 80 to 500, or `off`, the default, and acts only in an Enhanced or Ace run.
 
-It needs HDR turned on for the display in the system's settings and a graphics driver that offers HDR10. Without them
-the window is SDR as before, and the log and the setting's row say so.
+Turn on HDR in the system settings. If the display does not report HDR, the row stays visible but grey.
+You can read the saved choice for the library or a game, but you cannot change it. If the driver cannot
+present HDR10, the game uses SDR and logs why.
 
 With it on, your graphics driver's own HDR effects, such as NVIDIA RTX HDR, are unnecessary: turn them off for the game.
 Such an effect guesses how bright an SDR picture should be, and on top of this one it would change the colours twice.
@@ -2504,6 +2520,8 @@ itself. A build that the setup wizard or the build queue starts unpacks them beh
 - The folder gets its name only when every file in it matches the list and is on the disk. A
   **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
   starts over. With too little free space the player says so before it writes anything.
+  If the drive is full, **Report a problem** opens with **Copy details** instead of a ZIP. The next
+  build still unpacks and checks the tools.
 - The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
   is refused with `PREREQUISITE_BUNDLE_INVALID`.
 - A second window waits for the first one's unpacking and uses its result.
@@ -3161,7 +3179,9 @@ outside the published repository.
 ## Troubleshooting
 
 - **Preflight diagnostics:** run `.\nk.ps1 Doctor -TitleManifest C:\path\to\manifest.json -GameName game` (or `python tools/nk_doctor.py --title-manifest C:\path\to\manifest.json --game-name game`) to validate the toolchain, build dependencies, and the selected title's local inputs. Without a title selection, Doctor uses the public synthetic manifest.
-- **Missing Vulkan headers:** pass the correct `-VulkanSdk` path or `VULKAN_SDK=...` Make variable.
+- **Missing Vulkan headers:** clear a stale `VULKAN_SDK` or set it to the current SDK folder.
+  The bundle header test uses UCRT64 even with an SDK. If it skips, install
+  `mingw-w64-ucrt-x86_64-vulkan-headers`.
 - **Windows cannot load SDL3.dll or SDL3_ttf.dll (exit 10 or 11), or the launcher cannot start (exit 4):** check the DLLs and the UI fonts in `assets/fonts/ui` beside the player.
   - **From the release ZIP:** the `bin` folder must hold `nakagawa_player.exe` together with `SDL3.dll`, `SDL3_ttf.dll` and the other `.dll` files the ZIP puts there, and the `bin/assets/fonts/ui` folder. Extract the ZIP again, keeping every folder, and start `bin\nakagawa_player.exe` from the extracted folder; do not move the executable out of `bin` on its own.
   - **From a source build:** install the MSYS2 UCRT64 `sdl3-ttf` package and re-run `mingw32-make player`, which stages the whole closure, the fonts and their licence notices beside `build/nakagawa_player.exe`; the workspace doctor reports `RUNTIME_SDL3_TTF`/`RUNTIME_SDL3_TTF_CLOSURE`.
@@ -3217,6 +3237,7 @@ other Python, even one on `PATH`; a player built from source also tries `PYTHON`
 command to run yourself instead of failing quietly. Creating
 the report runs the toolchain check, which can take a minute. The Android app has no Python: there the page shows the
 newest log lines, and **Copy details** puts them on the clipboard with the version and the last problem.
+The PC uses the same page if the drive fills while it unpacks the build tools.
 
 ### Windows host pitfalls
 

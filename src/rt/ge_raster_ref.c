@@ -3,7 +3,7 @@
 //
 // ge_raster_ref.c — project-authored reference model of GE triangle setup and
 // rasterization rules (issue #696).  See ge_raster_ref.h for the behavioural
-// contract, the SPEC_ASSUMPTION / SPEC_AMBIGUITY labels and the oracle plan.
+// contract and the PSP evidence for each rule.
 //
 // All geometry is exact integer arithmetic on 12.4 coordinates: edge functions
 // and doubled areas fit in int64 for every coordinate in 0..0xFFFF, so the only
@@ -441,7 +441,7 @@ int32_t sr_ge_color_mul_signed(uint32_t x, int32_t s) {
     if (x > 255u || s < -512 || s > 512) {
         return INT32_MIN;
     }
-    p = (2 * (int32_t)x + 1) * (2 * s + 1);
-    /* floor division by 1024, independent of the host's signed shift */
-    return p >= 0 ? p / 1024 : -((-p + 1023) / 1024);
+    /* PSP-GE-RASTER-001: cut the magnitude before applying the sign. */
+    p = ((2 * (int32_t)x + 1) * (2 * (s < 0 ? -s : s) + 1)) >> 10;
+    return s < 0 ? -p : p;
 }

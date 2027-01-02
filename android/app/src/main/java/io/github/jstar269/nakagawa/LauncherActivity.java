@@ -103,6 +103,15 @@ public class LauncherActivity extends SDLActivity {
     private static native void nativeImportEnvironment();
     static native boolean childExitedWithoutReaping(int pid);
 
+    @SuppressWarnings("deprecation") // These calls also work on API 29.
+    private boolean launcherHdr10() {
+        Display display = getWindowManager().getDefaultDisplay();
+        for (int type : display.getHdrCapabilities().getSupportedHdrTypes()) {
+            if (type == Display.HdrCapabilities.HDR_TYPE_HDR10) return true;
+        }
+        return false;
+    }
+
     // SDL 3.4.22 on Android reports the current mode but no full-screen modes.
     @SuppressWarnings("deprecation") // getDefaultDisplay also works on API 29.
     private float launcherMaxHz() {
@@ -1144,6 +1153,7 @@ public class LauncherActivity extends SDLActivity {
         NakagawaHost.setenv("NK_ANDROID_PACKAGE_INBOX",
                 packageInbox == null ? "" : packageInbox.getAbsolutePath());
         NakagawaHost.setenv("NK_ANDROID_VULKAN_1_1", NakagawaHost.vulkanAnswer(this));
+        NakagawaHost.setenv("NK_ANDROID_HDR10", launcherHdr10() ? "1" : "0");
         // SDL's onCreate reports the path of the start's data as a dropped file, and the player would
         // open it. A file comes in through the launcher's own pickers only (onActivityResult), so the
         // data is dropped first. SDL reads it nowhere else.

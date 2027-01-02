@@ -2444,11 +2444,78 @@ static void write_le32(uint8_t *p, uint32_t value) {
     p[3] = (uint8_t)(value >> 24);
 }
 
+static void fixture_error(const char *path, char *why, size_t capacity) {
+    const int saved = errno;
+    int error = nk_platform_last_stream_error();
+    char text[512];
+    if (!nk_platform_describe_os_error(error, text, sizeof(text)))
+        snprintf(text, sizeof(text), "%s", strerror(saved));
+    snprintf(why, capacity, "Cannot write %s: %s (OS error %d)", path, text, error);
+}
+
+static FILE *open_fixture(const char *path, FILE *(*open_file)(const char *, const char *),
+                          uint64_t deadline, char *why, size_t capacity) {
+    for (;;) {
+        nk_platform_clear_stream_error();
+        FILE *file = open_file(path, "wb");
+        if (file) return file;
+        if (!nk_platform_os_error_is_open_elsewhere(nk_platform_last_stream_error()) ||
+            test_stop_clock_ms() >= deadline) {
+            fixture_error(path, why, capacity);
+            return NULL;
+        }
+#ifdef _WIN32
+        SwitchToThread();
+#endif
+    }
+}
+
 static void write_bytes(const char *path, const void *data, size_t size) {
-    FILE *f = nk_fopen_utf8(path, "wb");
+    char why[NK_MAX_PATH + 512] = "";
+    FILE *f = open_fixture(path, nk_fopen_utf8, test_stop_clock_ms() + 500u, why, sizeof(why));
+    if (!f) fprintf(stderr, "%s\n", why);
     assert(f != NULL);
-    assert(fwrite(data, 1, size, f) == size);
-    assert(fclose(f) == 0);
+    nk_platform_clear_stream_error();
+    const size_t written = fwrite(data, 1, size, f);
+    if (written != size) fixture_error(path, why, sizeof(why));
+    const int closed = fclose(f);
+    if (closed != 0 && written == size) fixture_error(path, why, sizeof(why));
+    if (why[0]) fprintf(stderr, "%s\n", why);
+    assert(written == size && closed == 0);
+}
+
+#ifdef _WIN32
+static int open_fault;
+static FILE *fail_one_open(const char *path, const char *mode) {
+    if (!open_fault) return nk_fopen_utf8(path, mode);
+    _set_doserrno(open_fault);
+    open_fault = 0;
+    errno = EACCES;
+    return NULL;
+}
+#endif
+
+static void test_fixture_open(const char *base, char sep) {
+    char path[NK_MAX_PATH + 32], why[sizeof(path) + 512] = "";
+    snprintf(path, sizeof(path), "%.*s%cmissing%cgame.exe", NK_MAX_PATH - 1, base, sep, sep);
+    assert(!open_fixture(path, nk_fopen_utf8, UINT64_MAX, why, sizeof(why)));
+    assert(strstr(why, path) && strstr(why, "OS error"));
+#ifdef _WIN32
+    snprintf(path, sizeof(path), "%s%cgame.exe", base, sep);
+    const int held[] = {ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION};
+    for (int i = 0; i < 2; ++i) {
+        open_fault = held[i];
+        FILE *file = open_fixture(path, fail_one_open, UINT64_MAX, why, sizeof(why));
+        assert(file && fclose(file) == 0);
+        open_fault = held[i];
+        assert(!open_fixture(path, fail_one_open, 0, why, sizeof(why)));
+        assert(strstr(why, path) && strstr(why, "OS error"));
+    }
+    open_fault = ERROR_ACCESS_DENIED;
+    assert(!open_fixture(path, fail_one_open, UINT64_MAX, why, sizeof(why)));
+    assert(strstr(why, path) && strstr(why, "OS error 5"));
+    assert(nk_remove_utf8(path) == 0);
+#endif
 }
 
 /* write_valid_elf, plus a SceModuleInfo the first PT_LOAD's p_paddr names and a syslib
@@ -5143,6 +5210,8 @@ enum {
     RUN_LOG_CHILD_KEEP,
     RUN_LOG_OLD_BUILD,
     RUN_LOG_REPLACE_STAGE,
+    RUN_LOG_APPEND,
+    RUN_LOG_TRUNCATE,
     RUN_LOG_COUNT
 };
 
@@ -5153,7 +5222,14 @@ static void run_log_seam(NkLaunchRunLogPoint point, const char *staged_path, voi
     if (seam->action == RUN_LOG_COUNT) return;
     /* Act once: a keep started here passes this checkpoint too. */
     nk_launch_test_set_run_log_checkpoint(NULL, NULL);
-    if (seam->action == RUN_LOG_TAKE_STAGE) {
+    if (seam->action == RUN_LOG_APPEND) {
+        FILE *file = nk_fopen_utf8(seam->path, "ab");
+        assert(file && fputs("later\n", file) >= 0 && fclose(file) == 0);
+    } else if (seam->action == RUN_LOG_TRUNCATE) {
+        FILE *file = nk_fopen_utf8(seam->path, "wb");
+        assert(file && nk_fseek64(file, 89999, SEEK_SET) == 0);
+        assert(fputc(0, file) == 0 && fclose(file) == 0);
+    } else if (seam->action == RUN_LOG_TAKE_STAGE) {
         /* Something takes the staging file away, so the move to -last is refused. */
         assert(nk_rename_utf8(staged_path, seam->path) == 0);
     } else if (seam->action == RUN_LOG_NESTED_KEEP) {
@@ -5221,6 +5297,21 @@ static void test_keep_run_log_publish_safety(const char *self, const char *base,
     static const char run_b[] = "run B line\n";
     static const char run_c[] = "run C line\n";
     bool published;
+
+    /* #6210: neither the line search nor the copy can use bytes added after measurement. */
+    RunLogSeam change = {.point = NK_LAUNCH_RUN_LOG_MEASURED, .path = events};
+    for (int i = 0; i < 3; ++i) {
+        FILE *file = nk_fopen_utf8(events, "wb");
+        assert(file && nk_fseek64(file, 131072, SEEK_SET) == 0);
+        assert(fputs(i == 1 ? "\nok" : "end", file) >= 0 && fclose(file) == 0);
+        change.action = i == 2 ? RUN_LOG_TRUNCATE : RUN_LOG_APPEND;
+        nk_launch_test_set_run_log_checkpoint(run_log_seam, &change);
+        published = nk_launch_keep_run_log_in(events, log_dir, "TEST00001", 65536u, kept, sizeof(kept));
+        assert(change.calls == i + 1 && published == (i != 2));
+        assert(read_small_file(last, report, sizeof(report)) > 0);
+        assert(strstr(report, i == 0 ? "last 0 bytes are kept\n" : "last 2 bytes are kept\nok"));
+        assert(!strstr(report, "later"));
+    }
 
     write_file(events, "names run line\n");
     /* 0. Every log folder that fitted before #4450 still fits: a -last path that leaves
@@ -12529,6 +12620,7 @@ int main(int argc, char **argv) {
         }
     }
     assert(nk_platform_mkdir_p(base));
+    test_fixture_open(base, sep);
     test_fixture_path_limit_is_real(base);
     test_homebrew_folder_named_as_picked(base);
     test_project_font_root(base, sep);

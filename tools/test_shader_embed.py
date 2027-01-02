@@ -137,6 +137,21 @@ class ShaderEmbedTests(unittest.TestCase):
                 shader_embed.format_embedding(bytes.fromhex("03022307")),
             )
 
+    def test_regenerate_names_the_compiler_the_same_on_every_system(self) -> None:
+        names = set()
+        for glslc in ("glslc", "/opt/sdk/bin/glslc", "glslc.exe", "C:/VulkanSDK/Bin/glslc.EXE"):
+            with self.subTest(glslc=glslc), tempfile.TemporaryDirectory(prefix="nakagawa-regenerate-") as temp:
+                gpu = Path(temp)
+                for _, source, _embedded in shader_embed.SHADERS:
+                    (gpu / source).parent.mkdir(parents=True, exist_ok=True)
+                    (gpu / source).write_text("// project-authored synthetic source\n", encoding="utf-8")
+                with mock.patch.object(shader_embed, "glslc_version", return_value="shaderc test"), \
+                        mock.patch.object(shader_embed, "compile_shader", return_value=bytes.fromhex("03022307")):
+                    shader_embed.regenerate(gpu, gpu / "shader_manifest.json", glslc)
+                manifest = json.loads((gpu / "shader_manifest.json").read_text(encoding="utf-8"))
+                names.add(manifest["compiler"]["name"])
+        self.assertEqual(names, {"glslc"})
+
     def test_gl_source_leaves_no_vulkan_declaration(self) -> None:
         """Outside the interlock variant's blocks, nothing GLSL 3.30 and ES 3.00 lack remains."""
         for stage in shader_embed.GL_REWRITES:
@@ -164,7 +179,8 @@ class ShaderEmbedTests(unittest.TestCase):
                     active = "\n".join(kept)
                     self.assertIn("void main()", active)
                     for word in ("noperspective", "push_constant", "set =", "constant_id", "precise",
-                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract"):
+                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract",
+                                 "umulExtended", "ldexp(", "u_words", "textureGather"):
                         self.assertNotIn(word, active)
 
     def test_gl_source_refuses_a_shader_its_rewrites_no_longer_fit(self) -> None:
@@ -907,9 +923,12 @@ class DstReadVariantTests(unittest.TestCase):
 
     # The default module, psp.frag built without SR_DST_INTERLOCK: a change meant for the variant
     # alone (an #ifdef) must not change it. A deliberate change to the default fragment stage
-    # updates this hash; the last one is the coordinate picked by mix() (#6291), before it the nearest filter's edge at
-    # large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to a
-    # whole number,
+    # updates this hash. The latest is the sprite step from snapped corners (#6244), then
+    # the PSP's reciprocal (PSP-GE-EXACT-009, #5832), the integer texture function (#2808), the sampler's own footprint from the interpolated coordinate (#6049), the
+    # constants of a pipeline made for one draw state (#4076) and the texture filter in whole numbers from a view of the
+    # texels as words (#6313), before them the coordinate picked by mix() (#6291), before it the nearest filter's edge
+    # at large coordinates (PSP-GE-EXACT-006 edge-3), before it bilinear filtering in the PSP's two steps, each cut to
+    # a whole number,
     # and a smooth vertex colour cut to whole steps (#6099, both finer in Enhanced above 1x, pc.bl.x bit 30), before them the partial write mask merged from the destination
     # (#3294, pc.bl.x bit 29, the mask in pc.bl.y bits 8-31), with the texture function in
     # integers under it, before it a triangle's mip level taken once per 4-pixel span
@@ -919,7 +938,7 @@ class DstReadVariantTests(unittest.TestCase):
     # bits 24-28), and first the palette lookup of an 8888 render target read as CLUT32
     # (#3216, u_pal in set 3); the module is the same with and without the variant's #ifdef
     # blocks in the source.
-    DEFAULT_FRAG_SPIRV_SHA256 = "5f55fed8607fa14bc2532f7a0d7cc0fdce8fbfe6cc0bb7643248dce2002ec338"
+    DEFAULT_FRAG_SPIRV_SHA256 = "5a2b2e2b2df4efc43550a0650773c205d75643afa0e6813b635d8dbce517ab4e"
 
     def manifest_entry(self, embedded: str) -> dict:
         manifest = shader_embed.load_manifest(shader_embed.MANIFEST)

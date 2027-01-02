@@ -330,6 +330,11 @@ class SaveStateWiringTest(unittest.TestCase):
         for number, command, linked in links:
             self.assertIn("src/rt/nkstate.c", linked, f"mk/selftests.mk:{number}: {command[:160]}")
 
+    def test_direct_pad_uses_the_version_checked_before_restore(self) -> None:
+        direct = (ROOT / "src/rt/state_direct.c").read_text(encoding="utf-8")
+        self.assertIn('{"CTRL", "pad", NKSTATE_CTRL_VERSION, walk_save, walk_load, &s_ctrl_walk}', direct)
+        self.assertIn("#define NKSTATE_CTRL_VERSION 2u", NKSTATE_H)
+
     def test_the_state_segment_is_pinned(self) -> None:
         self.assertIn('#define NKSTATE_RPLY_TAG "RPLY"', self.REPLAY_H)
         self.assertIn("#define NKSTATE_RPLY_VERSION 1u", self.REPLAY_H)
@@ -436,7 +441,7 @@ class WalkedVariableTests(unittest.TestCase):
     #: DIRECT_HOST_ONLY.
     NOT_HELD: dict[str, str] = {
         "rebuilt from loaded descriptors and the VRAM dirtiness flags": "s_io_async_pending g_sr_vram_read_pending",
-        "the scheduler resumes outside a thread": "s_cur",
+        "the scheduler resumes outside threads and interrupt handlers": "s_cur s_interrupted",
         "lengths of the configured route and the executable's fixed variable tables": (
             "s_route_nsteps s_route_legacy_nseg s_var_fixed_table_count"),
         "what is under way: a display list, its finish or signal, DMA, an interrupt, a thread's end; a state waits for it": (
@@ -472,7 +477,10 @@ class WalkedVariableTests(unittest.TestCase):
             "s_twin_px s_twin_refused_report s_twin_show_authentic s_twin_slot s_twin_units_copied "
             "s_wide_d s_wide_epochs s_wide_last s_wide_slot s_wing s_wing_x0 s_wing_x1"),
         "the user's or the host's: quitting, pausing, fast forward, pacing to the host's clock or screen, "
-        "headphones, battery, the keyboard as the window showed it, whether it could draw the last dialog": (
+        "headphones, battery, the keyboard as the window showed it, whether it could draw the last dialog, "
+        "whether Windows schedules the paced thread as a game's": (
+            "s_av_revert s_av_set s_last_error s_mmcss_handle s_mmcss_heavy s_mmcss_look_cpu_ns "
+            "s_mmcss_look_ns s_mmcss_out s_mmcss_wanted s_mmcss_was_in s_thread_times "
             "s_dialog_draw_failed s_osk_shown s_pace_follows s_pace_period3 s_screen "
             "s_ms0_renames_kept s_flip_unshown s_flip_unshown_read_seq s_host_long_sleep "
             "s_ff_setting "
@@ -521,6 +529,7 @@ class WalkedVariableTests(unittest.TestCase):
             "sr_run_end_note sr_sched_on sr_sched_pause_host sr_sched_resume_thread sr_sched_state_detach "
             "sr_sched_state_due"),
         "for tests alone": (
+            "s_2d_disabled s_2d_paths "
             "s_audio_wait_late_us s_ge_test_left_hook sr_hle_test_ge_between_reads "
             "s_test_rename_checks s_test_rename_grow_check s_test_rename_leaf_alloc_fails s_test_rename_wait_fails "
             "s_audio_wait_hook s_audio_wait_total_us s_ctrl_test_lx s_ctrl_test_ly s_ctrl_test_stick "
@@ -534,6 +543,7 @@ class WalkedVariableTests(unittest.TestCase):
             "s_tr_world_drop sr_ge_texture_sample_hook sr_test_scanout_comparisons"),
         "counts, reports, captures and switches of the developer's tools, and tables or buffers filled before "
         "each use": (
+            "s_draw_tex "
             "s_atex s_tnl_window g_cc sr_service_call s_zbuf_refused_base s_zbuf_refused_stride "
             "s_atrac_aa3_named s_prim_last s_prim_uv s_texcache s_texcache_clock s_texcache_n s_texcache_on "
             "s_texcache_prim_held s_texcache_prim_ram s_texcache_prim_sure s_texcache_prim_vram s_texcache_vram "

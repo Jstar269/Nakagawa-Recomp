@@ -10,7 +10,7 @@
  * stores its own target as a storage image inside a pixel-ordered interlock, so every primitive of
  * a batch sees what the primitives before it stored. Early fragment tests: a fragment the depth
  * test rejects never reaches the store. A run that holds a batch whose shader kill would have to
- * undo an early depth write (ge_gpu.c rmw_shader_depth) is drawn with k_zfunc set instead: the
+ * undo an early depth write (ge_gpu.c rmw_shader_depth) is drawn with k_ztest set instead: the
  * pipeline tests no depth, and the shader tests and writes it in the critical section. */
 #extension GL_ARB_fragment_shader_interlock : require
 layout(pixel_interlock_ordered) in;
@@ -44,6 +44,9 @@ layout(location = 0) out vec4 o_color;
 #endif
 
 layout(set = 0, binding = 0) uniform sampler2D u_tex;
+/* The same image with a texel's four bytes in one word, R lowest: what the whole-number filter reads (whole_level). An image
+ * no draw filters that way has a white one here. */
+layout(set = 0, binding = 1) uniform usampler2D u_words;
 /* The palette of a render target read as CLUT32 (ge_gpu.c pal_get, #3216): 256 x 1, the entry for
  * each value of the index byte. Read only when cfg.y bit 28 is set on a direct bind. */
 layout(set = 3, binding = 0) uniform sampler2D u_pal;
@@ -52,17 +55,16 @@ layout(set = 3, binding = 0) uniform sampler2D u_pal;
  * every texture's set. */
 #ifdef SR_DST_INTERLOCK
 /* The target itself, read and written in the interlock (coherent: a store is visible to the next
- * critical section's load). The render pass has no colour attachment, so the pipeline's write
- * mask is this constant, merged into the store. */
+ * critical section's load). The render pass has no colour attachment, so the write mask comes with the
+ * draw (pc.cfg.z, ge_gpu.c rmw_pc) and is merged into the store. */
 layout(set = 2, binding = 0, rgba8) uniform coherent image2D u_dsti;
-layout(constant_id = 0) const int k_cmask = 15;   /* VkColorComponentFlags: R 1, G 2, B 4, A 8 */
-/* Shader-owned depth (ge_gpu.c, a run that holds a rmw_shader_depth batch): k_zfunc is the batch's
- * VkCompareOp (0 NEVER .. 7 ALWAYS), -1 where the pipeline tests depth early. u_z holds the run's
+/* Shader-owned depth (ge_gpu.c, a run that holds a rmw_shader_depth batch): true there, false where the
+ * pipeline tests depth early. The batch's depth function and write come with the draw too: a value fixed in
+ * the pipeline would need one for every PSP state, made at its first draw (#4076). u_z holds the run's
  * depth image, copied in before the pass and out after it: the D16 values two to a word, row by row
  * at the image's width. Every access is an atomic, so the neighbour that shares a word (another
  * pixel, outside this pixel's critical section) never loses a write. */
-layout(constant_id = 1) const int k_zfunc = -1;
-layout(constant_id = 2) const bool k_zwrite = false;
+layout(constant_id = 0) const bool k_ztest = false;
 layout(set = 2, binding = 1, std430) buffer ZBuf { uint w[]; } u_z;
 #else
 layout(set = 2, binding = 0) uniform sampler2D u_dst;
@@ -104,8 +106,9 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * sampled with the level-0 texel coordinate's own gradients per device pixel. */
 layout(push_constant) uniform PC {
     ivec4 cfg;      /* x = texfunc | flags<<8; for a texture from the cache also U clamp<<3 | V clamp<<4 |
-                       minified linear<<5 | magnified linear<<6 | 1<<7 (exact_level); y = alpha test (func|ref<<8|mask<<16),
-                       z = minz, w = maxz */
+                       minified linear<<5 | magnified linear<<6 | 1<<7 (whole_level); y = alpha test (func|ref<<8|mask<<16),
+                       z = minz, w = maxz; in the SR_DST_INTERLOCK variant z also holds write mask<<16 |
+                       depth function<<20 | depth write<<23 (ge_gpu.c rmw_pc) */
     vec4  texenv;   /* rgb = GE_TEXENVCOLOR / 255 */
     vec4  fogcol;   /* rgb = GE_FOGCOLOR / 255 */
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
@@ -121,6 +124,38 @@ layout(push_constant) uniform PC {
     vec4  fixa;     /* rgb = GE_BLENDFIXEDA / 255 (src FIX constant) */
     vec4  fixb;     /* rgb = GE_BLENDFIXEDB / 255 (dst FIX constant) */
 } pc;
+
+/* A special pipeline (ge_gpu.c "special pipelines") is made for one draw state. It holds the state words below as constants, so the
+ * driver leaves out everything that state never runs. The pixels are the same: only the source of these words differs, and what is
+ * data in them (references, masks, the constant stencil) still comes from the push constants. k_need says what the batch's
+ * primitives use, the NEED_ bits; the general pipeline asks each primitive. */
+layout(constant_id = 3) const bool k_special = false;
+layout(constant_id = 4) const int k_cfg_x = 0;
+layout(constant_id = 5) const int k_cfg_y = 0;
+layout(constant_id = 6) const int k_bl_x = 0;
+layout(constant_id = 7) const int k_bl_y = 0;
+layout(constant_id = 8) const int k_bl_z = 0;
+layout(constant_id = 9) const int k_bl_w = 0;
+layout(constant_id = 10) const int k_need = -1;
+layout(constant_id = 11) const int k_cfg_z = 0;
+#define CFG_X (k_special ? k_cfg_x : pc.cfg.x)
+#define CFG_Y (k_special ? k_cfg_y : pc.cfg.y)   /* the alpha function and bits 24-31 */
+#define CFG_Z_TOP (k_special ? k_cfg_z : pc.cfg.z >> 16)   /* the interlock's half: write mask, depth function, depth write */
+#define BL_X (k_special ? k_bl_x : pc.bl.x)
+#define BL_Y (k_special ? k_bl_y : pc.bl.y)      /* the render scale */
+#define BL_Z (k_special ? k_bl_z : pc.bl.z)      /* the stencil function */
+#define BL_W (k_special ? k_bl_w : pc.bl.w)      /* the stencil operations */
+const int NEED_BIND = 1;      /* a render target bound directly */
+const int NEED_ZRANGE = 2;    /* the depth range can drop a pixel */
+const int NEED_LIGHT = 4;     /* a highlight that is not 0 */
+const int NEED_CLAMP = 8;     /* an edge clamp in v_uvbox */
+const int NEED_SPAN = 16;     /* a triangle's level of detail in v_uvbox */
+const int NEED_FOOT = 32;     /* a level of detail from the pixel's own footprint */
+const int NEED_CUT_OFF = 64;  /* such a triangle that reaches past the target */
+const int NEED_SPRITE = 128;  /* where a texel's place comes from: a sprite, */
+const int NEED_CUT = 256;     /* a triangle cut to sixteenths, */
+const int NEED_PLANES = 512;  /* or its whole-number planes */
+bool need(int bit) { return (k_need & bit) != 0; }
 
 /* Keep the top `bits` of an 8-bit channel and expand by bit replication — exactly
  * ge.c's pack565/pack5551/pack4444 followed by unpack_color. */
@@ -201,9 +236,9 @@ float lod_span_q(float scale) {
                     bitfieldExtract(int((v_uvbox.z >> 17) | (v_uvbox.y >> 26) << 15), 0, 17));
     ivec3 x = ivec3(a.x, b.x, c.x), y = ivec3(a.y, b.y, c.y), dx = x.yzx - x, dy = y.yzx - y;
     ivec3 e = dx * (px.y * 16 + 8 - y) - dy * (ref * 16 + 8 - x);
-    /* Clipping a triangle to the viewport can add a sample on a sloping edge.
-     * At 1x check its centre against the original edges, including the top-left rule. */
-    if (scale == 1.0) {
+    /* Clipping a triangle to the viewport can add a sample on a sloping edge. At 1x such a triangle (tri_lod_box
+     * marks one that reaches past the target) checks its centre against the original edges, including the top-left rule. */
+    if (scale == 1.0 && need(NEED_CUT_OFF) && (v_uvbox.y & (1u << 30)) != 0u) {
         ivec3 here = e - 16 * (px.x - ref) * dy;
         for (int i = 0; i < 3; i++)
             if (uint(here[i]) >= 0xFF800000u || (here[i] == 0 && (dy[i] > 0 || (dy[i] == 0 && dx[i] < 0))))
@@ -258,17 +293,20 @@ ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int le
  * on the GPU. The nearest path without the color test carries the same float noise.
  * With the nearest filter a PSP tells 1/8192 of a texel on either side of a texel's edge apart, at 511
  * too (PSP-GE-EXACT-006 edge-3): there the band is at most half of that, or a bit or two of |u|. */
+vec2 snap_band(vec2 u, float least) {
+    vec2 tol = max(max(abs(u), vec2(1.0)) * (1.0 / 2097152.0), vec2(least));
+    if (((CFG_X >> 8) & 64) != 0) tol = min(tol, max(abs(u) * (1.0 / 8388608.0), vec2(1.0 / 16384.0)));
+    return tol;
+}
 vec2 snap_within(vec2 u, float least) {
     vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
-    vec2 tol = max(max(abs(u), vec2(1.0)) * (1.0 / 2097152.0), vec2(least));
-    if (((pc.cfg.x >> 8) & 64) != 0) tol = min(tol, max(abs(u) * (1.0 / 8388608.0), vec2(1.0 / 16384.0)));
-    return mix(u, s, lessThanEqual(abs(u - s), tol));
+    return mix(u, s, lessThanEqual(abs(u - s), snap_band(u, least)));
 }
 vec2 ct_snap(vec2 u) { return snap_within(u, 0.0); }
-/* The same for the exact filter of every other draw. Its band is at least 2^-15 texel wide: the
+/* The least band of the exact filter of every other draw, 2^-15 of a texel: the
  * interpolation's error follows the primitive's largest coordinate, which a small |u| does not show
  * (PSP-GE-RASTER-001 wr-w-neg-lin runs from below 0 to above it). */
-vec2 exact_snap(vec2 u) { return snap_within(u, 1.0 / 32768.0); }
+const float k_exact_band = 1.0 / 32768.0;
 
 /* ge_shared.h ge_bilinear_mix: each row's pair mixed and truncated, then the two results
  * (PSP-GE-EXACT-006). A sampler mixes all four at once and rounds as the GPU likes. */
@@ -293,17 +331,6 @@ ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int
  * then take the other filter. */
 const float k_minified = 1.0 + 1.0 / 4096.0;
 
-/* Level `level` of a texture from the cache at the level-0 coordinate `uv`, as ge.c sample_level_f
- * reads it. Each level halves the one above, so scaling the coordinate is exact. */
-ivec4 exact_level(vec2 uv, int level, bool linear) {
-    ivec2 whole = ivec2(pc.texsize.xy), sz = max(whole >> level, ivec2(1));
-    vec2 p = exact_snap(uv * (vec2(sz) / vec2(whole)));
-    bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
-    /* Not textureSize(u_tex, level): lavapipe answers it for one pixel's level where neighbours have others. */
-    ivec2 lim = max(textureSize(u_tex, 0) >> level, ivec2(1)) - ivec2(1);
-    return linear ? ct_bilinear(p, sz, cm, ivec2(0), 1, lim, level) : ct_texel(ivec2(floor(p)), sz, cm, ivec2(0), 1, lim, level);
-}
-
 /* Level `level` of a texture whose levels no Vulkan mip chain holds (ge_gpu.c tex_sheet_upload,
  * #6074), as ge.c sample_level_f reads it. u_tex holds every level side by side from row 1 on; texel
  * `level` of row 0 has the logarithms of the level's declared size in its red byte (width in the low
@@ -315,41 +342,145 @@ ivec4 sheet_level(vec2 uv, int level, bool linear) {
     ivec2 lg0 = ivec2(h0.r & 15u, h0.r >> 4), lg = ivec2(h.r & 15u, h.r >> 4);
     vec2 p = ct_snap(uv * uintBitsToFloat(uvec2(lg - lg0 + ivec2(127)) << 23));
     ivec2 sz = min(ivec2(1) << lg, ivec2(512)), off = ivec2(int(h.g | (h.b << 8)), 1);
-    bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
+    bvec2 cm = bvec2(((CFG_X >> 3) & 1) != 0, ((CFG_X >> 4) & 1) != 0);
     ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
     return linear ? ct_bilinear(p, sz, cm, off, 1, lim, 0) : ct_texel(ivec2(floor(p)), sz, cm, off, 1, lim, 0);
 }
 
-/* ge_uvq_at cuts the product to whole 1/4096 texels before converting to float.
- * The plane scale is a power of two, passed as a right shift. */
-float plane_coord(uint hi, uint lo, uint shift) {
-    if (shift >= 32u) return float(hi >> min(shift - 32u, 31u));
-    return ldexp(float(hi), 32 - int(shift)) + float(lo >> shift);
+/* ge_shared.h ge_corner_rw (PSP-GE-EXACT-009). The leading 16 bits select a
+ * piece and a position on it. A power of two gives 65536, which needs 17 bits. */
+uint reciprocal(uint bits) {
+#define PIECE(base, slope) uint((base << 8) | slope)
+    const uint piece[128] = uint[128](
+        PIECE(131072, 254), PIECE(130055, 250), PIECE(129054, 246), PIECE(128071, 243), PIECE(127099, 239),
+        PIECE(126143, 235), PIECE(125203, 232), PIECE(124274, 228), PIECE(123361, 225), PIECE(122461, 222),
+        PIECE(121574, 219), PIECE(120700, 216), PIECE(119836, 212), PIECE(118986, 209), PIECE(118150, 207),
+        PIECE(117323, 204), PIECE(116508, 201), PIECE(115704, 198), PIECE(114913, 196), PIECE(114130, 193),
+        PIECE(113358, 190), PIECE(112599, 188), PIECE(111847, 185), PIECE(111107, 183), PIECE(110375, 180),
+        PIECE(109654, 178), PIECE(108943, 176), PIECE(108239, 173), PIECE(107545, 171), PIECE(106861, 169),
+        PIECE(106184, 167), PIECE(105517, 165), PIECE(104858, 163), PIECE(104206, 161), PIECE(103563, 159),
+        PIECE(102927, 157), PIECE(102300, 155), PIECE(101680, 153), PIECE(101067, 151), PIECE(100463, 150),
+        PIECE( 99865, 148), PIECE( 99273, 146), PIECE( 98689, 144), PIECE( 98113, 143), PIECE( 97542, 141),
+        PIECE( 96977, 139), PIECE( 96421, 138), PIECE( 95869, 136), PIECE( 95326, 135), PIECE( 94786, 133),
+        PIECE( 94255, 132), PIECE( 93727, 130), PIECE( 93207, 129), PIECE( 92691, 127), PIECE( 92182, 126),
+        PIECE( 91680, 125), PIECE( 91180, 123), PIECE( 90688, 122), PIECE( 90201, 121), PIECE( 89717, 119),
+        PIECE( 89240, 118), PIECE( 88769, 117), PIECE( 88302, 116), PIECE( 87838, 114), PIECE( 87381, 113),
+        PIECE( 86928, 112), PIECE( 86481, 111), PIECE( 86037, 110), PIECE( 85599, 109), PIECE( 85164, 108),
+        PIECE( 84732, 106), PIECE( 84307, 105), PIECE( 83885, 104), PIECE( 83468, 103), PIECE( 83055, 102),
+        PIECE( 82646, 101), PIECE( 82241, 100), PIECE( 81839,  99), PIECE( 81442,  98), PIECE( 81049,  97),
+        PIECE( 80659,  96), PIECE( 80275,  96), PIECE( 79892,  95), PIECE( 79513,  94), PIECE( 79138,  93),
+        PIECE( 78766,  92), PIECE( 78398,  91), PIECE( 78033,  90), PIECE( 77673,  90), PIECE( 77315,  89),
+        PIECE( 76960,  88), PIECE( 76608,  87), PIECE( 76260,  86), PIECE( 75914,  85), PIECE( 75574,  85),
+        PIECE( 75234,  84), PIECE( 74898,  83), PIECE( 74564,  82), PIECE( 74236,  82), PIECE( 73908,  81),
+        PIECE( 73584,  80), PIECE( 73264,  80), PIECE( 72944,  79), PIECE( 72628,  78), PIECE( 72316,  78),
+        PIECE( 72005,  77), PIECE( 71697,  76), PIECE( 71393,  76), PIECE( 71090,  75), PIECE( 70789,  74),
+        PIECE( 70493,  74), PIECE( 70197,  73), PIECE( 69906,  73), PIECE( 69615,  72), PIECE( 69327,  71),
+        PIECE( 69042,  71), PIECE( 68759,  70), PIECE( 68479,  70), PIECE( 68200,  69), PIECE( 67925,  69),
+        PIECE( 67650,  68), PIECE( 67378,  67), PIECE( 67109,  67), PIECE( 66841,  66), PIECE( 66577,  66),
+        PIECE( 66313,  65), PIECE( 66052,  65), PIECE( 65793,  64)
+    );
+#undef PIECE
+    uint bs = piece[(bits >> 16) & 127u];
+    return (64u * (bs >> 8) + 63u - (bs & 255u) * ((bits >> 8) & 255u)) >> 7;
 }
 
-/* Keep the original varyings for derivatives and LOD. */
-vec2 triangle_uv() {
+/* u/w, v/w and 1/w of the triangle at this pixel, in the 15 bits a PSP holds (ge_shared.h ge_plane_at). */
+ivec3 plane_values() {
     uvec2 p = uvec2(gl_FragCoord.xy * 16.0);
     uvec3 at = uvec3(v_plane[0].x, v_plane[1].x, v_plane[2].x);
     uvec3 dx = uvec3(v_plane[0].y, v_plane[1].y, v_plane[2].y);
     uvec3 dy = uvec3(v_plane[0].z, v_plane[1].z, v_plane[2].z);
-    ivec3 uvq = ivec3(at + p.x * dx + p.y * dy) >> 15;
-    /* Divide 2^36 by q in two parts so this works without shaderInt64. */
-    uint q = uint(max(uvq.z, 1));
-    uint top = (1u << 20) / q;
-    uint tail = (((1u << 20) - top * q) << 16) / q;
-    uvec2 mag = uvec2(abs(uvq.xy)), hi, lo;
-    umulExtended(mag, uvec2((top << 16) | tail), hi, lo);
-    hi += mag * (top >> 16);
-    vec2 texel = vec2(plane_coord(hi.x, lo.x, v_plane[0].w), plane_coord(hi.y, lo.y, v_plane[1].w));
-    return vec2(sign(uvq.xy)) * texel / 4096.0;
+    return ivec3(at + p.x * dx + p.y * dy) >> 15;
+}
+
+/* The texel coordinate those three give, in sixteenths cut towards 0: ge_uvq_at's. The reciprocal of q is r / 2^16 / 2^e with r at
+ * most 2^16, and |u| < 2^15, so the product fits 32 bits. ge_uvq_at scales it by 2^28, 16 of them in r, and v_plane holds the
+ * shift that undoes the planes' own scale. A 2D picture has q = 16384 throughout and skips the table. */
+ivec2 planes16() {
+    ivec3 uvq = plane_values();
+    uint q = uint(max(uvq.z, 1)), bits = floatBitsToUint(float(q));
+    uvec2 product = uvec2(abs(uvq.xy)) * (q == 16384u ? 65536u : reciprocal(bits));
+    ivec2 down = ivec2(v_plane[0].w, v_plane[1].w) + int(bits >> 23) - 127 - 12;
+    ivec2 at = ivec2((product << uvec2(max(-down, ivec2(0)))) >> uvec2(clamp(down, ivec2(0), ivec2(31))));
+    return ivec2(uvq.x < 0 ? -at.x : at.x, uvq.y < 0 ? -at.y : at.y);
+}
+
+/* ---- a texture from the cache at the guest's own size, read and filtered in whole numbers ----
+ * A place is in sixteenths of a texel, as ge.c sample_level_f cuts it before its filter. A colour is a texel's word as two pairs of
+ * channels, R with B and G with A, 16 bits apart, so one operation mixes two channels: 255 * 16 fits, and what a shift moves
+ * into the lower channel's room is masked off. */
+
+/* Sixteenths of the coordinate `u`: within the snap's band of one it is that one. Else a sprite rounds down, a triangle cuts
+ * towards 0 (case 289, ge_shared.h GePlane). */
+ivec2 to16(vec2 u, float least, bool sprite) {
+    vec2 s = u * 16.0, r = floor(s + vec2(0.5));
+    return ivec2(mix(sprite ? floor(s) : trunc(s), r, lessThanEqual(abs(u - r / 16.0), snap_band(u, least))));
+}
+
+/* Is the primitive a sprite, for the place of its texels? v_plane[2].w: 0 a sprite, 1 a triangle, 2 one with whole-number planes. */
+bool from_sprite() { return need(NEED_SPRITE) && (!need(NEED_CUT | NEED_PLANES) || v_plane[2].w == 0u); }
+
+/* ge_sprite_step. Divide towards minus infinity, including for a negative coordinate. */
+int sprite16(uvec4 step, uint pixel) {
+    int n = int(step.x + (pixel - step.z) * step.y);
+    int d = int(step.w);
+    int at = n < 0 ? -1 - ((-1 - n) / d) : n / d;
+    return at * int(v_plane[2].y);
+}
+
+ivec2 texel_place(vec2 uv, int rscale) {
+    bool one = !need(NEED_SPRITE | NEED_CUT);
+    if (rscale == 1 && need(NEED_PLANES) && (one || v_plane[2].w == 2u)) return planes16();
+    bool sprite = from_sprite();
+    if (rscale == 1 && sprite && v_plane[0].w != 0u) {
+        uvec2 pixel = uvec2(gl_FragCoord.xy);
+        ivec2 at = ivec2(sprite16(v_plane[0], pixel.x), sprite16(v_plane[1], pixel.y));
+        return v_plane[2].x != 0u ? at.yx : at;
+    }
+    /* A sprite's nearest texel at the only level takes the wider band the sampler's path has. */
+    float least = sprite && ((CFG_X >> 8) & (64 | 16384)) == 64 ? 1.0 / 16384.0 : k_exact_band;
+    return to16(uv, least, sprite);
+}
+
+uvec2 pairs(uint word) { return uvec2(word, word >> 8) & 0x00FF00FFu; }
+vec4 from_pairs(uvec2 c) { return vec4(uvec4(c.x & 255u, c.y & 255u, c.x >> 16, c.y >> 16)); }
+/* ge_shared.h ge_bilinear_mix's step, for a blend between two levels too: a at 16 - f and b at f sixteenths, truncated. */
+uvec2 mix16(uvec2 a, uvec2 b, uint f) { return ((a * (16u - f) + b * f) >> 4) & 0x00FF00FFu; }
+
+ivec2 whole_index(ivec2 i, ivec2 size) {
+    return ivec2((CFG_X & 8) != 0 ? clamp(i.x, 0, size.x - 1) : i.x & (size.x - 1),
+                 (CFG_X & 16) != 0 ? clamp(i.y, 0, size.y - 1) : i.y & (size.y - 1));
+}
+uint whole_texel(ivec2 i, int level) { return texelFetch(u_words, i, level).r; }
+/* Texels i to i + 1 of level 0 on both axes in one read, (0, 1), (1, 1), (1, 0), (0, 0): the words' sampler clamps and repeats as the texture does. */
+uvec4 whole_quad(ivec2 i) { return textureGather(u_words, vec2(i + ivec2(1)) / pc.texsize.xy); }
+
+/* Level `level` as ge.c sample_level_f reads it, at `at` sixteenths of level 0's texels. Each level halves the one above, so scaling a
+ * triangle's place is exact. A sprite's was not cut yet: its own coordinate `uv` is scaled. */
+uvec2 whole_level(ivec2 at, vec2 uv, int level, bool linear) {
+    ivec2 whole = ivec2(pc.texsize.xy), size = max(whole >> level, ivec2(1));
+    if (level > 0) {
+        vec2 scale = vec2(size) / vec2(whole);
+        at = from_sprite() ? to16(uv * scale, k_exact_band, true) : ivec2(floor(vec2(at) * scale));
+    }
+    if (!linear) return pairs(whole_texel(whole_index(at >> 4, size), level));
+    at -= ivec2(8);
+    ivec2 i = at >> 4;
+    uvec2 f = uvec2(at & ivec2(15));
+    uvec4 quad;
+    if (level == 0) quad = whole_quad(i);
+    else {
+        ivec2 a = whole_index(i, size), b = whole_index(i + ivec2(1), size);
+        quad = uvec4(whole_texel(ivec2(a.x, b.y), level), whole_texel(b, level), whole_texel(ivec2(b.x, a.y), level), whole_texel(a, level));
+    }
+    return mix16(mix16(pairs(quad.w), pairs(quad.z), f.x), mix16(pairs(quad.x), pairs(quad.y), f.x), f.y);
 }
 
 void main() {
-    int flags = pc.cfg.x >> 8;
+    int flags = CFG_X >> 8;
     int fbfmt = (flags >> 10) & 3;
 
-    int rscale = max(pc.bl.y & 0xFF, 1);
+    int rscale = max(BL_Y & 0xFF, 1);
 
     /* Screen derivatives of the affine varyings, taken here in uniform control flow (before
      * any discard). Per device pixel; times the render scale they are per PSP pixel. */
@@ -358,9 +489,13 @@ void main() {
     float drw_dx = dFdxFine(v_rw) * lod_scale, drw_dy = dFdyFine(v_rw) * lod_scale;
 
     /* PSP depth-range test: discard transform-mode pixels outside [minz,maxz]. */
-    if ((flags & 16) != 0) {
+    if ((flags & 16) != 0 && need(NEED_ZRANGE)) {
         int z16 = int(gl_FragCoord.z * 65535.0 + 0.5);
+#ifdef SR_DST_INTERLOCK
+        if (z16 < (pc.cfg.z & 0xFFFF) || z16 > pc.cfg.w) discard;
+#else
         if (z16 < pc.cfg.z || z16 > pc.cfg.w) discard;
+#endif
     }
 
     /* The vertex colour at this pixel, cut to whole steps as ge.c and a PSP cut it (PSP-GE-EXACT-006
@@ -369,7 +504,7 @@ void main() {
      * which the closest measured colour misses a whole step. Finer than a PSP: not cut, because a
      * texture function that doubles the colour would show every other step alone. */
     vec4 v = v_color * 255.0;
-    if (((pc.bl.x >> 30) & 1) == 0) v = floor(v + vec4(1.0 / 8192.0));
+    if (((BL_X >> 30) & 1) == 0) v = floor(v + vec4(1.0 / 8192.0));
     vec4 col = v;
 
     if ((flags & 32) == 0) {
@@ -396,30 +531,36 @@ void main() {
             /* Above 1x a screen-aligned through-mode primitive carries the coordinates its 1x
              * pixel centres sample (ge_gpu.c, edge clamp): a device sample in an edge pixel's
              * outer half takes the edge pixel's own coordinate instead of reaching past it. */
-            bool lod_tri = (flags & (16384 | 16)) == (16384 | 16) && (v_uvbox.y >> 31) != 0u;
+            bool lod_tri = (flags & (16384 | 16)) == (16384 | 16) && need(NEED_SPAN) && (!need(NEED_FOOT) || (v_uvbox.y >> 31) != 0u);
             vec4 uvbox = lod_tri ? vec4(1.0, 1.0, 0.0, 0.0) : uintBitsToFloat(v_uvbox);
-            if (uvbox.x <= uvbox.z) uv.x = clamp(uv.x, uvbox.x, uvbox.z);
-            if (uvbox.y <= uvbox.w) uv.y = clamp(uv.y, uvbox.y, uvbox.w);
-            if (v_plane[2].w != 0u && ((pc.bl.x >> 30) & 1) == 0) {
-                uv = rscale == 1 && v_plane[2].w == 2u ? triangle_uv() : exact_snap(uv);
-                uv = trunc(uv * 16.0) / 16.0;
-            }
-            vec2 uv_raw = uv;
-            vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
-            /* Both are computed and mix() picks one (#6291). With `?:` here NVIDIA's compiler (driver 621.47) reads a
-             * null pointer when it builds the SR_DST_INTERLOCK shader for a depth test, and the program is gone. That
-             * shows only while the driver's own shader cache is empty. */
-            vec2 uv_edge = snap_within(uv, 1.0 / 16384.0), uv_step = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
-            uv = mix(uv_step, uv_edge, bvec2((flags & (64 | 7 << 17)) == 64));
+            if (need(NEED_CLAMP) && uvbox.x <= uvbox.z) uv.x = clamp(uv.x, uvbox.x, uvbox.z);
+            if (need(NEED_CLAMP) && uvbox.y <= uvbox.w) uv.y = clamp(uv.y, uvbox.y, uvbox.w);
+            /* Finer than a PSP: the sampler gets the coordinate itself and blends in its own small steps, so a
+             * texture shown very large has no visible ones. */
+            bool finer = ((BL_X >> 30) & 1) != 0;
+            bool rtt_box = (flags & 16384) == 0 && need(NEED_BIND) && (k_special || pc.texenv.a > 0.0);
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
              * scaling, an Ace run only), factor = bits + 1. Both rules then run on the copy's
              * own texel lattice, so nearest keeps the copy's detail and linear steps in
              * sixteenths of a copy texel; the coordinate still addresses guest texels. With
              * the bits clear, as for every guest texture and render target, nothing changes. */
             int tscale = ((flags >> 17) & 7) + 1;
-            /* Finer than a PSP: the sampler gets the coordinate itself and blends in its own small steps, so a
-             * texture shown very large has no visible ones. */
-            bool finer = ((pc.bl.x >> 30) & 1) != 0;
+            /* A texture from the cache at the guest's own size is read and filtered as ge.c does it, in whole numbers. cfg.x bit 7 says that
+             * the bound image has that size. A scaled copy, a host chain and a finer picture keep the sampler. */
+            bool whole = !finer && !rtt_box && ((CFG_X >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0;
+            ivec2 at = ivec2(0);
+            vec2 uv_raw = uv;
+            bool stepped = !from_sprite() || (rscale == 1 && v_plane[0].w != 0u);
+            if (whole || !finer && stepped) {
+                at = texel_place(uv, rscale);
+                if (stepped) uv_raw = uv = vec2(at) / 16.0;
+            }
+            vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
+            /* Both are computed and mix() picks one (#6291). With `?:` here NVIDIA's compiler (driver 621.47) reads a
+             * null pointer when it builds the SR_DST_INTERLOCK shader for a depth test, and the program is gone. That
+             * shows only while the driver's own shader cache is empty. */
+            vec2 uv_edge = snap_within(uv, 1.0 / 16384.0), uv_step = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
+            uv = mix(uv_step, uv_edge, bvec2((flags & (64 | 7 << 17)) == 64));
             if (tscale > 1) uv *= float(tscale);
             if ((flags & 64) != 0) uv = floor(uv) + vec2(0.5);
             else if (!finer) uv = floor((uv - vec2(0.5)) * 16.0) / 16.0 + vec2(0.5);
@@ -443,24 +584,19 @@ void main() {
              * fetches every sample itself: for nearest the device texel the sampler's nearest
              * path takes (the guest texel's centre, so one device texel per guest texel), the four
              * taps for linear. */
-            bool rtt_box = (flags & 16384) == 0 && pc.texenv.a > 0.0;
             bool rtt_seam = false, rtt_near = false, rtt_one = false;
-            /* A texture from the cache at the guest's own size is filtered here as ge.c filters it. A
-             * replacement of another size, a scaled copy and a host chain keep the sampler. */
-            bool exact = !finer && !rtt_box && ((pc.cfg.x >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0 &&
-                         textureSize(u_tex, 0) == min(ivec2(pc.texsize.xy), ivec2(512));
             ivec2 rtt_c0 = ivec2(0), rtt_c1 = ivec2(0);
             vec2 rtt_f = vec2(0.0), rtt_gdx = vec2(0.0), rtt_gdy = vec2(0.0);
             if (rtt_box) {
                 vec2 tsz = vec2(pc.texenv.a, pc.fogcol.a);
-                bvec2 clampm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
+                bvec2 clampm = bvec2(((CFG_Y >> 24) & 1) != 0, ((CFG_Y >> 25) & 1) != 0);
                 vec2 u0 = v_uv / rw;
                 vec2 fdx = (duv_dx - u0 * drw_dx) / rw, fdy = (duv_dy - u0 * drw_dy) / rw;
                 rtt_gdx = fdx / (lod_scale * pc.texsize.xy);
                 rtt_gdy = fdy / (lod_scale * pc.texsize.xy);
                 bool minify = max(dot(fdx, fdx), dot(fdy, fdy)) > k_minified;
-                bool linear = (flags & 64) == 0 && ((pc.cfg.y >> (minify ? 26 : 27)) & 1) != 0;
-                bool mixed = (flags & 64) == 0 && (((pc.cfg.y >> 26) ^ (pc.cfg.y >> 27)) & 1) != 0;
+                bool linear = (flags & 64) == 0 && ((CFG_Y >> (minify ? 26 : 27)) & 1) != 0;
+                bool mixed = (flags & 64) == 0 && (((CFG_Y >> 26) ^ (CFG_Y >> 27)) & 1) != 0;
                 float sc = lod_scale;
                 ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
                 if (!linear) {
@@ -501,7 +637,7 @@ void main() {
                  * clamped to the highest level. A level of detail above 0 filters by the
                  * minification field (ge.c shade), and an explicit LOD of 0.25 keeps the
                  * sampler on it while nearest mipmap mode stays on level 0. */
-                int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
+                int lcfg = (CFG_Y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
                 bool sheet = (lcfg & 32) != 0;
                 int detail16 = int(pc.fogcol.a);
                 float q = lod_tri ? lod_span_q(lod_scale) : v_rw;
@@ -526,15 +662,15 @@ void main() {
                     if (level >= lmax) { level = lmax; frac = 0; }
                 }
                 if (sheet) {
-                    bool linear = ((pc.cfg.x >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
+                    bool linear = ((CFG_X >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
                     ivec4 s = sheet_level(uv_ct, level, linear);
                     if (frac > 0) s = (s * (16 - frac) + sheet_level(uv_ct, level + 1, linear) * frac) >> 4;
                     t = vec4(s);
-                } else if (exact) {
-                    bool linear = ((pc.cfg.x >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
-                    ivec4 s = exact_level(uv_raw, level, linear);
-                    if (frac > 0) s = (s * (16 - frac) + exact_level(uv_raw, level + 1, linear) * frac) >> 4;
-                    t = vec4(s);
+                } else if (whole) {
+                    bool linear = ((CFG_X >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
+                    uvec2 s = whole_level(at, uv_raw, level, linear);
+                    if (frac > 0) s = mix16(s, whole_level(at, uv_raw, level + 1, linear), uint(frac));
+                    t = from_pairs(s);
                 } else {
                     float lod = float(level) + float(frac) / 16.0;
                     if (detail16 > 0 && lod == 0.0) lod = 0.25;
@@ -550,11 +686,11 @@ void main() {
                 vec2 gs = 1.0 / (rw * lod_scale * pc.texsize.xy);
                 vec2 gdx = (duv_dx - u0 * drw_dx) * gs, gdy = (duv_dy - u0 * drw_dy) * gs;
                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
-            } else if (exact && (flags & 64) == 0) {
+            } else if (whole) {
                 /* ge.c shade: minified when the larger squared length of the coordinate's derivatives
                  * exceeds 1. Above 1x they are taken per device pixel, as a sampler takes them, so a
                  * texture shown larger than its texels is magnified. Only two different filters need it. */
-                int two = (pc.cfg.x >> 5) & 3;
+                int two = (CFG_X >> 5) & 3;
                 bool linear = two != 0;
                 if (two == 1 || two == 2) {
                     vec2 u0 = v_uv / rw;
@@ -562,20 +698,27 @@ void main() {
                     vec2 fdx = (duv_dx - u0 * drw_dx) / per, fdy = (duv_dy - u0 * drw_dy) / per;
                     linear = (max(dot(fdx, fdx), dot(fdy, fdy)) > k_minified) == (two == 1);
                 }
-                t = vec4(exact_level(uv_raw, 0, linear));
-            } else if (uvbox.x <= uvbox.z || uvbox.y <= uvbox.w) {
+                t = from_pairs(whole_level(at, uv_raw, 0, linear));
+            } else if (need(NEED_CLAMP) && (uvbox.x <= uvbox.z || uvbox.y <= uvbox.w)) {
                 /* A clamped primitive (through mode, so rw is 1) takes its footprint from the
                  * unclamped coordinate: a clamped band has the same minification or
                  * magnification as the rest of the primitive instead of a zero footprint. */
                 vec2 gdx = duv_dx / (lod_scale * pc.texsize.xy), gdy = duv_dy / (lod_scale * pc.texsize.xy);
                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
+            } else if (finer && (flags & 64) == 0) {
+                /* The interpolated coordinate itself: its rounding to 1/4096 only serves the rules that floor. The sampler takes its
+                 * footprint from the neighbours' coordinates, and Intel's compiler gives a wrong one beside a triangle's edge when they were
+                 * worked on before (#6049: a dark texel came out grey under 16x filtering). */
+                t = texture(u_tex, v_uv / rw / pc.texsize.xy) * 255.0;
             } else {
-                t = texture(u_tex, uv / pc.texsize.xy) * 255.0;
+                vec2 u0 = v_uv / rw;
+                vec2 gs = 1.0 / (rw * lod_scale * pc.texsize.xy);
+                t = textureGrad(u_tex, uv / pc.texsize.xy, (duv_dx - u0 * drw_dx) * gs, (duv_dy - u0 * drw_dy) * gs) * 255.0;
             }
             if (rtt_near) t = texelFetch(u_tex, rtt_c0, 0) * 255.0;
             if (rtt_one)
-                t = vec4(ct_bilinear(exact_snap(uv_raw), ivec2(pc.texenv.a, pc.fogcol.a),
-                                     bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0), ivec2(pc.texsize.zw), 1,
+                t = vec4(ct_bilinear(snap_within(uv_raw, k_exact_band), ivec2(pc.texenv.a, pc.fogcol.a),
+                                     bvec2(((CFG_Y >> 24) & 1) != 0, ((CFG_Y >> 25) & 1) != 0), ivec2(pc.texsize.zw), 1,
                                      textureSize(u_tex, 0) - ivec2(1), 0));
             if (rtt_seam) {
                 /* Above 1x: the same rule between device texels. The guest coordinate is a whole
@@ -590,17 +733,19 @@ void main() {
             /* A direct bind read as CLUT32 (cfg.y bit 28, nearest only): the texel's four bytes are
              * the index, R lowest as in guest VRAM; cfg.x bits 3-7 hold CLUTFORMAT's shift, and
              * u_pal the entry for each value of the byte the shift leaves lowest. */
-            if (rtt_box && ((pc.cfg.y >> 28) & 1) != 0) {
+            if (rtt_box && ((CFG_Y >> 28) & 1) != 0) {
                 uvec4 q = uvec4(t + vec4(0.5));
                 uint raw = q.r | (q.g << 8) | (q.b << 16) | (q.a << 24);
-                t = texelFetch(u_pal, ivec2(int((raw >> uint((pc.cfg.x >> 3) & 31)) & 255u), 0), 0) * 255.0;
+                t = texelFetch(u_pal, ivec2(int((raw >> uint((CFG_X >> 3) & 31)) & 255u), 0), 0) * 255.0;
             }
-            int  tf    = pc.cfg.x & 7;
+            int  tf    = CFG_X & 7;
             bool rgba  = (flags & 2) != 0;
             float dscl = ((flags & 4) != 0) ? 2.0 : 1.0;
             vec3 rgb; float al;
             bool ctest = (flags & 1048576) != 0;
-            if (ctest || ((pc.bl.x >> 29) & 1) != 0) {
+            /* PSP-GE-EXACT-002: cut the integer texture function before lighting and blending.
+             * Enhanced above 1x keeps the sampler's fractional steps. */
+            if (!finer || ctest || ((BL_X >> 29) & 1) != 0) {
                 /* Under the color test the colour it sees is ge.c's own (ge_gpu.c
                  * color_test_colour_inexact): the texel, read at the coordinate ct_snap keeps
                  * (nearest) or filtered there as ge.c sample_level_f filters it (TEXFILTER linear
@@ -611,9 +756,9 @@ void main() {
                  * from ge.c's would differ from it by the highest bit the mask lets through. */
                 ivec4 ti = ivec4(t + vec4(0.5));
                 ivec2 isz = rtt_box ? ivec2(pc.texenv.a, pc.fogcol.a) : ivec2(pc.texsize.xy);
-                bool pal = rtt_box && ((pc.cfg.y >> 28) & 1) != 0;
+                bool pal = rtt_box && ((CFG_Y >> 28) & 1) != 0;
                 if (ctest && !pal && (rtt_box || textureSize(u_tex, 0) == isz)) {
-                    bvec2 cm = bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0);
+                    bvec2 cm = bvec2(((CFG_Y >> 24) & 1) != 0, ((CFG_Y >> 25) & 1) != 0);
                     ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
                     int sc = rtt_box ? rscale : 1;
                     ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
@@ -668,10 +813,10 @@ void main() {
         /* The highlight LIGHTMODE 1 keeps apart is added to the texture function's result (ge.c
          * shade()): an interpolated value truncated to a whole number, as ge.c's is, with room for
          * the interpolation of a constant to land a hair below it. */
-        col.rgb = min(col.rgb + floor(v_highlight * 255.0 + vec3(1.0 / 64.0)), vec3(255.0));
+        if (need(NEED_LIGHT)) col.rgb = min(col.rgb + floor(v_highlight * 255.0 + vec3(1.0 / 64.0)), vec3(255.0));
 
         /* Alpha test (func order matches ge.c alpha_test). */
-        int at = pc.cfg.y, afunc = at & 7;
+        int at = pc.cfg.y, afunc = CFG_Y & 7;
         if (afunc != 1) {
             int amask = (at >> 16) & 0xFF;
             int aref  = ((at >> 8) & 0xFF) & amask;
@@ -736,7 +881,7 @@ void main() {
         spx = ivec4(DST_TEXEL * 255.0 + 0.5);
         if (fbfmt == 0) spx.a = 0;   /* a 565 pixel's stencil reads 0 (ge.c, PSP-GE-RASTER-001) */
         int smask = (pc.bl.z >> 16) & 0xFF, sref = (pc.bl.z >> 8) & 0xFF;
-        int ref = sref & smask, val = spx.a & smask, sfunc = pc.bl.z & 7;
+        int ref = sref & smask, val = spx.a & smask, sfunc = BL_Z & 7;
         bool pass;
         if      (sfunc == 0) pass = false;
         else if (sfunc == 1) pass = true;
@@ -748,15 +893,15 @@ void main() {
         else                 pass = ref >= val;
         if (!pass) {
 #ifdef SR_DST_INTERLOCK
-            if ((pc.bl.w & 7) == 0) kill = true;
+            if ((BL_W & 7) == 0) kill = true;
 #else
-            if ((pc.bl.w & 7) == 0) discard;
+            if ((BL_W & 7) == 0) discard;
 #endif
             stencil_fail = true;
             col = vec4(spx);
-            stencil = stencil_op(pc.bl.w & 7, spx.a, sref, fbfmt);
+            stencil = stencil_op(BL_W & 7, spx.a, sref, fbfmt);
         } else {
-            stencil = stencil_op((pc.bl.w >> 16) & 7, spx.a, sref, fbfmt);
+            stencil = stencil_op((BL_W >> 16) & 7, spx.a, sref, fbfmt);
         }
     }
 
@@ -767,22 +912,23 @@ void main() {
      * not require, so an EQUAL or NOTEQUAL test between an early-depth run and a shader-depth run
      * of one op relies on it. A failing fragment is dropped: the depth-fail op is KEEP
      * wherever the test can fail (ge_gpu.c stencil_gpu_supported). */
-    if (k_zfunc >= 0 && !kill && !stencil_fail) {
+    if (k_ztest && !kill && !stencil_fail) {
+        int zfunc = (CFG_Z_TOP >> 4) & 7;        /* VkCompareOp: 0 NEVER .. 7 ALWAYS */
         uint zi = uint(gl_FragCoord.y) * uint(imageSize(u_dsti).x) + uint(gl_FragCoord.x);
         uint zsh = (zi & 1u) * 16u;
         uint z = uint(clamp(gl_FragCoord.z * 65535.0 + 0.5, 0.0, 65535.0));
         uint zold = (atomicOr(u_z.w[zi >> 1u], 0u) >> zsh) & 0xFFFFu;
         bool zpass;
-        if      (k_zfunc == 0) zpass = false;
-        else if (k_zfunc == 1) zpass = z <  zold;
-        else if (k_zfunc == 2) zpass = z == zold;
-        else if (k_zfunc == 3) zpass = z <= zold;
-        else if (k_zfunc == 4) zpass = z >  zold;
-        else if (k_zfunc == 5) zpass = z != zold;
-        else if (k_zfunc == 6) zpass = z >= zold;
-        else                   zpass = true;
+        if      (zfunc == 0) zpass = false;
+        else if (zfunc == 1) zpass = z <  zold;
+        else if (zfunc == 2) zpass = z == zold;
+        else if (zfunc == 3) zpass = z <= zold;
+        else if (zfunc == 4) zpass = z >  zold;
+        else if (zfunc == 5) zpass = z != zold;
+        else if (zfunc == 6) zpass = z >= zold;
+        else                 zpass = true;
         if (!zpass) kill = true;
-        else if (k_zwrite) atomicXor(u_z.w[zi >> 1u], (z ^ zold) << zsh);
+        else if (((CFG_Z_TOP >> 7) & 1) != 0) atomicXor(u_z.w[zi >> 1u], (z ^ zold) << zsh);
     }
 #endif
 
@@ -794,7 +940,7 @@ void main() {
         if (fbfmt == 0) dpx.a = 0;   /* blending reads a 565 pixel's alpha as 0 (ge.c read_fb_px) */
         ivec3 s   = ivec3(col.rgb + 0.5);
         int   sa  = int(col.a + 0.5);
-        int   sf  = pc.bl.x & 0xFF, df = (pc.bl.x >> 8) & 0xFF, eq = (pc.bl.x >> 16) & 7;
+        int   sf  = BL_X & 0xFF, df = (BL_X >> 8) & 0xFF, eq = (BL_X >> 16) & 7;
         ivec3 fs  = blend_factor(sf, true,  s, sa, dpx.rgb, dpx.a);
         ivec3 fd  = blend_factor(df, false, s, sa, dpx.rgb, dpx.a);
         ivec3 sv  = blend_mul(s, fs), dv = blend_mul(dpx.rgb, fd);
@@ -846,8 +992,8 @@ void main() {
      * against the destination as the image holds it. Each operation is bitwise and bit replication
      * copies bits, so the result is the same lattice value. The alpha, which holds the stencil, is
      * the source's (the stencil code below). A stencil-fail pixel stores no colour. */
-    if (((pc.bl.x >> 28) & 1) != 0 && !stencil_fail) {
-        int lop = (pc.bl.x >> 24) & 15;
+    if (((BL_X >> 28) & 1) != 0 && !stencil_fail) {
+        int lop = (BL_X >> 24) & 15;
         ivec3 s = ivec3(col.rgb + 0.5);
         ivec3 d = ivec3(0);
         if (lop != 0 && lop != 12 && lop != 15) d = ivec3(DST_TEXEL.rgb * 255.0 + 0.5);
@@ -889,7 +1035,7 @@ void main() {
      * native lattice, where bit replication copies bits, so the merge of the expanded values
      * is the expanded merge. Clear mode masks its alpha here too; outside it the alpha is the
      * stencil, masked above. */
-    if (((pc.bl.x >> 29) & 1) != 0) {
+    if (((BL_X >> 29) & 1) != 0) {
         ivec4 keep = ivec4(pc.bl.y >> 8, pc.bl.y >> 16, pc.bl.y >> 24,
                            (flags & 32) != 0 ? quant_alpha((pc.bl.w >> 24) & 0xFF, fbfmt) : 0) & 0xFF;
         ivec4 old = ivec4(DST_TEXEL * 255.0 + 0.5);
@@ -901,10 +1047,11 @@ void main() {
      * destination (never the blend's 565 alpha of 0). */
     if (!kill) {
         vec4 o = col * (1.0 / 255.0);
-        if ((k_cmask & 1) == 0) o.r = dst_raw.r;
-        if ((k_cmask & 2) == 0) o.g = dst_raw.g;
-        if ((k_cmask & 4) == 0) o.b = dst_raw.b;
-        if ((k_cmask & 8) == 0) o.a = dst_raw.a;
+        int cmask = CFG_Z_TOP;                   /* VkColorComponentFlags: R 1, G 2, B 4, A 8 */
+        if ((cmask & 1) == 0) o.r = dst_raw.r;
+        if ((cmask & 2) == 0) o.g = dst_raw.g;
+        if ((cmask & 4) == 0) o.b = dst_raw.b;
+        if ((cmask & 8) == 0) o.a = dst_raw.a;
         imageStore(u_dsti, ivec2(gl_FragCoord.xy), o);
     }
     endInvocationInterlockARB();

@@ -66,7 +66,7 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   nothing and is bit-identical to before.
 - Vulkan side: 512x272 RGBA8 + D16 offscreen target, classic render pass (LOAD/STORE),
   one uber fragment shader (`shaders/psp.frag`: texfunc 0-7 + RGBA/double bits, alpha
-  test, fog, minz/maxz discard, clear mode), pipelines cached per
+  test, fog, minz/maxz discard, clear mode; [special pipelines](#special-pipelines) take the choices out of it), pipelines cached per
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
   pre-snapped to the 28.4 grid. The first vertex carries the texture planes at 1x.
 - Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
@@ -100,9 +100,12 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
   `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
   for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
+- A draw past the colour or depth stride uses the next rows of that buffer (`y * stride + x`,
+  PSP-GE-RASTER-002 and -004). The primitive hooks hand those draws to `ge.c` (`wide_stride`).
+  An open scissor alone keeps the draw on the GPU. Colour stops at the end of VRAM.
+  The ordinary raster limit is still column 511. The records do not settle later columns.
 - A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
-  pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
-  them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
+  pixels of each row, and the rest of the row stays in guest VRAM alone, where another buffer of the
   same stride may stand beside it. A wider stride stays on `ge.c`, and so does a depth stride (`zbw`, or
   the colour stride when `zbw` is 0) above 512, which no depth surface holds (`wide_stride`).
   `wide-stride` in `gpu-coherence-selftest` compares the whole span. A draw under a drawing region that
@@ -120,9 +123,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `g_ge_ram_hi`). A framebuffer whose 272 rows leave main RAM stays on `ge.c` (`ram_fb`), and so does a draw
   into one that textures, at any level, from rows of it inside the scissor, where `ge.c` samples pixels the
   same draw has stored. A blend into an 8888 RAM framebuffer that fixed function can express uses the
-  fixed-function blend, as one in VRAM does, so guest memory may then differ from `ge.c`'s by up to 2 a colour
-  channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in `gpu-coherence-selftest`
-  compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
+  fixed-function blend where one in VRAM does (`blend_exact`), so guest memory may then differ from `ge.c`'s by up
+  to 2 a colour channel for each blend over a pixel (the bound below), never in alpha. `ram-target` in
+  `gpu-coherence-selftest` compares guest memory at each run's end, and holds its blended 8888 cell to that bound.
 - A write mask that keeps some bits of a channel and writes others (#3294) is applied in
   `psp.frag`, as the last step of the pixel, from the destination it reads (`BL_WMASK`); the
   Vulkan colour write mask takes the channels that are kept or written whole, judged on the bits
@@ -136,7 +139,13 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   then show that as a larger difference.
 - At 1x triangles transformed on the CPU use the same integer texture planes as `ge.c`, within the range that
   `ge_uvq_measured` in `ge_shared.h` allows. A textured draw keeps ge.c's T&L there, because the planes need a
-  triangle's three corners. Higher scales still interpolate in floating point.
+  triangle's three corners. The steps round down to 1/1024. At each pixel `planes16` uses the 128 pieces
+  of `ge_corner_rw` and cuts the product towards zero to a sixteenth of a texel before filtering
+  (PSP-GE-EXACT-009, PSP-GE-EXACT-007). When every corner has 1/w = 1 the lookup is skipped.
+  The table is for 1x only. Higher scales keep floating-point interpolation.
+  At 1x the nearest 2D pictures in #6244 use the PSP's texel edges even a quarter of a pixel off the grid. Half a
+  pixel off isn't measured and keeps the plain pixel-centre rule.
+  A nonzero region start still sends the draw to `ge.c`.
   A smooth colour can differ by one because the software renderer rounds its steps down to 1/1024.
 - A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
   Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
@@ -147,8 +156,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   blends differ from the software blender's truncating integer products by at most 2 LSB
   (analytic bound: truncation of two products plus round-to-nearest). Shader blends are
   bit-exact to `ge.c` for non-overlapping primitives. Measured by the
-  `gpu-coherence-selftest` blend-parity matrix (726 factor/equation states on synthetic
-  draws). Overlapping primitives inside one batch (#2109) depend on the destination-read
+  `gpu-coherence-selftest` blend-parity matrix (968 factor/equation states on synthetic
+  draws). In Authentic on the interlock path below, sums and differences on an 8888 target blend in
+  the shader too (`blend_exact`): the PSP cuts each product before it adds. Overlapping primitives inside one batch (#2109) depend on the destination-read
   path below.
 - Destination reads (shader blends and the stencil test, #2109). On the snapshot path every
   primitive of a batch reads one copy of the target taken before the batch, so a primitive
@@ -274,6 +284,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `SR_GPU_TNL=1` says so once. Everything else, and a draw the fragment state sends to
   software, keeps ge.c's T&L. The `tnl-parity` cells of `gpu-coherence-selftest` compare the
   two routes byte for byte (on a device without the feature, every cell on ge.c's route).
+  The untextured transform triangles in `corner-grid` use model z as w, so even at 1x ge.c
+  offers them to the vertex shader. Adding a constant to w would keep them on the CPU.
   `ge_tnl_reason_counts` counts each draw ge.c keeps under the first reason that rules the route
   out (clear, flat, diagnostic, texgen, matrix, viewport, texcoord, fog, light, alloc,
   vertex, clip, backend). With `SR_GESTAT=1` as well, each stat window from the first
@@ -327,7 +339,8 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `gpu-texscale-selftest` (`tex_scale_gpu_selftest.inc`, on a device).
 - `tex_mips.h` — host-built mip chains for one-level textures (Ace "Smooth far textures"),
   header only and included by `ge_gpu.c`. In the player. Selftests: `tex-mips-selftest` (CPU)
-  and `gpu-mips-selftest` (`tex_mips_gpu_selftest.inc`, on a device).
+  and `gpu-mips-selftest` (`tex_mips_gpu_selftest.inc`, on a device). At 4x the test compares
+  a zero LOD limit and a single-level view, then colours the smaller levels red to detect their use.
 - `glyph_recon.h` / `glyph_recon.c`, `glyph_gpu.inc` — sharp game text (#2110): the setting, the
   refusals and the rebuild in C, and the Vulkan half that `ge_gpu.c` includes. In the player.
   Selftests: `glyph-recon-selftest` (CPU) and `gpu-glyph-selftest` (`glyph_gpu_selftest.inc`).
@@ -681,7 +694,7 @@ Windows, `Win+Ctrl+Shift+B` restarts the graphics driver.
 ## Linear filtering (#6099)
 
 `psp.frag` mixes the four texels itself, in whole numbers, as `ge.c` does: each row's pair at a weight in
-sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_bilinear_mix`). That is what a
+sixteenths, cut to 8 bits, then the two results, cut again (`mix16`, `ge_bilinear_mix`). That is what a
 PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact` at 1x); a Vulkan
 sampler mixes all four at once and rounds as the GPU likes. The rule holds for every texture from the cache at the guest's own
 size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
@@ -691,12 +704,52 @@ When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhan
 its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
 smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
 
-Where both weights are 0 one texel is fetched, else four. Two would do where one weight is 0, but on the cards measured that is
-no faster. A replacement of another size, a
+This runs for every textured pixel, so it is written for speed. A place in the texture is a whole number of sixteenths from the
+start (`texel_place`), for a triangle at 1x straight from its planes with the PSP's reciprocal (`planes16`).
+Every texture image has a second view that gives a texel's four bytes as one number (`u_words`; `image_has_words`,
+`make_texture_descriptor`): one gather reads all four texels, clamped or wrapped by that view's own sampler, and one multiplication mixes two
+channels. A sheet of levels has no such view.
+
+A replacement of another size, a
 scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
-anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
+anisotropically; `gpu-ace-selftest` holds that in pixels. The sampler's footprint comes from the interpolated coordinate, not from one the
+shader has worked on: beside a triangle's edge Intel's compiler gave a wrong one for that, and 16x filtering drew a grey diagonal through an
+enlarged picture (#6049, `gpu-mips-selftest`). `cfg.x` bits 3 to 7
 carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
 blend of two flat levels is measured, that order is not.
+
+## Special pipelines
+
+`psp.frag` chooses between everything a PSP can draw while it draws. Each pixel pays for those choices, and for the registers of the
+paths it doesn't take. So each draw state gets a pipeline in which the words the choices read (`cfg.x`, the alpha
+function and the top byte of `cfg.y`, the blend, the stencil functions, the render scale) are constants, and
+one more word says what the batch's primitives use: sprites, triangles with or without planes, an edge clamp, a highlight, a level of detail
+(`special_key`, `psp.frag` `k_special` and `need`). The driver then compiles only what that state runs. What is data in those words, a reference or
+a mask, still comes from the push constants, so states that differ only in it share a pipeline.
+
+Nothing waits for one. The first draw of a state goes on with the general pipeline, a worker with low priority makes the special one, the most drawn
+state first, and the draws after that take it. The pixels are the same, so the change shows nowhere. A cache file for each title
+(`gegpu-<vendor>-<device>-<disc ID>.vkps`, with the pipeline cache's header and checks) keeps them for its next start: they take up to 50 KB
+each, too much for the one file that all titles share. At most 1,024 states of a run get one.
+
+On a device that keeps the blending in its pipelines, a state may have no general pipeline yet (#4076), and the game must wait for one.
+Drivers differ in what that costs, so the renderer makes a second general pipeline before the game starts and takes the time. Where that is quick
+(Qualcomm's driver keeps the compiled shader: 1 ms), the game makes the general one and the worker the special one. Where each
+general one is compiled again (Intel's Windows driver: a second), the renderer first asks the driver for one that needs no compiling
+(`VK_EXT_pipeline_creation_cache_control`, `pipe_from_caches`), because another title may have left it in the cache. Where there is none, the
+game makes the special one, which takes a fifth of the time, and the worker the general one, which later states that blend alike start with
+(`special_first`). Once the worker has been at that one for as long as one takes, the game makes nothing more itself and goes on with
+whichever is ready first. A line at the start says which way the run takes.
+
+A quick creation proves nothing, because a cache may have answered. So it takes two slow ones in a row, each of a shader the driver had compiled
+before and with no worker in the driver, and then `gegpu-<vendor>-<device>.vkpd` beside the pipeline cache keeps the time for later starts,
+under the cache's header: another driver version or shader finds out again (`general_timed`, `general_load`). Two quick ones in a row take it
+back, if the worker made them after the driver had said that no cache holds them (`general_made`).
+
+The self-test draws a whole suite with them (`--special 2`: each made at its first draw). `special-mixed` and `gpu-special-mutants` leave one
+thing after the other out of the keys, and a picture must change; for the mark of a triangle past the target, which some devices don't need, it is
+the key. `special-worker` and `special-exit` hold the worker, `special-first` a state that no pipeline draws
+yet, `general-dear` what another general pipeline costs, and `special-cache` the file.
 
 ## Render scale and render targets read as textures (#2052)
 
@@ -713,8 +766,8 @@ into one target and read it back as a texture keep the scale in these cases:
   keep the PSP's lattice in guest texels (`psp.frag`):
   - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
     each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
-    filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x
-    and 4x). At 3x a device texel is not a whole number of sixteenths (16/3), so the sample
+    filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x
+    through 4x). At 3x a device texel is not a whole number of sixteenths (16/3), so the sample
     positions fall unevenly across device texels and the detail is finer than 1x but uneven.
   - Nearest filtering takes the centre of each guest texel, as the PSP does, so a nearest read of
     a target shows one device texel per guest texel at any render scale.
@@ -798,7 +851,8 @@ newer pixels there are written back, which brings them into the image, for the t
 the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
 writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
 these with `ge.c`. `rtt-rows-random` checks every sequence of draws, CPU writes and reads against `ge.c`,
-with and without depth over the pictures. These tests compare renderers without a PSP.
+with and without depth over the pictures. Before reusing a depth surface the renderer writes back
+older depth owed by another surface over the same bytes (#6252). These tests compare renderers without a PSP.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
@@ -829,7 +883,7 @@ target's image takes the next value of one count (`cseq`), a batch that writes d
 depth buffer with its own (`zseq`), and queued batches are submitted first. Depth written after the
 target last changed makes it a depth read: it commits what a CPU read would (the targets' drawn
 pixels in the span, then the rows of depth drawn there) and decodes guest VRAM at 1x, through the depth
-buffer's own address or the 0x04200000 linear view alike (`rtt-depth-alias`). Otherwise the
+buffer's own address or a mirror view (`rtt-depth-alias`). Otherwise the
 target's colour is the newer content and the rules above apply, so a title that leaves its depth
 address on a colour buffer it draws (and writes no depth there) keeps the direct bind
 (`rtt-depth-alias` draws the colour target over the depth buffer's rows and reads it again). The
@@ -891,7 +945,11 @@ What each path would need:
   (`rtt-depth-alias`): the renderer never samples a depth image as a texture. A scaled read would
   sample it, take the 16-bit value guest VRAM would hold, and repack it into the texture's format,
   through the address order of the view it is read through (the depth address's stored order, the
-  0x04200000 linear view or the 0x04600000 view, `PSP-VRAM-MIRROR-001`).
+  0x04200000 view or the 0x04600000 view).
+
+The CPU and textures see depth in pixel order through 0x04200000 beside a 16-bit picture
+and through 0x04600000 beside an 8888 picture (`PSP-GE-DEPTHMAP-001`). Switching between
+these layouts writes back the old depth and loads the same bytes in the new order.
 
 A depth read outside every colour target goes through the GE's CPU-read path
 (`sr_ge_vram_read_prepare`), which commits the GPU's depth to guest VRAM first, and decodes there
@@ -997,7 +1055,7 @@ totals by reason and cause.
 
 - `SR_GPU_GE=1` — enable the GPU rasterizer (SDL3 build only). The runtime's default is off,
   but the player sets it for every launch, so a player run always has it on.
-- `SR_GPU_SCALE=1..4` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
+- `SR_GPU_SCALE=1..8` — the integer render scale the renderer starts with (`SR_RESOLUTION_SCALE` is the
   other spelling); default 1. An Enhanced or Ace run can change it from the pause menu
   (`gegpu_set_render_scale`, `docs/ENHANCEMENT_CONTRACT.md` 10.25). See [Render scale and render targets read as textures](#render-scale-and-render-targets-read-as-textures-2052).
 - `SR_GPU_NORTT=1` — read every render target used as a texture back through guest VRAM at 1x,
@@ -1015,6 +1073,23 @@ totals by reason and cause.
   device is made. Unset, the interlock is taken where the device has it; an unknown value says
   so once and gets the same default. A forced path the device lacks is refused with its reason,
   and the snapshot path runs.
+- `SR_GPU_DYNAMIC_STATE=0|1|depth` — one pipeline for each PSP state, or one that all of them share (#4076); read
+  before the device is made. With `1`, a device with `VK_EXT_extended_dynamic_state`,
+  `VK_EXT_extended_dynamic_state3` and their features for the blend enable, the blend equation and the write
+  mask gets blend, culling and depth while the batches are recorded. By default a game then needs three pipelines at
+  most, one for ordinary draws and two for the interlock's (depth tested by the pipeline or by the shader),
+  and the renderer makes them at its start, so the first draw of a new state has nothing to compile. With `depth=32` there are
+  up to four, made at the start too; those that `SR_GPU_TNL` and `SR_GPU_KILL_VARIANTS` add are made at
+  their first draw. A device with the first extension alone (Intel's Windows driver, phones) gets culling and depth so, and
+  needs a pipeline for each way to blend and each write mask; `depth` takes that way on any device. Unset, it is on for NVIDIA's own
+  driver, Intel's Windows driver (culling and depth) and Mesa's software driver, where the self-test draws the
+  same pictures both ways (`gpu-coherence-selftest`, `pipe-shared`; the legs over a pipeline cache or a list of
+  pipelines run with one for each state, except for `pipeline-clear-prewarm-cold`, `-warm` and `special-cache`).
+  To add a driver, run `gpu_coherence_selftest --dynamic-state 1` on it and name it in `sdl3vk.c`,
+  `dynamic_state_most`. `gegpu: pipelines:` says at the start which way the run takes.
+- `SR_GPU_SPECIAL_PIPELINES=0|1|2` — [special pipelines](#special-pipelines): 0 makes none, 1 (as unset) has the worker make them, 2 makes
+  each at the first draw that needs it, which waits for it (the self-tests). `gegpu: special pipelines: exit` says how many states got one,
+  how long that took, how long the game waited for first ones, and how many batches came before theirs was ready.
 - `SR_GPU_READBACK_FULL=1` — copy the whole scaled target on a readback to guest memory, the
   reference path for the default copy of the rows guest memory keeps (#323).
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`
@@ -1033,8 +1108,10 @@ totals by reason and cause.
   fail. The module is the embedded `psp_frag.inc` with each `OpKill` replaced by `OpUnreachable` at
   start, so it needs no shader file of its own. The interlock variant (`psp_frag_rmw.inc`) has none:
   the batches it draws keep their discards. The picture is the same bytes either way
-  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). One start line
-  and one exit line give the counts.
+  (`gpu-coherence-selftest`, `kill-variants` and the whole suite with the switch on). At 2x the test
+  compares the two settings at the same scale. Only 1x also compares against `ge.c`. The
+  `tex-projection` and `tex-declared-size` checks skip higher scales because their pixels assume
+  a sample at the centre. One start line and one exit line give the counts.
 - `SR_GPU_STARTUP_CHECK=1` — the start-up check (#2578), off by default; unset it or set `0` to skip
   it. Before the first frame the GPU draws six 16x4 pictures into an image of the check's own (a
   texture, the dither onto a 5650 target, the alpha test, the depth test, a fixed-function blend, and a

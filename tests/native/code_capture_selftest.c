@@ -243,6 +243,15 @@ static int run_capture(const char *folder) {
     CHECK(dead.result == SR_GUEST_INTERP_NOT_EXECUTABLE && s_code_capture_last[0] != '\0' &&
               strcmp(s_code_capture_last, first) != 0,
           "a call to the untranslatable word stops and is captured (result %d)", dead.result);
+
+    /* #6296. The slot extends beyond the normal window but stops before the main code. */
+    static const SrModuleSpan slots[] = {{CAPTURE_TARGET - 0x20000u, CAPTURE_TARGET + 0x300u}};
+    sr_code_capture_slots_register(slots, 1);
+    Call piece = call_routine();
+    CHECK(piece.result == SR_GUEST_INTERP_NOT_EXECUTABLE &&
+              read_capture(folder, s_code_capture_last, header, sizeof header, &size) &&
+              get32(header + 8) == slots[0].start && size == 32 + 0x20300,
+          "the capture covers the whole slot and nothing beside it");
     return g_failures;
 }
 
@@ -321,15 +330,67 @@ static int run_bound(const char *folder) {
     const SrModuleCode *capture = sr_module_code_at(0);
     if (capture && sr_module_code_is_bound(capture, NULL)) {
         SrModuleCode program = *capture;
-        program.name = "program.elf";
+        program.name = "code_capture_program.elf";
+        program.is_capture = 0u;
         sr_module_code_unbind(capture);
         CHECK(sr_module_code_bind(&program, 0u, NULL) == SR_MODULE_BIND_OK, "bind the program");
+        CHECK(!sr_module_code_capture_covers(CAPTURE_TARGET), "a file name cannot mark a capture");
         CHECK(sr_module_code_bind(capture, 0u, NULL) == SR_MODULE_BIND_OVERLAP,
               "a capture cannot bind over the program");
         Call miss = call_at(CAPTURE_GAP);
         CHECK(miss.result == SR_GUEST_INTERP_NOT_EXECUTABLE && !s_code_capture_last[0],
               "a gap in the program stops without a capture");
         sr_module_code_unbind(&program);
+
+        /* Equal spans do not prove an entry. Keep the leaf callable. */
+        SrModuleCode part = *capture;
+        part.name = "part";
+        part.nfuncs = 1u;
+        sr_module_code_reset();
+        sr_module_code_register(&part);
+        sr_module_code_register(capture);
+        CHECK(sr_module_code_bind(capture, 0u, NULL) == SR_MODULE_BIND_OK, "bind both entries");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_lookup(CAPTURE_LEAF, NULL) != NULL,
+              "the other translation has no leaf entry");
+        sr_module_code_unbind(capture);
+        CHECK(sr_module_code_bind(&part, 0u, NULL) == SR_MODULE_BIND_OK, "bind only the first entry");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 2u &&
+                  sr_module_code_lookup(CAPTURE_LEAF, NULL) != NULL,
+              "the same spans with a new entry must replace the old binding");
+        sr_module_code_reset();
+
+        /* An extra entry cannot pay for missing code in the gap. */
+        SrModuleSpan wider[] = {{CAPTURE_TARGET, CAPTURE_LEAF + 12u}};
+        SrModuleCode wide = part;
+        wide.name = "code_capture_wide";
+        wide.spans = wider;
+        wide.nspans = 1u;
+        wide.overlay_check_len = 0u;
+        sr_module_code_register(capture);
+        sr_module_code_register(&wide);
+        CHECK(sr_module_code_bind(&wide, 0u, NULL) == SR_MODULE_BIND_OK, "bind the wider span");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_fetch_authority(CAPTURE_GAP) == 1, "the gap lost its translation");
+        sr_module_code_reset();
+
+        /* The program blocks the replacement at the leaf. Even a failed
+         * attempt must leave the first entry bound throughout the sync. */
+        part.nspans = 1u;
+        part.link_high = part.spans[0].end;
+        part.overlay_check_len = 0u;
+        program.link_low = CAPTURE_LEAF;
+        program.spans++;
+        program.nspans = 1u;
+        program.funcs++;
+        program.nfuncs = 1u;
+        sr_module_code_register(capture);
+        sr_module_code_register(&part);
+        CHECK(sr_module_code_bind(&part, 0u, NULL) == SR_MODULE_BIND_OK, "bind the first entry");
+        CHECK(sr_module_code_bind(&program, 0u, NULL) == SR_MODULE_BIND_OK, "bind the leaf");
+        CHECK(sr_module_code_sync_overlays(0u, 0xffffffffu) == 0u &&
+                  sr_module_code_is_bound(&part, NULL), "a failed bind lost the first entry");
+        sr_module_code_reset();
     } else {
         CHECK(0, "expected a bound capture");
     }

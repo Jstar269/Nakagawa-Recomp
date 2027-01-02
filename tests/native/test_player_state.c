@@ -19,6 +19,9 @@
  * save, which is the whole point of the assertion.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE /* SEEK_DATA for the sparse log's independent probe */
+#endif
 /* Feature-test macro first: POSIX tests use setenv, fchmod, and fileno. */
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
@@ -244,6 +247,48 @@ static void write_iso_with_fixture_eboot(const char *path, const uint8_t *clip,
     assert(fclose(file) == 0);
 }
 
+static bool make_sparse(FILE *file) {
+#ifdef _WIN32
+    DWORD returned;
+    return DeviceIoControl((HANDLE)_get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE,
+                           NULL, 0, NULL, 0, &returned, NULL) != 0;
+#else
+    (void)file;
+    return true;
+#endif
+}
+
+static const char *write_failure(int error) {
+    return nk_platform_os_error_is_disk_full(error) ? "The drive is full." : "Write failed.";
+}
+
+/* Check the close too. A buffered write can fill the drive there. */
+static void finish_fixture(FILE *file, const char *path, bool written) {
+    int error = written ? 0 : nk_platform_last_stream_error();
+    const int closed = fclose(file);
+    if (!written || closed) {
+        if (written) error = nk_platform_last_stream_error();
+        fprintf(stderr, "%s: %s (OS error %d)\n", path, write_failure(error), error);
+    }
+    assert(written && closed == 0);
+}
+
+static void finish_sized_file(FILE *file, const char *path, int64_t last, int byte) {
+    if (last >= (int64_t)NK_ZIP_MAX_TOTAL_BYTES) {
+        if (!make_sparse(file)) {
+            printf("NOTE: this folder has no sparse files, so %s takes its full size\n", path);
+        } else {
+#ifdef _WIN32
+            BY_HANDLE_FILE_INFORMATION info;
+            assert(GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info));
+            assert(info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE);
+#endif
+        }
+    }
+    nk_platform_clear_stream_error();
+    finish_fixture(file, path, nk_fseek64(file, last, SEEK_SET) == 0 && fputc(byte, file) == byte);
+}
+
 /* Adds PSP_GAME/INSDIR, what a game installs on the Memory Stick, to a disc of
    write_iso_with_fixture_eboot. Its files of zeros share their sectors, so the image is as big as
    the largest one. */
@@ -278,8 +323,7 @@ static void write_iso_install_folder(const char *path, const IsoInstallFile *fil
            fwrite(game_dir, 1, sizeof(game_dir), file) == sizeof(game_dir));
     assert(nk_fseek64(file, INSTALL_DIR * SECTOR_SIZE, SEEK_SET) == 0 &&
            fwrite(install_dir, 1, sizeof(install_dir), file) == sizeof(install_dir));
-    assert(nk_fseek64(file, INSTALL_DATA * (int64_t)SECTOR_SIZE + largest - 1, SEEK_SET) == 0 &&
-           fputc(0, file) == 0 && fclose(file) == 0);
+    finish_sized_file(file, path, INSTALL_DATA * (int64_t)SECTOR_SIZE + largest - 1, 0);
 }
 
 enum { TEST_SND0_CHUNK_BYTES = 64u * 1024u, TEST_SND0_BYTES = TEST_SND0_CHUNK_BYTES + 37u };
@@ -481,8 +525,8 @@ static void write_text_file(const char *path, const char *text) {
     if (!file) fprintf(stderr, "write_text_file: cannot create %s: %s\n", path, strerror(errno));
     assert(file != NULL);
     size_t length = strlen(text);
-    assert(fwrite(text, 1, length, file) == length);
-    assert(fclose(file) == 0);
+    nk_platform_clear_stream_error();
+    finish_fixture(file, path, fwrite(text, 1, length, file) == length);
 }
 
 static void test_runtime_unreadable(const char *exe, const char *dll);
@@ -1143,6 +1187,15 @@ static void name_kept_folder(const char *path) {
    default action ends the program as before once this returns. */
 static void name_kept_folders_on_abort(int signal_number) {
     (void)signal_number;
+    if (errno == ENOSPC) {
+        static const char full[] = "[PLAYER_STATE_TEST] The drive is full.\n";
+#ifdef _WIN32
+        (void)_write(2, full, sizeof(full) - 1u);
+#else
+        ssize_t written = write(STDERR_FILENO, full, sizeof(full) - 1u);
+        (void)written;
+#endif
+    }
     name_kept_folder(native_test_get_root());
     name_kept_folder(s_run_scratch);
 }
@@ -4231,7 +4284,7 @@ static void test_report_this_game(void) {
         assert(strstr(report, "Nakagawa Recomp v0.0.2-dev (commit 3efc890)\n") != NULL);
         assert(strstr(report, "Disc version: 1.00\n") != NULL);
         assert(strstr(report, "Boundary: unsupported-import-scenetadhocinit\n") != NULL);
-        assert(strstr(report, "Known issue:") == NULL && strstr(report, "1139") == NULL);
+        assert(strstr(report, "Known issue:") == NULL && strstr(report, "#1139") == NULL);
         assert(strstr(report, "Renderer: vulkan\n") != NULL);
         assert(strstr(report, "System: ") != NULL);
         assert(strstr(report, "Details: Seen in ~" RP_SEP "AppData by <user>\n") != NULL);
@@ -4774,6 +4827,17 @@ static void test_library_card_status_text(void) {
                                "Runtime package is missing.", out, sizeof(out));
     assert(strcmp(out, "Game files copied: 12. Runtime package is missing") == 0);
 
+    /* #5867: the action is in the second sentence. */
+    const char *advice[] = {
+        "The disc image may have moved or been deleted. Choose it again.",
+        "Nakagawa lost permission to read the disc image. Choose it again.",
+        "The SD card is unavailable. Put it back and try again."
+    };
+    for (size_t i = 0; i < sizeof(advice) / sizeof(advice[0]); ++i) {
+        assert(!strcmp(nk_android_disc_advice(-2 - (int)i), advice[i]));
+        player_library_status_text(false, false, false, true, 40901, advice[i], out, sizeof(out));
+        assert(!strcmp(out, advice[i]));
+    }
     /* A small buffer is never overrun. */
     char tiny[8];
     n = player_library_status_text(true, false, false, false, 0, NULL, tiny, sizeof(tiny));
@@ -6193,6 +6257,37 @@ static void test_disc_check_after_add(void) {
            nk_library_find_by_key(&loaded, "TEST70021", retail.sha1) != NULL);
     assert(player_app_plan_game_removal(app, 0, &plan) && !plan.files_shared);
 
+    /* #5867: choose the same image at its new location, then check it again.
+       The library keeps one card and the existing save folder. */
+    {
+        char saves[NK_MAX_PATH], again[NK_MAX_PATH], save[NK_MAX_PATH + 16];
+        assert(player_app_save_folder(&app->games[0], saves, sizeof(saves)));
+        assert(nk_platform_mkdir_p(saves));
+        snprintf(save, sizeof(save), "%s%cslot.sav", saves, sep);
+        write_text_file(save, "saved game");
+        char moved[1024];
+        snprintf(moved, sizeof(moved), "%s%cmoved.iso", cache, sep);
+        for (int move = 0; move < 2; ++move) {
+            GameRecord picked = retail_game;
+            const char *next = move ? retail_iso : moved;
+            assert(nk_rename_utf8(app->games[0].iso_path, next) == 0);
+            assert(strlen(next) < sizeof(picked.iso_path));
+            strcpy(picked.iso_path, next);
+            assert(player_app_add_game(app, &picked));
+            while (player_app_disc_check_take(app, &item, &verified_elsewhere)) {
+                (void)nk_disc_verify_image(item.iso_path, data_root, NULL, item.disc_id,
+                                           verified_elsewhere, NULL, &check);
+                player_app_disc_check_finish(app, &check);
+            }
+            assert(app->game_count == 1 && !strcmp(app->games[0].iso_path, next));
+            assert(!strcmp(app->games[0].content_sha1, retail.sha1));
+            assert(player_app_save_folder(&app->games[0], again, sizeof(again)) && !strcmp(saves, again));
+            char *contents = read_text_file(save);
+            assert(contents && !strcmp(contents, "saved game"));
+            free(contents);
+        }
+    }
+
     /* Another writer adds an image of the disc ID to the file after this
        library read it: the removal reads the file again under the library
        lock and keeps the folders that image uses. */
@@ -6774,6 +6869,11 @@ static void test_platform_seam_answers_for_this_host(void) {
         assert(stream_error != 0);
         assert(nk_platform_describe_os_error(stream_error, reason, sizeof(reason)));
         assert(!nk_platform_os_error_is_disk_full(stream_error));
+        assert(strcmp(write_failure(stream_error), "Write failed.") == 0);
+        nk_platform_clear_stream_error();
+        errno = ENOSPC;
+        assert(strcmp(write_failure(nk_platform_last_stream_error()), "The drive is full.") == 0);
+        nk_platform_clear_stream_error();
         assert(!nk_platform_os_error_is_path_too_long(stream_error));
         assert(!nk_platform_os_error_is_disk_full(0));
         assert(!nk_platform_os_error_is_path_too_long(0));
@@ -11843,6 +11943,29 @@ static void android_exported_file_put(const char *pc, const char *disc, const ch
 }
 
 typedef struct {
+    NkAndroidInboxReport shown;
+    bool checked;
+} InboxVisit;
+
+/* The real worker is still inside the change callback, before validation. */
+static void android_inbox_hold_change(void *user) {
+    InboxVisit *visit = user;
+    assert(visit->checked);
+    assert(player_android_inbox_changed(&visit->shown, &visit->checked));
+    assert(!visit->checked);
+    assert(!player_android_inbox_changed(&visit->shown, &visit->checked));
+}
+
+static void check_inbox_transition(const char *inbox, const char *root, const GameRecord *game,
+                                    NkAndroidInboxReport from, NkAndroidInboxComparison to) {
+    InboxVisit visit = {from, true};
+    NkAndroidInboxReport result;
+    assert(player_android_inbox_check(inbox, root, g_inbox_library, game, NULL,
+                                     android_inbox_hold_change, &visit, &from, &result) == NK_INBOX_READY);
+    assert(!visit.checked && result.result == to);
+}
+
+typedef struct {
     char sdl[NK_MAX_PATH * 2], extra[128];
     bool had_native;
     char *saved_native;
@@ -11929,7 +12052,8 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     fixture_sha_file(save, save_before);
     bundle_test_tree_digest(installed, first);
     /* The app unpacked that inbox copy itself: Import removed it, and nothing is left to compare (#4577). */
-    (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_NONE);
+    NkAndroidInboxReport empty = assert_android_inbox_probe(inbox, destination, &game, save,
+                                                            NK_ANDROID_INBOX_NONE);
 
     /* The page of the installed game still asks for a file, but not while the game or another
        one runs or starts, nor while it is being built; a demo has no file to choose. */
@@ -11973,6 +12097,7 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     android_exported_file_put(pc, disc, file, inbox);
     bundle_test_tree_digest(installed, now);
     assert(strcmp(now, first) == 0); /* choosing a file installs nothing yet */
+    check_inbox_transition(inbox, destination, &game, empty, NK_ANDROID_INBOX_DIFFERENT);
     NkAndroidInboxReport report = assert_android_inbox_probe(inbox, destination, &game, save,
                                                              NK_ANDROID_INBOX_DIFFERENT);
     PlayerAndroidInboxNotice notice;
@@ -11989,6 +12114,7 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
 
     /* The installed build's own file chosen once more: nothing to replace, and nothing to say later. */
     android_exported_file_put(pc, disc, file, inbox);
+    check_inbox_transition(inbox, destination, &game, report, NK_ANDROID_INBOX_SAME);
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
     assert(!player_android_inbox_notice(&game, &game, &report, false, &notice));
     assert(!notice.state && !notice.plays && !notice.reason && !notice.replace);
@@ -12025,6 +12151,10 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     assert(report.installed_plays && !report.inbox_imported);
     assert(player_android_inbox_notice(&game, &game, &report, false, &notice) &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_UNUSABLE) == 0 && notice.plays && !notice.replace);
+    assert(!nk_launch_replace_android_package(inbox, destination, &entry, reason, sizeof(reason)));
+    bundle_test_tree_digest(installed, now);
+    fixture_sha_file(save, save_after);
+    assert(!strcmp(now, second) && !strcmp(save_before, save_after));
     puts("[PLAYER_STATE_TEST] A newer exported file replaces the installed build PASS");
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
@@ -25569,12 +25699,8 @@ static void saves_test_stop_backups(PlayerNoBackup why, bool stop, const char *b
             removal_test_path(path, sizeof(path), folder, "BIG", name, NULL);
             FILE *file = nk_fopen_utf8(path, "wb");
             assert(file);
-            /* Written at its end alone, so a file system with sparse files stores little. */
-            if (!many) {
-                assert(nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
-                       fputc('x', file) == 'x');
-            }
-            assert(fclose(file) == 0);
+            if (!many) finish_sized_file(file, path, NK_ZIP_MAX_TOTAL_BYTES, 'x');
+            else assert(fclose(file) == 0);
         }
     }
 }
@@ -26541,8 +26667,8 @@ static void stick_test_big_file(const char *root, const char *relative) {
     stick_test_file(root, relative, "");
     stick_test_path(path, sizeof(path), root, relative);
     FILE *file = nk_fopen_utf8(path, "rb+");
-    assert(file && nk_fseek64(file, (int64_t)NK_ZIP_MAX_TOTAL_BYTES, SEEK_SET) == 0 &&
-           fputc(0, file) == 0 && fclose(file) == 0);
+    assert(file);
+    finish_sized_file(file, path, NK_ZIP_MAX_TOTAL_BYTES, 0);
 }
 
 /* #5625: a data install of more than 512 MB in PSP/GAME stopped every backup of the game, its
@@ -27128,8 +27254,10 @@ static void test_saves_own_folder_beside_a_big_install(void) {
         stick_test_path(pick, sizeof(pick), native_test_get_root(), "own-pick-5625/SVA05625GAMEDATA");
         stick_test_sfo(pick, "PARAM.SFO");
         stick_test_file(pick, "DATA.BIN", "a save of that name");
-        assert(player_app_add_save(app, 0, pick, true, false, "20261228-122330", added, sizeof(added),
-                                   error, sizeof(error)) == PLAYER_SAVES_FAILED);
+        PlayerSavesResult result = player_app_add_save(app, 0, pick, true, false, "20261228-122330",
+                                                       added, sizeof(added), error, sizeof(error));
+        assert(nk_remove_utf8(f.iso) == 0);
+        assert(result == PLAYER_SAVES_FAILED);
         player_saves_room_text(nk_platform_host_kind(), PLAYER_SAVES_TEXT_TOO_BIG, beside, expected,
                                sizeof(expected));
         assert(strstr(error, "was not replaced.") != NULL && strstr(error, expected) != NULL);
@@ -27137,6 +27265,8 @@ static void test_saves_own_folder_beside_a_big_install(void) {
                stick_test_missing(f.saves, "PSP/SAVEDATA/SVA05625GAMEDATA/DATA.BIN"));
         assert(saves_test_entries_containing(backups, "20261228-122330") == 0u);
     }
+
+    assert(!nk_platform_file_exists(f.iso));
 
     /* Only a folder too big for a backup: none is made, and it is named. A restore may go on, since it
        stays where it is. */
@@ -33526,17 +33656,9 @@ static void test_removal_without_a_library_file_deletes_nothing(void) {
 /* A sparse file holding `event` at byte `at`, past what a 32-bit offset reaches, that
  * takes no disk space. False when this folder cannot hold a sparse file. */
 static bool write_sparse_event_file(const char *path, uint64_t at, const char *event) {
-    bool sparse = true;
     FILE *file = nk_fopen_utf8(path, "wb");
     assert(file != NULL);
-#if defined(_WIN32) || defined(_WIN64)
-    {
-        DWORD returned = 0;
-        sparse = DeviceIoControl((HANDLE)_get_osfhandle(_fileno(file)), FSCTL_SET_SPARSE, NULL,
-                                 0, NULL, 0, &returned, NULL) != 0;
-    }
-#endif
-    if (!sparse) {
+    if (!make_sparse(file)) {
         fclose(file);
         (void)nk_remove_utf8(path);
         return false;
@@ -33546,6 +33668,72 @@ static bool write_sparse_event_file(const char *path, uint64_t at, const char *e
     assert(fclose(file) == 0);
     return true;
 }
+
+#if defined(__linux__)
+/* Linux proc_pid_io(5) counts bytes returned by read, including zeros in a hole. */
+static unsigned long long run_log_bytes_read(void) {
+    unsigned long long bytes;
+    FILE *io = fopen("/proc/self/io", "r");
+    assert(io && fscanf(io, "rchar: %llu", &bytes) == 1);
+    fclose(io);
+    return bytes;
+}
+
+/* #6210: the three readers of the Android pump's sparse file (#3750). */
+static void test_sparse_run_log(void) {
+    PlayerApp *app = calloc(1, sizeof(*app));
+    assert(app);
+    NkLaunchSession *session = &app->launch_session;
+    const uint64_t gap = 64u * 1024u * 1024u;
+    char kept[NK_MAX_PATH];
+    snprintf(session->disc_id, sizeof(session->disc_id), "TEST06210");
+    stick_test_path(app->boot_event_file_path, sizeof(app->boot_event_file_path),
+                    native_test_get_root(), "sparse.events");
+    snprintf(session->boot_event_file_path, sizeof(session->boot_event_file_path),
+             "%s", app->boot_event_file_path);
+    assert(write_sparse_event_file(app->boot_event_file_path, gap,
+                                  "\nSR_MARK: after gap\nSR_MARK: damaged"));
+    FILE *file = nk_fopen_utf8(app->boot_event_file_path, "r+b");
+    assert(file && nk_fseek64(file, 0, SEEK_END) == 0);
+    assert(fputc(0, file) == 0 && fputc('\n', file) == '\n');
+    /* Probe the first gap before making a log larger than 4 GiB. */
+    int probe = open(app->boot_event_file_path, O_RDONLY);
+    assert(probe >= 0);
+    off_t first = lseek(probe, 0, SEEK_DATA);
+    const uint64_t at = first > 0 ? (UINT64_C(1) << 32) + gap : 2 * gap;
+    assert(nk_fseek64(file, (int64_t)at, SEEK_SET) == 0);
+    static const char tail[] =
+        "\nBOOT_EVENT phase=window_ready backend=vulkan\r\n"
+        "BOOT_EVENT phase=window_ready backend=bad\0ignored\n"
+        "BOOT_EVENT phase=stop reason=semantic-boundary boundary=bad\0ignored\n";
+    static const char stop[] = "BOOT_EVENT phase=stop reason=semantic-boundary boundary=after-gap issue=6210";
+    assert(fwrite(tail, 1, sizeof(tail) - 1, file) == sizeof(tail) - 1);
+    assert(fputs(stop, file) >= 0 && fclose(file) == 0);
+    app->is_game_running = true;
+    app->game_stop = PLAYER_GAME_STOP_START_TIMEOUT;
+    off_t second = lseek(probe, gap + 1024u * 1024u, SEEK_DATA);
+    assert(close(probe) == 0);
+    bool holes = first > 0 && second > (off_t)(gap + 1024u * 1024u);
+    unsigned long long before = run_log_bytes_read();
+    player_app_stop_game_with_log(app, kept, sizeof(kept));
+    unsigned long long read = run_log_bytes_read() - before;
+    printf("Sparse log: %llu bytes read\n", read);
+    fflush(stdout);
+    if (holes) assert(read < NK_LAUNCH_RUN_LOG_MAX_BYTES + 1024u * 1024u);
+    else puts("SKIP sparse log byte limit: SEEK_DATA did not report both holes");
+    /* The event reader waits for a newline. Only the stop reader takes the final fragment. */
+    assert(app->boot_event_read_offset == at + sizeof(tail) - 1);
+    assert(!strcmp(app->child_renderer, "vulkan") && !app->startup_stop[0]);
+    assert(!strcmp(app->last_error.error_code, "RUNTIME_SEMANTIC_BOUNDARY"));
+    assert(strstr(app->last_error.boundary_text, "after-gap"));
+    assert(run_log_contains(kept, "SR_MARK: after gap"));
+    assert(!run_log_contains(kept, "SR_MARK: damaged"));
+    char cut[80];
+    snprintf(cut, sizeof(cut), "first %llu bytes", (unsigned long long)(at + 1));
+    assert(run_log_contains(kept, cut) && run_log_contains(kept, "backend=vulkan"));
+    free(app);
+}
+#endif
 
 /* Audit 2026-11-17: Restart game, Try again and the report found the card by its
  * disc ID alone, the first card with it, though two images can share one (a retail
@@ -35059,6 +35247,20 @@ static void packed_queue(PlayerApp *app) {
     app->build_check_outstanding_generation = 0;
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+static bool packed_flush_full(FILE *file) {
+    (void)file;
+    errno = ENOSPC;
+    return false;
+}
+
+static bool packed_no_room(const char *path, uint64_t *available) {
+    (void)path;
+    *available = 0;
+    return true;
+}
+#endif
+
 static void test_packed_tools_build(const char *self_executable) {
     printf("[PLAYER_STATE_TEST] packed tools: a build, the queue and the report unpack them and go on\n");
     fflush(stdout);
@@ -35137,6 +35339,39 @@ static void test_packed_tools_build(const char *self_executable) {
     assert(nk_platform_path_missing(packed->folder));
     /* Not unpacked: the report has no Python, and looks for no other one. */
     assert(!player_app_report_root(app, root, sizeof(root)) && root[0] == '\0');
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    /* #6191: no writable report folder or Python. Keep the previous problem for Copy details. */
+    player_app_set_error(app, "SOURCE_NOT_FOUND", "Missing disc", "Check the drive.", "Back", VIEW_LIBRARY);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_unpack_for_report(app));
+    char code[48], message[512];
+    package_builder_unpack_free_space = packed_no_room;
+    PackageUnpackResult failed = package_builder_unpack_tools(
+        app->install_root, packed->user_root, NULL, NULL, code, sizeof(code), message, sizeof(message));
+    package_builder_unpack_free_space = nk_platform_available_disk_bytes;
+    assert(failed == PACKAGE_UNPACK_FAILED && !strcmp(code, "DISK_FULL"));
+    assert(nk_platform_path_missing(packed->folder));
+    player_app_unpack_finished(app, failed, code, message);
+    assert(app->active_view == VIEW_PROBLEM_REPORT && !player_app_unpack_take_report(app));
+    assert(app->report.phase == PLAYER_REPORT_DISK_FULL && strcmp(app->report.message, message) == 0);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_unpack_for_report(app));
+    package_builder_unpack_flush = packed_flush_full;
+    failed = package_builder_unpack_tools(app->install_root, packed->user_root, NULL, NULL,
+                                          code, sizeof(code), message, sizeof(message));
+    package_builder_unpack_flush = nk_platform_sync_file;
+    assert(failed == PACKAGE_UNPACK_FAILED && !strcmp(code, "DISK_FULL"));
+    player_app_unpack_finished(app, failed, code, message);
+    assert(app->active_view == VIEW_PROBLEM_REPORT && app->report.phase == PLAYER_REPORT_DISK_FULL);
+    char details[PLAYER_ERROR_DETAILS_MAX + 8192];
+    player_dev_log_add(app, "test", "shared /sdcard/Alex/Morgan/Save.zip");
+    assert(player_app_format_log_report(app, "test-version", details, sizeof(details)));
+    assert(strstr(details, "[test] shared <path>") && !strstr(details, "Morgan"));
+    assert(strstr(details, "test-version") && strstr(details, "SOURCE_NOT_FOUND") &&
+           strstr(details, "DISK_FULL") && strstr(details, "The disk is full"));
+    assert(!player_app_report_root(app, root, sizeof(root)));
+#endif
 
     /* BUILD GAME: the progress card at once, with no question, and nothing built yet. */
     player_app_set_view(app, VIEW_LIBRARY);
@@ -38592,11 +38827,13 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     /* The backup before the first session holds the save. The other file is too big for that. */
     assert(player_app_back_up_saves(app, game, "20261229-100000", PLAYER_SAVE_BACKUP_MANUAL, first,
                                     sizeof(first), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(error[0] == '\0' && stick_test_zip_text(first, save, "100 hours"));
+    assert(strstr(error, "WORLD.BIN") && strstr(error, "update") && strstr(error, "remove"));
+    assert(!strstr(error, "SAVE.DAT") && stick_test_zip_text(first, save, "100 hours"));
     assert(stick_test_zip_count(first, boot) == 0u && stick_test_zip_count(first, world) == 0u);
 #if !defined(_WIN32) && !defined(_WIN64)
     if (player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK)
-        assert(stick_test_zip_count(first, "PSP/GAME/COOL/PART") == 4u &&
+        assert(strstr(error, "PART0.BIN") && !strstr(error, "PART1.BIN") &&
+               stick_test_zip_count(first, "PSP/GAME/COOL/PART") == 4u &&
                stick_test_zip_count(first, "PSP/GAME/COOL/PART0.BIN") == 0u);
 #endif
 
@@ -38797,7 +39034,12 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     stick_test_file(root, save, "changed too");
     assert(player_app_back_up_saves(app, game, "20261229-100900", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
-    assert(error[0] == '\0' && stick_test_zip_text(second, save, "changed too"));
+    assert(strstr(error, "WORLD.BIN") && stick_test_zip_text(second, save, "changed too"));
+    /* #6192: 32 DATA files and WORLD, with LIMIT on a stick of its own and five PART files on the
+       shared one. */
+    assert(strstr(error, "DATA00.BIN") && !strstr(error, "SAVE.DAT"));
+    assert(strstr(error, shared ? "PART0.BIN, WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN and 32 more"
+                                : "WORLD.BIN, DATA00.BIN, DATA01.BIN, DATA02.BIN, DATA03.BIN, DATA04.BIN and 28 more"));
     assert(stick_test_zip_count(second, "PSP/GAME/COOL/DATA") == 0u);
     assert(stick_test_zip_count(first, "PSP/GAME/COOL/DATA") == HOMEBREW_SMALL_FILES);
     /* Too many for a backup: the program's folder stays out of it, and a restore of the other save leaves
@@ -38807,6 +39049,8 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(player_app_back_up_saves(app, game, "20261229-100910", PLAYER_SAVE_BACKUP_MANUAL, second,
                                     sizeof(second), error, sizeof(error)) == PLAYER_SAVES_DONE);
     assert(strstr(error, "PSP/GAME/COOL") != NULL && stick_test_zip_count(second, "PSP/GAME") == 0u);
+    assert(strstr(error, "WORLD.BIN") && strstr(error, "DATA00.BIN") &&
+           strstr(error, shared ? "and 32 more" : "and 28 more"));
     assert(stick_test_zip_text(second, savedata, "a save of its own"));
     stick_test_file(root, savedata, "changed");
     kept[0] = '\0';
@@ -38818,6 +39062,9 @@ static void homebrew_came_with_saves(PlayerApp *app, const char *root, const cha
     assert(nk_platform_remove_tree(path, NULL));
 #endif
 
+    /* #6192: the first backup warned about WORLD.BIN before the program changed it. */
+    homebrew_big_file(root, world, 2u, HOMEBREW_BIG);
+    assert(homebrew_big_value(root, world) == 2 && stick_test_zip_count(first, world) == 0u);
     /* Removed with everything: the earlier backup still has the save that came with the folder. */
     stick_test_file(root, save, "new game");
     assert(player_app_remove_game_and_data(app, game,
@@ -38850,6 +39097,7 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
                         own ? "hb-came-own-5625/COOL" : "hb-came-5625/COOL");
         stick_test_file(source, "SAVE.DAT", "100 hours");
         homebrew_big_file(source, "WORLD.BIN", 1u, HOMEBREW_BIG);
+        if (own) homebrew_big_file(source, "LIMIT.BIN", 1u, HOMEBREW_BIG - 1u);
 #if !defined(_WIN32) && !defined(_WIN64)
         /* Five that are small enough, and one too many for all of them together. */
         for (unsigned i = 0u; !own && i < 5u; ++i) {
@@ -38868,8 +39116,12 @@ static void test_homebrew_saves_that_came_with_the_program(void) {
         assert(player_app_back_up_saves(app, player_app_find_game_by_disc_id(app, key), "20261229-090000",
                                         PLAYER_SAVE_BACKUP_MANUAL, folder, sizeof(folder), error,
                                         sizeof(error)) == PLAYER_SAVES_DONE);
-        assert(error[0] == '\0' && stick_test_zip_text(folder, "PSP/GAME/COOL/SAVE.DAT", "100 hours"));
+        assert(strstr(error, "WORLD.BIN") && strstr(error, "update") && strstr(error, "remove"));
+        assert(stick_test_zip_text(folder, "PSP/GAME/COOL/SAVE.DAT", "100 hours"));
         assert(stick_test_zip_count(folder, "PSP/GAME/COOL/EBOOT.PBP") == 0u);
+        /* The largest file a backup takes is in it, and not named as left out. */
+        assert(!strstr(error, "LIMIT.BIN") &&
+               stick_test_zip_count(folder, "PSP/GAME/COOL/LIMIT.BIN") == (own ? 1u : 0u));
         if (own) {
             assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER &&
                    player_app_save_folder(&app->games[player_app_find_game_by_disc_id(app, key)], folder,
@@ -41313,6 +41565,49 @@ static void test_psn_package_imports_as_its_iso(void) {
 
     test_canceled_conversion_puts_the_disc_back(&package);
 
+    /* #6346, option 2. Only two different IDs get the mismatch card. */
+    enum { DIFFERENT_ID, EMPTY_ID, NO_DISC_ID, BAD_VOLUME };
+    snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
+    keys = nk_keystore_create();
+    assert(keys != NULL);
+    assert(nk_keystore_load_builtin(keys, key_error, sizeof(key_error)) == NK_PSP_OK);
+    for (int fault = DIFFERENT_ID; fault <= BAD_VOLUME; ++fault) {
+        size_t size;
+        static const char *const ids[] = {"TEST80901", "", "bad", "TEST80902"};
+        const char *id = ids[fault];
+        write_player_package_preflight_iso(source_iso, id, "Synthetic PSN Game", false);
+        uint8_t *image = psn_test_read_file(source_iso, &size);
+        if (fault == BAD_VOLUME) image[16u * 2048u + 1u] ^= 1u;
+        nk_psp_ctx_init(&ctx, keys);
+        pbp = psp_seal_npumdimg_pbp(&ctx, "TEST80902", image, size, 4u, &pbp_len);
+        free(image);
+        write_binary_file(other_path, pbp, pbp_len);
+        free(pbp);
+        assert(player_psn_package_inspect(other_path, &again, code, sizeof(code), message,
+                                          sizeof(message)));
+        assert(!player_psn_package_convert(&again, NULL, code, sizeof(code), message,
+                                           sizeof(message)));
+        if (fault != DIFFERENT_ID) {
+            assert(strcmp(code, "INTEGRITY_FAILURE") == 0);
+            assert(strstr(message, "looks damaged or changed") != NULL);
+        } else {
+            assert(strcmp(code, "PBP_DISC_ID_MISMATCH") == 0);
+            app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+            assert(app != NULL);
+            player_app_set_error(app, code, "Package not converted", message, "Choose another disc",
+                                 VIEW_LIBRARY);
+            assert(player_error_leads_with_message(&app->last_error));
+            assert(strcmp(player_error_badge(&app->last_error), "Package not supported") == 0);
+            assert(strstr(app->last_error.message, "different disc IDs") != NULL);
+            assert(strstr(app->last_error.message, "Add the game's disc image instead.") != NULL);
+            free(app);
+        }
+        assert(nk_platform_path_missing(again.iso_path));
+        snprintf(partial, sizeof(partial), "%s.converting", again.iso_path);
+        assert(nk_platform_path_missing(partial));
+    }
+    nk_keystore_free(keys);
+
     /* #5125: an image a packaging tool made (a block its table marks so) stays refused, by
        name and saying what it is, and nothing is kept. */
     {
@@ -41345,7 +41640,6 @@ static void test_psn_package_imports_as_its_iso(void) {
     }
 
     /* PSOne Classics, updaters and other packages keep a named refusal. */
-    snprintf(other_path, sizeof(other_path), "%s%cOTHER.PBP", base, sep);
     {
         static const char *const magics[3] = { "PSISOIMG0000", "PSTITLEIMG000000", "NOTANIMAGE" };
         static const char *const categories[3] = { "ME", "ME", "EG" };
@@ -44891,8 +45185,10 @@ static void test_ssaa_guard(void) {
     NkRuntimeConfig *config = (NkRuntimeConfig *)calloc(1, sizeof(NkRuntimeConfig));
     assert(app && back && config && info);
 
-    /* The rule, at every render scale. */
-    for (int scale = 1; scale <= 4; scale++) {
+    /* Enhancement contract 10.21, at every render scale the player offers. */
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        const int scale = k_scales[i];
         assert(player_ssaa_factor(0, scale) == 0);
         assert(player_ssaa_factor(2, scale) == 2);
         assert(player_ssaa_factor(4, scale) == (scale >= 3 ? 2 : 4));
@@ -45582,24 +45878,29 @@ static void player_keep_scale_line(PlayerApp *app, int scale) {
 /* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
  * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
  * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
- * scale reads as none. The page's row steps Library, 1x to 4x and round. The scale picked in the
+ * scale reads as none. The page's row steps Library, 1x to 4x, 8x and round. The scale picked in the
  * running game's pause menu, which the runtime names in one event line, is kept for that game alone;
  * the library's own scale is following the library again, and any other line changes nothing. */
 static void test_play_mode_render_scale(void) {
     char line[NK_RENDER_SCALE_EVENT_LINE_MAX], path[800];
     PlayerPlayResolved r;
     bool own = true;
-    for (int s = 1; s <= NK_RENDER_SCALE_MAX; s++) {
-        assert(nk_render_scale_event_format(s, line, sizeof(line)) == strlen(line) && line[0]);
-        assert(nk_render_scale_event_parse(line) == s);
+    static const int k_scales[NK_RENDER_SCALE_CHOICE_COUNT] = NK_RENDER_SCALE_CHOICES;
+    for (int i = 0; i < NK_RENDER_SCALE_CHOICE_COUNT; i++) {
+        assert(nk_render_scale_choice(k_scales[i]) == i);
+        assert(nk_render_scale_event_format(k_scales[i], line, sizeof(line)) == strlen(line) && line[0]);
+        assert(nk_render_scale_event_parse(line) == k_scales[i]);
     }
-    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=4") == 0);
+    assert(strcmp(line, "BOOT_EVENT phase=render_scale scale=8") == 0);
+    assert(nk_render_scale_choice(0) < 0 && nk_render_scale_choice(5) < 0 && nk_render_scale_choice(7) < 0 &&
+           nk_render_scale_choice(9) < 0);
     assert(nk_render_scale_event_format(0, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(5, line, sizeof(line)) == 0 && !line[0]);
     assert(nk_render_scale_event_format(2, line, 10) == 0 && !line[0]);
     assert(nk_render_scale_event_parse("BOOT_EVENT phase=render_scale scale=3 t_ns=12") == 3);
     static const char *const k_other[] = {
         "BOOT_EVENT phase=render_scale scale=0", "BOOT_EVENT phase=render_scale scale=5",
+        "BOOT_EVENT phase=render_scale scale=7", "BOOT_EVENT phase=render_scale scale=9",
         "BOOT_EVENT phase=render_scale scale=22", "BOOT_EVENT phase=render_scale scale=3x",
         "BOOT_EVENT phase=render_scale scale=3 t_ns=", "BOOT_EVENT phase=render_scale scale=",
         "[runtime] BOOT_EVENT phase=render_scale scale=3", "BOOT_EVENT phase=init public_safe=1", "",
@@ -45627,7 +45928,7 @@ static void test_play_mode_render_scale(void) {
     player_app_enhanced_page_step_render_scale(app, 1);          /* no page: nothing */
     assert(app->settings.title_play_count == 0);
     player_app_open_title_enhanced(app, 0);
-    static const int k_on[] = {1, 2, 3, 4, 0, 1};
+    static const int k_on[] = {1, 2, 3, 4, 8, 0, 1};
     for (size_t i = 0; i < sizeof(k_on) / sizeof(k_on[0]); i++) {
         player_app_enhanced_page_step_render_scale(app, 1);
         const PlayerTitlePlay *t = player_settings_title_play(&app->settings, "TEST98101");
@@ -45635,7 +45936,8 @@ static void test_play_mode_render_scale(void) {
     }
     player_app_enhanced_page_step_render_scale(app, -1);         /* 1x -> Library */
     assert(app->settings.title_play_count == 0);                 /* nothing of its own is left */
-    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 4x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* Library -> 8x */
+    player_app_enhanced_page_step_render_scale(app, -1);         /* 4x */
     player_app_enhanced_page_step_render_scale(app, -1);         /* 3x */
     assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == 3 && own);
 
@@ -45685,6 +45987,8 @@ static void test_play_mode_render_scale(void) {
         {"BOOT_EVENT phase=init public_safe=1", 0}, {"BOOT_EVENT phase=render_scale scale=4", 4},
         {"BOOT_EVENT phase=render_scale scale=9", 4}, {"BOOT_EVENT phase=render_scale scale=1 t_ns=7", 1},
         {"BOOT_EVENT phase=render_scale scale=2", 0}, {"BOOT_EVENT phase=render_scale scale=3", 3},
+        {"BOOT_EVENT phase=render_scale scale=8 t_ns=8", 8}, {"BOOT_EVENT phase=render_scale scale=6 t_ns=9", 8},
+        {"BOOT_EVENT phase=render_scale scale=2 t_ns=10", 0},
     };
     for (size_t i = 0; i < sizeof(k_picks) / sizeof(k_picks[0]); i++) {
         FILE *f = nk_fopen_utf8(app->boot_event_file_path, i ? "ab" : "wb");
@@ -45719,7 +46023,7 @@ static void test_play_mode_render_scale(void) {
                    own == (k_held[i].own != 0));
             snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", k_held[i].disc);
             app->launch_session.config.render_scale_not_kept = true;
-            for (int scale = NK_RENDER_SCALE_MAX; scale >= 1; scale--) player_keep_scale_line(app, scale);
+            for (int s = 0; s < NK_RENDER_SCALE_CHOICE_COUNT; s++) player_keep_scale_line(app, k_scales[s]);
             player_app_toggle_performance_mode(app);
             player_keep_scale_line(app, 2);
             assert(memcmp(&before, &app->settings, sizeof(before)) == 0);
@@ -45780,6 +46084,44 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     char path[NK_MAX_PATH];
     assert(app && back);
     snprintf(path, sizeof(path), "%s%cauthentic-1x-settings.json", native_test_get_root(), nk_platform_path_separator());
+
+    /* Before #6385, only 2x to 4x could have changed Authentic's picture (#6091). */
+    for (int schema = 1; schema <= 2; schema++) {
+        for (int perf = 0; perf <= 1; perf++) {
+            static const int scales[] = {2, 3, 4, 8};
+            for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+                const int scale = scales[i];
+                char json[256];
+                snprintf(json, sizeof(json), "{\"schema_version\":%d,\"resolution_scale\":%d,"
+                         "\"performance_mode\":%s,\"title_play\":{\"TEST98101\":{\"mode\":\"authentic\","
+                         "\"render_scale\":%d}}}", schema, scale, perf ? "true" : "false", scale);
+                write_text_file(path, json);
+                assert(player_app_load_settings(app, path) == NK_OK);
+                assert(app->settings.performance_mode == perf && app->settings.resolution_scale == scale);
+                for (int title = 0; title <= 1; title++) {
+                    const char *id = title ? "TEST98101" : "TEST98102";
+                    player_play_resolve(&app->settings, id, &r);
+                    assert(r.mode == (scale == 8 ? PLAYER_PLAY_AUTHENTIC : PLAYER_PLAY_ENHANCED));
+                    bool own = false;
+                    assert(player_settings_title_render_scale(&app->settings, id, &own) == scale);
+                    if (scale == 8 && title) assert(own && r.chosen == PLAYER_PLAY_AUTHENTIC);
+                    assert((r.on ? r.render_scale : 1) == (perf || scale == 8 ? 1 : scale));
+                }
+            }
+        }
+    }
+
+    /* Both loaders must reject a wide integer whose low 32 bits are 8. */
+    for (int i = 0; i < 2; i++) {
+        const char *value = i ? "-4294967288" : "4294967304";
+        char json[192];
+        snprintf(json, sizeof(json), "{\"schema_version\":2,\"resolution_scale\":%s,"
+                 "\"title_play\":{\"TEST98101\":{\"render_scale\":%s}}}", value, value);
+        write_text_file(path, json);
+        assert(player_app_load_settings(app, path) == NK_OK);
+        assert(!player_settings_title_play(&app->settings, "TEST98101"));
+        assert(app->settings.resolution_scale == 1);
+    }
 
     /* The library plays in Authentic at 3x: every game that follows it moves, a new one too. */
     authentic_1x_load(app, path, 3, "custom", "authentic", "");
@@ -51278,6 +51620,8 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     /* The same picture by another way, which the renderer's own tests compare. */
     {"SR_*_DISABLE", "a shortcut turned off"}, {"SR_GPU_TNL", "the same bits, on the graphics card"},
     {"SR_GPU_DST_READ", "the same blends"}, {"SR_GPU_READBACK_FULL", "the same bytes"},
+    {"SR_GPU_DYNAMIC_STATE", "the same pixels, with a pipeline for each state"},
+    {"SR_GPU_SPECIAL_PIPELINES", "the same pixels, by a shader made for one state"},
     {"SR_GPU_SUBMIT_BATCH", "how work is handed over"}, {"SR_GPU_SYNC_SUBMIT", "how work is handed over"},
     {"SR_GPU_XFER_RING_KB", "how work is handed over"}, {"SR_GPU_PIPELINE_CACHE", "a cache"},
     {"SR_GPU_PREWARM", "when pipelines are made"}, {"SR_GPU_NO_PREWARM", "when pipelines are made"},
@@ -51305,6 +51649,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_STOP_AT_FLOOR", "a check: the run ends by name, and one that left it out silently would prove nothing"},
     {"SR_EXE_DIR", "where Nakagawa's files are"},
     {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
+    {"SR_MMCSS", "when Windows wakes the game's thread; the PSP's clock doesn't follow it"},
     /* They act only in Enhanced or Ace. */
     {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
     /* They change the game, and nothing calls such a run Authentic (player_run_changes). */
@@ -52364,6 +52709,10 @@ static void test_problem_report_page_belongs_to_its_game(void) {
     player_app_begin_problem_report(app, &start, false);
     assert(strcmp(app->report.game.title_name, "Synthetic Game B") == 0 &&
            app->report.file_count == 0);
+
+    /* #6191: only a confirmed lack of space offers Copy details, for the list as for the ZIP. */
+    assert(player_report_failure_phase(28) == PLAYER_REPORT_DISK_FULL);
+    assert(player_report_failure_phase(1) == PLAYER_REPORT_FAILED);
 
     /* The ZIP is written for the game the page names. */
     assert(!player_app_finish_problem_report(app, &result, false, &start));
@@ -57632,12 +57981,23 @@ static void test_library_notices_all_fit(void) {
     FILL_NOTICE(cancel_notice, 'h');
     FILL_NOTICE(removed_notice, 'j');
     FILL_NOTICE(older_saves_notice, 'i');
+    FILL_NOTICE(save_backup_originals_notice, 'o');
 #undef FILL_NOTICE
     memset(app->save_backup_notice, 'k', sizeof(app->save_backup_notice) - 1u);
     app->settings_save_failed = true;
     player_app_library_notices_join(app, joined, sizeof(joined));
     const char *last = strrchr(joined, ' ');
     assert(last && strcmp(last + 1, app->older_saves_notice) == 0);
+
+    /* #6192: what the Saves page says at its longest keeps its last words in the library too. */
+    static char line[PLAYER_SAVES_STATUS_LEAD_MAX + PLAYER_ERROR_DETAILS_MAX];
+    static const char advice[] = " remove the program.";
+    memset(line, 's', sizeof(line) - 1u);
+    memcpy(line + sizeof(line) - sizeof(advice), advice, sizeof(advice));
+    player_app_say_saves_in_library(app, line);
+    assert(strcmp(app->library_notice, line) == 0);
+    player_app_library_notices_join(app, joined, sizeof(joined));
+    assert(strstr(joined, line));
     free(app);
     puts("[PLAYER_STATE_TEST] ALL LIBRARY NOTICES FIT PASSED");
 }
@@ -61975,6 +62335,10 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         stick_test_file(source_folder, "levels/ONE.BIN", "level one");
         stick_test_file(source_folder, "CONFIG.INI", "volume=5");
         stick_test_file(source_folder, "CAME.DAT", "100 hours");
+        char nested[320];
+        snprintf(nested, sizeof(nested), "A%0140d/B%0140d/ORIGINAL.SAV", 0, 0);
+        homebrew_big_file(source_folder, nested, 1u, HOMEBREW_BIG);
+        homebrew_big_file(source_folder, "Z.SAV", 2u, HOMEBREW_BIG);
         homebrew_stick_version(app, source_folder, "Auto cool", program, hb_iso, key);
         snprintf(title_id, sizeof(title_id), "experimental-%s", key);
         for (char *c = title_id; *c; ++c) *c = (char)tolower((unsigned char)*c);
@@ -61993,11 +62357,24 @@ static void test_automatic_launch_save_backups_shared_stick(const char *self) {
         assert(stick_test_missing(paths.stick, "PSP/GAME/AUTOCOOL"));
         saves_test_launch_game(app, cool, paths.stick);
         assert(stick_test_has_text(paths.stick, config, "volume=5"));
+        char notices[PLAYER_LIBRARY_NOTICES_MAX];
+        player_app_library_notices_join(app, notices, sizeof(notices));
+        assert(strstr(notices, "Z.SAV") && strstr(notices, "ORIGINAL.SAV"));
         assert(!app->save_backup_failed);
         assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
         assert(list[0].kind == PLAYER_SAVE_BACKUP_BEFORE_LAUNCH &&
                stick_test_zip_text(list[0].path, came, "100 hours"));
+        /* A different game's failed backup still needs attention. */
+        app->save_backup_originals_notice[0] = '\0';
+        app->save_backup_failed = true;
+        snprintf(app->save_backup_disc_id, sizeof(app->save_backup_disc_id), "TEST06192");
+        snprintf(app->save_backup_notice, sizeof(app->save_backup_notice), "Earlier failure");
         saves_test_launch_game(app, cool, paths.stick); /* the same files, on the stick now */
+        player_app_library_notices_join(app, notices, sizeof(notices));
+        assert(strstr(notices, "Earlier failure") && strstr(notices, "ORIGINAL.SAV"));
+        assert(app->save_backup_failed && !strcmp(app->save_backup_disc_id, "TEST06192"));
+        app->save_backup_failed = false;
+        app->save_backup_disc_id[0] = app->save_backup_notice[0] = '\0';
         assert(player_app_list_save_backups(app, cool, list, 4, NULL) == 1u);
         stick_test_file(paths.stick, came, "new game");
         assert(player_app_restore_saves(app, cool, list[0].path, "20260101-000004", kept, sizeof(kept),
@@ -62541,11 +62918,38 @@ static int run_player_state_test(int argc, char **argv) {
         test_fonts_disc_action(argc == 3 ? argv[2] : NULL);
         return 0;
     }
+#if defined(__linux__)
+    if (argc == 2 && strcmp(argv[1], "--sparse-log") == 0) {
+        native_test_create_root("sparse-log");
+        native_test_isolate_user_data_roots();
+        test_sparse_run_log();
+        return focused_run_status();
+    }
+#endif
+    if (argc == 2 && strcmp(argv[1], "--program-saves") == 0) {
+        native_test_create_root("program-saves");
+        native_test_isolate_user_data_roots();
+        test_homebrew_saves_that_came_with_the_program();
+        return focused_run_status();
+    }
+#if !defined(__ANDROID__)
+    if (argc == 2 && strcmp(argv[1], "--packed-tools") == 0) {
+        native_test_create_root("packed-tools");
+        native_test_isolate_user_data_roots();
+        char self[NK_MAX_PATH];
+        assert(nk_platform_get_executable_path(self, sizeof(self)));
+        test_packed_tools_build(self);
+        return focused_run_status();
+    }
+#endif
     if (argc == 2 && strcmp(argv[1], "--build-tools") == 0) {
         native_test_create_root("bt");  /* short on purpose, as "ps" below */
         native_test_isolate_user_data_roots();
         char self[NK_MAX_PATH];
         assert(nk_platform_get_executable_path(self, sizeof(self)));
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+        nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
+#endif
         test_tree_helpers_walk_a_deep_tree();
         test_build_cache_notices_have_one_owner();
         test_tools_cards_lead_with_cause_from_settings();
@@ -62788,6 +63192,13 @@ static int run_player_state_test(int argc, char **argv) {
         native_test_create_root("preset-twin-refusal");
         test_graphics_preset_twin_refusal(argc == 3 ? argv[2] : NULL);
         return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--disc-recovery") == 0) {
+        native_test_create_root("disc-recovery");
+        native_test_isolate_user_data_roots();
+        test_library_card_status_text();
+        test_disc_check_after_add();
+        return focused_run_status();
     }
     if (argc == 2 && strcmp(argv[1], "--android-generic-import") == 0) {
         native_test_create_root("android-generic-import");
@@ -63183,6 +63594,9 @@ static int run_player_state_test(int argc, char **argv) {
     test_report_this_game();
     test_license_folder_request();
     test_bundled_license_documents();
+#if defined(__linux__)
+    test_sparse_run_log();
+#endif
     test_library_card_status_text();
     test_enhanced_package_variants();
     test_live_ace_declarations();
@@ -63521,12 +63935,29 @@ static int run_player_state_test(int argc, char **argv) {
     assert(settings->settings.resolution_scale == 2);
     player_app_cycle_resolution_scale(settings, 1);
     assert(settings->settings.resolution_scale == 4);
+    /* 8x, for a 4K screen, is the row's last step (#6385); the steps leave out 3x, which the row still takes. */
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 1);
+    player_app_cycle_resolution_scale(settings, -1);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 5);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 3);
+    player_app_cycle_resolution_scale(settings, 1);
+    assert(settings->settings.resolution_scale == 4);
+    player_app_set_resolution_scale(settings, 3);
     player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
-    /* 8x is no longer offered: the GPU rasterizer caps at 4x, so the setter
-       refuses it instead of letting the UI claim an unsupported preset. */
-    player_app_set_resolution_scale(settings, 8);
+    player_app_set_resolution_scale(settings, 4);
+    player_app_cycle_resolution_scale(settings, -1);
     assert(settings->settings.resolution_scale == 2);
+    player_app_set_resolution_scale(settings, 8);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 16);
+    assert(settings->settings.resolution_scale == 8);
+    player_app_set_resolution_scale(settings, 2);
 
     /* Game-frame scaling (#1129): three modes, cycled in both directions; an unknown value is refused. */
     settings->settings.present_scaling = NK_PRESENT_SCALING_SHARP;
@@ -68293,13 +68724,17 @@ static int run_player_state_test(int argc, char **argv) {
         assert(s_app2->settings.resolution_scale == 1);
         assert(strstr(s_app2->settings_notice, "Unsupported settings schema version") != NULL);
 
-        /* A legacy persisted 8x preset is refused at load: the GPU rasterizer
-           caps at 4x, so it falls back to the default instead of pretending. */
-        write_text_file(test_settings_path,
-                        "{\"schema_version\": 1, \"resolution_scale\": 8}");
-        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
-        assert(s_app2->settings.resolution_scale == 1);
-        assert(s_app2->settings_notice[0] == '\0');
+        /* 8x is the largest scale (#6385). One that the row does not offer, between two of them or past the last,
+           falls back to the default instead of pretending. */
+        static const struct { int stored, used; } k_stored[] = {{8, 8}, {4, 4}, {5, 1}, {7, 1}, {9, 1}, {16, 1}, {-8, 1}};
+        for (size_t i = 0; i < sizeof(k_stored) / sizeof(k_stored[0]); i++) {
+            char stored[80];
+            snprintf(stored, sizeof(stored), "{\"schema_version\": 1, \"resolution_scale\": %d}", k_stored[i].stored);
+            write_text_file(test_settings_path, stored);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.resolution_scale == k_stored[i].used);
+            assert(s_app2->settings_notice[0] == '\0');
+        }
 
         /* Scaling is read by name; a file without it, a number or an unknown name keeps sharp. */
         assert(s_app2->settings.present_scaling == NK_PRESENT_SCALING_SHARP);
