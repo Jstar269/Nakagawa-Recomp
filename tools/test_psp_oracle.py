@@ -4188,7 +4188,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303, 309}
-                         | {260, 261, 262, 263, 301, 304, 305, 311, 342, 343, 344, 345, 346, 361}
+                         | {260, 261, 262, 263, 301, 304, 305, 311, 342, 343, 344, 345, 346, 361, 362}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
@@ -17134,7 +17134,7 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
         # cases, the ge-exact, ge-region, ge-tall, ge-mip-chains, ge-ram-target,
-        # ge-line-texels, ge-wide-target, ge-sprite-texels, ge-sprite-sizes and ge-time cases, under their own guard.
+        # ge-line-texels, ge-wide-target, ge-sprite-texels, both ge-sprite-sizes and the ge-time cases, under their own guard.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
@@ -17142,7 +17142,7 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || GE_SPRITE_SIZES || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -19448,7 +19448,8 @@ int main(int argc, char **argv) {
 
 
 class GeSpriteSizesProbeTests(unittest.TestCase):
-    """CASE=ge-sprite-sizes (361, PSP-GE-SPRITE-002, #6489): smoothed pictures at one texel a pixel, by size."""
+    """CASE=ge-sprite-sizes (361, PSP-GE-SPRITE-002) and ge-sprite-sizes-two (362, PSP-GE-SPRITE-003), #6489: smoothed pictures at one
+    texel a pixel, by size."""
 
     probe: ClassVar[str]
     section: ClassVar[str]
@@ -19456,8 +19457,8 @@ class GeSpriteSizesProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
-        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES\n/* ---- Smoothed 2D pictures")
-        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_SPRITE_SIZES */", start)]
+        start = cls.probe.index("#if GE_SPRITE_SIZES\n/* ---- Smoothed 2D pictures")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_SPRITE_SIZES */", start)]
 
     def test_registry_and_timeout(self) -> None:
         spec, counts = CAMPAIGN_PROBE_CASES["ge-sprite-sizes"]
@@ -19466,8 +19467,7 @@ class GeSpriteSizesProbeTests(unittest.TestCase):
         self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-sprite-sizes"), "ge-sprite-sizes").complete)
         self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-sprite-sizes"], 300)
 
-    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
-    def test_the_program_tells_the_rules_apart(self) -> None:
+    def _runs(self, case: str, modes: range | tuple[int, ...]) -> list[dict[str, list[str]]]:
         """The program's own lists for a stand-in GE. Mode 0: a texel coordinate's step comes from one rounded 1 / (width * height).
         1: the first list after the controls never ends, and the reset makes the GE idle. 2: it stays busy. 3: from a rounded
         1/width and a rounded 1/height. 4: each list also draws a pixel outside the picture. 5: no sprite is drawn. 6: nothing is rounded."""
@@ -19480,10 +19480,12 @@ class GeSpriteSizesProbeTests(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 #define GE_CASE_SPRITE_SIZES 361
+#define GE_CASE_SPRITE_SIZES_TWO 362
+#define GE_SPRITE_SIZES 1
 #define GE_CASE_DEPTH_VIEWS 294
 #define GE_CASE_REGION 304
 #define GE_CASE_RAM_TARGET 343
-#define PSP_ORACLE_CASE GE_CASE_SPRITE_SIZES
+#define PSP_ORACLE_CASE """ + case + r"""
 #define GQ_LIST_WORDS 4096u
 #define GQ_VTX_WORDS 8192u
 #define GQ_TEX_WORDS 264448u
@@ -19608,19 +19610,57 @@ int main(int argc, char **argv) {
             subprocess.run(["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-x", "c", "-", "-o", exe, "-lm"],
                            input=source, text=True, check=True)
             runs = []
-            for mode in range(7):
+            for mode in modes:
                 done = subprocess.run([exe, str(mode)], capture_output=True, text=True, check=True)
                 runs.append({row[0]: row[1:] for row in (line.split() for line in done.stdout.splitlines())})
-        shared, idle, busy, each, outside, nothing, exact = runs
+        return runs
 
-        def words(rows: dict[str, list[str]], name: str) -> list[int]:
-            return [int(word, 16) for word in rows[name][3:]]
+    @staticmethod
+    def _words(rows: dict[str, list[str]], name: str) -> list[int]:
+        return [int(word, 16) for word in rows[name][3:]]
 
-        def line(rows: dict[str, list[str]], name: str, first: int) -> dict[int, int]:
-            """How many pixels take each number of sixteenths, along x (first 6) or along y (17)."""
-            halves = [word >> shift & 0xFFFF for word in words(rows, name)[first:first + 9] for shift in (0, 16)]
-            return {n: count for n, count in enumerate(halves) if count}
+    @classmethod
+    def _line(cls, rows: dict[str, list[str]], name: str, first: int) -> dict[int, int]:
+        """How many pixels take each number of sixteenths, along x (first 6) or along y (17)."""
+        halves = [word >> shift & 0xFFFF for word in cls._words(rows, name)[first:first + 9] for shift in (0, 16)]
+        return {n: count for n, count in enumerate(halves) if count}
 
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_second_table_of_sizes(self) -> None:
+        shared, each = self._runs("GE_CASE_SPRITE_SIZES_TWO", (0, 3))
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-sprite-sizes-two"]
+        self.assertEqual(spec.test_id, "PSP-GE-SPRITE-003")
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-sprite-sizes-two"), "ge-sprite-sizes-two").complete)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-sprite-sizes-two"], 300)
+        self.assertEqual([(name, int(row[2])) for name, row in shared.items() if name != "END"],
+                         [(name, counts[name]) for name in spec.semantic_cases])
+        self.assertEqual({row[0] for name, row in shared.items() if name != "END"}, {"PASS"})
+        self.assertEqual(shared["END"], ["1", "ffffffff", "0", "0", "293"])
+        self.assertEqual((self._words(shared, "again"), self._words(shared, "sz-sum")), ([27, 0], [293, 0, 282, 0]))
+        sides = {name: tuple(int(side) for side in name.partition("-")[2].split("x")) for name, n in counts.items() if n == 35}
+        both = {size for size in sides.values() if all(side & (side - 1) == 0 for side in size)}
+        self.assertEqual((len(set(sides.values())), len(both), len({size for size in both if size[0] != size[1]})), (27, 25, 22))
+        for w, h in both:
+            self.assertTrue(w == h or (h, w) in both, (w, h))
+        for name, (w, h) in sides.items():
+            seen = self._words(shared, name)
+            self.assertEqual((seen[0], seen[4], seen[5]), (w | h << 16, w * h, 0), name)
+            self.assertEqual((sum(seen[28:31]), sum(seen[31:34])), (w * h, w * h), name)
+            self.assertEqual((sum(self._line(shared, name, 6).values()), sum(self._line(shared, name, 17).values())), (w, h), name)
+            if name.startswith(("s-", "p2-", "t8-")):
+                whole = (w, h) in both
+                self.assertEqual((self._line(shared, name, 6), self._line(shared, name, 17)), ({0: w}, {0: h}) if whole else ({1: w}, {1: h}), name)
+        # The places differ from each other in what the records say of them.
+        places = {name.partition("-")[0]: tuple(self._words(shared, name)[1:3]) for name in sides if name.endswith("-64x32")}
+        self.assertEqual({form: places[form] for form in ("s", "p2", "p4", "t3", "t8")}, {
+            "s": (8 | 8 << 16, 8 | 8 << 16), "p2": (37 | 5 << 16, 8 | 8 << 16), "p4": (300 | 171 << 16, 8 | 8 << 16),
+            "t3": (8 | 8 << 16, 33 | 47 << 16), "t8": (8 | 8 << 16, 400 | 400 << 16)})
+        self.assertEqual(self._line(each, "s-8x14", 6), {0: 8})
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_tells_the_rules_apart(self) -> None:
+        shared, idle, busy, each, outside, nothing, exact = self._runs("GE_CASE_SPRITE_SIZES", range(7))
+        words, line = self._words, self._line
         spec, counts = CAMPAIGN_PROBE_CASES["ge-sprite-sizes"]
         self.assertEqual([(name, int(row[2])) for name, row in shared.items() if name != "END"],
                          [(name, counts[name]) for name in spec.semantic_cases])
@@ -19739,7 +19779,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || GE_SPRITE_SIZES || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -29027,6 +29067,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-wide-target", "PSP-GE-WIDE-001", "NOT_RUN"),
             ("ge-sprite-texels", "PSP-GE-SPRITE-001", "NOT_RUN"),
             ("ge-sprite-sizes", "PSP-GE-SPRITE-002", "NOT_RUN"),
+            ("ge-sprite-sizes-two", "PSP-GE-SPRITE-003", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

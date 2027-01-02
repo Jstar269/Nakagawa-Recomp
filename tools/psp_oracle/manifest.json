@@ -5387,6 +5387,28 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-SPRITE-003",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 362 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_sprite_sizes_two.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceKernelGetCompiledSdkVersion", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-sprite-sizes-two"],
+        "case_ids": [
+          "must-fail", "ctl-*", "s-*", "st-*", "mu-*", "mv-*", "muv-*", "stu-*", "stv-*", "sm-*", "sl-*", "p?-*", "t?-*", "again", "sz-sum",
+          "vram-restore", "ge-sprite-sizes-two-done"
+        ],
+        "invariant": "#6489. The records of ge-sprite-sizes for 22 sizes whose sides are two different powers of two, and for 128x128: each as a sprite, a strip and two triangles, and the sprite and the strip mirrored in u, in v and in both; three sizes in two more places on the screen and two in the texture. 16x16, 64x64, 8x14 and 100x8 and the four linear cells of ge-sample are the control.",
+        "issues": [6489],
+        "risk": "Game context only. No scanout, bounded lists, 544 KiB of VRAM saved and restored. Textures are in main memory. After a list that does not end nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",

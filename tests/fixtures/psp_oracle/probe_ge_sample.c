@@ -157,6 +157,8 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_WIDE 345
 #define GE_CASE_SPRITE_TEXELS 346
 #define GE_CASE_SPRITE_SIZES 361
+#define GE_CASE_SPRITE_SIZES_TWO 362
+#define GE_SPRITE_SIZES (PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES || PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES_TWO)
 #define GE_CASE_TIME_VERTEX 275
 #define GE_CASE_TIME_THROUGH 276
 #define GE_CASE_TIME_TEXTURE 277
@@ -171,7 +173,7 @@ PSP_HEAP_SIZE_KB(64);
                 PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
                 PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
                 PSP_ORACLE_CASE == GE_CASE_WIDE || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \
-                PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES)
+                GE_SPRITE_SIZES)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -295,6 +297,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-sprite-sizes"
 #define HLE_TEST_ID "PSP-GE-SPRITE-002"
 #define HLE_LOG "host0:/ge_sprite_sizes_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES_TWO
+#define HLE_CAMPAIGN_ID "ge-sprite-sizes-two"
+#define HLE_TEST_ID "PSP-GE-SPRITE-003"
+#define HLE_LOG "host0:/ge_sprite_sizes_two_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -414,7 +420,7 @@ int module_stop(SceSize args, void *argp)
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
     PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \
-    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES || \
+    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || GE_SPRITE_SIZES || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8549,6 +8555,7 @@ static int hle_run(void)
  *                           writes all of VRAM.
  *   ge-wide-target (345)    PSP-GE-WIDE-001: columns past 511 and past the buffer's width (see its section). It writes all of VRAM.
  *   ge-sprite-sizes (361)   PSP-GE-SPRITE-002: which sizes of a smoothed 2D picture show their texels exactly (see its section).
+ *   ge-sprite-sizes-two (362) PSP-GE-SPRITE-003: the same for sizes whose sides are two different powers of two.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -8580,7 +8587,7 @@ static int hle_run(void)
 #elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
 #define GQ_STRIDE 512u
 #define GQ_TEX_WORDS 4736u          /* a 64x64 texture, two of 16x16 with a level 1 */
-#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+#elif GE_SPRITE_SIZES
 #define GQ_STRIDE 512u
 #define GQ_TEX_WORDS 264448u        /* a 512x512 texture, one of 16x16 and two of 32x32 */
 #elif GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
@@ -13436,7 +13443,7 @@ static int sx_run(void)
 }
 #endif /* GE_CASE_SPRITE_TEXELS */
 
-#if PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+#if GE_SPRITE_SIZES
 /* ---- Smoothed 2D pictures at one texel a pixel, by size (PSP-GE-SPRITE-002, #6489) ----
  * In PSP-GE-SAMPLE-001 a smoothed sprite of 8x8 pixels shows its texels exactly, and each row of one of 12x14 takes 1/16 of the row
  * above. Which sizes are exact: when a side is a power of two, or only when both are? Which ones when the picture is mirrored, made of
@@ -13473,6 +13480,11 @@ static int sx_run(void)
  *
  * No word may differ between two boots: no time, no address and no list number is recorded.
  *
+ * ge-sprite-sizes-two (362, PSP-GE-SPRITE-003) has the same records for other sizes. In 361 every size that was exact as a sprite was
+ * a square. Here both sides are powers of two and not the same, 128x128 is new, and 16x16, 64x64, 8x14 and 100x8 are in both programs.
+ * Forms: s, st, mu, mv, muv, stu, stv and sl as above, and sm, a strip mirrored in u and v, for all sizes; p2, p4, t3 and t8 for the first
+ * three.
+ *
  * VRAM 0x100000 to 0x187fff is saved, used and put back; `vram-restore`: words that are not back. After a list that doesn't end nothing more is
  * drawn, `skipped` says 0xfffffff5, and the program refuses to unload. 0xfffffff3: a control failed. */
 #define SZ_ROWS 272u
@@ -13486,7 +13498,21 @@ enum { SZ_MU = 1u, SZ_MV = 2u, SZ_STRIP = 4u, SZ_LIST = 8u, SZ_ORDER = 16u, SZ_T
        SZ_REPEAT = 256u, SZ_HALF = 512u, SZ_ALL = 1024u };
 
 struct sz_form { char name[4]; uint16_t bits; int16_t x, y, u, v; };
-static const struct sz_form sz_forms[39] = {
+#if PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES_TWO
+#define SZ_SOME 3u                      /* the first sizes are the ones of every form */
+static const struct sz_form sz_forms[] = {
+    {"s", SZ_ALL, 8, 8, 8, 8}, {"st", SZ_ALL | SZ_STRIP, 8, 8, 8, 8}, {"mu", SZ_ALL | SZ_MU, 8, 8, 8, 8}, {"mv", SZ_ALL | SZ_MV, 8, 8, 8, 8},
+    {"muv", SZ_ALL | SZ_MU | SZ_MV, 8, 8, 8, 8}, {"stu", SZ_ALL | SZ_STRIP | SZ_MU, 8, 8, 8, 8}, {"stv", SZ_ALL | SZ_STRIP | SZ_MV, 8, 8, 8, 8},
+    {"sm", SZ_ALL | SZ_STRIP | SZ_MU | SZ_MV, 8, 8, 8, 8}, {"sl", SZ_ALL | SZ_LIST, 8, 8, 8, 8},
+    {"p2", 0u, 37, 5, 8, 8}, {"p4", 0u, 300, 171, 8, 8}, {"t3", 0u, 8, 8, 33, 47}, {"t8", 0u, 8, 8, 400, 400},
+};
+static const uint16_t sz_sizes[][2] = {
+    {8, 16}, {16, 8}, {64, 32}, {1, 8}, {8, 1}, {2, 16}, {16, 2}, {4, 8}, {8, 4}, {16, 32}, {32, 16}, {32, 64}, {16, 64}, {64, 16}, {8, 64}, {64, 8},
+    {64, 256}, {256, 64}, {128, 64}, {64, 128}, {256, 128}, {128, 256}, {128, 128}, {16, 16}, {64, 64}, {8, 14}, {100, 8},
+};
+#else
+#define SZ_SOME 16u
+static const struct sz_form sz_forms[] = {
     {"s", SZ_ALL, 8, 8, 8, 8}, {"st", SZ_ALL | SZ_STRIP, 8, 8, 8, 8}, {"mu", SZ_ALL | SZ_MU, 8, 8, 8, 8}, {"mv", SZ_ALL | SZ_MV, 8, 8, 8, 8},
     {"i16", SZ_ALL | SZ_S16, 8, 8, 8, 8}, {"w1", SZ_ALL | SZ_XF, 8, 8, 8, 8},
     {"muv", SZ_MU | SZ_MV, 8, 8, 8, 8}, {"sl", SZ_LIST, 8, 8, 8, 8}, {"so", SZ_ORDER, 8, 8, 8, 8}, {"tn", SZ_TURN, 8, 8, 8, 8},
@@ -13500,13 +13526,16 @@ static const struct sz_form sz_forms[39] = {
     {"m8", SZ_MU | SZ_MV, 8, 8, 400, 400}, {"stm", SZ_STRIP | SZ_MU | SZ_MV, 8, 8, 400, 400}, {"wm", SZ_XF | SZ_MU | SZ_MV, 8, 8, 400, 400},
 };
 /* The first 16 are the ones of every form. */
-static const uint16_t sz_sizes[56][2] = {
+static const uint16_t sz_sizes[][2] = {
     {8, 8}, {14, 14}, {8, 14}, {14, 8}, {12, 14}, {16, 16}, {32, 20}, {20, 32}, {3, 3}, {7, 7}, {12, 20}, {60, 28}, {33, 33}, {100, 8}, {8, 100}, {64, 64},
     {1, 1}, {2, 2}, {4, 4}, {5, 5}, {6, 6}, {9, 9}, {10, 10}, {11, 11}, {12, 12}, {13, 13}, {15, 15}, {17, 17}, {20, 20}, {24, 24}, {28, 28}, {30, 30},
     {31, 31}, {32, 32}, {48, 48}, {96, 96}, {100, 100}, {200, 200}, {256, 256}, {180, 32}, {128, 27}, {256, 20}, {166, 26}, {480, 272},
     {1, 7}, {7, 1}, {2, 3}, {3, 2}, {16, 12}, {12, 16}, {64, 30}, {30, 64}, {16, 272}, {32, 272}, {64, 272}, {480, 32},
 };
-static uint32_t s_sz_save[SZ_WORDS], s_sz_px[SZ_WORDS], s_sz_first[56], s_sz_sum[4], s_sz_why;
+#endif
+#define SZ_FORMS (sizeof(sz_forms) / sizeof(sz_forms[0]))
+#define SZ_SIZES (sizeof(sz_sizes) / sizeof(sz_sizes[0]))
+static uint32_t s_sz_save[SZ_WORDS], s_sz_px[SZ_WORDS], s_sz_first[SZ_SIZES], s_sz_sum[4], s_sz_why;
 
 static uint32_t sz_texel(uint32_t u, uint32_t v)
 {
@@ -13727,14 +13756,14 @@ static int sz_draw_all(void)
         s_gq.tex[SZ_CTL + i] = gq_rgba(8u * u, 8u * v, (i < 1024u ? u : v) & 1u ? 255u : 0u, 255u);
     }
     if (!sz_controls()) return 0;
-    for (uint32_t f = 0; f < 39u; f++) {
+    for (uint32_t f = 0; f < SZ_FORMS; f++) {
         hle_step(sz_forms[f].name);
-        for (uint32_t s = 0; s < (sz_forms[f].bits & SZ_ALL ? 56u : 16u); s++) {
+        for (uint32_t s = 0; s < (sz_forms[f].bits & SZ_ALL ? SZ_SIZES : SZ_SOME); s++) {
             if (!sz_cell(&sz_forms[f], s, NULL)) return 0;
         }
     }
     hle_step("again");
-    for (uint32_t s = 0; s < 56u; s++) {
+    for (uint32_t s = 0; s < SZ_SIZES; s++) {
         if (!sz_cell(&sz_forms[0], s, again)) return 0;
     }
     hle_record("again", again[1] == 0u ? "PASS" : "FAIL", 0, again, 2);
@@ -13763,7 +13792,7 @@ static int sz_run(void)
     hle_record("vram-restore", back == 0u ? "PASS" : "FAIL", 0, &back, 1);
     return go_on;
 }
-#endif /* GE_CASE_SPRITE_SIZES */
+#endif /* GE_SPRITE_SIZES */
 
 #if GQ_MENU
 static int gp_run(void)
@@ -13808,7 +13837,7 @@ static int gq_run(void)
     return ww_run();
 #elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
     return sx_run();
-#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_SIZES
+#elif GE_SPRITE_SIZES
     return sz_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();

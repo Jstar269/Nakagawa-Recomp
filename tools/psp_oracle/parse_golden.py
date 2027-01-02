@@ -5681,6 +5681,19 @@ def _ge_sprite_size_cells() -> tuple[tuple[str, int], ...]:
 _register_campaign_probe("ge-sprite-sizes", "PSP-GE-SPRITE-002", _ge_sprite_size_cells())
 
 
+# ge-sprite-sizes-two (362, PSP-GE-SPRITE-003, #6489): the same program and words, for sizes whose sides are two different powers of two.
+GE_SPRITE_SIZES_TWO = tuple(
+    "8x16 16x8 64x32 1x8 8x1 2x16 16x2 4x8 8x4 16x32 32x16 32x64 16x64 64x16 8x64 64x8 "
+    "64x256 256x64 128x64 64x128 256x128 128x256 128x128 16x16 64x64 8x14 100x8".split())
+_register_campaign_probe(
+    "ge-sprite-sizes-two", "PSP-GE-SPRITE-003",
+    (*_ge_sprite_size_cells()[:33],     # must-fail and the controls
+     *((f"{form}-{size}", 35) for form in ("s", "st", "mu", "mv", "muv", "stu", "stv", "sm", "sl") for size in GE_SPRITE_SIZES_TWO),
+     *((f"{form}-{size}", 35) for form in ("p2", "p4", "t3", "t8") for size in GE_SPRITE_SIZES_TWO[:3]),
+     ("again", 2), ("sz-sum", 4), ("vram-restore", 1)),
+)
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},
