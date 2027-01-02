@@ -17,6 +17,9 @@
  * through a pointer from vkGetDeviceProcAddr.
  */
 
+/* Any other compile, such as contrib-check's on a PC, has no nk_gpu_vulkan_functions.h: the build writes it. */
+#if defined(__ANDROID__) || defined(NK_GPU_VULKAN_HOST_TEST)
+
 #include "nk_gpu_driver.h"
 
 #include <dlfcn.h>
@@ -88,3 +91,5 @@ JNIEXPORT void JNICALL Java_io_github_jstar269_nakagawa_GpuDriverStart_bind(JNIE
     (*env)->ReleaseStringUTFChars(env, marker, path);
 }
 #endif
+
+#endif /* __ANDROID__ || NK_GPU_VULKAN_HOST_TEST */

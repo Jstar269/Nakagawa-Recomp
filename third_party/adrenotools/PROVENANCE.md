@@ -35,7 +35,7 @@ does not have.
 | `hook_impl.cpp` | imported + LOCAL DELTA | `src/hook/hook_impl.cpp` | `50e79a946b80e5f9654798b65ba378f476d5faec` | `2efee18575967ba05a857757a17d1e7f170edc9cb2544599426313e5ad56a72a` |
 | `hook_impl.h` | imported + LOCAL DELTA | `src/hook/hook_impl.h` | `2ce2471e1d780efed1e7dfbbd5da78be31542a5e` | `3f848b183454bd6f7156cc26bd133c6df58f4ace5d48f053ddfb7c98798c3c91` |
 | `hook_impl_params.h` | imported + LOCAL DELTA | `src/hook/hook_impl_params.h` | `8a3bd1673e18912d34f976afcc61164faeb38e8f` | `a2fdfcaa4a1814f17ebef417ff7c44ed832a672e4fcdc579d43d3b0245046c30` |
-| `main_hook.c` | imported + LOCAL DELTA | `src/hook/main_hook.c` | `067537f3246cb77aa064bf1836b5b3a33af95355` | `08a057ec4372c5897d12e3cd0f5d175e715502f5b7ad4ed72a0f937ca634a8e3` |
+| `main_hook.c` | imported + LOCAL DELTA | `src/hook/main_hook.c` | `067537f3246cb77aa064bf1836b5b3a33af95355` | `c735dd38478a59a917fbe33cf43df178b1389582d577603ac5f5eb9f215cba06` |
 | `linkernsbypass/android_linker_ns.cpp` | imported + LOCAL DELTA | `android_linker_ns.cpp` | `3bd58992c26bb185196d723841e8a56f4dbdd386` | `bd6302da9afcb33ff5ee38fdbeff1af3d6f7507b97a587bbb0176f9ffcd00a06` |
 | `linkernsbypass/android_linker_ns.h` | imported byte-identical | `android_linker_ns.h` | `77ec4005a54048e3f2eef482268317c2aa7a5af6` | `33943fcf302c09d7083a4c8f3e5660d76f13d5e34eacb404ba41e0250673fb60` |
 | `linkernsbypass/elf_soname_patcher.cpp` | imported byte-identical | `elf_soname_patcher.cpp` | `db619ab534f33ba4b1dc7f70dbfcb09f73298333` | `5c3b935d2e1f6a716991174145b7999759042feee3636bec56b1bc87de51943f` |
@@ -63,4 +63,5 @@ does not have.
   executable for the life of the process. It then asks the same for the page of its own local variable, on
   the thread's stack, where the function that variable points to was meant. Here the function's page is
   asked for, and both pages become readable and executable only, which is all the code needs.
-- **`main_hook.c`** has only the header note and an end to its last line.
+- **`main_hook.c`** has the header note and an `__ANDROID__` guard, because `make contrib-check` also compiles
+  each changed C file on a PC, which has no `android/dlext.h`.

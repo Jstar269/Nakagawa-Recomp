@@ -610,8 +610,8 @@ int main(int, char **argv) {
                       **macros}
             cls.build("cc", *shared, *(f"-D{key}={value}" for key, value in values.items()), "vulkan.c", "-o", name,
                       f"-Wl,-soname,{soname}")
-        cls.build("cc", *shared, *strict, "-fvisibility=hidden", str(CPP / "nk_gpu_vulkan.c"), "-o",
-                  "libnk_gpu_vulkan.so", "-Wl,-soname,libvulkan.so")
+        cls.build("cc", *shared, *strict, "-fvisibility=hidden", "-DNK_GPU_VULKAN_HOST_TEST",
+                  str(CPP / "nk_gpu_vulkan.c"), "-o", "libnk_gpu_vulkan.so", "-Wl,-soname,libvulkan.so")
         cls.build("cc", *shared, "game.c", "-o", "libgame.so", "-L.", "-Wl,--no-as-needed", "-lvulkan")
         cls.build("cc", "process.c", "-o", "process")
         # jni.h names only the types of the one function Java calls, which this program does not use.

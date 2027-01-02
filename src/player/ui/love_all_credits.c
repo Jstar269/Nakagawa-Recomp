@@ -81,6 +81,8 @@ const LoveAllCredit g_love_all_credits[] = {
      "Romain Tisserand, Aaron Giles and contributors"},
     {LOVE_ALL_ENTRY, "xBRZ 1.9",
      "Zenju"},
+    {LOVE_ALL_ENTRY, "libadrenotools and liblinkernsbypass",
+     "Billy Laws"},
     {LOVE_ALL_ENTRY, "AMD FidelityFX SDK (FSR 3)",
      "Advanced Micro Devices, Inc."},
     {LOVE_ALL_ENTRY, "Monocypher 4.0.3",
