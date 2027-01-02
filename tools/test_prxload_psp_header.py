@@ -2,15 +2,18 @@
 
 import contextlib
 import io
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
+import build_profile
 import codegen
 import imports
 import prxload
@@ -165,6 +168,14 @@ class WrongInputTests(unittest.TestCase):
                     reason = said.getvalue().removeprefix("prxload: ")
                     self.assertEqual(named.getvalue(), f"imports: {reason}")
                     self.assertEqual(refused.exception.message, f"codegen: {reason}")
+
+    def test_only_a_missing_game_gets_the_advice_about_make(self):
+        for name, advised in (("GAME_ELF", True), ("GAME_PSP_HEADER", False)):
+            with self.subTest(name=name), mock.patch.dict(os.environ):
+                os.environ.pop(name, None)
+                with self.assertRaises(build_profile.BuildInputError) as refused:
+                    build_profile.resolve_path(name, use_env=True, cli_label="argument", flag="--env")
+                self.assertEqual("GAME_ELF=<file>" in str(refused.exception), advised)
 
 
 if __name__ == "__main__":
