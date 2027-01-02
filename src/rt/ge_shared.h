@@ -923,12 +923,13 @@ static inline void ge_line_clip_span(int dir, int lo, int hi, int *first, int *c
  * takes one step for each pixel, to the pixel's centre. The first centre can lie a little before that vertex, and the value
  * goes back as far. The step is rounded down, and 1/length is cut to 16 bits before it multiplies, so a value that should
  * reach a whole number mostly falls just short of it: at one texel to a pixel, with the ends between two texels, the pixels
- * show the texel before. So go the texel coordinates, colour, depth and fog (both cut to whole numbers at the vertices, fog
- * in 1/256), an antialiased line's coverage, and the steps that pick a mip level. The recording has 12 directions, 5, 16, 33
- * and 200 pixels, lines drawn from either end, ends on a pixel's centre and a sixteenth beside it, through and transform
- * mode, and w from 1 to 4. All of its 229,152 pixels follow. Colour fits a finer 1/length too; depth and coverage do not.
- * NOT MEASURED: longer lines, ends off the 1/16 grid, a colour's alpha, a highlight, and the texel coordinates that
- * ge_uvq_measured refuses. The highlight and those coordinates keep the floating-point interpolation. */
+ * show the texel before. So go the texel coordinates, colour, depth, fog (cut to 1/256 at the vertices), an antialiased
+ * line's coverage, and the steps that pick a mip level. The recording has 12 directions, 5, 16, 33 and 200 pixels, lines
+ * drawn from either end, ends on a pixel's centre and a sixteenth beside it, through and transform mode, and w from 1 to 4.
+ * All of its 229,152 pixels follow. Colour fits a finer 1/length too; depth and coverage do not.
+ * NOT MEASURED: longer lines, ends off the 1/16 grid, a vertex whose depth is not whole (we cut it), a colour's alpha, a
+ * highlight, and the texel coordinates that ge_uvq_measured refuses. The highlight and those coordinates keep the
+ * floating-point interpolation. */
 typedef struct GeLine {
     GeTriGrid grid;            /* x runs along the line: 0 at the first vertex, the length at the second */
     long long major, minor;    /* the first vertex, and how far the line goes on its shorter axis: sixteenths of a pixel */

@@ -3274,8 +3274,9 @@ One console is one data point; see §11. Nothing here closes issue #70
     pixels in a row, as in a triangle. Where a line is steep, each pixel takes its own 1/w.
   - *Strips.* A strip that joins a 45-degree segment to a flatter or steeper one draws each segment as if it stood alone, at
     6,144 corners and in 96 pictures. Where both leave out the corner's pixel, the PSP shows the gap too.
-  - *Not measured:* lines longer than 200 pixels, ends off the 1/16 grid, a colour's alpha, a highlight, projected textures, flat shading or
-    mip levels with antialiasing, and a centre exactly on a flat antialiased line drawn from right to left.
+  - *Not measured:* lines longer than 200 pixels, ends off the 1/16 grid, a vertex whose depth is not whole, a
+    colour's alpha, a highlight, projected textures, flat shading or mip levels with antialiasing, and a centre
+    exactly on a flat antialiased line drawn from right to left.
 
   `ge-cpu-profile-validate-selftest` draws the 31 pictures and compares the checksums the PSP wrote after each.
   `gpu_coherence_selftest --case lines` holds the Vulkan renderer to the same arithmetic.
