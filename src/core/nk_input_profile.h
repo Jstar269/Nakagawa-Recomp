@@ -27,7 +27,7 @@ uint16_t nk_pad_listed_product(uint16_t vendor, uint16_t product,
 
 /* Display only. The SDL instance ID orders peers with the same resolved name. A lone pad with no
    name gives an empty label, and the page shows its own words; two of them are numbered with the
-   fallback. */
+   fallback. Control characters and bytes that are not UTF-8 are left out, so a name holds one line. */
 typedef struct NkPadIdentity {
     uint32_t id;
     const char *name;

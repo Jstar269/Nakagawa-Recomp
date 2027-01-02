@@ -194,6 +194,39 @@ static void test_controller_display_name(void) {
     }
 }
 
+/* What a pad can report: no line break or escape code reaches the log, a long name is cut between
+   characters, and a name with nothing to show counts as none. */
+static void test_controller_display_name_of_odd_names(void) {
+    char letters[200], kana[200] = "", label[64];
+    memset(letters, 'A', sizeof(letters) - 1u);
+    letters[sizeof(letters) - 1u] = '\0';
+    for (int i = 0; i < 40; ++i) strcat(kana, "\xE3\x82\xA2");
+    const struct { const char *reported, *alone, *second; } cases[] = {
+        {"Pad\n[PLAYER] made up", "Pad[PLAYER] made up", "#2 Pad[PLAYER] made up"},
+        {"\x1b[31mRed\a pad\x7f", "[31mRed pad", "#2 [31mRed pad"},
+        {"a\xFF" "b\xC2\x9B" "c\xC3", "abc", "#2 abc"},
+        {"  Studio  Pad \r\n", "Studio  Pad", "#2 Studio  Pad"},
+        {"Man\xC3\xA9ttan", "Man\xC3\xA9ttan", "#2 Man\xC3\xA9ttan"},
+        {" \t ", "", "#2 controller"},
+        {"%s%n #1", "%s%n #1", "#2 %s%n #1"},
+        {letters, NULL, NULL},
+        {kana, NULL, NULL}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        const NkPadIdentity pads[] = {{4, cases[i].reported, 1, 1}, {7, cases[i].reported, 1, 1}};
+        nk_pad_display_name(pads[1], pads + 1, 1, "controller", label, sizeof(label));
+        if (cases[i].alone) assert(strcmp(label, cases[i].alone) == 0);
+        else assert(strlen(label) == 63u && strncmp(label, cases[i].reported, 63u) == 0);
+        nk_pad_display_name(pads[1], pads, 2, "controller", label, sizeof(label));
+        if (cases[i].second) assert(strcmp(label, cases[i].second) == 0);
+        else assert(strlen(label) == 63u && strncmp(label, "#2 ", 3u) == 0 &&
+                    strncmp(label + 3, cases[i].reported, 60u) == 0);
+    }
+    /* 62 bytes of room hold 20 characters of three bytes, not a piece of the next. */
+    nk_pad_display_name((NkPadIdentity){1, kana, 0, 0}, NULL, 0, "controller", label, 63);
+    assert(strlen(label) == 60u);
+}
+
 /* -----------------------------------------------------------------------------
  * 1. Default Load
  * -------------------------------------------------------------------------- */
@@ -3469,6 +3502,7 @@ int main(void) {
     test_controller_name();
     test_controller_name_from_listed_ids();
     test_controller_display_name();
+    test_controller_display_name_of_odd_names();
     test_default_load();
     test_binding_words_fit();
     test_binding_words_follow_the_pad();

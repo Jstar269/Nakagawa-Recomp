@@ -683,9 +683,52 @@ static void test_controls_names_and_numbers_the_pads(void) {
     if (ids[1] != 0) SDL_DetachVirtualJoystick(ids[1]);
     pad_event(SDL_EVENT_GAMEPAD_REMOVED, ids[1], (uint32_t)ids[0]);
     CHECK(settle() && strcmp(g_model.controller_name, model) == 0, "pad names: one pad alone has no number");
+    /* The game's input opens a pad before the page hears that it came. */
+    ids[1] = attach_pad("Wireless Controller", 0x054c, 0x0df2);
+    pads[1] = ids[1] ? SDL_OpenGamepad(ids[1]) : NULL;
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, ids[1], (uint32_t)ids[0]);
+    CHECK(settle() && strcmp(g_model.controller_name, first) == 0,
+          "pad names: the pad that stayed is number 1 when the other comes back");
+    pad_press(ids[1], SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, (uint32_t)ids[1]);
+    CHECK(settle() && strcmp(g_model.controller_name, second) == 0, "pad names: the one that came back is number 2");
+    if (pads[1] != NULL) SDL_CloseGamepad(pads[1]);
+    if (ids[1] != 0) SDL_DetachVirtualJoystick(ids[1]);
     nk_overlay_host_close(g_host);
     if (pads[0] != NULL) SDL_CloseGamepad(pads[0]);
     if (ids[0] != 0) SDL_DetachVirtualJoystick(ids[0]);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+/* #4312: Windows can list an Xbox pad a moment after the page asks. The page wakes once a second to ask
+   again, and stops once it has the model. The synthetic list is empty twice (nk_ui_sdl_pad_name). */
+static void test_controls_asks_again_for_an_xbox_model(void) {
+    SDL_JoystickID id;
+    SDL_Gamepad *pad;
+    double at_s = 0.0;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the Xbox model: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    id = attach_pad("Xbox One Controller", 0x045e, 0x02ff);
+    pad = id ? SDL_OpenGamepad(id) : NULL;
+    CHECK(pad != NULL, "Xbox model: a virtual pad");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)id);
+    CHECK(settle() && key(SDLK_DOWN) && settle() && key(SDLK_DOWN) && settle() && key(SDLK_RETURN) &&
+              settle() && nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS,
+          "Xbox model: Controls opens");
+    for (int ask = 1; ask <= 2; ++ask) {
+        const double now_s = (double)SDL_GetTicksNS() / 1e9;
+        CHECK(strcmp(g_model.controller_name, "Xbox One Controller") == 0, "Xbox model: the family's name at first");
+        CHECK(nk_overlay_host_next_wake(g_host, now_s, &at_s) && at_s > now_s - 1.0 && at_s <= now_s + 1.0,
+              "Xbox model: the page asks again within a second");
+        if (at_s > now_s && at_s <= now_s + 1.0) SDL_DelayNS((Uint64)((at_s - now_s) * 1e9) + 1000000u);
+        CHECK(settle(), "Xbox model: draws");
+    }
+    CHECK(strcmp(g_model.controller_name, "Xbox Elite Series 2") == 0, "Xbox model: then the model's");
+    CHECK(!nk_overlay_host_next_wake(g_host, (double)SDL_GetTicksNS() / 1e9, &at_s), "Xbox model: nothing left to ask");
+    nk_overlay_host_close(g_host);
+    if (pad != NULL) SDL_CloseGamepad(pad);
+    if (id != 0) SDL_DetachVirtualJoystick(id);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -1893,6 +1936,7 @@ int main(int argc, char **argv) {
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
     test_controls_names_and_numbers_the_pads();
+    test_controls_asks_again_for_an_xbox_model();
     test_pad_lost_hears_the_pads_the_game_opens();
     test_both_controls_pages_name_one_pad();
     test_next_wake();

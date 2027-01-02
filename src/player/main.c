@@ -12509,6 +12509,11 @@ static NkPadCandidate player_pad_candidate(SDL_Gamepad *pad) {
                             joy ? SDL_GetNumJoystickHats(joy) : 0};
 }
 
+/* Only the name Settings shows, never a serial number, an address or a path: players post this log. */
+static void player_pad_log(const char *what, const char *name) {
+    printf("[PLAYER] Gamepad %s: %s\n", what, name[0] ? name : NK_UI_STR(ADAPTER_CONTROLLER_FALLBACK));
+}
+
 /* A failed open must leave both the working device and its Settings label intact.
  * Only publish the final selection after a scan, so prompts never show a transient pad.
  * Every controller that connects is opened and works (#4982), and the log names it, at
@@ -12525,7 +12530,7 @@ static void player_pad_consider(PlayerRun *run, SDL_JoystickID id) {
     }
     char name[sizeof(run->app.settings.controller_name)];
     nk_ui_sdl_pad_name(next, player_ui_test_pad_allowed, NULL, name, sizeof(name));
-    printf("[PLAYER] Gamepad connected: %s\n", name);
+    player_pad_log("connected", name);
     if (nk_pad_should_select(current, candidate)) {
         if (run->gamepad) SDL_CloseGamepad(run->gamepad);   /* only a remote is ever replaced */
         run->gamepad = next;
@@ -12549,7 +12554,7 @@ static void player_pad_refresh_name(PlayerRun *run, bool restart) {
         strcmp(settings->controller_name, name) != 0) {
         snprintf(settings->controller_name, sizeof(settings->controller_name), "%s", name);
         run->gamepad_logged = SDL_GetGamepadID(run->gamepad);
-        printf("[PLAYER] Gamepad in use: %s\n", settings->controller_name);
+        player_pad_log("in use", settings->controller_name);
     }
 }
 
@@ -12620,11 +12625,11 @@ static void player_pad_event(PlayerRun *run, const SDL_Event *event) {
         if (gone && gone != run->gamepad) {
             char name[sizeof(run->app.settings.controller_name)];
             nk_ui_sdl_pad_name(gone, player_ui_test_pad_allowed, NULL, name, sizeof(name));
-            printf("[PLAYER] Gamepad disconnected: %s\n", name);
+            player_pad_log("disconnected", name);
             SDL_CloseGamepad(gone);
         } else if (run->gamepad && SDL_GetGamepadID(run->gamepad) == id) {
             s_pad_select_held = false;
-            printf("[PLAYER] Gamepad disconnected: %s\n", run->app.settings.controller_name);
+            player_pad_log("disconnected", run->app.settings.controller_name);
             SDL_CloseGamepad(run->gamepad);
             run->gamepad = NULL;
             player_pad_rescan(run, id);

@@ -26,8 +26,6 @@ static void diag_set(char *buf, size_t sz, const char *fmt, ...) {
     va_end(ap);
 }
 
-static void copy_utf8_bounded(char *dst, size_t dst_sz, const char *src);
-
 /* Match whole family labels only. A custom SDL mapping can name a more specific pad. */
 static bool controller_name_is_generic(const char *name) {
     static const char *const generic[] = {
@@ -87,6 +85,27 @@ const char *nk_pad_model_name(const char *name, uint16_t vendor, uint16_t produc
     return name ? name : "";
 }
 
+/* A pad can report any bytes as its name. Control characters, bytes that are not UTF-8 and blanks
+   at the ends are left out, so a name stays on its own line of the log. */
+static void copy_pad_name(char *out, size_t size, const char *name) {
+    size_t left = strlen(name), used = 0, end = 0;
+    while (left) {
+        const unsigned char *at = (const unsigned char *)name;
+        size_t width = nk_utf8_char_len(at, left, NK_UTF8_REJECT_C1);
+        const bool shown = width && *at >= 0x20u && *at != 0x7fu && (used || *at != ' ');
+        if (!width) width = 1;
+        if (shown) {
+            if (used + width >= size) break;
+            memcpy(out + used, name, width);
+            used += width;
+            if (*at != ' ') end = used;
+        }
+        name += width;
+        left -= width;
+    }
+    out[end] = '\0';
+}
+
 void nk_pad_display_name(NkPadIdentity pad, const NkPadIdentity *peers, size_t count,
                          const char *fallback, char *out, size_t size) {
     const char *name = nk_pad_model_name(pad.name, pad.vendor, pad.product);
@@ -99,8 +118,9 @@ void nk_pad_display_name(NkPadIdentity pad, const NkPadIdentity *peers, size_t c
         if (peers[i].id < pad.id) ++number;
     }
     int prefix = duplicate ? snprintf(out, size, "#%zu ", number) : 0;
-    if (duplicate && !name[0]) name = fallback;
-    if (prefix >= 0 && (size_t)prefix < size) copy_utf8_bounded(out + prefix, size - prefix, name);
+    if (prefix < 0 || (size_t)prefix >= size) return;
+    copy_pad_name(out + prefix, size - prefix, name);
+    if (duplicate && !out[prefix]) copy_pad_name(out + prefix, size - prefix, fallback);
 }
 
 /* -----------------------------------------------------------------------------
