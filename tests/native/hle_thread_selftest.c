@@ -31673,13 +31673,18 @@ static void test_ms0_own_length(void) {
             expect(end == 1u && !high && names_fd_call(NAMES_READ, reader, NAMES_DATA, 3u) == 0u,
                    wide ? "#6407 a reader's end stays (sceIoLseek), and a read there gives 0 bytes"
                         : "#6407 a reader's end stays (sceIoLseek32), and a read there gives 0 bytes");
+            expect(names_fd_call(MS_CELL_LSEEK32, reader, 0u, 0u) == 0u &&
+                       names_fd_call(NAMES_READ, reader, NAMES_DATA, 3u) == 1u,
+                   "#6407 a read from the start stops at the reader's own end");
             end = wide ? ms_cell_seek64(second, 0, 2u, &high)
                        : names_fd_call(MS_CELL_LSEEK32, second, 0u, 2u);
             expect(end == 1u && !high, wide ? "#6407 a writer's end stays (sceIoLseek)"
                                             : "#6407 a writer's end stays (sceIoLseek32)");
             MEM_W8(NAMES_DATA, 'C');
             expect(names_fd_call(NAMES_WRITE, second, NAMES_DATA, 1u) == 1u &&
-                       names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
+                       names_fd_call(MS_CELL_LSEEK32, second, 0u, 2u) == (append ? 4u : 2u),
+                   "#6407 a writer's end moves with its own write only");
+            expect(names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u &&
                        names_read_is(file, append ? "ABBC" : "ACB"),
                    "#6407 a write at an older end doesn't shorten the file");
             expect(names_fd_call(NAMES_CLOSE, idle, 0u, 0u) == 0u &&
