@@ -4188,7 +4188,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {204, 206, 207, 208, 209, 210, 211, 212, 213, 215, 216, 217, 280}
                          | {270, 271, 272, 273, 274, 289, 290, 294, 296, 1272}
                          | {285, 286, 287, 288, 293, 298, 299, 303, 309}
-                         | {260, 261, 262, 263, 301, 304, 305, 311, 342, 343, 344, 345}
+                         | {260, 261, 262, 263, 301, 304, 305, 311, 342, 343, 344, 345, 346}
                           | {310} | set(range(314, 336))
                          | {240, 241, 242, 243, 244, 245, 246, 247, 248, 292, 313}
                          | {230, 231, 232, 233, 234, 236, 291}
@@ -17134,7 +17134,7 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
         # cases, the ge-exact, ge-region, ge-tall, ge-mip-chains, ge-ram-target,
-        # ge-line-texels, ge-wide-target and ge-time cases, under their own guard.
+        # ge-line-texels, ge-wide-target, ge-sprite-texels and ge-time cases, under their own guard.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
@@ -17142,6 +17142,7 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
@@ -19171,6 +19172,281 @@ int main(int argc, char **argv) {
         self.assertEqual((words(6, "ctl-565")[0], words(6, "ctl-565")[8:10]), (64, [2 * 512 + 480, 16]))
 
 
+class GeSpriteTexelsProbeTests(unittest.TestCase):
+    """CASE=ge-sprite-texels (346, PSP-GE-SPRITE-001, #6419, #6099, #6422, #6244): texels of sprites, slivers and level tops."""
+
+    probe: ClassVar[str]
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.probe = probe_source(Path(__file__).resolve().parents[1] / "tests/fixtures/psp_oracle/probe_ge_sample.c")
+        start = cls.probe.index("#if PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS\n/* ---- Texels of stretched sprites")
+        cls.section = cls.probe[start:cls.probe.index("#endif /* GE_CASE_SPRITE_TEXELS */", start)]
+
+    def test_registry_and_timeout(self) -> None:
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-sprite-texels"]
+        self.assertEqual(spec.test_id, "PSP-GE-SPRITE-001")
+        self.assertEqual(set(counts.values()), {64, 48, 24, 6, 5, 4, 1})
+        self.assertTrue(parse_campaign_probe_output(_campaign_stream("ge-sprite-texels"), "ge-sprite-texels").complete)
+        self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS["ge-sprite-texels"], 300)
+
+    @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
+    def test_the_program_records_what_a_stand_in_draws(self) -> None:
+        """The program's own lists for a stand-in GE that puts corners on sixteenths (cut off), starts a triangle's
+        steps at this project's corner, and culls by the corners as given. Mode 1: the first list of the group st never ends, and the reset
+        makes the GE idle. 2: it stays busy. 3: it culls by the cut corners. 4: after the first control each list also draws a pixel outside the pictures. 5: no sprite is drawn."""
+        root = Path(__file__).resolve().parents[1]
+        start = self.probe.index("static uint32_t gq_hash(uint32_t i)\n")
+        hashed = self.probe[start:self.probe.index("#endif", start)]
+        start = self.probe.index("static void gq_w(uint32_t cmd, uint32_t data)\n")
+        helpers = self.probe[start:self.probe.index("static uint32_t s_gq_out[20];", start)]
+        start = self.probe.index("enum { TE_PLAIN, TE_SIZE")
+        pictures = self.probe[start:self.probe.index("#endif", start)]
+        source = r"""
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ge_shared.h"
+#define GE_CASE_SPRITE_TEXELS 346
+#define GE_CASE_DEPTH_VIEWS 294
+#define GE_CASE_REGION 304
+#define GE_CASE_RAM_TARGET 343
+#define PSP_ORACLE_CASE GE_CASE_SPRITE_TEXELS
+#define GQ_LIST_WORDS 4096u
+#define GQ_VTX_WORDS 24582u
+#define GQ_STRIDE 512u
+#define GQ_FB 0x100000u
+#define GQ_N 256u
+#define GQ_WAIT_FREED 1u
+#define GQ_WAIT_DEADLINE 2u
+#define PSP_GE_LIST_DONE 0
+#define HLE_STEP_LINE(s) s
+#define VRAM 0x80000u
+static struct { uint32_t tex[4736], vtx[GQ_VTX_WORDS], list[GQ_LIST_WORDS]; } s_gq;
+static uint32_t s_gq_n, s_gq_v, s_gq_row[80], s_gq_out[20], s_gq_stop = 0xffffffffu, s_vram[VRAM];
+static int s_gq_pending, s_hle_stop_requested, s_mode, s_bad, s_hang, s_lists;
+#define GQ_PHYS(p) ((uint32_t)((uintptr_t)(p) - (uintptr_t)&s_gq) + 0x08800000u)
+#define GQ_VRAM(off) ((uintptr_t)s_vram + (off))
+static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
+}
+static int gq_late(void) { return 0; }
+static int sceGeDrawSync(int mode) { return mode == 2 ? -1 : s_gq_pending; }
+static int sceGeListSync(int q, int mode) { return q - mode; }
+static int sceKernelGetCompiledSdkVersion(void) { return 0; }
+static void hle_step(const char *s) { s_hang = !strcmp(s, "st") && (s_mode == 1 || s_mode == 2); }
+static const char *gq_status(void) { return "PASS"; }
+static void hle_need_restart(const char *s) { printf("RESTART %s\n", s); }
+static void hle_record(const char *name, const char *status, uint32_t result, const uint32_t *out, uint32_t n) {
+    printf("%s %s %x %u", name, status, result, n);
+    for (uint32_t i = 0; i < n; i++) printf(" %x", out[i]);
+    printf("\n");
+}
+static int gq_submit(const char *name);
+""" + hashed + helpers + pictures + self.section.split("\n", 1)[1].replace('__asm__ volatile("sync" ::: "memory");', "") + r"""
+static uint32_t r[256];
+static float number(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
+struct corner { float x, y, u, v; uint32_t colour; };
+/* On an edge between two texels: the lower one when the steps that lead there, each cut off towards 0, add up to less. */
+static int cut(double at, double less) {
+    const double near = floor(at + 0.5);
+    return fabs(at - near) < 1e-6 ? (int)near - (less > 1e-6) : (int)floor(at);
+}
+static double lost(double step) { return fabs(step * 1024 - floor(step * 1024 + 0.5)) > 1e-6 ? step > 0 ? 1 : -1 : 0; }
+static uint32_t texel(int u, int v) {
+    const int w = 1 << (r[0xb8] & 15u), h = 1 << (r[0xb8] >> 8);
+    if (r[0xc7] & 1u) u = u < 0 ? 0 : u >= w ? w - 1 : u;
+    if (r[0xc7] >> 8) v = v < 0 ? 0 : v >= h ? h - 1 : v;
+    const uint32_t at = ((r[0xa0] | (r[0xa8] & 0xf0000u) << 8) - 0x08800000u) / 4u + (uint32_t)(v & (h - 1)) * (r[0xa8] & 0xffffu) + (uint32_t)(u & (w - 1));
+    if (at >= 4736u) { s_bad++; return 0; }
+    return s_gq.tex[at];
+}
+static void pixel(int x, int y, double u, double v, double du, double dv, uint32_t colour) {
+    if (x < 0 || y < 0 || x > 511 || y > 255) { s_bad++; return; }
+    uint32_t c = colour;
+    if (r[0x1e] && !(r[0xc6] & 0x100u)) c = texel(cut(u, du), cut(v, dv));
+    else if (r[0x1e]) {
+        const int us = (int)floor(16 * (u - 0.5) + 1e-9), vs = (int)floor(16 * (v - 0.5) + 1e-9), a = us & 15, b = vs & 15;
+        c = 0;
+        for (int s = 0; s < 24; s += 8) {
+            int row[2];
+            for (int i = 0; i < 2; i++) {
+                row[i] = (int)((texel(us >> 4, (vs >> 4) + i) >> s & 255u) * (uint32_t)(16 - a) + (texel((us >> 4) + 1, (vs >> 4) + i) >> s & 255u) * (uint32_t)a) >> 4;
+            }
+            c |= (uint32_t)((row[0] * (16 - b) + row[1] * b) >> 4) << s;
+        }
+    }
+    s_vram[0x40000u + (uint32_t)y * 512u + (uint32_t)x] = c & 0xffffffu;
+}
+static void sprite(const struct corner *a, const struct corner *b) {
+    const int turned = (a->x > b->x) != (a->y > b->y), x = a->x > b->x, y = a->y > b->y;
+    const struct corner *left = x ? b : a, *right = x ? a : b, *top = y ? b : a, *bottom = y ? a : b;
+    const double x0 = floorf(left->x * 16) / 16, x1 = floorf(right->x * 16) / 16, y0 = floorf(top->y * 16) / 16, y1 = floorf(bottom->y * 16) / 16;
+    const double a0 = turned ? left->v : left->u, a1 = turned ? right->v : right->u, b0 = turned ? top->u : top->v, b1 = turned ? bottom->u : bottom->v;
+    if (s_mode == 5 || x1 <= x0 || y1 <= y0) return;
+    const double da = (a1 - a0) / (x1 - x0), db = (b1 - b0) / (y1 - y0);
+    for (int py = (int)ceil(y0 - 0.5); py + 0.5 < y1; py++) {
+        for (int px = (int)ceil(x0 - 0.5); px + 0.5 < x1; px++) {
+            const double s = a0 + (px + 0.5 - x0) * da, t = b0 + (py + 0.5 - y0) * db;
+            pixel(px, py, turned ? t : s, turned ? s : t, lost(turned ? db : da), lost(turned ? da : db), 0);
+        }
+    }
+}
+static void triangle(const struct corner *a, const struct corner *b, const struct corner *c, int odd) {
+    const struct corner *v[3] = {a, b, c};
+    const float given = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+    long long x[3], y[3];
+    for (int i = 0; i < 3; i++) { x[i] = (long long)floorf(v[i]->x * 16); y[i] = (long long)floorf(v[i]->y * 16); }
+    const long long area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+    const double way = (s_mode == 3 ? (double)area : given) * (odd ? -1 : 1) * (r[0x9b] ? 1 : -1);
+    if (!area || (r[0x1d] && way < 0)) return;
+    const int sign = area > 0 ? 1 : -1, second = area > 0 ? 1 : 2, third = 3 - second;
+    const int start = ge_tri_grid(x[0], y[0], x[second], y[second], x[third], y[third], area * sign).first;
+    const int first = start == 0 ? 0 : start == 1 ? second : third;
+    const double x0 = (double)x[0] / 16, y0 = (double)y[0] / 16, bx = (double)x[1] / 16 - x0, by = (double)y[1] / 16 - y0, cx = (double)x[2] / 16 - x0,
+                 cy = (double)y[2] / 16 - y0, whole = bx * cy - by * cx;
+    const int px0 = (int)fmin(x0, x0 + fmin(bx, cx)) - 1, px1 = (int)fmax(x0, x0 + fmax(bx, cx)) + 1;
+    const int py0 = (int)fmin(y0, y0 + fmin(by, cy)) - 1, py1 = (int)fmax(y0, y0 + fmax(by, cy)) + 1;
+    for (int py = py0; py <= py1; py++) for (int px = px0; px <= px1; px++) {
+        int in = 1;
+        for (int i = 0; i < 3 && in; i++) {
+            const int j = (i + 1) % 3;
+            const long long ex = (x[j] - x[i]) * sign, ey = (y[j] - y[i]) * sign, e = ex * (16 * py + 8 - y[i]) - ey * (16 * px + 8 - x[i]);
+            in = e > 0 || (e == 0 && (ey < 0 || (ey == 0 && ex > 0)));
+        }
+        if (!in) continue;
+        const double dx = px + 0.5 - x0, dy = py + 0.5 - y0, k = (dx * cy - dy * cx) / whole, m = (bx * dy - by * dx) / whole;
+        const double sx = px + 0.5 - (double)x[first] / 16, sy = py + 0.5 - (double)y[first] / 16;
+        const double u1 = b->u - a->u, u2 = c->u - a->u, v1 = b->v - a->v, v2 = c->v - a->v;
+        const double ux = (u1 * cy - u2 * by) / whole, uy = (u2 * bx - u1 * cx) / whole, vx = (v1 * cy - v2 * by) / whole, vy = (v2 * bx - v1 * cx) / whole;
+        uint32_t colour = c->colour;
+        if (r[0x50]) {
+            colour = 0;
+            for (int s = 0; s < 24; s += 8) {
+                const double p = a->colour >> s & 255u, q = b->colour >> s & 255u, o = c->colour >> s & 255u;
+                colour |= (uint32_t)(p + k * (q - p) + m * (o - p)) << s;
+            }
+        }
+        pixel(px, py, a->u + k * u1 + m * u2, a->v + k * v1 + m * v2, lost(ux) * sx + lost(uy) * sy, lost(vx) * sx + lost(vy) * sy, colour);
+    }
+}
+static int gq_submit(const char *name) {
+    static struct corner c[4096];
+    if (name) hle_step(name);
+    memset(s_gq_out, 0, sizeof(s_gq_out));
+    s_lists++;
+    if (s_hang) { s_gq_out[4] = GQ_WAIT_DEADLINE; s_gq_pending = s_mode == 2; return 0; }
+    if (s_gq_n >= GQ_LIST_WORDS || s_gq_v + 6u > GQ_VTX_WORDS) s_bad++;
+    memset(r, 0, sizeof(r));
+    for (uint32_t i = 0; i < s_gq_n; i++) {
+        const uint32_t cmd = s_gq.list[i] >> 24, data = s_gq.list[i] & 0xffffffu;
+        r[cmd] = data;
+        if (cmd != 0x04) continue;
+        const uint32_t *p = &s_gq.vtx[((r[0x10] << 8 | r[0x01]) - GQ_PHYS(s_gq.vtx)) / 4u], n = data & 0xffffu, type = data >> 16;
+        for (uint32_t k = 0; k < n; k++, p += 6) {
+            c[k] = (struct corner){number(p[3]), number(p[4]), number(p[0]), number(p[1]), p[2]};
+            if (r[0x12] >> 23) continue;
+            c[k].x = 128 + 128 * c[k].x; c[k].y = 128 + 128 * c[k].y; c[k].u *= 64; c[k].v *= 64;
+        }
+        if (type == 6) for (uint32_t k = 0; k + 1 < n; k += 2) sprite(&c[k], &c[k + 1]);
+        else for (uint32_t k = 0; k + 2 < n; k += type == 3 ? 3 : 1) triangle(&c[k], &c[k + 1], &c[k + 2], type == 4 && (k & 1u));
+    }
+    if (s_mode == 4 && s_lists > 3) s_vram[0x40000u + 255u * 512u + 511u] = 7;
+    return 1;
+}
+int main(int argc, char **argv) {
+    s_mode = argc > 1 ? atoi(argv[1]) : 0;
+    for (uint32_t i = 0; i < VRAM; i++) s_vram[i] = i * 7u;
+    const int ok = sx_run();
+    uint32_t left = 0;
+    for (uint32_t i = 0; i < VRAM; i++) left += s_vram[i] != i * 7u;
+    printf("END %d %x %u %d %d\n", ok, s_gq_stop, left, s_bad, s_lists);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "sprites.exe"
+            subprocess.run(["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I", root / "src/rt", "-x", "c", "-", "-o", exe, "-lm"],
+                           input=source, text=True, check=True)
+            runs = []
+            for mode in range(6):
+                done = subprocess.run([exe, str(mode)], capture_output=True, text=True, check=True)
+                runs.append({row[0]: row[1:] for row in (line.split() for line in done.stdout.splitlines())})
+        drawn, idle, busy, late_cull, outside, nothing = runs
+
+        def words(rows: dict[str, list[str]], name: str) -> list[int]:
+            return [int(word, 16) for word in rows[name][3:]]
+
+        def octets(name: str) -> list[int]:
+            return [word >> shift & 255 for word in words(drawn, name) for shift in (0, 8, 16, 24)]
+
+        def checksum(names: list[str]) -> int:
+            check = 2166136261
+            for name in names:
+                for word in words(drawn, name):
+                    check = (check ^ word) * 16777619 & 0xFFFFFFFF
+            return check
+
+        spec, counts = CAMPAIGN_PROBE_CASES["ge-sprite-texels"]
+        self.assertEqual([(name, int(row[2])) for name, row in drawn.items() if name != "END"],
+                         [(name, counts[name]) for name in spec.semantic_cases])
+        self.assertEqual({row[0] for name, row in drawn.items() if name != "END"}, {"PASS"})
+        self.assertEqual(drawn["END"][:4], ["1", "ffffffff", "0", "0"])
+        self.assertEqual(words(drawn, "must-fail")[3:], [0, 0, 16])
+        # What a PSP gave for sweep-0 of ge-exact-rest (boot 398) and for te-plain of ge-texel-edges (boot 506).
+        self.assertEqual(checksum([f"ctl-sweep-0-{n}" for n in range(16)]), 0x9D8C4A05)
+        self.assertEqual(checksum([f"ctl-te-plain-{p}-{half}" for p in range(24) for half in range(2)]), 0xE2FA2F65)
+        # The software renderer's values in #6419: these are the issue's pictures. #6099 doesn't name its texture.
+        self.assertEqual(words(drawn, "px-6419"), [0x00C3002D, 0x00CB004B, 0x000700E0, 0x00F700F0])
+        self.assertEqual(words(drawn, "px-6099")[0] & 0xFFFF, (8 * 16 // 16) << 8 | (16 * 14 + 32 * 2) >> 4)
+        # Every pixel a group draws is in one of its records, and no group is empty.
+        for group in ("st", "sh", "re", "cu", "cs", "ed", "es", "lt", "lc"):
+            total = words(drawn, f"{group}-sum")
+            self.assertEqual((total[1], total[3]), (0, 0), group)
+            self.assertGreater(total[2], 40, group)
+            if group not in ("cu", "cs", "lt"):
+                continue
+            self.assertEqual(words(outside, f"{group}-sum")[3], total[0], group)
+        self.assertEqual(words(drawn, "again-st"), [*words(drawn, "st-sum"), 0])
+        # 510.5 to 511.4375 passes one texel's edge; its mirror image passes it the other way, and turned it runs in green.
+        row = octets("st-given-2-n-n0") + octets("st-given-2-n-n1")
+        self.assertEqual((row[:511], row[511]), ([0xE0] * 273 + [0xF0] * 238, 0xFF))
+        row = octets("st-tmir-2-n-n0") + octets("st-tmir-2-n-n1")
+        self.assertEqual(sorted(row[:511], reverse=True), row[:511])
+        weights = octets("st-given-0-l-w0") + octets("st-given-0-l-w1")
+        self.assertLessEqual({*weights[:511]}, {(254 * k) >> 4 for k in range(16)})
+        # The sliver's long edge passes 1/64 behind the pixels' centres in words 0 to 23 and 3/64 in the others: as given, and cut to sixteenths.
+        for rows, turns in ((drawn, (10, 14)), (late_cull, (16, 16))):
+            for axis, how in (("x", "list"), ("y", "list"), ("x", "strip"), ("x", "w1")):
+                off, one, two = (words(rows, f"cs-{axis}-{how}-o-{cull}") for cull in ("off", "0", "1"))
+                self.assertNotIn(0xFFFFFFFF, off)
+                for at, turn in enumerate(turns):
+                    sides = [[row[24 * at + k] == 0xFFFFFFFF for k in range(24) if k != turn] for row in (one, two)]
+                    self.assertIn([False] * turn + [True] * (23 - turn), sides, (axis, how))
+                    self.assertIn([True] * turn + [False] * (23 - turn), sides, (axis, how))
+        self.assertEqual(words(drawn, "cu-issue-thru-off")[:2], [0, 1 << 8])      # pixel (256, 12)
+        # f 8, g 8: from 2.5 to 14.5, whose first centre is the edge itself.
+        self.assertEqual(octets("ed-x-thru-12-8")[128:144], [255, 255, *range(8, 20), 255, 255])
+        self.assertEqual(octets("ed-y-w1-12m-0")[:16], [255, 255, *range(19, 7, -1), 255, 255])
+        # The first row of a 12x12 triangle whose bottom corner lies 26 to the left: from -1.08 to 10.42.
+        head = words(drawn, "lt-thru-7-0")
+        self.assertEqual((head[0] & 255, head[0] >> 8 & 255), (25, 11))
+        self.assertEqual(sum(word >> shift & 255 for word in head[:6] for shift in (8, 24)), 72)
+        self.assertEqual(len({*words(drawn, "lo-3")[:6]}), 1)
+        for rows in (idle, busy):
+            self.assertIn("RESTART", rows)
+            self.assertEqual(rows["st-sum"][0], "FAIL")
+            self.assertEqual(rows["END"][:2], ["0", "fffffff5"])
+            self.assertNotIn("sh-sum", rows)
+        self.assertEqual((idle["vram-restore"][3], idle["END"][2]), ("0", "0"))
+        self.assertEqual(busy["vram-restore"][3], "ffffffff")
+        self.assertEqual((nothing["must-fail"][0], nothing["END"][1]), ("FAIL", "fffffff3"))
+        self.assertNotIn("RESTART", nothing)
+
+
 class GeTimeProbeTests(unittest.TestCase):
     """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
 
@@ -19236,6 +19512,7 @@ class XmbVramRefusalTests(unittest.TestCase):
                  "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
@@ -28521,6 +28798,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-ram-target", "PSP-GE-RAMTARGET-001", "NOT_RUN"),
             ("ge-line-texels", "PSP-GE-LINE-001", "NOT_RUN"),
             ("ge-wide-target", "PSP-GE-WIDE-001", "NOT_RUN"),
+            ("ge-sprite-texels", "PSP-GE-SPRITE-001", "NOT_RUN"),
             ("ge-exact-filter", "PSP-GE-EXACT-003", "NOT_RUN"),
             ("ge-exact-target", "PSP-GE-EXACT-004", "NOT_RUN"),
             ("ge-exact-raster", "PSP-GE-EXACT-005", "NOT_RUN"),

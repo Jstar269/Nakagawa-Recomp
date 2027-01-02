@@ -5621,6 +5621,42 @@ def _ge_wide_cells() -> tuple[tuple[str, int], ...]:
 _register_campaign_probe("ge-wide-target", "PSP-GE-WIDE-001", _ge_wide_cells())
 
 
+# ge-sprite-texels (346, the same file, PSP-GE-SPRITE-001, #6419, #6099, #6422, #6244): texels of sprites, slivers and level tops.
+def _ge_sprite_cells() -> tuple[tuple[str, int], ...]:
+    """The records in the order the program writes them (sx_draw_all in probe_ge_sample.c)."""
+    def pages(cell: str, count: int) -> list[tuple[str, int]]:
+        return [(f"{cell}{n}", 64) for n in range(count)]
+
+    stretched = [row for texture, filters in (("n", ("n", "l", "nm", "lm")), ("w", ("l", "lm")))
+                 for form in ("given", "mirror", "turn", "tmir", "strip", "order") for s in range(4) for kind in filters
+                 for row in pages(f"st-{form}-{s}-{kind}-{texture}", 2)]
+    moved = [row for texture, sprites in (("n", range(4)), ("w", range(2))) for how in ("both", "bmir", "first")
+             for shift in range(16) for s in sprites for row in pages(f"sh-{how}-{shift}-{s}-{texture}", 2)]
+    rects = (*((f"{name}{form}", size, "nw") for name, size in (("r0", 8), ("r1", 8), ("r2", 8), ("r3", 2)) for form in ("", "u", "v", "uv", "s")),
+             ("qu", 2, "nw"), ("qt", 2, "nw"), ("ds", 1, "nw"), ("ha", 2, "n"), ("rv", 8, "nw"), ("hi", 4, "nw"), ("st", 4, "nw"),
+             ("re", 4, "nw"), ("wi", 4, "n"), ("wt", 4, "n"), ("th", 4, "n"))
+    culls = ("off", "0", "1")
+    kinds = [f"{texels}{mirror}" for texels in (12, 8, 16, 24) for mirror in ("", "m")]
+    edges = [*(f"ed-{axis}-{how}-{kind}" for how in ("thru", "w1") for axis in "xy" for kind in kinds),
+             *(f"ed-{axis}-thru-strip{texels}" for texels in (12, 8) for axis in "xy")]
+    return (
+        ("must-fail", 6), *pages("ctl-sweep-0-", 16), *(row for p in range(24) for row in pages(f"ctl-te-plain-{p}-", 2)),
+        ("px-6419", 4), *stretched, ("st-sum", 5), *moved, ("sh-sum", 5),
+        ("px-6099", 4), *(row for name, size, textures in rects for texture in textures for row in pages(f"re-{name}-{texture}-", size)), ("re-sum", 5),
+        *((f"cu-issue-{how}-{cull}", 48) for how in ("thru", "w1") for cull in culls), ("cu-sum", 5),
+        *((f"cs-{axis}-{how}-{order}-{cull}", 48) for axis in "xy" for how in ("list", "strip", "w1") for order in "or" for cull in culls), ("cs-sum", 5),
+        *(row for cell in edges for row in pages(f"{cell}-", 16)), ("ed-sum", 5),
+        *(row for texture in "nw" for kind in kinds[:4] for row in pages(f"es-{kind}-{texture}-", 16)), ("es-sum", 5),
+        *(row for how in ("thru", "w1") for shift in range(12) for row in pages(f"lt-{how}-{shift}-", 8)), ("lt-sum", 5),
+        *((f"lo-{shift}", 24) for shift in range(12)),
+        *(row for shift in range(8) for row in ((f"lc-{shift}-rows", 24), *pages(f"lc-{shift}-", 26))), ("lc-sum", 5),
+        ("again-st", 6), ("vram-restore", 1),
+    )
+
+
+_register_campaign_probe("ge-sprite-texels", "PSP-GE-SPRITE-001", _ge_sprite_cells())
+
+
 # The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
 GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
     **{case: (case,) for case in GE_EXACT_COMPARED},

@@ -169,7 +169,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GQ_OWN (GQ_MENU || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
                 PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
                 PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || \
-                PSP_ORACLE_CASE == GE_CASE_WIDE)
+                PSP_ORACLE_CASE == GE_CASE_WIDE || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS)
 /* All of them: the exact cases and these. */
 #define GQ_CASE ((PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
                  PSP_ORACLE_CASE == GE_CASE_EXACT_REST || GQ_OWN)
@@ -285,6 +285,10 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-wide-target"
 #define HLE_TEST_ID "PSP-GE-WIDE-001"
 #define HLE_LOG "host0:/ge_wide_target_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+#define HLE_CAMPAIGN_ID "ge-sprite-texels"
+#define HLE_TEST_ID "PSP-GE-SPRITE-001"
+#define HLE_LOG "host0:/ge_sprite_texels_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TALL
 #define HLE_CAMPAIGN_ID "ge-tall"
 #define HLE_TEST_ID "PSP-GE-TALL-001"
@@ -404,6 +408,7 @@ int module_stop(SceSize args, void *argp)
     PSP_ORACLE_CASE == GE_CASE_EXACT_REST || PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS || \
     PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || PSP_ORACLE_CASE == GE_CASE_MIP_CHAINS || \
     PSP_ORACLE_CASE == GE_CASE_RAM_TARGET || PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS || PSP_ORACLE_CASE == GE_CASE_WIDE || \
+    PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS || \
     (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
     PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
@@ -8565,6 +8570,9 @@ static int hle_run(void)
 #elif PSP_ORACLE_CASE == GE_CASE_LINE_TEXELS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 13312u         /* three 64x64 textures and a 32x32 one */
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+#define GQ_STRIDE 512u
+#define GQ_TEX_WORDS 4736u          /* a 64x64 texture, two of 16x16 with a level 1 */
 #elif GQ_OWN && PSP_ORACLE_CASE != GE_CASE_EXACT_STEPS
 #define GQ_STRIDE 256u
 #define GQ_TEX_WORDS 4096u
@@ -8576,6 +8584,8 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == GE_CASE_DEPTH_VIEWS || PSP_ORACLE_CASE == GE_CASE_REGION || PSP_ORACLE_CASE == GE_CASE_TALL || \
     PSP_ORACLE_CASE == GE_CASE_WIDE
 #define GQ_VTX_WORDS 24576u         /* 8192 points of three floats */
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+#define GQ_VTX_WORDS 24582u         /* 4096 corners and room for one, so that a full list isn't cut */
 #else
 #define GQ_VTX_WORDS 8192u
 #endif
@@ -8649,7 +8659,7 @@ static int gq_late(void)
     return 1;
 }
 
-#if !GQ_OWN
+#if !GQ_OWN || PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
 static uint32_t gq_hash(uint32_t i)
 {
     uint32_t x = i * 0x9e3779b9u + 0x165667b1u;
@@ -8659,7 +8669,9 @@ static uint32_t gq_hash(uint32_t i)
     x *= 0x297a2d39u;
     return x ^ (x >> 15);
 }
+#endif
 
+#if !GQ_OWN
 static int gq_clamp(int v)
 {
     return v < 0 ? 0 : v > 255 ? 255 : v;
@@ -12647,6 +12659,773 @@ static void te_corner(uint32_t kind, uint32_t picture, uint32_t r, uint32_t d)
 }
 #endif /* GE_CASE_TEXEL_EDGES or GE_CASE_SPRITE_TEXELS */
 
+#if PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+/* ---- Texels of stretched sprites, slivers and triangles with a level top (PSP-GE-SPRITE-001, #6419, #6099, #6422, #6244) ----
+ * Places where this project's two renderers differ, or where its rule is not measured. Every picture is 8888 and replaces what was there;
+ * a row holds what the PSP drew. The groups come in the order of the issues, so that a stop at the time limit loses the least.
+ *
+ * Textures: `n`, 16x16, names its texels: red is 16 times the column, green 16 times the row, blue a fixed mix; it is the one that
+ * #6419 used, with its level 1 of 8x8 (#6099's comment doesn't name its texture). `w`, 16x16, is black and white: red is 254 in odd columns, green 254 in odd rows. So
+ * with a smooth filter a byte is (254 * k) >> 4 for the odd column's (or row's) weight of k sixteenths. 64x64: red is
+ * the column, green the row. Before each list the picture is 0x00ffffff, and no texel or colour has a byte of 255: a byte 0xff, or a half word 0xffff,
+ * means not drawn. All words that are not used are 0xffffffff.
+ *
+ * `must-fail`: sceGeListSync of the list -1 and sceGeDrawSync in mode 2, which must be refused; the SDK version the program declares (it
+ * calls nothing to declare one); then pixels changed by a list without a primitive, by a sprite of width 0 and by one of 16x1.
+ * `ctl-sweep-0-<n>`: the control, sweep-0-<n> of ge-exact-rest, word for word. `ctl-te-plain-<picture>-<half>`: the same of ge-texel-edges.
+ *
+ * #6419. s0: x 0.25 to 511.25, u 400 to 401.25. s1: the same, u 400.25 to 400. s2: x 0 to 511, u 510.5 to 511.4375, v 0.015625 to 1. s3: x 0 to 512,
+ * u 255.24996948 to 511.24996948. Each is one row high, v 0 to 1 but for s2, and the texture repeats. In the issue s0 and s1 have the filter lm, s2 and
+ * s3 have n.
+ * `px-6419`: the whole pixels (153, 12) of s0, (0, 12) of s1, (272, 12) of s2 and (1, 12) of s3, to be compared with the issue's table.
+ * `st-<form>-<s>-<filter>-<texture><half>`: 512 pixels in two records, four to a word, lowest byte first: red, or green for the turned forms, where v
+ * runs along the row. Form: given; mirror, u from its other end; turn, drawn a quarter turned; tmir, both; strip, two triangles; order, the
+ * other corner first. Filter: n nearest, l smooth (0x101), nm nearest with a mip level (0x004), lm smooth with one (0x107). Texture w only with l and lm.
+ * `sh-<how>-<shift>-<s>-<texture><half>`: the same with the issue's own filter, and u moved: both ends (both), both ends and mirrored
+ * (bmir), or the first end only (first), by sx_shift[shift], from -1/16 to 1/16.
+ *
+ * #6099. `px-6099`: the whole pixels (12, 13) of r0, (12, 13) of r1, (254, 12) of r2 and (58, 23) of r3, the comment's four rectangles. The
+ * comment's own numbers are of another texture: compare the weights in the w records with the two renderers.
+ * `re-<sprite><form>-<texture>-<n>`: red and green of each pixel, two pixels to a word, row by row, of the picture and one pixel round it, where
+ * there is room (sx_rects names the window). Sprites r0 to r3, and eleven more that gpu-coherence-selftest compares between the renderers
+ * only. Form, for r0 to r3: nothing, as given; u, v, uv, mirrored; s, two triangles.
+ *
+ * #6422. `cu-issue-<thru|w1>-<cull>`: the issue's triangle (257, 12.5), (256, 12.55), (250, 12.5625), culling off (off) or on with
+ * mode 0 or 1. Two words each: its 16x4 pixels from (248, 10) on, a bit each, lowest first. Triangle 6 m + o is mirrored as m says (bit 0: x to 512 - x,
+ * bit 1: y to 25 - y) and sends its corners in the order o; triangle t stands 4 t rows lower, and the cull mode moves it 16 pixels to the right.
+ * `cs-<x|y>-<list|strip|w1>-<o|r>-<cull>`: slivers 180 pixels long, with their middle corner at 24 places from a sixteenth before to 15/128 behind a
+ * pixel's centre line, in steps of 1/128. The long edge passes that corner's column 1/64 (words 0 to 23) or 3/64 (24 to 47) behind the line. So the place where the
+ * PSP changes its mind tells whether it culls by the corners as given, cut to sixteenths or rounded to the nearest. x or y: the long axis; strip: as the
+ * second triangle of a strip; w1: transformed; r: the two last corners exchanged. Word: first pixel, last << 10, how many << 20.
+ *
+ * Sixteenth edges. `ed-<x|y>-<thru|w1>-<kind>-<f>`: sprites from 2 + f/16 to 14 + g/16, 1 pixel wide on the other axis, with 12, 8, 16 or 24 texels from
+ * texel 8 on (m: mirrored). Words 4 g to 4 g + 3: the texel of the 16 pixels from 0 on. strip12 and strip8: the same as two triangles.
+ * `es-<kind>-<texture>-<f>`: the smooth filter, along x, with the two 16x16 textures, which repeat.
+ *
+ * A level top. `lt-<thru|w1>-<shift>-<m>`: a triangle (0, 0), (12, 0), (sx_low[shift], 12), to which 8 texels (m below 4) or 16 belong across and down, from
+ * texel 8 on, mirrored in u (bit 0) and v (bit 1). Words 0 to 5: for each of the 12 rows a byte with the first pixel's place (from 26 left of the corner on)
+ * and one with the number of pixels. Then the pixels, two to a word, row by row, red and green. `lo-<shift>`: word 6 m' + o, a checksum of the same triangle
+ * with its corners in the order o (m' is m / 2, unmirrored in u).
+ * `lc-<shift>-<n>`: smooth colours on a triangle (0, 0), (64, 0), (sx_far[shift], 48), whole pixels row by row; `lc-<shift>-rows`: two rows to a word, as above, from
+ * 100 left of the corner on.
+ *
+ * `<group>-sum`: lists; lists that did not end well; pixels drawn; pixels drawn outside what the group's records show; a checksum of each place and pixel.
+ * `again-st`: the same five words for the group st drawn once more at the end, and how many of them differ.
+ *
+ * No word may differ between two boots: no time, no address and no list number is recorded.
+ *
+ * VRAM 0x100000 to 0x17ffff is saved, used and put back; `vram-restore`: words that are not back. After a list that doesn't end nothing more is
+ * drawn, `skipped` says 0xfffffff5, and the program refuses to unload. 0xfffffff3: a control failed. */
+#define SX_WORDS 131072u                /* 512 pixels x 256 rows */
+#define SX_MARK 0x00ffffffu
+#define SX_NONE 0xffffffffu
+#define SX_N 4096u                      /* where the textures n and w start in s_gq.tex; a level 1 is 256 words further */
+#define SX_W 4416u
+
+enum { SX_LINEAR = 1u, SX_MIP = 2u };
+enum { SX_GIVEN, SX_MIRROR, SX_TURN, SX_TMIR, SX_STRIP, SX_ORDER };
+
+struct sx_sprite { float u0, v0, x0, y0, u1, v1, x1, y1; };
+static const struct sx_sprite sx_four[4] = {
+    {400.0f, 0.0f, 0.25f, 12.0f, 401.25f, 1.0f, 511.25f, 13.0f}, {400.25f, 0.0f, 0.25f, 12.0f, 400.0f, 1.0f, 511.25f, 13.0f},
+    {510.5f, 0.015625f, 0.0f, 12.0f, 511.4375f, 1.0f, 511.0f, 13.0f},
+    {255.24996948f, 0.0f, 0.0f, 12.0f, 511.24996948f, 1.0f, 512.0f, 13.0f},
+};
+static const uint8_t sx_own[4] = {SX_LINEAR | SX_MIP, SX_LINEAR | SX_MIP, 0u, 0u};
+static const char sx_filter_name[4][3] = {"n", "l", "nm", "lm"};
+static const char sx_form[6][7] = {"given", "mirror", "turn", "tmir", "strip", "order"};
+static const float sx_shift[16] = {
+    -0.0625f, -0.03125f, -0.015625f, -0.0078125f, -0.00390625f, -0.001953125f, -0.000244140625f, -0.000030517578125f,
+    0.000030517578125f, 0.000244140625f, 0.001953125f, 0.00390625f, 0.0078125f, 0.015625f, 0.03125f, 0.0625f,
+};
+struct sx_rect { char name[4]; uint8_t linear, mip, repeat; uint16_t x, y, w, h; struct sx_sprite s; };
+static const struct sx_rect sx_rects[15] = {
+    {"r0", 1, 0, 0, 9, 11, 32, 32, {0, 0, 10, 12, 20, 20, 40, 42}}, {"r1", 1, 0, 0, 9, 11, 32, 32, {0, 20, 40, 12, 20, 0, 10, 42}},
+    {"r2", 1, 1, 0, 234, 11, 32, 32, {20, 0, 235, 12, 0, 20, 265, 42}}, {"r3", 1, 0, 0, 54, 11, 16, 16, {12, 0, 55, 12.25f, 0, 12, 69, 26.25f}},
+    {"qu", 1, 0, 0, 0, 11, 16, 16, {16, 0, 0.25f, 12, 8, 8, 12.25f, 24}}, {"qt", 1, 0, 0, 0, 11, 16, 16, {0, 8, 12.25f, 12, 8, 16, 0.25f, 24}},
+    {"ds", 1, 0, 0, 0, 11, 8, 8, {9.015625f, 0, 0, 12, 0.984375f, 5, 5, 17}}, {"ha", 0, 0, 1, 0, 11, 16, 16, {0, 0, 0, 12.5f, 8, 8, 12, 24.5f}},
+    {"rv", 1, 0, 0, 9, 11, 32, 32, {0, 20, 10, 12, 20, 0, 40, 42}}, {"hi", 1, 0, 1, 0, 12, 512, 1, {4096, 0, 0, 12, 4097, 1, 511, 13}},
+    {"st", 1, 0, 0, 0, 12, 512, 1, {8, 0, 0, 12, 9, 1, 511, 13}}, {"re", 1, 0, 0, 0, 12, 512, 1, {9, 0, 0, 12, 8, 1, 511, 13}},
+    {"wi", 0, 0, 1, 0, 12, 512, 1, {255.25f, 0, 0, 12, 511.25f, 1, 512, 13}}, {"wt", 0, 0, 1, 0, 12, 512, 1, {0, 511.25f, 512, 12, 1, 255.25f, 0, 13}},
+    {"th", 0, 0, 1, 0, 12, 512, 1, {510.5f, 0, 0, 12, 511.5f, 1, 511, 13}},
+};
+static const uint8_t sx_order[6][3] = {{0, 1, 2}, {1, 2, 0}, {2, 0, 1}, {0, 2, 1}, {2, 1, 0}, {1, 0, 2}};
+static const int8_t sx_low[12] = {-1, -3, -6, -11, -12, -13, -20, -26, 0, 5, 15, 24};
+static const int8_t sx_far[8] = {-1, -16, -40, -64, -100, 0, 32, 80};
+
+static uint32_t s_sx_save[SX_WORDS], s_sx_px[SX_WORDS];
+static uint32_t s_sx_sum[5], s_sx_shown, s_sx_why;
+static int s_sx_quiet;
+static char s_sx_name[40];
+
+#define SX_NAME(...) snprintf(s_sx_name, sizeof(s_sx_name), __VA_ARGS__)
+
+static int sx_drawn(uint32_t x, uint32_t y)
+{
+    return (s_sx_px[y * 512u + x] & 0x00ffffffu) != SX_MARK;
+}
+
+/* Changes the filter of a list that has begun. Textures: 0 the 64x64 one, 1 n, 2 w; only 1 and 2 have a level 1. */
+static void sx_filter(uint32_t texture, uint32_t filter)
+{
+    const uint32_t low = GQ_PHYS(&s_gq.tex[(texture == 1u ? SX_N : SX_W) + 256u]), mip = filter & SX_MIP;
+    gq_w(0xc6u, (filter & SX_LINEAR ? 0x101u : 0u) | (!mip ? 0u : filter & SX_LINEAR ? 6u : 4u));
+    gq_w(0xa1u, low); gq_w(0xa9u, (low >> 8 & 0x000f0000u) | 8u); gq_w(0xb9u, 0x0303u);
+    gq_w(0xc2u, mip ? 1u << 16 : 0u);
+    gq_w(0xcbu, 0u);
+}
+
+static void sx_state(uint32_t texture, uint32_t filter, int repeat, int transformed)
+{
+    static const uint32_t full = 511u | 255u << 10;
+    const uint32_t at = texture == 0u ? 0u : texture == 1u ? SX_N : SX_W;
+    const uint32_t tex = GQ_PHYS(&s_gq.tex[at]), size = texture == 0u ? 64u : 16u;
+    gq_begin(3u, 3u, size, 6u, 0u, 11u, 0u);
+    gq_w(0x16u, full); gq_w(0xd5u, full);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | size); gq_w(0xb8u, texture == 0u ? 0x0606u : 0x0404u);
+    if (repeat) gq_w(0xc7u, 0u);
+    sx_filter(texture, filter);
+    if (transformed) gq_transform(0);
+}
+
+static void sx_vert(int transformed, float u, float v, uint32_t colour, float x, float y)
+{
+    if (transformed) gq_vert(u / 64.0f, v / 64.0f, colour, x / 128.0f - 1.0f, y / 128.0f - 1.0f, 0.0f);
+    else gq_vert(u, v, colour, x, y, 0.0f);
+}
+
+/* One sprite, or as two triangles; the strip's corners get what the sprite, turned or not, has there. */
+static void sx_put(int transformed, const struct sx_sprite *s, int strip)
+{
+    const uint32_t first = s_gq_v;
+    const int turned = (s->x0 > s->x1) != (s->y0 > s->y1);
+    if (!strip) {
+        sx_vert(transformed, s->u0, s->v0, 0xffffffffu, s->x0, s->y0);
+        sx_vert(transformed, s->u1, s->v1, 0xffffffffu, s->x1, s->y1);
+    }
+    for (uint32_t i = 0; strip && i < 4u; i++) {
+        const int right = (i & 1u) != 0u, down = i > 1u;
+        sx_vert(transformed, (turned ? down : right) ? s->u1 : s->u0, (turned ? right : down) ? s->v1 : s->v0, 0xffffffffu,
+                right ? s->x1 : s->x0, down ? s->y1 : s->y0);
+    }
+    gq_prim(strip ? 4u : 6u, first);
+}
+
+static int sx_ready(void)
+{
+    return !gq_late() && !s_hle_stop_requested && !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+}
+
+/* Runs the list, takes the picture into s_sx_px and makes it empty again. 0: nothing more may be drawn. */
+static int sx_submit(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    __asm__ volatile("sync" ::: "memory");
+    const int ok = gq_submit(NULL) && !s_gq_pending && s_gq_out[4] <= GQ_WAIT_FREED;
+    s_sx_sum[0]++;
+    s_sx_sum[1] += !ok;
+    if (s_gq_out[4] == GQ_WAIT_DEADLINE || s_gq_pending) s_sx_why = 5u;
+    if (!ok) return 0;
+    for (uint32_t i = 0; i < SX_WORDS; i++) {
+        const uint32_t v = s_sx_px[i] = fb[i];
+        if (v == SX_MARK) continue;
+        fb[i] = SX_MARK;
+        s_sx_sum[2]++;
+        s_sx_sum[4] = ((s_sx_sum[4] ^ i) * 16777619u ^ v) * 16777619u;
+    }
+    __asm__ volatile("sync" ::: "memory");
+    return 1;
+}
+
+static void sx_open(const char *group)
+{
+    hle_step(group);
+    memset(s_sx_sum, 0, sizeof(s_sx_sum));
+    s_sx_sum[4] = 2166136261u;
+    s_sx_shown = 0;
+}
+
+static int sx_close(const char *group, int ok)
+{
+    s_sx_sum[3] = s_sx_sum[2] - s_sx_shown;
+    SX_NAME("%s-sum", group);
+    if (!s_sx_quiet) hle_record(s_sx_name, ok ? "PASS" : "FAIL", 0, s_sx_sum, 5);
+    return ok;
+}
+
+static void sx_write(uint32_t count)
+{
+    if (!s_sx_quiet) hle_record(s_sx_name, gq_status(), 0, s_gq_row, count);
+    memset(s_gq_row, 0xff, sizeof(s_gq_row));
+}
+
+/* Row y's 512 pixels, one byte of each, as two records */
+static void sx_row(const char *name, char texture, uint32_t y, uint32_t shift)
+{
+    for (uint32_t half = 0; half < 2u; half++) {
+        memset(s_gq_row, 0, sizeof(s_gq_row));
+        for (uint32_t i = 0; i < 256u; i++) {
+            const uint32_t x = half * 256u + i;
+            s_gq_row[i / 4u] |= (s_sx_px[y * 512u + x] >> shift & 255u) << (8u * (i % 4u));
+            s_sx_shown += (uint32_t)sx_drawn(x, y);
+        }
+        SX_NAME("%s-%c%u", name, texture, (unsigned int)half);
+        sx_write(64u);
+    }
+}
+
+/* ---- Controls ---- */
+static int sx_controls(void)
+{
+    uint32_t out[6];
+    sx_open("must-fail");
+    out[0] = (uint32_t)sceGeListSync(-1, 1);
+    out[1] = (uint32_t)sceGeDrawSync(2);
+    out[2] = (uint32_t)sceKernelGetCompiledSdkVersion();
+    for (uint32_t k = 0; k < 3u; k++) {
+        const struct sx_sprite s = {0, 0, 8, 8, 16, 1, k == 1u ? 8.0f : 24.0f, 9};
+        if (!sx_ready()) return 0;
+        sx_state(1u, 0u, 0, 0);
+        if (k != 0u) sx_put(0, &s, 0);
+        s_sx_sum[2] = 0;
+        if (!sx_submit()) return 0;
+        out[3u + k] = s_sx_sum[2];
+    }
+    const int good = (out[0] & out[1]) >> 31 != 0u && out[3] == 0u && out[5] == 16u;
+    hle_record("must-fail", good ? "PASS" : "FAIL", 0, out, 6);
+    if (!good) { s_sx_why = 3u; return 0; }
+
+    /* gq_run_filter's first raw cell: u from 0.5 to 1.5 over 256 pixels, as a sprite, a strip, and both backwards. Its texture has 256 rows, and
+     * v 6.5 reads the sixth and the seventh. */
+    sx_open("ctl-sweep-0");
+    for (uint32_t i = 0; i < 4096u; i++) {
+        const uint32_t x = i % 512u, y = i / 512u;
+        s_gq.tex[i] = gq_rgba(x & 1u ? 255u : 0u, x, y & 1u ? 255u : y >> 1, 255u);
+    }
+    if (!sx_ready()) return 0;
+    gq_begin(3u, 3u, 512u, 9u, 0x101u, 11u, 0u);
+    for (uint32_t r = 0; r < 4u; r++) {
+        const float y = (float)r, a = r < 2u ? 0.5f : 1.5f, b = r < 2u ? 1.5f : 0.5f;
+        const struct sx_sprite s = {a, 6.5f, 0, y, b, 6.5f, 256, y + 1.0f};
+        sx_put(0, &s, (r & 1u) != 0u);
+    }
+    if (!sx_submit()) return 0;
+    for (uint32_t n = 0; n < 16u; n++) {
+        for (uint32_t i = 0; i < 64u; i++) s_gq_row[i] = s_sx_px[n / 4u * 512u + n % 4u * 64u + i];
+        SX_NAME("ctl-sweep-0-%u", (unsigned int)n);
+        sx_write(64u);
+    }
+
+    sx_open("ctl-te-plain");
+    for (uint32_t i = 0; i < 4096u; i++) s_gq.tex[i] = gq_rgba(i % 64u, i / 64u, 255u, 255u);
+    if (!sx_ready()) return 0;
+    sx_state(0u, 0u, 0, 0);
+    for (uint32_t p = 0; p < TE_PICTURES; p++) {
+        const uint32_t first = s_gq_v, strip = p < 16u;
+        for (uint32_t i = 0; i < (strip ? 4u : 2u); i++) te_corner(TE_PLAIN, p, strip ? i & 1u : i, strip ? i >> 1 : i);
+        gq_prim(strip ? 4u : 6u, first);
+    }
+    if (!sx_submit()) return 0;
+    for (uint32_t n = 0; n < 2u * TE_PICTURES; n++) {
+        const uint32_t left = te_left(n / 2u) - 2u, top = te_top(n / 2u) - 2u + 8u * (n & 1u);
+        for (uint32_t i = 0; i < 64u; i++) {        /* that case's empty pixels are 0 */
+            s_gq_row[i] = 0;
+            for (uint32_t k = 0; k < 2u; k++) {
+                const uint32_t x = left + 2u * (i % 8u) + k, y = top + i / 8u;
+                if (sx_drawn(x, y)) s_gq_row[i] |= (s_sx_px[y * 512u + x] & 0xffffu) << (16u * k);
+            }
+        }
+        SX_NAME("ctl-te-plain-%u-%u", (unsigned int)(n / 2u), (unsigned int)(n & 1u));
+        sx_write(64u);
+    }
+    return 1;
+}
+
+/* ---- #6419 ---- */
+/* Sprite s of sx_four in a form, with its row at y and its u moved. */
+static struct sx_sprite sx_stretched(uint32_t s, uint32_t form, uint32_t y, float first, float last)
+{
+    struct sx_sprite p = sx_four[s];
+    p.u0 += first; p.u1 += last;
+    p.y0 = (float)y; p.y1 = (float)(y + 1u);
+    if (form == SX_MIRROR || form == SX_TMIR) { const float u = p.u0; p.u0 = p.u1; p.u1 = u; }
+    if (form == SX_TURN || form == SX_TMIR) {
+        const struct sx_sprite t = {p.v0, p.u1, p.x1, p.y0, p.v1, p.u0, p.x0, p.y1};
+        return t;
+    }
+    if (form == SX_ORDER) {
+        const struct sx_sprite t = {p.u1, p.v1, p.x1, p.y1, p.u0, p.v0, p.x0, p.y0};
+        return t;
+    }
+    return p;
+}
+
+/* The issue's own pixels: sprite by sprite, each in its own list and place. */
+static int sx_whole_pixels(const char *name, const uint16_t (*at)[2], int rects)
+{
+    uint32_t out[4];
+    hle_step(name);
+    for (uint32_t k = 0; k < 4u; k++) {
+        const struct sx_rect *const r = &sx_rects[k];
+        if (!sx_ready()) return 0;
+        if (rects) sx_state(1u, (r->linear ? SX_LINEAR : 0u) | (r->mip ? SX_MIP : 0u), r->repeat, 0);
+        else sx_state(1u, sx_own[k], 1, 0);
+        sx_put(0, rects ? &r->s : &sx_four[k], 0);
+        if (!sx_submit()) return 0;
+        out[k] = s_sx_px[at[k][1] * 512u + at[k][0]];
+    }
+    hle_record(name, gq_status(), 0, out, 4);
+    return 1;
+}
+
+/* Form f of sprite s with a filter stands in row 12 + 16 f + 4 s + filter. */
+static int sx_draw_st(void)
+{
+    for (uint32_t texture = 1; texture <= 2u; texture++) {
+        if (!sx_ready()) return 0;
+        sx_state(texture, 0u, 1, 0);
+        for (uint32_t filter = 0; filter < 4u; filter++) {
+            if (texture == 2u && !(filter & SX_LINEAR)) continue;
+            sx_filter(texture, filter);
+            for (uint32_t i = 0; i < 24u; i++) {
+                const struct sx_sprite s = sx_stretched(i & 3u, i >> 2, 12u + 4u * i + filter, 0.0f, 0.0f);
+                sx_put(0, &s, i >> 2 == SX_STRIP);
+            }
+        }
+        if (!sx_submit()) return 0;
+        for (uint32_t i = 0; i < 24u; i++) {
+            const uint32_t form = i >> 2, turned = form == SX_TURN || form == SX_TMIR;
+            for (uint32_t filter = 0; filter < 4u; filter++) {
+                char name[28];
+                if (texture == 2u && !(filter & SX_LINEAR)) continue;
+                snprintf(name, sizeof(name), "st-%s-%u-%s", sx_form[form], (unsigned int)(i & 3u), sx_filter_name[filter]);
+                sx_row(name, texture == 1u ? 'n' : 'w', 12u + 4u * i + filter, turned ? 8u : 0u);
+            }
+        }
+    }
+    return 1;
+}
+
+static int sx_group_st(void)
+{
+    sx_open("st");
+    return sx_close("st", sx_draw_st());
+}
+
+/* How h and shift d of sprite s stand in row 12 + 64 h + 4 d + s. */
+static int sx_draw_sh(void)
+{
+    static const char how[3][6] = {"both", "bmir", "first"};
+    for (uint32_t texture = 1; texture <= 2u; texture++) {
+        if (!sx_ready()) return 0;
+        sx_state(texture, 0u, 1, 0);
+        for (uint32_t s = 0; s < 4u; s++) {
+            if (texture == 2u && !(sx_own[s] & SX_LINEAR)) continue;
+            sx_filter(texture, sx_own[s]);
+            for (uint32_t i = 0; i < 48u; i++) {
+                const float shift = sx_shift[i & 15u];
+                const struct sx_sprite p = sx_stretched(s, i >> 4 == 1u ? SX_MIRROR : SX_GIVEN, 12u + 4u * i + s, shift, i >> 4 == 2u ? 0.0f : shift);
+                sx_put(0, &p, 0);
+            }
+        }
+        if (!sx_submit()) return 0;
+        for (uint32_t i = 0; i < 192u; i++) {
+            char name[28];
+            if (texture == 2u && !(sx_own[i & 3u] & SX_LINEAR)) continue;
+            snprintf(name, sizeof(name), "sh-%s-%u-%u", how[i >> 6], (unsigned int)(i >> 2 & 15u), (unsigned int)(i & 3u));
+            sx_row(name, texture == 1u ? 'n' : 'w', 12u + i, 0u);
+        }
+    }
+    return 1;
+}
+
+static int sx_group_sh(void)
+{
+    sx_open("sh");
+    return sx_close("sh", sx_draw_sh());
+}
+
+/* ---- #6099 ---- */
+static int sx_draw_re(void)
+{
+    static const char form[5][3] = {"", "u", "v", "uv", "s"};
+    for (uint32_t i = 0; i < 31u; i++) {        /* r0 to r3 in five forms, then the others as they are */
+        const uint32_t f = i < 20u ? i % 5u : 0u;
+        const struct sx_rect *const r = &sx_rects[i < 20u ? i / 5u : i - 16u];
+        struct sx_sprite s = r->s;
+        if (f == 1u || f == 3u) { s.u0 = r->s.u1; s.u1 = r->s.u0; }
+        if (f == 2u || f == 3u) { s.v0 = r->s.v1; s.v1 = r->s.v0; }
+        for (uint32_t texture = 1; texture <= (r->linear ? 2u : 1u); texture++) {
+            const uint32_t pixels = (uint32_t)r->w * r->h;
+            if (!sx_ready()) return 0;
+            sx_state(texture, (r->linear ? SX_LINEAR : 0u) | (r->mip ? SX_MIP : 0u), r->repeat, 0);
+            sx_put(0, &s, f == 4u);
+            if (!sx_submit()) return 0;
+            for (uint32_t n = 0; n * 128u < pixels; n++) {
+                for (uint32_t k = 0; k < 64u; k++) {
+                    for (uint32_t half = 0; half < 2u; half++) {
+                        const uint32_t p = n * 128u + 2u * k + half, x = r->x + p % r->w, y = r->y + p / r->w;
+                        if (p >= pixels) continue;
+                        s_gq_row[k] = (s_gq_row[k] & ~(0xffffu << (16u * half))) | (s_sx_px[y * 512u + x] & 0xffffu) << (16u * half);
+                        s_sx_shown += (uint32_t)sx_drawn(x, y);
+                    }
+                }
+                SX_NAME("re-%s%s-%c-%u", r->name, form[f], texture == 1u ? 'n' : 'w', (unsigned int)n);
+                sx_write(64u);
+            }
+        }
+    }
+    return 1;
+}
+
+static int sx_group_re(void)
+{
+    sx_open("re");
+    return sx_close("re", sx_draw_re());
+}
+
+/* ---- #6422 ---- */
+static const char sx_cull[3][4] = {"off", "0", "1"};
+
+static void sx_flat(int transformed)
+{
+    sx_state(0u, 0u, 0, transformed);
+    gq_w(0x1eu, 0u);
+}
+
+static void sx_cull_mode(uint32_t cull)
+{
+    gq_w(0x1du, cull != 0u);
+    gq_w(0x9bu, cull == 2u);
+}
+
+static int sx_draw_cu(void)
+{
+    static const float corner[3][2] = {{257.0f, 12.5f}, {256.0f, 12.55f}, {250.0f, 12.5625f}};
+    for (int w1 = 0; w1 < 2; w1++) {
+        if (!sx_ready()) return 0;
+        sx_flat(w1);
+        for (uint32_t cull = 0; cull < 3u; cull++) {
+            const uint32_t first = s_gq_v;
+            sx_cull_mode(cull);
+            for (uint32_t i = 0; i < 72u; i++) {
+                const uint32_t t = i / 3u, mirror = t / 6u;
+                const float *const c = corner[sx_order[t % 6u][i % 3u]];
+                sx_vert(w1, 0, 0, 0xff332211u, (mirror & 1u ? 512.0f - c[0] : c[0]) + (float)(16u * cull),
+                        (mirror & 2u ? 25.0f - c[1] : c[1]) + (float)(4u * t));
+            }
+            gq_prim(3u, first);
+        }
+        if (!sx_submit()) return 0;
+        for (uint32_t cull = 0; cull < 3u; cull++) {
+            for (uint32_t t = 0; t < 24u; t++) {
+                s_gq_row[2u * t] = s_gq_row[2u * t + 1u] = 0;
+                for (uint32_t i = 0; i < 64u; i++) {
+                    const uint32_t on = (uint32_t)sx_drawn(248u + 16u * cull + i % 16u, 10u + 4u * t + i / 16u);
+                    s_gq_row[2u * t + i / 32u] |= on << (i % 32u);
+                    s_sx_shown += on;
+                }
+            }
+            SX_NAME("cu-issue-%s-%s", w1 ? "w1" : "thru", sx_cull[cull]);
+            sx_write(48u);
+        }
+    }
+    return 1;
+}
+
+/* Sliver k of one list: its cull mode is k / 48, its long edge k / 24 % 2, its place k % 24; it lies in row, or column, 12 + k. */
+static int sx_draw_cs(uint32_t which)
+{
+    static const char kind[3][6] = {"list", "strip", "w1"};
+    const uint32_t down = which / 6u, how = which / 2u % 3u, back = which & 1u;
+    if (!sx_ready()) return 0;
+    sx_flat(how == 2u);
+    for (uint32_t k = 0; k < 144u; k++) {
+        const float centre = 12.5f + (float)k;
+        const float at[3][2] = {{20.0f, centre - 0.1875f}, {k / 24u & 1u ? 132.5f : 117.5f, centre + (float)((int)(k % 24u) - 8) / 128.0f},
+                                {200.0f, centre + 0.1875f}};
+        const uint32_t first = s_gq_v;
+        if (k % 48u == 0u) sx_cull_mode(k / 48u);
+        for (uint32_t i = how == 1u ? 0u : 1u; i < 4u; i++) {       /* a strip starts with a triangle without an area */
+            const uint32_t c = i == 0u ? 0u : back && i > 1u ? 4u - i : i - 1u;
+            sx_vert(how == 2u, 0, 0, 0xff332211u, at[c][down], at[c][1u - down]);
+        }
+        gq_prim(how == 1u ? 4u : 3u, first);
+    }
+    if (!sx_submit()) return 0;
+    for (uint32_t cull = 0; cull < 3u; cull++) {
+        for (uint32_t k = 0; k < 48u; k++) {
+            const uint32_t across = 12u + 48u * cull + k;
+            uint32_t low = 0, high = 0, n = 0;
+            for (uint32_t i = 0; i < 256u; i++) {
+                if (!sx_drawn(down ? across : i, down ? i : across)) continue;
+                if (n++ == 0u) low = i;
+                high = i;
+            }
+            s_gq_row[k] = n == 0u ? SX_NONE : low | high << 10 | n << 20;
+            s_sx_shown += n;
+        }
+        SX_NAME("cs-%c-%s-%c-%s", down ? 'y' : 'x', kind[how], back ? 'r' : 'o', sx_cull[cull]);
+        sx_write(48u);
+    }
+    return 1;
+}
+
+static int sx_group_cull(void)
+{
+    int ok;
+    sx_open("cu");
+    if (!sx_close("cu", sx_draw_cu())) return 0;
+    sx_open("cs");
+    ok = 1;
+    for (uint32_t which = 0; which < 12u && ok; which++) ok = sx_draw_cs(which);
+    return sx_close("cs", ok);
+}
+
+/* ---- Edges on sixteenths ---- */
+static const uint8_t sx_texels[4] = {12u, 8u, 16u, 24u};
+
+/* 256 sprites in rows 16 band to 16 band + 15: f is i / 16, g is i % 16. Along x each has a row of 16 pixels, along y a column. */
+static void sx_band(uint32_t band, uint32_t down, int transformed, uint32_t texels, int mirrored, int strip)
+{
+    const uint32_t first = s_gq_v;
+    for (uint32_t i = 0; i < 256u; i++) {
+        const float low = 2.0f + (float)(i >> 4) / 16.0f, high = 14.0f + (float)(i & 15u) / 16.0f, top = (float)(16u * band);
+        const float a = mirrored ? (float)(8u + texels) : 8.0f, b = mirrored ? 8.0f : (float)(8u + texels);
+        const float left = (float)(16u * (i & 15u)), row = top + (float)(i >> 4), column = (float)i;
+        const struct sx_sprite x = {a, 5, left + low, row, b, 6, left + high, row + 1.0f}, y = {5, a, column, top + low, 6, b, column + 1.0f, top + high};
+        const struct sx_sprite *const s = down ? &y : &x;
+        if (strip) {
+            sx_put(transformed, s, 1);
+        } else {
+            sx_vert(transformed, s->u0, s->v0, 0xffffffffu, s->x0, s->y0);
+            sx_vert(transformed, s->u1, s->v1, 0xffffffffu, s->x1, s->y1);
+        }
+    }
+    if (!strip) gq_prim(6u, first);
+}
+
+static void sx_band_records(const char *name, uint32_t band, uint32_t down)
+{
+    for (uint32_t f = 0; f < 16u; f++) {
+        memset(s_gq_row, 0, sizeof(s_gq_row));
+        for (uint32_t i = 0; i < 256u; i++) {
+            const uint32_t x = down ? 16u * f + i / 16u : i, y = 16u * band + (down ? i % 16u : f);
+            s_gq_row[i / 4u] |= (s_sx_px[y * 512u + x] >> (down ? 8u : 0u) & 255u) << (8u * (i % 4u));
+            s_sx_shown += (uint32_t)sx_drawn(x, y);
+        }
+        SX_NAME("%s-%u", name, (unsigned int)f);
+        sx_write(64u);
+    }
+}
+
+static int sx_draw_ed(void)
+{
+    char name[28];
+    for (uint32_t list = 0; list < 5u; list++) {
+        const uint32_t down = list & 1u, bands = list == 4u ? 4u : 8u;
+        const int w1 = list == 2u || list == 3u;
+        if (!sx_ready()) return 0;
+        sx_state(0u, 0u, 0, w1);
+        for (uint32_t b = 0; b < bands; b++) {
+            if (list == 4u) sx_band(b, b & 1u, 0, sx_texels[b >> 1], 0, 1);
+            else sx_band(b, down, w1, sx_texels[b >> 1], (b & 1u) != 0u, 0);
+        }
+        if (!sx_submit()) return 0;
+        for (uint32_t b = 0; b < bands; b++) {
+            if (list == 4u) snprintf(name, sizeof(name), "ed-%c-thru-strip%u", "xy"[b & 1u], (unsigned int)sx_texels[b >> 1]);
+            else snprintf(name, sizeof(name), "ed-%c-%s-%u%s", "xy"[down], w1 ? "w1" : "thru", (unsigned int)sx_texels[b >> 1], b & 1u ? "m" : "");
+            sx_band_records(name, b, list == 4u ? b & 1u : down);
+        }
+    }
+    return 1;
+}
+
+static int sx_draw_es(void)
+{
+    char name[28];
+    for (uint32_t texture = 1; texture <= 2u; texture++) {
+        if (!sx_ready()) return 0;
+        sx_state(texture, SX_LINEAR, 1, 0);
+        for (uint32_t b = 0; b < 4u; b++) sx_band(b, 0u, 0, sx_texels[b >> 1], (b & 1u) != 0u, 0);
+        if (!sx_submit()) return 0;
+        for (uint32_t b = 0; b < 4u; b++) {
+            snprintf(name, sizeof(name), "es-%u%s-%c", (unsigned int)sx_texels[b >> 1], b & 1u ? "m" : "", texture == 1u ? 'n' : 'w');
+            sx_band_records(name, b, 0u);
+        }
+    }
+    return 1;
+}
+
+static int sx_group_edges(void)
+{
+    sx_open("ed");
+    if (!sx_close("ed", sx_draw_ed())) return 0;
+    sx_open("es");
+    return sx_close("es", sx_draw_es());
+}
+
+/* ---- A level top ---- */
+/* Where triangle i's upper left corner stands. i is 8 shift + m. */
+static uint32_t sx_top_x(uint32_t i) { return 40u * (i % 6u) + (sx_low[i >> 3] < 0 ? 27u : 1u); }
+static uint32_t sx_top_y(uint32_t i) { return 16u * (i / 6u) + 2u; }
+
+static int sx_draw_tops(int transformed, uint32_t order)
+{
+    if (!sx_ready()) return 0;
+    sx_state(0u, 0u, 0, transformed);
+    for (uint32_t i = 0; i < 96u; i++) {
+        const uint32_t texels = i & 4u ? 16u : 8u;
+        for (uint32_t k = 0; k < 3u; k++) {
+            const uint32_t c = sx_order[order][k], right = c == 1u, bottom = c == 2u;
+            sx_vert(transformed, (float)(8u + texels * (right ^ (i & 1u))), (float)(8u + texels * (bottom ^ (i >> 1 & 1u))), 0xffffffffu,
+                    (float)((int)sx_top_x(i) + (right ? 12 : bottom ? sx_low[i >> 3] : 0)), (float)(sx_top_y(i) + 12u * bottom));
+        }
+    }
+    gq_prim(3u, 0u);
+    return sx_submit();
+}
+
+static int sx_draw_lt(void)
+{
+    for (uint32_t pass = 0; pass < 2u; pass++) {
+        if (!sx_draw_tops(pass != 0u, 0u)) return 0;
+        for (uint32_t i = 0; i < 96u; i++) {
+            const uint32_t x0 = sx_top_x(i), y0 = sx_top_y(i), from = sx_low[i >> 3] < 0 ? x0 - 26u : x0 - 1u;
+            uint32_t n = 0;
+            for (uint32_t r = 0; r < 12u; r++) {
+                uint32_t place = 255u, count = 0;
+                for (uint32_t x = from; x < from + 39u; x++) {
+                    if (!sx_drawn(x, y0 + r)) continue;
+                    if (count++ == 0u) place = x + 26u - x0;
+                    if (n < 116u) {
+                        const uint32_t shift = 16u * (n & 1u), word = 6u + n / 2u;
+                        s_gq_row[word] = (s_gq_row[word] & ~(0xffffu << shift)) | (s_sx_px[(y0 + r) * 512u + x] & 0xffffu) << shift;
+                        s_sx_shown++;
+                    }
+                    n++;
+                }
+                s_gq_row[r / 2u] = (s_gq_row[r / 2u] & ~(0xffffu << (16u * (r & 1u)))) | (place | count << 8) << (16u * (r & 1u));
+            }
+            SX_NAME("lt-%s-%u-%u", pass ? "w1" : "thru", (unsigned int)(i >> 3), (unsigned int)(i & 7u));
+            sx_write(64u);
+        }
+    }
+    return 1;
+}
+
+static int sx_draw_lo(void)
+{
+    static uint32_t sums[12][24];
+    for (uint32_t order = 0; order < 6u; order++) {
+        if (!sx_draw_tops(0, order)) return 0;
+        for (uint32_t i = 0; i < 96u; i += 2u) {
+            const uint32_t x0 = sx_top_x(i), y0 = sx_top_y(i), from = sx_low[i >> 3] < 0 ? x0 - 26u : x0 - 1u;
+            uint32_t sum = 2166136261u;
+            for (uint32_t p = 0; p < 39u * 12u; p++) sum = (sum ^ s_sx_px[(y0 + p / 39u) * 512u + from + p % 39u]) * 16777619u;
+            sums[i >> 3][6u * (i >> 1 & 3u) + order] = sum;
+        }
+    }
+    for (uint32_t s = 0; s < 12u; s++) {
+        SX_NAME("lo-%u", (unsigned int)s);
+        hle_record(s_sx_name, gq_status(), 0, sums[s], 24);
+    }
+    return 1;
+}
+
+static int sx_draw_lc(void)
+{
+    static const uint32_t colour[3] = {0xff1ec80au, 0xff6414fau, 0xfff0825au};
+    if (!sx_ready()) return 0;
+    sx_flat(0);
+    gq_w(0x50u, 1u);
+    for (uint32_t i = 0; i < 24u; i++) {
+        const uint32_t t = i / 3u, c = i % 3u;
+        sx_vert(0, 0, 0, colour[c], (float)(110 + 256 * (int)(t & 1u) + (c == 1u ? 64 : c == 2u ? sx_far[t] : 0)), (float)(10u + 52u * (t >> 1) + (c == 2u ? 48u : 0u)));
+    }
+    gq_prim(3u, 0u);
+    if (!sx_submit()) return 0;
+    for (uint32_t t = 0; t < 8u; t++) {
+        static uint32_t pixels[26u * 64u];
+        const uint32_t from = 10u + 256u * (t & 1u), y0 = 10u + 52u * (t >> 1);
+        uint32_t n = 0;
+        memset(pixels, 0xff, sizeof(pixels));
+        for (uint32_t r = 0; r < 48u; r++) {
+            uint32_t place = 255u, count = 0;
+            for (uint32_t x = 0; x < 184u; x++) {
+                if (!sx_drawn(from + x, y0 + r)) continue;
+                if (count++ == 0u) place = x;
+                if (n < 26u * 64u) { pixels[n++] = s_sx_px[(y0 + r) * 512u + from + x]; s_sx_shown++; }
+            }
+            s_gq_row[r / 2u] = (s_gq_row[r / 2u] & ~(0xffffu << (16u * (r & 1u)))) | (place | count << 8) << (16u * (r & 1u));
+        }
+        SX_NAME("lc-%u-rows", (unsigned int)t);
+        sx_write(24u);
+        for (uint32_t k = 0; k < 26u; k++) {
+            SX_NAME("lc-%u-%u", (unsigned int)t, (unsigned int)k);
+            hle_record(s_sx_name, gq_status(), 0, &pixels[64u * k], 64);
+        }
+    }
+    return 1;
+}
+
+static int sx_group_tops(void)
+{
+    sx_open("lt");
+    if (!sx_close("lt", sx_draw_lt())) return 0;
+    hle_step("lo");
+    if (!sx_draw_lo()) return 0;
+    sx_open("lc");
+    return sx_close("lc", sx_draw_lc());
+}
+
+static int sx_draw_all(void)
+{
+    static const uint16_t pixels_6419[4][2] = {{153, 12}, {0, 12}, {272, 12}, {1, 12}}, pixels_6099[4][2] = {{12, 13}, {12, 13}, {254, 12}, {58, 23}};
+    uint32_t first[5], out[6];
+    memset(s_gq_row, 0xff, sizeof(s_gq_row));
+    if (!sx_controls()) return 0;
+    for (uint32_t i = 0; i < 320u; i++) {       /* i from 256 on is level 1 */
+        const uint32_t x = i < 256u ? i & 15u : i & 7u, y = i < 256u ? i >> 4 : i >> 3 & 7u;
+        s_gq.tex[SX_N + i] = 0xff010000u | (gq_hash(i) & 0xfe0000u) | (i & 240u) << 8 | (i & 15u) << 4;
+        s_gq.tex[SX_W + i] = gq_rgba(x & 1u ? 254u : 0u, y & 1u ? 254u : 0u, i < 256u ? 1u : 129u, 255u);
+    }
+    if (!sx_whole_pixels("px-6419", pixels_6419, 0) || !sx_group_st()) return 0;
+    memcpy(first, s_sx_sum, sizeof(first));
+    if (!sx_group_sh() || !sx_whole_pixels("px-6099", pixels_6099, 1) || !sx_group_re() || !sx_group_cull() || !sx_group_edges() ||
+        !sx_group_tops()) return 0;
+    s_sx_quiet = 1;
+    const int ok = sx_group_st();
+    s_sx_quiet = 0;
+    out[5] = 0;
+    for (uint32_t i = 0; i < 5u; i++) { out[i] = s_sx_sum[i]; out[5] += s_sx_sum[i] != first[i]; }
+    hle_record("again-st", ok ? "PASS" : "FAIL", 0, out, 6);
+    return ok;
+}
+
+static int sx_run(void)
+{
+    volatile uint32_t *const fb = (volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB);
+    hle_step("vram-save");
+    if (sceGeDrawSync(1) != PSP_GE_LIST_DONE) return 0;
+    for (uint32_t i = 0; i < SX_WORDS; i++) { s_sx_save[i] = fb[i]; fb[i] = SX_MARK; }
+    const int go_on = sx_draw_all();
+    uint32_t back = SX_NONE;
+    const int idle = !s_gq_pending && sceGeDrawSync(1) == PSP_GE_LIST_DONE;
+    if (s_sx_why != 0u) s_gq_stop = 0xfffffff0u + s_sx_why;
+    if (!idle || s_sx_why == 5u) hle_need_restart(HLE_STEP_LINE("restart-needed"));
+    if (idle) {                         /* or the GE may still draw: nothing is touched */
+        hle_step("vram-restore");
+        back = 0;
+        for (uint32_t i = 0; i < SX_WORDS; i++) fb[i] = s_sx_save[i];
+        __asm__ volatile("sync" ::: "memory");
+        for (uint32_t i = 0; i < SX_WORDS; i++) back += fb[i] != s_sx_save[i];
+    }
+    hle_record("vram-restore", back == 0u ? "PASS" : "FAIL", 0, &back, 1);
+    return go_on;
+}
+#endif /* GE_CASE_SPRITE_TEXELS */
+
 #if GQ_MENU
 static int gp_run(void)
 {
@@ -12688,6 +13467,8 @@ static int gq_run(void)
     return lt_run();
 #elif PSP_ORACLE_CASE == GE_CASE_WIDE
     return ww_run();
+#elif PSP_ORACLE_CASE == GE_CASE_SPRITE_TEXELS
+    return sx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_STEPS
     return gx_run();
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND

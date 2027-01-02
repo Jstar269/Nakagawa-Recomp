@@ -5343,6 +5343,28 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-SPRITE-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "PLANNED. Case 346 has no PSP capture.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_sprite_texels.prx",
+        "apis": [
+          "sceGeEdramGetAddr", "sceGeListEnQueue", "sceGeListSync", "sceGeDrawSync", "sceGeBreak", "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "sceKernelGetCompiledSdkVersion", "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": ["ge-sprite-texels"],
+        "case_ids": [
+          "must-fail", "ctl-*", "px-6419", "st-*", "sh-*", "px-6099", "re-*", "cu-*", "cs-*", "ed-*", "es-*", "lt-*", "lo-*", "lc-*",
+          "again-st", "vram-restore", "ge-sprite-texels-done"
+        ],
+        "invariant": "#6419, #6099, #6422, #6244. Record the texel, or the smooth filter's weight, of every pixel of stretched sprites as given, mirrored, turned, as two triangles and with u moved a little; the pixels of slivers whose direction changes when a corner is put on sixteenths of a pixel, with culling off and in both directions; the texels of sprites with edges on sixteenths; and the texels and smooth colours of triangles with a level top whose bottom corner lies left of it, below it or right of it. One cell of ge-exact-rest and one of ge-texel-edges are the control.",
+        "issues": [6419, 6099, 6422, 6244],
+        "risk": "Game context only. No scanout, bounded lists, 512 KiB of VRAM saved and restored. Textures are in main memory. After a list that does not end nothing more is queued and the program refuses to unload.",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-TALL-001",
         "status": "implemented",
         "hardware_evidence": "NOT_RUN",
