@@ -187,6 +187,11 @@ We aim to respond promptly and will remove material where appropriate.
   Enterprises; that text is also in `third_party/licenses/rcheevos-MD5.txt`.
 - **OpenXR-SDK headers 1.1.65** — `Apache-2.0 OR MIT`, Copyright 2017-2026 The Khronos Group Inc. The
   byte-identical headers, both licence texts and the pinned manifest are under `src/rt/xr/openxr/`.
+- **libadrenotools `8fae8ce254dfc1344527e05301e43f37dea2df80` and liblinkernsbypass
+  `aa3975893d83ef1bc84c321ec60c65fbf1287887`** — `BSD-2-Clause`, Copyright (c) 2021 Billy Laws. The part that opens
+  Android's `libvulkan.so` with a graphics driver the player added; the licence, the manifest and the LOCAL DELTAs are
+  under `third_party/adrenotools/`. It is built into the Android app for arm64 only. Upstream's `kgsl.h`
+  (`GPL-2.0 WITH Linux-syscall-note`) is not imported, and no graphics driver is included.
 - **xBRZ 1.9** — `GPL-3.0-only`, Copyright (C) Zenju, with the author's linking exception for
   MAME, FreeFileSync, Snes9x and ePSXe kept unchanged. The pixel-art scaler is a C translation
   of the upstream C++ release (LOCAL DELTA), pinned to release 1.9 (`xBRZ_1.9.zip`, 2026-01-24;

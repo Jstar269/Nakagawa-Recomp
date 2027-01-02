@@ -143,6 +143,21 @@
             android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode"
             android:preferMinimalPostProcessing="true" />
 
+        <!-- The page for a graphics driver the player added (GpuDriverActivity, #6474), a page of its own
+             in the app's main process. Android opens it from the app's entry in its Settings, so it
+             is exported; it takes nothing from the start that opens it. -->
+        <activity
+            android:name=".GpuDriverActivity"
+            android:label="@string/gpu_driver_title"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="layoutDirection|locale|density|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|touchscreen|colorMode">
+            <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <!-- Keeps a package build going while the screen is off (BuildService, #5103). In the
              main process, whose child the build is. -->
         <service

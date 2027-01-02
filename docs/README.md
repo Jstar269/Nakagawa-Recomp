@@ -259,6 +259,7 @@ Every substantial document carries one status.
 | `PLATFORM_PORTABILITY.md` | CURRENT | Portability plan; host-neutral gate is not platform support |
 | `LINUX_DEVELOPMENT.md` | CURRENT | Linux/WSL dev commands and gate inventory (issue #306) |
 | `ANDROID_DEVELOPMENT.md` | CURRENT | Android build, emulator run and status (issue #360) |
+| `ANDROID_GPU_DRIVER.md` | CURRENT | Android: a graphics driver the player adds, its checks, the way back and the device test (#6474) |
 | `ENHANCEMENT_CONTRACT.md` | CURRENT | Enhancement contract, package validator, and declarative 60 Hz frame-rate rescale AOT epoch; the three play modes |
 | `STATIC_VERIFY.md` | CURRENT | Oracle-free verification and blocked external-input gates |
 | `LLVM_BACKEND.md` | CURRENT | Opt-in LLVM IR backend (#330): design, first-stage scope, verification and the in-process stage |

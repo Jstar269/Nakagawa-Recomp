@@ -1175,6 +1175,7 @@ public class LauncherActivity extends SDLActivity {
             mLayout.addView(mGround, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         }
         if (install != null && mLayout != null) mUnpackPanel = new UnpackPanel(this, install);
+        GpuDriverActivity.offer(this);
         mJavaReady = SystemClock.elapsedRealtime();
     }
 

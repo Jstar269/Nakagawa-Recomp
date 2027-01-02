@@ -98,6 +98,9 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 - **xBRZ 1.9 — Zenju** — GPL-3.0, with the author's linking exception kept unchanged. The pixel-art scaler behind
   Ace Mode's texture scaling, translated from C++ to C (a LOCAL DELTA, checked against the upstream release's output)
   in [`third_party/xbrz/`](third_party/xbrz/PROVENANCE.md).
+- **libadrenotools and liblinkernsbypass — Billy Laws** — BSD-2-Clause. The Android app's way to open a graphics driver
+  the player adds, without root: the part that loads a custom driver, with local changes, in
+  [`third_party/adrenotools/`](third_party/adrenotools/PROVENANCE.md). No graphics driver is included.
 - **AMD FidelityFX SDK (FSR 3) — Advanced Micro Devices, Inc.** — MIT. The FSR 3.1.6 upscaler's eight compute passes,
   frame generation's seventeen (frame interpolation and optical flow) and the headers they include, from FidelityFX
   SDK v2.4.0 (commit `7539ae8b6568ad29ed78a753404351daf3b5cca7`), in

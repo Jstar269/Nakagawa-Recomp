@@ -1141,6 +1141,26 @@
         ]
       },
       {
+        "id": "libadrenotools",
+        "name": "libadrenotools and liblinkernsbypass (subset)",
+        "spdx_id": "BSD-2-Clause",
+        "upstream_origin": "https://github.com/bylaws/libadrenotools",
+        "upstream_revision": "8fae8ce254dfc1344527e05301e43f37dea2df80, with liblinkernsbypass at aa3975893d83ef1bc84c321ec60c65fbf1287887",
+        "disposition": "statically_linked_subset",
+        "notice_file": "libadrenotools.txt",
+        "copyright_notices": [
+          "Copyright (c) 2021 Billy Laws"
+        ],
+        "note": "Only in the Android app, for arm64: opens Android's own libvulkan.so with a graphics driver the player added (android/app/gpu_driver.cmake; third_party/adrenotools/PROVENANCE.md, with LOCAL DELTAs). No driver is included, and upstream's kgsl.h, which is GPL-2.0 WITH Linux-syscall-note, is not imported.",
+        "license_texts": [
+          {
+            "file": "third_party/adrenotools/LICENSE",
+            "copied_from": "libadrenotools LICENSE at the pinned commit, imported byte-identical; liblinkernsbypass carries the same bytes",
+            "sha256": "7ea796e199e46093c2f5c391697bce5abeacd02b7216aa0a84e5839afb5584f3"
+          }
+        ]
+      },
+      {
         "id": "openxr-headers",
         "name": "Khronos OpenXR headers",
         "spdx_id": "Apache-2.0 OR MIT",

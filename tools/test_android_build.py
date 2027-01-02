@@ -2016,7 +2016,7 @@ class AndroidAppContractTests(unittest.TestCase):
                                           "screenLayout", "screenSize", "smallestScreenSize", "touchscreen",
                                           "colorMode"},
                                          set((handled or "").split("|")))
-        self.assertEqual(found, 4, "the launcher's activity and the title's three entries")
+        self.assertEqual(found, 5, "the launcher's activity, the title's three entries and the graphics driver page")
 
     def test_the_presenter_follows_a_rotated_surface(self) -> None:
         """Rotating a title showed its picture on its side and stretched: the swapchain was made
@@ -3100,7 +3100,7 @@ int main(int argc, char **argv) {
                      for node in manifest.iter("activity")}
         self.assertEqual(processes, {".LauncherActivity": None, ".TitleActivity": ":title",
                                      ".TitleActivity$Landscape": ":title",
-                                     ".TitleActivity$ReverseLandscape": ":title"})
+                                     ".TitleActivity$ReverseLandscape": ":title", ".GpuDriverActivity": None})
         posix = (ROOT / "src" / "core" / "nk_platform_posix.c").read_text(encoding="utf-8")
         android = posix[posix.index("static bool android_read_int("):]
         android = android[:android.index("\nvoid nk_platform_close_process(")]

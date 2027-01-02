@@ -74,6 +74,11 @@ set(BUILD_PLAYER ON CACHE BOOL "" FORCE)
 add_subdirectory("${NK_REPO_ROOT}" nk EXCLUDE_FROM_ALL)
 
 set(nk_android_targets nakagawa_player SDL3-shared SDL3_ttf-shared)
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/gpu_driver.cmake")
+    # Gradle builds the player by name, for every ABI, and these with it.
+    add_dependencies(nakagawa_player hook_impl main_hook nk_gpu_driver nk_gpu_vulkan)
+endif()
 foreach(pair IN LISTS NK_ANDROID_TITLES)
     if(NOT pair MATCHES "^([A-Za-z0-9._-]+)=([A-Za-z0-9._-]+)=(.+)$")
         message(FATAL_ERROR
