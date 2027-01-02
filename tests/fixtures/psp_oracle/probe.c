@@ -13918,6 +13918,8 @@ static uint32_t gqs_enqueue(char op, uint32_t list, uint32_t source) {
 }
 
 static uint32_t gqs_step(const char *token, uint32_t limit) {
+    PspGeBreakParam param;
+    memset(&param, 0, sizeof(param));
     const char op = token[0];
     const uint32_t list = token[1] >= '0' && token[1] <= '9' ? (uint32_t)(token[1] - '0') : 0u;
     const uint32_t source = token[1] != '\0' && token[2] >= '0' && token[2] <= '9' ? (uint32_t)(token[2] - '0') : list;
@@ -13927,7 +13929,7 @@ static uint32_t gqs_step(const char *token, uint32_t limit) {
     case 'v': return (uint32_t)sceGeListUpdateStallAddr(s_gqs_id[list],
                                                        (void *)((uintptr_t)&gqs_words(list)[GQS_MID] + 2u));
     case 'n': return (uint32_t)sceGeListUpdateStallAddr(s_gqs_id[list], gqs_words(list));
-    case 'b': return gqs_answer(sceGeBreak(list == 9u ? -1 : (int)list, NULL));
+    case 'b': return gqs_answer(sceGeBreak(list == 9u ? -1 : (int)list, &param));
     case 'g': return gqs_answer(sceGeContinue());
     case 'w': return gqs_wait(limit);
     case 'p': sceKernelDelayThread(GQS_PAUSE_US); return 0u;
