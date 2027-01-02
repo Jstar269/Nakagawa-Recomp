@@ -3225,7 +3225,8 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   INFERRED, as the one reading that fits every row: the PSP takes the following entry before it calls a handler. Three more
   things are inferred and no row shows them:
-  - a program's `sceKernelStartVTimer` and `sceKernelSetVTimerTime` set the interrupt again when the timer has a handler;
+  - a program's `sceKernelSetVTimerHandler` sets the interrupt again, as `sceKernelSetAlarm` and a delay do in the rows above,
+    and so do `sceKernelStartVTimer` and `sceKernelSetVTimerTime` when the timer has a handler;
   - an interrupt whose time has come is not put off by such a call;
   - a VTimer that a program stops and starts again while it is behind stands in the list by how far it is behind, in front of
     its new start, and so keeps its turn among the other late timers.

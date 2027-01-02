@@ -162,8 +162,9 @@ static uint32_t h_DeleteVTimer(CpuState *s) {
  * The handler runs as a timer interrupt (sched_set_vtimer_hooks), on a nested guest frame like
  * the GE callbacks. When it comes, beside other timers and soon after a Set, is the rule of the timer
  * interrupt it shares with the alarms (sched.c, scheduler_timer_interrupt). A Set, and a Start or a new
- * time with a handler in place, put the timer into the scheduler's list (sched_timer_list_add);
- * a Set does on a PSP (#6438), the other two are inferred from it.
+ * time with a handler in place, put the timer into the scheduler's list (sched_timer_list_add).
+ * That each of the three sets the interrupt again is inferred from SetAlarm and a delay, which do
+ * on a PSP (#6438).
  * Not measured, so the run stops by name: a NULL time pointer (the test
  * notes it crashes) and a SetVTimerHandler from inside the timer's own handler. */
 #define VTIMER_ZERO_ID 0x800201bfu
