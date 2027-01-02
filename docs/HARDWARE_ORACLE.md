@@ -946,6 +946,64 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `two-fd-trunc-writes-last` | A 0x0602 open A, then B writes `abcdefghijkl` (12) and closes (size 12); A writes `WX` (2) at its offset 0 and closes: size 2, content `WX` | Disagrees: the runtime keeps the longer end, 12 bytes `WXcdefghijkl` |
   | `remove-absent` | `sceIoRemove` returns 0, a second one 0x80010002, and `sceIoGetstat` then 0x80010002 | Agrees |
 
+- **PSP-3000 runs of `io-order-and-append` (2027-01-02 UTC, 1 January local time)**: one PSP-3000, game context, system
+  software 6.61 (operator-declared; PSPLink `pspver` reports 6.6.1), ARK 5.3.1 (operator-declared), two launches on boots
+  700 and 702, case 358 in `tests/fixtures/psp_oracle/probe_hle_issues.c` at `5fa49f855df5`. Both are complete and
+  acceptance-eligible: 170 records each, all PASS. That commit is no ancestor of this tree, and the case isn't in this
+  tree. The raw envelopes and host0 logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2027-01-02) |
+  | --- | --- | --- | --- |
+  | `PSP-IO-ORDER-001` | `trunc-beside-read`, `append-*`, `no-append`, `no-append-async`, `one-write`, `two-*`, `read-beside-write`, `write-beside-read`, `open-after-write`, `create-beside`, `three-*`, `prio-range`, `refused` | the times of single calls, `busy-*`, `cb-*` and `last-*`; the bytes in the gap of `no-append-past`; other devices than `ms0:`; a request by a thread of another priority than 0x20; `PSP_O_TRUNC` beside a write-only handle; another console | MEASURED |
+
+  Each cell ran twice in a launch, once by a program that declares no SDK version (`n-` before its name) and once after
+  it declared 6.06 (`s-`). All four answers agree in every word below. The file is a 16-byte one on the Memory Stick,
+  all `A`, unless a cell says otherwise; A and B are handles.
+
+  | Cell | Measured | Runtime |
+  | --- | --- | --- |
+  | `trunc-beside-read` (#6499) | With A open for reading, a 0x0602 open answers `0x8001000d`. The size stays 16 and A reads the old bytes | Agrees (`test_io_trunc_beside_open`) |
+  | `append-write`, `append-read`, `append-new` | After an open with `PSP_O_APPEND` the position is the file's end, 16, or 0 in a new file. Each write goes to the end, wherever the position was, and leaves the position there; a read moves it as usual | Agrees (`test_io_append_position`, `test_fd_append_progress`) |
+  | `two-end-*`, `two-old-end-*`, `read-beside-write`, `write-beside-read` (#6407) | A handle keeps the length from its own open: when B has made the file longer, a seek of A to the end still gives 16 and a read there 0 bytes, also after B's close | Agrees (`test_ms0_own_length`) |
+  | `two-old-end-*`, `two-short-*`, `two-write-only`, `two-on-new`, `append-two`, `append-beside` (#6407) | A write and the close of a handle that may write store that handle's own length as the file's. So a handle with an older end cuts off what the other one added, and the last close decides: 24 bytes become 20 or 16, and in `two-on-new` 8 become 0. A second append handle writes over the first one's bytes | Disagrees on purpose: the file never gets shorter that way, which protects a save |
+  | `open-after-write`, `create-beside`, `two-read-only` | A handle opened after B's write sees the new size and the new bytes while B is open; `PSP_O_CREAT` on an open file changes nothing; two reading handles have a position each | Agrees |
+
+  *Three requests at once.* A thread of priority 0x20 asks for 64 KiB through F, then Y, then Z. Y and Z got the
+  priorities in the cell's name with `sceIoChangeAsyncPriority`, F none. The order in which they end, the same in 100
+  repeats of each cell (`test_io_async_priority_order`):
+
+  | `three-none-none` | `three-20-20` | `three-10-18` | `three-18-10` | `three-18-28` | `three-28-18` | `three-28-30` | `three-30-28` |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | F Y Z | F Y Z | Y Z F | Y Z F | Y F Z | Z F Y | F Y Z | F Z Y |
+
+  The runtime agrees but for `three-18-10`, where it ends Z, Y, F (#6504): on the PSP a request stronger than its caller
+  starts at once, and a stronger one that comes later doesn't overtake it.
+
+  *What the calls refuse* (`test_io_async_refusals`). `prio-range`: `sceIoChangeAsyncPriority` takes -1, 8, 15, 16, 17,
+  32, 111 and 119, and 0x28 while a request runs; it answers `0x80020193` to 0, 1, 7, 120, 126, 127 and 128. `refused`:
+  `sceIoSetAsyncCallback` answers `0x800200d2` to callback 0 and to a deleted one. On a closed handle the poll, the two
+  calls above, `sceIoRead` and `sceIoReadAsync` answer `0x80020323`, and so does `sceIoWriteAsync` on a handle opened for
+  reading. A poll without a request answers `0x8002032a`.
+
+- **PSP-3000 runs of `io-read-then-other-write` (2027-01-02 UTC)**: one PSP-3000, game context, system software 6.61
+  (operator-declared; PSPLink `pspver` reports 6.6.1), ARK 5.3.1 (operator-declared), two launches on boots 922 and 928,
+  case 611 in `tests/fixtures/psp_oracle/probe_all_io.c` at `29e6697f5e62`. Both are complete and acceptance-eligible: 36
+  records each, all PASS, and no word differs between them. That commit is no ancestor of this tree, and neither the case
+  nor its file is in this tree. The raw envelopes and host0 logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2027-01-02) |
+  | --- | --- | --- | --- |
+  | `PSP-IO-TWO-HANDLES-001` | `small*`, `large*`, `border-*`, `all*`, `longer` | a file longer than 70,000 bytes; several threads; an asynchronous read or write; the name `fatms0:`, other letter case or a renamed file; a protected file; another console | MEASURED |
+
+  Handle A has read a part of a file, then handle B writes over bytes that A reads next (#6451). The runtime agrees in
+  all 33 cells (`test_ms0_reads_show_other_writes`).
+
+  - *The next read has the new bytes,* in every cell: in a file of 16 bytes (`small*`) and of 70,000 (`large*`), across
+    each power of two from 512 to 65,536 (`border-*`), and when B wrote the whole file anew and A reads it in pieces of
+    1, 64, 512 or 4,096 bytes or at once (`all*`). It makes no difference whether B was opened first, whether B has
+    closed since, or whether A may write too.
+  - *A still stops at its own end.* When B makes the file longer (`longer`, 16 to 24 bytes), A reads up to byte 16.
+
 - **PSP-3000 single-case runs on public commits `22b027f6` and `7fc1641e` (2026-10-15)**: firmware 6.6.1, PSPLink 3.2.1, operator-declared model PSP-3000. `22b027f6` is the pre-merge head of the change that added the `vfpu-transcendental-corpus`, `hle-timer-order` and `hle-audio-src` probes. The first two probes are unchanged in the merged commit `7fc1641e`, which also changed the `hle-audio-src` pass rule: its two final-cleanup cells became PASS records in place of SKIP records. That case was therefore re-run from `7fc1641e`. Each case was one runner invocation with the `transport-write` preflight, which passed on every launch (PSP-TRANSPORT-001 is not re-cited). A row cites only the cells named in it, and cells not named here are not measured by this entry. Raw envelopes and host0 logs stay in the private campaign directory.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-10-15) |

@@ -3417,11 +3417,13 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         return io_open_trunc_boundary(path);
     /* PSP_O_TRUNC on a file that is still open is refused, and the file keeps its bytes. Measured on a
      * PSP-3000 with PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC beside a read-only descriptor
-     * (io-order-and-append, 2027-01-01, #6499) and a read/write one (PSP-HLE-IO-TRUNC-001 two-fd-view).
-     * Other flags of the second open are inferred. Beside a descriptor that only writes or is being
-     * closed, which no cell measures, the open still cuts the file. */
-    if (memstick_device && (flags & 0x0400u) && !exclusive && io_memstick_file_is_open(path, 1))
+     * (PSP-IO-ORDER-001 trunc-beside-read, #6499) and a read/write one (PSP-HLE-IO-TRUNC-001
+     * two-fd-view). Other flags of the second open and fatms0: are inferred. Beside a descriptor that
+     * only writes or is being closed, which no cell measures, the open still cuts the file. */
+    if (memstick_device && (flags & 0x0400u) && !exclusive && io_memstick_file_is_open(path, 1)) {
+        nk_guest_log("sceIoOpen: %s is still open; PSP_O_TRUNC answers 0x8001000d, the file keeps its bytes\n", path);
         return 0x8001000du;
+    }
     int in_iso = !memstick_device && iso_lookup(path, &lba, &size) == 0;
 
     if (writing || creating || !in_iso) {
@@ -3642,7 +3644,7 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
         s_fds[slot].writable = writing || creating;
         s_fds[slot].write_only = (flags & 0x0003u) == 0x0002u;
         s_fds[slot].append = (writing || creating) && (flags & 0x0100u) != 0u;
-        /* The position after the open is the end of the file (PSP-3000, io-order-and-append, 2027-01-01). */
+        /* The position after the open is the end of the file (PSP-3000, PSP-IO-ORDER-001, #6407). */
         if (s_fds[slot].append) s_fds[slot].off = host_size;
         s_fds[slot].truncated_bytes = truncated_bytes;
         s_fds[slot].truncated_size = truncated_bytes ? truncated_size : 0u;
@@ -4540,9 +4542,10 @@ void io_async_dispatch_tick(void) {
         if (request->state != IO_ASYNC_PENDING ||
             s_io_dispatch_epoch - request->submitted_epoch < 2u)
             continue;
-        /* On a PSP-3000 (io-order-and-append, 2027-01-01) a request without a priority of its own came after
-         * one with 0x18 and before a later one with 0x20; the thread that asked had 0x20. That it counts
-         * with that thread's priority is inferred. */
+        /* On a PSP-3000 (PSP-IO-ORDER-001, #6092) a request without a priority of its own came after one with
+         * 0x18 and before a later one with 0x20; the thread that asked had 0x20. That it counts with that
+         * thread's priority is inferred. Known difference (#6504): there a request stronger than its caller
+         * starts at once and isn't overtaken, so 0x18 ends before a later 0x10; here the later one goes first. */
         const int32_t priority = request->priority ? request->priority : request->thread_priority;
         if (selected == UINT32_MAX || priority < selected_priority ||
             (priority == selected_priority && request->sequence < selected_sequence)) {

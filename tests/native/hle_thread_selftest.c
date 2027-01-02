@@ -9696,6 +9696,19 @@ static void test_npdrm_edata_setup(void) {
            "EDAT: a Memory Stick EDAT reads back its plaintext");
     expect(ms_cell_seek64(fd, 33, 0, &high) == 33 && edata_reads_plain(fd, 33, 36),
            "EDAT: a Memory Stick read from the second block to the end");
+    /* #6451, inferred: the block reader shows what another handle has written since. The cipher is a key stream, so
+     * a turned byte of the file is the same turned byte of the plaintext. */
+    {
+        enum { AT = 40u, DATA_AT = 0x120u };
+        const uint32_t writer = ms_cell_path_call(MS_CELL_OPEN, "ms0:/EDATTEST.EDAT", 0x0003u);
+        MEM_W8(MS_CELL_BACK, s_edata_fixture[DATA_AT + AT] ^ 0xffu);
+        expect(ms_cell_seek64(writer, DATA_AT + AT, 0, &high) == DATA_AT + AT &&
+                   ms_cell_fd_call(MS_CELL_WRITE, writer, MS_CELL_BACK, 1) == 1u &&
+                   ms_cell_fd_call(MS_CELL_CLOSE, writer, 0, 0) == 0u &&
+                   ms_cell_seek64(fd, AT, 0, &high) == AT && ms_cell_fd_call(MS_CELL_READ, fd, MS_CELL_BACK, 1) == 1u &&
+                   MEM_R8(MS_CELL_BACK) == (uint8_t)(~(3u * AT + 7u)),
+               "#6451 a protected file's next block shows another handle's write");
+    }
 finish:
     if (fd >= 3 && fd < 64) (void)ms_cell_fd_call(MS_CELL_CLOSE, fd, 0, 0);
     (void)ms_cell_path_call(MS_CELL_REMOVE, "ms0:/EDATTEST.EDAT", 0);
@@ -13051,8 +13064,8 @@ static void test_ms0_file_rename_stays_in_its_folder(void) {
     free(saved_ms);
 }
 
-/* What a PSP-3000 answered in io-order-and-append (2027-01-01, two boots, equal), except where a row says inferred
- * or unmeasured. All on the Memory Stick. */
+/* What a PSP-3000 answered in io-order-and-append (PSP-IO-ORDER-001, two boots, equal), except where a comment or a
+ * row says otherwise. All on the Memory Stick. */
 enum {
     RULES_OPEN_ASYNC = 0x89aa9906u, RULES_READ_ASYNC = 0xa0b5a7c2u, RULES_SEEK32 = 0x68963324u,
     RULES_WAIT = 0xe23eec33u, RULES_CLOSE_ASYNC = 0xff5940b6u, RULES_SET_PRIORITY = 0xb293727fu,
@@ -13062,26 +13075,37 @@ enum {
 /* #6499: sceIoOpen with PSP_O_TRUNC on a file that is still open. */
 static void test_io_trunc_beside_open(void) {
     static const char file[] = "ms0:/SAVE.BIN", other[] = "fatms0:/save.bin";
-    static const struct { uint32_t first, second; const char *path; int refused; const char *what; } rows[] = {
-        {1u, 0x602u, file, 1, "trunc-beside-read: a read-only descriptor"},
-        {3u, 0x602u, file, 1, "two-fd-view (PSP-HLE-IO-TRUNC-001): a read/write descriptor"},
-        {1u, 0x603u, file, 1, "inferred: a read/write cut"},
-        {3u, 0x402u, file, 1, "inferred: a cut without PSP_O_CREAT"},
-        {1u, 0x602u, other, 1, "inferred: the file's other name"},
-        {2u, 0x602u, file, 0, "unmeasured, as before: a write-only descriptor"},
+    enum { REFUSED = 0x8001000du, EXISTS = 0x80010011u, OPENS = 0u };
+    static const struct { uint32_t first, second; const char *path; uint32_t answer; const char *what; } rows[] = {
+        {1u, 0x602u, file, REFUSED, "trunc-beside-read: a read-only descriptor"},
+        {3u, 0x602u, file, REFUSED, "two-fd-view (PSP-HLE-IO-TRUNC-001): a read/write descriptor"},
+        {1u, 0x603u, file, REFUSED, "inferred: a read/write cut"},
+        {3u, 0x402u, file, REFUSED, "inferred: a cut without PSP_O_CREAT"},
+        {1u, 0x602u, other, REFUSED, "inferred: the file's other name"},
+        {1u, 0xe02u, file, EXISTS, "inferred: PSP_O_EXCL answers first"},
+        {2u, 0x602u, file, OPENS, "unmeasured, as before: a write-only descriptor"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         expect(names_write(file, "AAAAAAAAAAAAAAAA"), "16 bytes before the cut");
         const uint32_t first = names_call(NAMES_OPEN, file, rows[i].first, 0u);
+        FILE *capture = NULL;
+        int saved = -1;
+        char said[512] = "";
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved);
         const uint32_t second = names_call(NAMES_OPEN, rows[i].path, rows[i].second, 0777u);
-        expect(first < 64u && (rows[i].refused ? second == 0x8001000du : second < 64u), rows[i].what);
-        expect(names_stat(file) == 0u && MEM_R32(NAMES_STAT + 8u) == (rows[i].refused ? 16u : 0u), rows[i].what);
-        if (rows[i].refused)
+        if (capturing) hle_data_stderr_capture_end(capture, saved, said, sizeof(said));
+        const uint32_t answer = rows[i].answer;
+        expect(first < 64u && (answer != OPENS ? second == answer : second < 64u), rows[i].what);
+        expect(!capturing || (strstr(said, "is still open") != NULL) == (answer == REFUSED), "a refused cut is logged");
+        expect(names_stat(file) == 0u && MEM_R32(NAMES_STAT + 8u) == (answer != OPENS ? 16u : 0u), rows[i].what);
+        if (answer != OPENS)
             expect(names_fd_call(NAMES_READ, first, NAMES_DATA, 8u) == 8u &&
-                       !memcmp(SR_HOST_LINEAR(NAMES_DATA), "AAAAAAAA", 8u), "the first descriptor reads on");
+                       !memcmp(SR_HOST_LINEAR(NAMES_DATA), "AAAAAAAA", 8u) &&
+                       names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0x80020323u,
+                   "two-fd-view: the first descriptor reads on, and the refused id is no descriptor");
         else if (second < 64u) expect(names_fd_call(NAMES_CLOSE, second, 0u, 0u) == 0u, "the cut file closes");
         expect(names_fd_call(NAMES_CLOSE, first, 0u, 0u) == 0u, "the first descriptor closes");
-        if (rows[i].refused)
+        if (answer != OPENS)
             expect(names_read_is(file, "AAAAAAAAAAAAAAAA") && names_write(file, "new") && names_read_is(file, "new"),
                    "the file kept its 16 bytes, and with every descriptor closed it can be cut");
     }
@@ -13123,7 +13147,9 @@ static void test_io_append_position(void) {
 }
 
 /* The three-* rows: F, Y and Z are asked for in this order by a thread of priority 0x20; Y and Z get these priorities
- * first (0: none). `order` is how the requests end. */
+ * first (0: none). `order` is how the requests end here, as on the PSP but for one known difference (#6504): in
+ * three-18-10 a PSP ends Y, Z, F, because a request stronger than its caller starts at once and isn't overtaken. The
+ * last row, where Z asks for -1, is in no recording (inferred). */
 static void test_io_async_priority_order(void) {
     static const char file[] = "ms0:/ORDER.BIN";
     static const struct { uint32_t y, z; const char *order; } rows[] = {
@@ -13156,6 +13182,29 @@ static void test_io_async_priority_order(void) {
         expect(strcmp(order, rows[i].order) == 0, "requests end by priority, and one without comes after 0x18");
         for (int k = 0; k < 3; k++) expect(names_fd_call(NAMES_CLOSE, fd[k], 0u, 0u) == 0u, "the row's file closes");
     }
+    /* Inferred: a request without a priority counts with its thread's, here 0x20 first and then 0x10. */
+    const int keep = s_cur, thread = keep >= 0 ? keep : 0, was = s_tcb[thread].priority;
+    uint32_t pair[2];
+    char order[3] = "";
+    size_t ended = 0;
+    for (int k = 0; k < 2; k++) pair[k] = names_call(NAMES_OPEN, file, 1u, 0u);
+    s_cur = thread;
+    for (int k = 0; k < 2; k++) {
+        CpuState cpu = {.r = {[4] = pair[k], [5] = 1u}};
+        s_tcb[thread].priority = k ? 0x10 : 0x20;
+        expect(sr_hle_test_io_lseek32_async(&cpu) == 0u, "the thread's request is taken");
+    }
+    s_tcb[thread].priority = was;
+    s_cur = keep;
+    for (int import = 0; import < 3; import++) {
+        sr_hle_test_io_async_import_boundary();
+        for (int k = 0; k < 2; k++) {
+            CpuState cpu = {.r = {[4] = pair[k], [5] = NAMES_DATA}};
+            if (ended < 2u && sr_hle_test_io_poll_async(&cpu) == 0u) order[ended++] = "12"[k];
+        }
+    }
+    expect(strcmp(order, "21") == 0, "a stronger thread's request ends before a weaker thread's earlier one");
+    for (int k = 0; k < 2; k++) expect(names_fd_call(NAMES_CLOSE, pair[k], 0u, 0u) == 0u, "the pair's file closes");
     expect(names_call(NAMES_REMOVE, file, 0u, 0u) == 0u, "the priority rows' file goes");
 }
 
@@ -13193,7 +13242,7 @@ static void test_io_async_refusals(void) {
 }
 
 /* #6451: what one handle writes is in the next read of every other handle, and each handle keeps the length from
- * its own open. The rows of io-read-then-other-write (PSP-3000, 2027-01-02, two boots, equal), except where a
+ * its own open. The rows of io-read-then-other-write (PSP-IO-TWO-HANDLES-001, two boots, equal), except where a
  * name says inferred: A reads `first` bytes at `at`, B writes `write` letters B at `to`, A reads on. */
 enum { READS_B_FIRST = 1, READS_A_WRITES = 2, READS_B_CLOSES = 4, READS_LATE = 8, READS_ONE = 16, READS_NAMES = 32 };
 typedef struct {
@@ -13319,6 +13368,60 @@ static void test_ms0_reads_show_other_writes(void) {
            "#6451 the protected file's reader sees them as well");
     expect(names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u &&
                names_call(NAMES_REMOVE, "ms0:/READS2.BIN", 0u, 0u) == 0u, "the renamed file goes");
+}
+
+/* #6451, what the rows leave out (inferred): a write made with sceIoWriteAsync, bytes that depend on their place, a
+ * read that the host fails, and on a host that keeps them apart two files whose names differ only in letter case. */
+static void test_ms0_reads_past_the_buffer(const char *root) {
+    enum { BIG = 20000u, TO = 0x09100000u, FROM = 0x09120000u, WRITE_ASYNC = 0x0facab19u };
+    static const char path[] = "ms0:/PLACE.BIN";
+    static uint8_t bytes[BIG];
+    memset(bytes, 'A', sizeof(bytes));
+    fd_guest_copy(FROM, bytes, BIG);
+    const uint32_t made = names_call(NAMES_OPEN, path, NAMES_CREATE, 0777u);
+    expect(names_fd_call(NAMES_WRITE, made, FROM, BIG) == BIG && names_fd_call(NAMES_CLOSE, made, 0u, 0u) == 0u,
+           "a file longer than one buffer");
+    const uint32_t a = names_call(NAMES_OPEN, path, 1u, 0u), b = names_call(NAMES_OPEN, path, 3u, 0u);
+    expect(names_fd_call(NAMES_READ, a, TO, 1u) == 1u, "A has read from it");
+    for (uint32_t i = 0; i < BIG; i++) bytes[i] = (uint8_t)(i * 7u + (i >> 8));
+    fd_guest_copy(FROM, bytes, BIG);
+    expect(names_fd_call(WRITE_ASYNC, b, FROM, BIG) == 0u && names_fd_call(RULES_WAIT, b, NAMES_DATA, 0u) == 0u &&
+               MEM_R32(NAMES_DATA) == BIG && names_fd_call(NAMES_READ, a, TO, 4u) == 4u &&
+               !memcmp(SR_HOST_LINEAR(TO), bytes + 1, 4u), "#6451 a read shows what sceIoWriteAsync wrote");
+    memset(SR_HOST_LINEAR(TO), 0, BIG);
+    expect(names_fd_call(NAMES_READ, a, TO, BIG) == BIG - 5u && !memcmp(SR_HOST_LINEAR(TO), bytes + 5, BIG - 5u),
+           "#6451 a long read has every byte in its place");
+
+    char host[600], text[8] = "";
+    snprintf(host, sizeof(host), "%s/write-only.tmp", root);
+    FILE *bad = fopen(host, "wb"), *good = bad ? sr_hle_test_io_replace_host(a, bad) : NULL;
+    expect(good && names_fd_call(RULES_SEEK32, a, 5u, 0u) == 5u &&
+               names_fd_call(NAMES_READ, a, TO, 8u) == 0x80010005u, "#6451 a read that the host fails is an error");
+    if (good) (void)sr_hle_test_io_replace_host(a, good);
+    if (bad) fclose(bad);
+    expect(names_fd_call(RULES_SEEK32, a, 0u, 1u) == 5u && names_fd_call(NAMES_READ, a, TO, 1u) == 1u &&
+               MEM_R8(TO) == bytes[5], "#6451 and the position stays");
+    expect(names_fd_call(NAMES_CLOSE, a, 0u, 0u) == 0u && names_fd_call(NAMES_CLOSE, b, 0u, 0u) == 0u &&
+               names_call(NAMES_REMOVE, path, 0u, 0u) == 0u, "the long file goes");
+
+    FILE *f = NULL;
+    for (int upper = 0; upper < 2; upper++) {
+        snprintf(host, sizeof(host), "%s/%s", root, upper ? "CASE.BIN" : "case.bin");
+        f = fopen(host, "wb");
+        expect(f && fputs(upper ? "UPPER" : "lower", f) >= 0 && fclose(f) == 0, "a file of each spelling");
+    }
+    snprintf(host, sizeof(host), "%s/case.bin", root);
+    f = fopen(host, "rb");
+    if (f) { (void)!fread(text, 1, 5, f); fclose(f); }
+    if (strcmp(text, "lower") == 0) { /* this host keeps them apart */
+        const uint32_t lower = names_call(NAMES_OPEN, "ms0:/case.bin", 1u, 0u);
+        const uint32_t cut = names_call(NAMES_OPEN, "ms0:/CASE.BIN", 0x602u, 0777u);
+        expect(lower < 64u && cut < 64u && names_fd_call(NAMES_CLOSE, cut, 0u, 0u) == 0u &&
+                   names_fd_call(NAMES_CLOSE, lower, 0u, 0u) == 0u && names_read_is("ms0:/case.bin", "lower"),
+               "#6499 an open file does not stop a cut of another one that differs in letter case");
+        expect(names_call(NAMES_REMOVE, "ms0:/CASE.BIN", 0u, 0u) == 0u, "the other file goes");
+    }
+    expect(names_call(NAMES_REMOVE, "ms0:/case.bin", 0u, 0u) == 0u, "the file goes");
 }
 
 /* PSP-HLE-IO-NAMES-001. The fixture contains just App/CONFIG.INI. */
@@ -13492,6 +13595,7 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     test_io_async_priority_order();
     test_io_async_refusals();
     test_ms0_reads_show_other_writes();
+    test_ms0_reads_past_the_buffer(ms_root);
     expect(names_read_is("ms0:/app/config.ini", "first"),
            "#5623 sceIoOpen finds a file whose name differs only in case");
     expect(names_stat("ms0:/APP/Config.ini") == 0u && MEM_R32(NAMES_STAT + 8u) == 5u &&

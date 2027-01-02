@@ -439,7 +439,7 @@ uint32_t h_IoWrite(CpuState *s) {
     /* A PSP_O_APPEND write lands at the end of the file, wherever the position was (the host
      * stream is opened to append), so the descriptor's position and size follow it there:
      * after the write the position is the new end and the bytes read back through the
-     * descriptor, as on a PSP-3000 (io-order-and-append, 2027-01-01). There the end is the
+     * descriptor, as on a PSP-3000 (PSP-IO-ORDER-001, #6407). There the end is the
      * descriptor's own, so a write can cover what another descriptor added since the open; here it is
      * the file's, on purpose, and nothing is lost. Publish that offset only on progress. */
     uint32_t write_at = f->off;
@@ -2493,7 +2493,7 @@ static uint32_t h_IoChangeAsyncPriority(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_PRIORITY, "sceIoChangeAsyncPriority");
     if (raw_error != 0u) return raw_error;
-    /* On a PSP-3000 (io-order-and-append, 2027-01-01) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
+    /* On a PSP-3000 (PSP-IO-ORDER-001 prio-range, #6092) 0, 1, 7, 120 and more were refused; -1 and 8 to 119
      * answered 0. Inferred: -1 takes the descriptor's own priority away, and a lower number is refused. */
     const int32_t priority = (int32_t)A1;
     if (priority != -1 && (priority < 8 || priority > 119)) return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
@@ -2508,7 +2508,7 @@ static uint32_t h_IoSetAsyncCallback(CpuState *s) {
     uint32_t raw_error = hle_io_raw_async_fd_boundary(
         fd, IO_RAW_BOUNDARY_ASYNC_CALLBACK, "sceIoSetAsyncCallback");
     if (raw_error != 0u) return raw_error;
-    /* 0 and a deleted callback, measured on a PSP-3000 (io-order-and-append, 2027-01-01). */
+    /* 0 and a deleted callback, measured on a PSP-3000 (PSP-IO-ORDER-001 refused, #6092). */
     if (!sr_callback_is_valid(callback)) return SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT;
     s_fds[fd].async.callback_uid = callback;
     s_fds[fd].async.callback_arg = A2;
